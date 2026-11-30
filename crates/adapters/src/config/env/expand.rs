@@ -68,9 +68,24 @@ fn substitute<'a>(tail: &'a str, ctx: &Context) -> Option<(String, &'a str)> {
 }
 
 fn normalize(s: &str, windows: bool) -> String {
-    let s = s.replace('\\', "/");
-    let s = s.trim_end_matches('/').to_string();
-    if windows { s.to_lowercase() } else { s }
+    let mut normalized = s.replace('\\', "/");
+    if windows {
+        const EXTENDED: &str = "//?/";
+        const EXTENDED_UNC: &str = "//?/unc/";
+        normalized = normalized.to_lowercase();
+        // Configuration uses the same path spelling for matching short and long Windows paths.
+        // Leave the verbatim path used by filesystem operations unchanged.
+        if normalized.starts_with(EXTENDED_UNC) {
+            normalized.replace_range(..EXTENDED_UNC.len(), "//");
+        } else if normalized
+            .strip_prefix(EXTENDED)
+            .is_some_and(|rest| matches!(rest.as_bytes(), [b'a'..=b'z', b':', b'/', ..]))
+        {
+            normalized.replace_range(..EXTENDED.len(), "");
+        }
+    }
+    normalized.truncate(normalized.trim_end_matches('/').len());
+    normalized
 }
 
 /// Normalizes `s` the same way as [`matches`], borrowing without allocating when `windows` is
@@ -635,5 +650,31 @@ mod tests {
         assert!(!matches(pattern, non_matching, false));
         assert!(!matches_against_segs(pattern, &non_matching_segs, false));
         assert!(matches("/w/**/**", "/w", false));
+    }
+
+    #[test]
+    fn windows_patterns_match_extended_drive_paths() {
+        let pattern = "C:/Work/Repo";
+        let extended = r"\\?\C:\WORK\Repo";
+        assert!(matches(pattern, extended, true));
+        assert!(matches(extended, "C:/Work/Repo/src", true));
+        assert!(may_match_tree("C:/Work/Repo/restricted", extended, true));
+        assert!(!matches(pattern, r"\\?\D:\Work\Repo", true));
+        assert!(!matches(pattern, extended, false));
+    }
+
+    #[test]
+    fn windows_patterns_match_extended_unc_shares() {
+        let regular = "//server/share/Repo";
+        let extended = r"\\?\UNC\Server\Share\Repo";
+        assert!(matches(regular, extended, true));
+        assert!(matches(extended, "//server/share/Repo/nested", true));
+        assert!(!matches(regular, r"\\?\UNC\Server\Other\Repo", true));
+        assert!(!matches(
+            "//server/share/Repo",
+            r"\\?\Volume{example}\server\share\Repo",
+            true
+        ));
+        assert!(matches("C:/", r"\\?\C:\", true));
     }
 }

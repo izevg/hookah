@@ -679,7 +679,7 @@ fn scan_one_dir(
         };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
-            if !kind.is_symlink() && kind.is_dir() {
+            if kind.is_dir() {
                 child_dirs.push(entry.path());
             }
             continue;
@@ -790,31 +790,23 @@ struct SharedQueues {
 impl SharedQueues {
     fn pop_batch(&mut self, from_deferred: bool, max: usize, out: &mut Vec<ScanItem>) -> bool {
         let len = self.roots.len();
-        if len == 0 {
-            return false;
-        }
         let start = out.len();
-        while out.len() < max {
-            let mut popped = false;
-            for _ in 0..len {
+        for _ in start..max {
+            let Some(item) = (0..len).find_map(|_| {
                 let idx = self.next_root;
                 self.next_root = (idx + 1) % len;
-                let item = if from_deferred {
-                    self.roots[idx].deferred.pop_front()
+                let root = &mut self.roots[idx];
+                if from_deferred {
+                    root.deferred.pop_front()
                 } else {
-                    self.roots[idx].queue.pop_front()
-                };
-                if let Some(item) = item {
-                    out.push(item);
-                    popped = true;
-                    break;
+                    root.queue.pop_front()
                 }
-            }
-            if !popped {
+            }) else {
                 break;
-            }
+            };
+            out.push(item);
         }
-        out.len() > start
+        out.len() != start
     }
 
     fn push_all(&mut self, normal: &mut Vec<ScanItem>, deferred: &mut Vec<ScanItem>) {
@@ -2300,29 +2292,40 @@ mod tests {
                 // Add restriction at depth 65.
                 fs::write(dir.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
 
-                // Single-worker serial phase: advances past empty root 0 into root 1 with future deadline.
+                let caller = std::thread::current().id();
+                let used_worker_thread = AtomicBool::new(false);
+                let now = || {
+                    if std::thread::current().id() != caller {
+                        used_worker_thread.store(true, Ordering::SeqCst);
+                    }
+                    base
+                };
+
+                // One worker keeps scanning on the caller and advances across roots.
                 assert_eq!(
                     has_model_filter_in_trees_with(
                         &[empty.0.clone(), chain_root.0.clone()],
                         &h,
                         Some(future),
                         || 1,
-                        || base,
+                        now,
                     ),
                     TreeFilterScan::Found
                 );
+                assert!(!used_worker_thread.load(Ordering::SeqCst));
 
-                // Two-worker parallel phase: finds depth-65 restriction with future deadline.
+                // Two workers use the parallel phase to find the deep restriction.
                 assert_eq!(
                     has_model_filter_in_trees_with(
                         std::slice::from_ref(&chain_root.0),
                         &h,
                         Some(future),
                         || 2,
-                        || base,
+                        now,
                     ),
                     TreeFilterScan::Found
                 );
+                assert!(used_worker_thread.load(Ordering::SeqCst));
 
                 // Serial phase must not start item 66 after deadline expires during item 65.
                 let serial_deadline_root = Scratch::new();
@@ -2547,6 +2550,16 @@ mod tests {
                     "{lower_name} + {upper_name}"
                 );
             }
+        } else {
+            // A case alias to a directory is not a config file; keep walking its children.
+            for marker in [".HOOKAH.TOML", ".HOOKAH.LOCAL.TOML"] {
+                let alias = Scratch::new();
+                alias.write(
+                    &format!("sub/{marker}/child/.hookah.toml"),
+                    "models = [\"gpt-5\"]\n",
+                );
+                assert!(has_model_filter_in_tree(&alias.0, &unix_host), "{marker}");
+            }
         }
     }
 
@@ -2583,6 +2596,19 @@ mod tests {
         symlink(&target_cfg, live_cfg.0.join("sub").join(PROJECT_FILE)).unwrap();
         assert!(has_model_filter_in_tree(&live_cfg.0, &host(&[], false)));
 
+        let check_live_git_marker = |marker: &str| {
+            let live_git = Scratch::new();
+            live_git.write(PROJECT_FILE, "models = [\"*\"]\n");
+            let git_target = live_git.0.join("real-git-dir");
+            fs::create_dir_all(&git_target).unwrap();
+            fs::create_dir_all(live_git.0.join("sub")).unwrap();
+            symlink(&git_target, live_git.0.join("sub").join(marker)).unwrap();
+            let cfg_global = live_git.write("user.toml", "models = [\"gpt-5\"]\n");
+            let h_global = host(&[(CONFIG_VAR, &cfg_global.to_string_lossy())], false);
+            assert!(has_model_filter_in_tree(&live_git.0, &h_global), "{marker}");
+        };
+        check_live_git_marker(".git");
+
         // Case-insensitive volume: dangling `.GIT` does not mark a root; live `.GIT` symlink does.
         let probe = Scratch::new();
         let lp = probe.write("case_probe", "1");
@@ -2603,15 +2629,7 @@ mod tests {
             let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], false);
             assert!(has_model_filter_in_tree(&dangling_upper_git.0, &h));
 
-            let live_upper_git = Scratch::new();
-            live_upper_git.write(PROJECT_FILE, "models = [\"*\"]\n");
-            let git_target = live_upper_git.0.join("real-git-dir");
-            fs::create_dir_all(&git_target).unwrap();
-            fs::create_dir_all(live_upper_git.0.join("sub")).unwrap();
-            symlink(&git_target, live_upper_git.0.join("sub/.GIT")).unwrap();
-            let cfg_global = live_upper_git.write("user.toml", "models = [\"gpt-5\"]\n");
-            let h_global = host(&[(CONFIG_VAR, &cfg_global.to_string_lossy())], false);
-            assert!(has_model_filter_in_tree(&live_upper_git.0, &h_global));
+            check_live_git_marker(".GIT");
         }
 
         // Non-UTF-8 directory discovery and frontier eligibility (only real dirs enqueued).
@@ -2848,10 +2866,10 @@ mod tests {
         if std::env::var_os("HOOKAH_TEST_IN_SUBPROCESS").is_some() {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let watchdog = std::thread::spawn(move || {
-                if done_rx
-                    .recv_timeout(std::time::Duration::from_millis(3500))
-                    .is_err()
-                {
+                if matches!(
+                    done_rx.recv_timeout(std::time::Duration::from_millis(3500)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
                     std::process::exit(124);
                 }
             });
@@ -2904,7 +2922,8 @@ mod tests {
         let cfg_a = enclosed.write(
             "user-a.toml",
             "[[project]]\npath = \"${RESOLVE_PROBE}\"\n\
-             [[project]]\npath = \"{git_root}/**/unmarked_match\"\nmodels = [\"gpt-5\"]\n",
+             [[project]]\npath = \"{git_root}\"\nmodels = [\"gpt-5\"]\n\
+             [[project]]\npath = \"{git_root}\"\nmodels = [\"*\"]\n",
         );
         let count_a = std::sync::Arc::new(AtomicUsize::new(0));
         let host_a = make_probe_host(&cfg_a, &count_a);

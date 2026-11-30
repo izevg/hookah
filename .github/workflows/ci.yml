@@ -73,6 +73,9 @@ jobs:
     name: samples (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # This job installs its sample toolchains explicitly below.
+      MISE_EXEC_AUTO_INSTALL: "false"
     strategy:
       fail-fast: false
       matrix:

@@ -2866,8 +2866,10 @@ mod tests {
         if std::env::var_os("HOOKAH_TEST_IN_SUBPROCESS").is_some() {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let watchdog = std::thread::spawn(move || {
+                // The wide-tree fixture creates over two thousand directories on CI runners.
+                // Keep the watchdog below cargo-mutants' minimum timeout.
                 if matches!(
-                    done_rx.recv_timeout(std::time::Duration::from_millis(3500)),
+                    done_rx.recv_timeout(std::time::Duration::from_secs(20)),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     std::process::exit(124);

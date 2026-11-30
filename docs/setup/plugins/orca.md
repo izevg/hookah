@@ -29,9 +29,11 @@ finishes a turn, a workspace is created or removed, or the focus moves.
 - **Status bar item.** `hookah: 3 problems` (red), `hookah: ok` (green), `hookah: skipped` (a run
   was degraded, which never blocks the agent), or `hookah` (nothing recorded yet) for the focused
   worktree. Hover for the first report lines; press it for the same text as a message.
-- **Sidebar panel "hookah".** One row per local worktree: result, problem count, and how long ago
-  it was checked. Select a row to see the failing lines, and press **Check now** to run a check.
-  A monorepo worktree lists each of its projects.
+- **Sidebar panel "hookah".** The focused local worktree shows **Check now** as soon as you open
+  the panel. Each recorded project result shows its scope, age, and any findings or reason it
+  was skipped. The panel explains when a worktree has no saved check or when it cannot read
+  status or run a check. Other worktrees with results appear underneath. Select a row to inspect
+  it, or expand the list to include worktrees without results. **Refresh** rereads saved status.
 
 The status is the latest run only. An edit-hook run says something about the edited file, a stop
 run (or **Check now**) about everything changed. A stop run on a clean tree records a pass, so a

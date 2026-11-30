@@ -28,13 +28,21 @@ export type WorktreeRow = {
   atMs: number | null
   /** A `hookah check` started from Orca is running here. */
   running: boolean
+  statusError: string | null
+  checkError: string | null
   projects: ProjectRow[]
+}
+
+export type WorktreeList = {
+  worktrees: WorktreeRow[]
+  focusedWorkspaceId: string | null
+  error: string | null
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Every local worktree with the latest hookah status. `error` explains an empty answer. */
-    'hookah.list': { output: { worktrees: WorktreeRow[]; error: string | null } }
+    /** Local worktrees, the current focus, and any error affecting status for the whole list. */
+    'hookah.list': { output: WorktreeList }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }
   }

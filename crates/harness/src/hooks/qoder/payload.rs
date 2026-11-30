@@ -185,4 +185,34 @@ mod tests {
         };
         assert_eq!(r.session.as_deref(), Some("abc123"));
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"session_id":"abc123","transcript_path":"t.jsonl","cwd":"/work/app",
+            "hook_event_name":"SessionStart","model":"qoder-1"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(
+            parsed.invocation,
+            Invocation::Start(StartRequest::new(abs("/work/app"), "abc123"))
+        );
+        assert_eq!(parsed.model.model.as_deref(), Some("qoder-1"));
+        assert_eq!(parsed.model.transcript, Some(abs("/work/app/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("abc123"));
+        assert_eq!(parsed.model.cwd, Some(abs("/work/app")));
+
+        let absent = os_json(r#"{"cwd":"/work/app","hook_event_name":"Stop"}"#);
+        assert_eq!(parse_event(&absent).unwrap().model.session, None);
+
+        let empty = os_json(r#"{"session_id":"","cwd":"/work/app","hook_event_name":"Stop"}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd = os_json(
+            r#"{"session_id":"abc123","cwd":"rel","hook_event_name":"SessionStart","transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&relative_cwd).unwrap();
+        assert_eq!(parsed.model.cwd, None);
+        assert_eq!(parsed.model.transcript, None);
+    }
 }

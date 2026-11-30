@@ -299,10 +299,35 @@ pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
 ///
 /// Stops early and returns [`TreeFilterScan::TimedOut`] once `deadline` passes (if set),
 /// distinguishing an incomplete scan from a completed [`TreeFilterScan::None`] result.
+///
+/// The deadline is checked cooperatively before filesystem preflight, before each direct root,
+/// and between directory scans; an in-progress filesystem read or directory enumeration is not
+/// preempted.
 pub fn has_model_filter_in_trees_until(
     roots: &[PathBuf],
     host: &Host,
     deadline: Option<Instant>,
+) -> TreeFilterScan {
+    has_model_filter_in_trees_with(
+        roots,
+        host,
+        deadline,
+        || {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .clamp(1, 8)
+        },
+        Instant::now,
+    )
+}
+
+fn has_model_filter_in_trees_with(
+    roots: &[PathBuf],
+    host: &Host,
+    deadline: Option<Instant>,
+    worker_count: impl FnOnce() -> usize,
+    now: impl Fn() -> Instant + Sync,
 ) -> TreeFilterScan {
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
@@ -322,6 +347,11 @@ pub fn has_model_filter_in_trees_until(
     if roots.is_empty() {
         return TreeFilterScan::None;
     }
+    if let Some(limit) = deadline
+        && now() >= limit
+    {
+        return TreeFilterScan::TimedOut;
+    }
     let user_config = host.user_config();
     let user_text = user_config.as_deref().map(text);
     let user_parsed = user_config
@@ -332,6 +362,11 @@ pub fn has_model_filter_in_trees_until(
     let mut queues = Vec::with_capacity(roots.len());
     let mut unpruned_list = Vec::with_capacity(roots.len());
     for (root_idx, root) in roots.iter().enumerate() {
+        if let Some(limit) = deadline
+            && now() >= limit
+        {
+            return TreeFilterScan::TimedOut;
+        }
         let dir = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let resolved = resolve(&dir, host);
         if !resolved.models.filter.is_all() {
@@ -397,7 +432,7 @@ pub fn has_model_filter_in_trees_until(
             queue: VecDeque::from([ScanItem {
                 root_idx,
                 dir,
-                depth: 0,
+                nested: false,
                 check_unmarked,
                 rule_only: false,
             }]),
@@ -405,13 +440,21 @@ pub fn has_model_filter_in_trees_until(
         });
         unpruned_list.push(unpruned);
     }
-    scan_nested_model_filters(queues, &unpruned_list, home.as_deref(), host, deadline)
+    scan_nested_model_filters(
+        queues,
+        &unpruned_list,
+        home.as_deref(),
+        host,
+        deadline,
+        worker_count,
+        now,
+    )
 }
 
 struct ScanItem {
     root_idx: usize,
     dir: PathBuf,
-    depth: usize,
+    nested: bool,
     check_unmarked: bool,
     rule_only: bool,
 }
@@ -502,7 +545,7 @@ fn same_path_entry(a: &Path, b: &Path) -> bool {
 
 fn entry_matches_name(
     parent: &Path,
-    entry_path: &Path,
+    entry: &std::fs::DirEntry,
     name: &str,
     canonical: &str,
     windows: bool,
@@ -511,7 +554,7 @@ fn entry_matches_name(
         return true;
     }
     name.eq_ignore_ascii_case(canonical)
-        && (windows || same_path_entry(entry_path, &parent.join(canonical)))
+        && (windows || same_path_entry(&entry.path(), &parent.join(canonical)))
 }
 
 fn dir_matches_name(dir: &Path, canonical: &str, windows: bool) -> bool {
@@ -559,18 +602,13 @@ fn is_generated_or_vcs_marker(
     windows: bool,
 ) -> bool {
     // Per https://bford.info/cachedir/, a cache tag must be a regular file (never a symlink).
-    if kind.is_file() && name_str.eq_ignore_ascii_case("CACHEDIR.TAG") {
-        let entry_path = entry.path();
-        if entry_matches_name(dir, &entry_path, name_str, "CACHEDIR.TAG", windows)
-            && is_valid_cachedir_tag(&entry_path)
-        {
-            return true;
-        }
-    }
     if kind.is_file()
-        && name_str.eq_ignore_ascii_case("pyvenv.cfg")
-        && entry_matches_name(dir, &entry.path(), name_str, "pyvenv.cfg", windows)
+        && entry_matches_name(dir, entry, name_str, "CACHEDIR.TAG", windows)
+        && is_valid_cachedir_tag(&entry.path())
     {
+        return true;
+    }
+    if kind.is_file() && entry_matches_name(dir, entry, name_str, "pyvenv.cfg", windows) {
         return true;
     }
     match dir_kind {
@@ -578,34 +616,27 @@ fn is_generated_or_vcs_marker(
             let pkg_file = kind.is_file()
                 && [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
                     .iter()
-                    .any(|m| {
-                        name_str.eq_ignore_ascii_case(m)
-                            && entry_matches_name(dir, &entry.path(), name_str, m, windows)
-                    });
+                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
             let pkg_dir = kind.is_dir()
-                && [".bin", ".pnpm", ".cache"].iter().any(|m| {
-                    name_str.eq_ignore_ascii_case(m)
-                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
-                });
+                && [".bin", ".pnpm", ".cache"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
             pkg_file || pkg_dir
         }
         DirKind::Hg => {
             let hg_file = kind.is_file()
-                && ["requires", "dirstate"].iter().any(|m| {
-                    name_str.eq_ignore_ascii_case(m)
-                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
-                });
-            let hg_dir = kind.is_dir()
-                && name_str.eq_ignore_ascii_case("store")
-                && entry_matches_name(dir, &entry.path(), name_str, "store", windows);
+                && ["requires", "dirstate"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
+            let hg_dir =
+                kind.is_dir() && entry_matches_name(dir, entry, name_str, "store", windows);
             hg_file || hg_dir
         }
         DirKind::Svn => {
             kind.is_file()
-                && ["wc.db", "entries"].iter().any(|m| {
-                    name_str.eq_ignore_ascii_case(m)
-                        && entry_matches_name(dir, &entry.path(), name_str, m, windows)
-                })
+                && ["wc.db", "entries"]
+                    .iter()
+                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows))
         }
         DirKind::Other => false,
     }
@@ -624,14 +655,14 @@ fn scan_one_dir(
     let ScanItem {
         root_idx,
         dir,
-        depth,
+        nested,
         check_unmarked,
         rule_only,
     } = item;
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return false;
     };
-    let check_generated = depth > 0;
+    let check_generated = nested;
     let dir_kind = if check_generated {
         DirKind::of(&dir, host.windows)
     } else {
@@ -648,18 +679,19 @@ fn scan_one_dir(
         };
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
-            if !kind.is_symlink() && kind.is_dir() {
+            if kind.is_dir() {
                 child_dirs.push(entry.path());
             }
             continue;
         };
 
         if name_str.starts_with('.') {
-            if name_str == PROJECT_FILE || name_str == LOCAL_FILE {
-                marks_root |= kind.is_file() || (kind.is_symlink() && entry.path().is_file());
-                continue;
-            }
-            if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
+            if matches!(name_str, PROJECT_FILE | LOCAL_FILE) {
+                if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
+                    marks_root = true;
+                    continue;
+                }
+            } else if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
                 let entry_path = entry.path();
                 let canonical = dir.join(PROJECT_FILE);
                 if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
@@ -700,8 +732,7 @@ fn scan_one_dir(
         }
     }
 
-    if depth > 0 && (marks_root || (check_unmarked && unpruned.matches_unmarked(&dir, home, host)))
-    {
+    if nested && (marks_root || (check_unmarked && unpruned.matches_unmarked(&dir, home, host))) {
         let env = resolve(&dir, host);
         if !env.models.filter.is_all()
             && (!rule_only || unpruned.matches_rule_source(env.models.source.as_deref()))
@@ -721,7 +752,7 @@ fn scan_one_dir(
                 out_queue.push(ScanItem {
                     root_idx,
                     dir: sub,
-                    depth: depth + 1,
+                    nested: true,
                     check_unmarked: child_check,
                     rule_only: true,
                 });
@@ -729,7 +760,7 @@ fn scan_one_dir(
                 out_deferred.push(ScanItem {
                     root_idx,
                     dir: sub,
-                    depth: depth + 1,
+                    nested: true,
                     check_unmarked: child_check,
                     rule_only: true,
                 });
@@ -740,7 +771,7 @@ fn scan_one_dir(
             out_queue.push(ScanItem {
                 root_idx,
                 dir: sub,
-                depth: depth + 1,
+                nested: true,
                 check_unmarked: child_check,
                 rule_only,
             });
@@ -757,39 +788,25 @@ struct SharedQueues {
 }
 
 impl SharedQueues {
-    fn has_normal(&self) -> bool {
-        self.roots.iter().any(|r| !r.queue.is_empty())
-    }
-
-    fn has_deferred(&self) -> bool {
-        self.roots.iter().any(|r| !r.deferred.is_empty())
-    }
-
-    fn pop_batch(&mut self, from_deferred: bool, max: usize, out: &mut Vec<ScanItem>) {
+    fn pop_batch(&mut self, from_deferred: bool, max: usize, out: &mut Vec<ScanItem>) -> bool {
         let len = self.roots.len();
-        if len == 0 {
-            return;
-        }
-        while out.len() < max {
-            let mut popped = false;
-            for _ in 0..len {
-                let idx = self.next_root % len;
+        let start = out.len();
+        for _ in start..max {
+            let Some(item) = (0..len).find_map(|_| {
+                let idx = self.next_root;
                 self.next_root = (idx + 1) % len;
-                let item = if from_deferred {
-                    self.roots[idx].deferred.pop_front()
+                let root = &mut self.roots[idx];
+                if from_deferred {
+                    root.deferred.pop_front()
                 } else {
-                    self.roots[idx].queue.pop_front()
-                };
-                if let Some(item) = item {
-                    out.push(item);
-                    popped = true;
-                    break;
+                    root.queue.pop_front()
                 }
-            }
-            if !popped {
+            }) else {
                 break;
-            }
+            };
+            out.push(item);
         }
+        out.len() != start
     }
 
     fn push_all(&mut self, normal: &mut Vec<ScanItem>, deferred: &mut Vec<ScanItem>) {
@@ -802,17 +819,135 @@ impl SharedQueues {
     }
 }
 
+const PARALLEL_BATCH_SIZE: usize = 16;
+
+fn scan_stopped(found: &AtomicBool, timed_out: &AtomicBool) -> bool {
+    found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed)
+}
+
+fn run_parallel_scan(
+    queues: Vec<RootQueue>,
+    next_root: usize,
+    workers: usize,
+    deadline: Option<Instant>,
+    now: &(impl Fn() -> Instant + Sync),
+    scan_item: &(impl Fn(ScanItem, &mut Vec<ScanItem>, &mut Vec<ScanItem>) -> bool + Sync),
+) -> TreeFilterScan {
+    let shared = Mutex::new(SharedQueues {
+        roots: queues,
+        next_root,
+        active_workers: 0,
+        draining_deferred: false,
+    });
+    let cv = Condvar::new();
+    let found = AtomicBool::new(false);
+    let timed_out = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut batch = Vec::with_capacity(PARALLEL_BATCH_SIZE);
+                let mut local_queue = Vec::new();
+                let mut local_deferred = Vec::new();
+                loop {
+                    batch.clear();
+                    {
+                        let mut guard = shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if scan_stopped(&found, &timed_out) {
+                                return;
+                            }
+                            if guard.pop_batch(false, PARALLEL_BATCH_SIZE, &mut batch) {
+                                guard.draining_deferred = false;
+                                guard.active_workers += 1;
+                                break;
+                            }
+                            if guard.draining_deferred
+                                && guard.pop_batch(true, PARALLEL_BATCH_SIZE, &mut batch)
+                            {
+                                guard.active_workers += 1;
+                                break;
+                            }
+                            if guard.active_workers == 0 {
+                                if guard.pop_batch(true, PARALLEL_BATCH_SIZE, &mut batch) {
+                                    guard.draining_deferred = true;
+                                    guard.active_workers += 1;
+                                    cv.notify_all();
+                                    break;
+                                }
+                                cv.notify_all();
+                                return;
+                            }
+                            guard = cv
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    }
+
+                    let mut hit_found = false;
+                    let mut hit_timeout = false;
+                    for item in batch.drain(..) {
+                        if scan_stopped(&found, &timed_out) {
+                            break;
+                        }
+                        if let Some(limit) = deadline
+                            && now() >= limit
+                        {
+                            hit_timeout = true;
+                            break;
+                        }
+                        if scan_item(item, &mut local_queue, &mut local_deferred) {
+                            hit_found = true;
+                            break;
+                        }
+                    }
+
+                    let mut guard = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.active_workers -= 1;
+                    if hit_found {
+                        found.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                        return;
+                    }
+                    if hit_timeout {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cv.notify_all();
+                        return;
+                    }
+                    if !local_queue.is_empty() || !local_deferred.is_empty() {
+                        guard.push_all(&mut local_queue, &mut local_deferred);
+                        cv.notify_all();
+                    }
+                }
+            });
+        }
+    });
+
+    if found.load(Ordering::Relaxed) {
+        TreeFilterScan::Found
+    } else if timed_out.load(Ordering::Relaxed) {
+        TreeFilterScan::TimedOut
+    } else {
+        TreeFilterScan::None
+    }
+}
+
 fn scan_nested_model_filters(
     mut queues: Vec<RootQueue>,
     unpruned: &[Unpruned],
     home: Option<&str>,
     host: &Host,
     deadline: Option<Instant>,
+    worker_count: impl FnOnce() -> usize,
+    now: impl Fn() -> Instant + Sync,
 ) -> TreeFilterScan {
     // Run a short single-threaded round-robin BFS warmup so typical small workspaces and
     // shallow multi-root filters finish with zero thread-spawn overhead.
     const WARMUP_DIRS: usize = 64;
-    const BATCH_SIZE: usize = 16;
 
     let mut out_queue = Vec::new();
     let mut out_deferred = Vec::new();
@@ -824,7 +959,7 @@ fn scan_nested_model_filters(
         let use_deferred = queues.iter().all(|r| r.queue.is_empty());
         let mut next = None;
         for _ in 0..root_count {
-            let idx = next_root % root_count;
+            let idx = next_root;
             next_root = (idx + 1) % root_count;
             let popped = if use_deferred {
                 queues[idx].deferred.pop_front()
@@ -840,8 +975,7 @@ fn scan_nested_model_filters(
             return TreeFilterScan::None;
         };
         if let Some(limit) = deadline
-            && (visited & 0x3f) == 0
-            && Instant::now() >= limit
+            && now() >= limit
         {
             return TreeFilterScan::TimedOut;
         }
@@ -865,23 +999,26 @@ fn scan_nested_model_filters(
         }
     }
 
+    if queues
+        .iter()
+        .all(|r| r.queue.is_empty() && r.deferred.is_empty())
+    {
+        return TreeFilterScan::None;
+    }
+
     if let Some(limit) = deadline
-        && Instant::now() >= limit
+        && now() >= limit
     {
         return TreeFilterScan::TimedOut;
     }
 
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .clamp(1, 8);
-
+    let workers = worker_count();
     if workers <= 1 {
         loop {
             let use_deferred = queues.iter().all(|r| r.queue.is_empty());
             let mut next = None;
             for _ in 0..root_count {
-                let idx = next_root % root_count;
+                let idx = next_root;
                 next_root = (idx + 1) % root_count;
                 let popped = if use_deferred {
                     queues[idx].deferred.pop_front()
@@ -897,12 +1034,10 @@ fn scan_nested_model_filters(
                 return TreeFilterScan::None;
             };
             if let Some(limit) = deadline
-                && (visited & 0x3f) == 0
-                && Instant::now() >= limit
+                && now() >= limit
             {
                 return TreeFilterScan::TimedOut;
             }
-            visited += 1;
             let root_idx = item.root_idx;
             if scan_one_dir(
                 item,
@@ -923,118 +1058,24 @@ fn scan_nested_model_filters(
         }
     }
 
-    let shared = Mutex::new(SharedQueues {
-        roots: queues,
+    run_parallel_scan(
+        queues,
         next_root,
-        active_workers: 0,
-        draining_deferred: false,
-    });
-    let cv = Condvar::new();
-    let found = AtomicBool::new(false);
-    let timed_out = AtomicBool::new(false);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut batch = Vec::with_capacity(BATCH_SIZE);
-                let mut local_queue = Vec::new();
-                let mut local_deferred = Vec::new();
-                loop {
-                    batch.clear();
-                    {
-                        let mut guard = shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        loop {
-                            if found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if guard.has_normal() {
-                                guard.draining_deferred = false;
-                                guard.pop_batch(false, BATCH_SIZE, &mut batch);
-                                guard.active_workers += 1;
-                                break;
-                            }
-                            if guard.draining_deferred && guard.has_deferred() {
-                                guard.pop_batch(true, BATCH_SIZE, &mut batch);
-                                guard.active_workers += 1;
-                                break;
-                            }
-                            if guard.active_workers == 0 {
-                                if guard.has_deferred() {
-                                    guard.draining_deferred = true;
-                                    guard.pop_batch(true, BATCH_SIZE, &mut batch);
-                                    guard.active_workers += 1;
-                                    cv.notify_all();
-                                    break;
-                                }
-                                cv.notify_all();
-                                return;
-                            }
-                            guard = cv
-                                .wait(guard)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                    }
-
-                    let mut hit_found = false;
-                    let mut hit_timeout = false;
-                    for item in batch.drain(..) {
-                        if found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if let Some(limit) = deadline
-                            && Instant::now() >= limit
-                        {
-                            hit_timeout = true;
-                            break;
-                        }
-                        let root_idx = item.root_idx;
-                        if scan_one_dir(
-                            item,
-                            &unpruned[root_idx],
-                            home,
-                            host,
-                            &mut local_queue,
-                            &mut local_deferred,
-                        ) {
-                            hit_found = true;
-                            break;
-                        }
-                    }
-
-                    let mut guard = shared
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.active_workers -= 1;
-                    if hit_found {
-                        found.store(true, Ordering::Relaxed);
-                        cv.notify_all();
-                        return;
-                    }
-                    if hit_timeout {
-                        timed_out.store(true, Ordering::Relaxed);
-                        cv.notify_all();
-                        return;
-                    }
-                    if !local_queue.is_empty() || !local_deferred.is_empty() {
-                        guard.push_all(&mut local_queue, &mut local_deferred);
-                        cv.notify_all();
-                    } else if guard.active_workers == 0 {
-                        cv.notify_all();
-                    }
-                }
-            });
-        }
-    });
-
-    if found.load(Ordering::Relaxed) {
-        TreeFilterScan::Found
-    } else if timed_out.load(Ordering::Relaxed) {
-        TreeFilterScan::TimedOut
-    } else {
-        TreeFilterScan::None
-    }
+        workers,
+        deadline,
+        &now,
+        &|item, local_queue, local_deferred| {
+            let root_idx = item.root_idx;
+            scan_one_dir(
+                item,
+                &unpruned[root_idx],
+                home,
+                host,
+                local_queue,
+                local_deferred,
+            )
+        },
+    )
 }
 
 /// Reads one config file; records it in `out.files`, or a warning when it is unusable. A file
@@ -1409,29 +1450,39 @@ mod tests {
 
     #[test]
     fn a_deep_unfiltered_tree_has_no_model_filter_while_deep_and_wide_filters_are_found() {
-        let t = Scratch::new();
-        let deep = t.0.join("d/".repeat(66));
-        fs::create_dir_all(&deep).unwrap();
-        let h = host(&[], false);
+        run_bounded_in_subprocess(
+            "config::env::tests::a_deep_unfiltered_tree_has_no_model_filter_while_deep_and_wide_filters_are_found",
+            || {
+                let t = Scratch::new();
+                let deep = t.0.join("d/".repeat(66));
+                fs::create_dir_all(&deep).unwrap();
+                let h = host(&[], false);
 
-        assert!(!has_model_filter_in_tree(&t.0, &h));
+                assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        // A real filter at depth 65+ is found rather than dropped at an arbitrary depth cap.
-        fs::write(deep.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
-        assert!(has_model_filter_in_tree(&t.0, &h));
+                // A real filter at depth 65+ is found rather than dropped at an arbitrary depth cap.
+                fs::write(deep.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
+                assert!(has_model_filter_in_tree(&t.0, &h));
+            },
+        );
     }
 
     #[test]
     fn a_wide_tree_finds_a_filtered_project_past_2048_sibling_directories() {
-        let t = Scratch::new();
-        for i in 0..2_060 {
-            fs::create_dir(t.0.join(format!("d{i:04}"))).unwrap();
-        }
-        let h = host(&[], false);
-        assert!(!has_model_filter_in_tree(&t.0, &h));
+        run_bounded_in_subprocess(
+            "config::env::tests::a_wide_tree_finds_a_filtered_project_past_2048_sibling_directories",
+            || {
+                let t = Scratch::new();
+                for i in 0..2_060 {
+                    fs::create_dir(t.0.join(format!("d{i:04}"))).unwrap();
+                }
+                let h = host(&[], false);
+                assert!(!has_model_filter_in_tree(&t.0, &h));
 
-        t.write("z-filtered/.hookah.toml", "models = [\"gpt-5\"]\n");
-        assert!(has_model_filter_in_tree(&t.0, &h));
+                t.write("z-filtered/.hookah.toml", "models = [\"gpt-5\"]\n");
+                assert!(has_model_filter_in_tree(&t.0, &h));
+            },
+        );
     }
 
     #[test]
@@ -1761,33 +1812,1372 @@ mod tests {
 
     #[test]
     fn multi_root_scan_distinguishes_timeout_and_interleaves_secondary_roots() {
-        let wide = Scratch::new();
-        for i in 0..300 {
-            fs::create_dir(wide.0.join(format!("d{i:03}"))).unwrap();
-        }
-        let filtered = Scratch::new();
-        filtered.write("nested/.hookah.toml", "models = [\"gemini-*\"]\n");
-        let h = host(&[], false);
+        run_bounded_in_subprocess(
+            "config::env::tests::multi_root_scan_distinguishes_timeout_and_interleaves_secondary_roots",
+            || {
+                let wide = Scratch::new();
+                for i in 0..300 {
+                    fs::create_dir(wide.0.join(format!("d{i:03}"))).unwrap();
+                }
+                let filtered = Scratch::new();
+                filtered.write("nested/.hookah.toml", "models = [\"gemini-*\"]\n");
+                let h = host(&[], false);
 
-        // An already-expired deadline reports `TimedOut` rather than `None`.
+                // An already-expired deadline reports `TimedOut` rather than `None`.
+                assert_eq!(
+                    has_model_filter_in_trees_until(
+                        std::slice::from_ref(&wide.0),
+                        &h,
+                        Some(Instant::now()),
+                    ),
+                    TreeFilterScan::TimedOut
+                );
+                // Without a deadline, the completed unrestricted scan returns `None`.
+                assert_eq!(
+                    has_model_filter_in_trees_until(std::slice::from_ref(&wide.0), &h, None),
+                    TreeFilterScan::None
+                );
+                // Round-robin BFS finds the nested filter in the second root promptly despite a wide
+                // unrestricted first root.
+                assert_eq!(
+                    has_model_filter_in_trees_until(
+                        &[wide.0.clone(), filtered.0.clone()],
+                        &h,
+                        None,
+                    ),
+                    TreeFilterScan::Found
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn regression_directory_named_like_config_file_does_not_hide_descendants() {
+        for dir_name in [PROJECT_FILE, LOCAL_FILE] {
+            // Arrange
+            let t = Scratch::new();
+            let component = t.0.join("sub").join(dir_name).join("component");
+            t.write(
+                &format!("sub/{dir_name}/component/{PROJECT_FILE}"),
+                "models = [\"gpt-5\"]\n",
+            );
+            let h = host(&[], false);
+
+            // Act
+            let direct = resolve(&component, &h);
+            let scan = has_model_filter_in_trees_until(std::slice::from_ref(&t.0), &h, None);
+
+            // Assert
+            assert!(
+                !direct.models.filter.is_all(),
+                "direct resolve for {dir_name}"
+            );
+            assert_eq!(scan, TreeFilterScan::Found, "tree scan for {dir_name}");
+        }
+    }
+
+    #[test]
+    fn regression_warmup_does_not_start_item_after_deadline_and_return_late_positive() {
+        // Arrange
+        let t = Scratch::new();
+        t.write("a/.hookah.toml", "[env]\nTRIGGER = \"${EXPIRE_NOW}\"\n");
+        t.write("a/b/.hookah.toml", "models = [\"gpt-5\"]\n");
+        let base = Instant::now();
+        let deadline = base + std::time::Duration::from_secs(10);
+        let after = base + std::time::Duration::from_secs(20);
+        let expired = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&expired);
+        let h = Host {
+            var: Box::new(move |name| {
+                if name == "EXPIRE_NOW" {
+                    trigger.store(true, Ordering::SeqCst);
+                }
+                None
+            }),
+            windows: false,
+        };
+
+        // Act
+        let scan = has_model_filter_in_trees_with(
+            std::slice::from_ref(&t.0),
+            &h,
+            Some(deadline),
+            || panic!("worker_count must not run during warmup"),
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    after
+                } else {
+                    base
+                }
+            },
+        );
+
+        // Assert
+        assert_eq!(scan, TreeFilterScan::TimedOut);
+    }
+
+    #[test]
+    fn regression_warmup_transition_distinguishes_exhausted_from_pending_work_at_deadline() {
+        let base = Instant::now();
+        let deadline = base + std::time::Duration::from_secs(10);
+        let after = base + std::time::Duration::from_secs(20);
+        let make_trigger_host = |flag: &std::sync::Arc<AtomicBool>, cfg: Option<&Path>| {
+            let flag = std::sync::Arc::clone(flag);
+            let cfg = cfg.map(|p| p.to_string_lossy().into_owned());
+            Host {
+                var: Box::new(move |name| {
+                    if name == "EXPIRE_NOW" {
+                        flag.store(true, Ordering::SeqCst);
+                        return None;
+                    }
+                    if name == CONFIG_VAR {
+                        return cfg.clone();
+                    }
+                    None
+                }),
+                windows: false,
+            }
+        };
+
+        // Case 1: exactly 64 directories (root + 63 nested), leaf triggers expiration -> None.
+        let exact = Scratch::new();
+        let mut leaf = exact.0.clone();
+        for i in 0..63 {
+            leaf = leaf.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(
+            leaf.join(PROJECT_FILE),
+            "[env]\nTRIGGER = \"${EXPIRE_NOW}\"\n",
+        )
+        .unwrap();
+        let expired = std::sync::Arc::new(AtomicBool::new(false));
+        let h_exact = make_trigger_host(&expired, None);
+        let scan_exact = has_model_filter_in_trees_with(
+            std::slice::from_ref(&exact.0),
+            &h_exact,
+            Some(deadline),
+            || panic!("worker_count must not run when warmup exhausts queue"),
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    after
+                } else {
+                    base
+                }
+            },
+        );
+        assert_eq!(scan_exact, TreeFilterScan::None);
+
+        // Case 2: 65 directories (64th triggers expiration, 65th pending normal) -> TimedOut.
+        fs::create_dir_all(leaf.join("pending")).unwrap();
+        expired.store(false, Ordering::SeqCst);
+        let scan_pending_normal = has_model_filter_in_trees_with(
+            std::slice::from_ref(&exact.0),
+            &h_exact,
+            Some(deadline),
+            || panic!("worker_count must not run after warmup deadline"),
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    after
+                } else {
+                    base
+                }
+            },
+        );
+        assert_eq!(scan_pending_normal, TreeFilterScan::TimedOut);
+
+        // Case 3: 64 visited dirs with only a deferred child remaining at deadline -> TimedOut.
+        let deferred_case = Scratch::new();
+        fs::create_dir(deferred_case.0.join(".git")).unwrap();
+        let cfg = deferred_case.write(
+            "user.toml",
+            "[[project]]\npath = \"{git_root}/**/component\"\nmodels = [\"gpt-5\"]\n",
+        );
+        let mut parent = deferred_case.0.clone();
+        for i in 0..61 {
+            parent = parent.join(format!("d{i}"));
+        }
+        let cache = parent.join("a_cache");
+        fs::create_dir_all(cache.join("component")).unwrap();
+        fs::write(
+            cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let trigger_sibling = parent.join("z_leaf");
+        fs::create_dir_all(&trigger_sibling).unwrap();
+        fs::write(
+            trigger_sibling.join(PROJECT_FILE),
+            "[env]\nTRIGGER = \"${EXPIRE_NOW}\"\n",
+        )
+        .unwrap();
+        let expired_def = std::sync::Arc::new(AtomicBool::new(false));
+        let h_def = make_trigger_host(&expired_def, Some(&cfg));
+        let scan_pending_deferred = has_model_filter_in_trees_with(
+            std::slice::from_ref(&deferred_case.0),
+            &h_def,
+            Some(deadline),
+            || panic!("worker_count must not run after warmup deadline"),
+            || {
+                if expired_def.load(Ordering::SeqCst) {
+                    after
+                } else {
+                    base
+                }
+            },
+        );
+        assert_eq!(scan_pending_deferred, TreeFilterScan::TimedOut);
+    }
+
+    #[test]
+    fn scan_level_env_override_and_cwd_less_global_filter_detection() {
+        // Arrange
+        let unrestricted = Scratch::new();
+        let restricted = Scratch::new();
+        restricted.write("nested/.hookah.toml", "models = [\"gpt-5\"]\n");
+        let empty_section_cfg = unrestricted.write(
+            "user-empty-list.toml",
+            "[[project]]\npath = \"/some/project\"\nmodels = []\n",
+        );
+        let star_section_cfg = unrestricted.write(
+            "user-star-list.toml",
+            "[[project]]\npath = \"/some/project\"\nmodels = [\"*\"]\n",
+        );
+
+        // Act & Assert: blank HOOKAH_MODELS is ignored; "*" masks nested restriction.
         assert_eq!(
             has_model_filter_in_trees_until(
-                std::slice::from_ref(&wide.0),
+                std::slice::from_ref(&unrestricted.0),
+                &host(&[(MODELS_VAR, " ,, ")], false),
+                None,
+            ),
+            TreeFilterScan::None
+        );
+        assert_eq!(
+            has_model_filter_in_trees_until(
+                std::slice::from_ref(&restricted.0),
+                &host(&[(MODELS_VAR, "*")], false),
+                None,
+            ),
+            TreeFilterScan::None
+        );
+        assert_eq!(
+            has_model_filter_in_trees_until(
+                std::slice::from_ref(&unrestricted.0),
+                &host(&[(MODELS_VAR, "gpt-5")], false),
+                None,
+            ),
+            TreeFilterScan::Found
+        );
+
+        // Act & Assert: cwd-less global detection with section-only user config.
+        assert!(has_global_model_filter(&host(
+            &[(CONFIG_VAR, &empty_section_cfg.to_string_lossy())],
+            false,
+        )));
+        assert!(!has_global_model_filter(&host(
+            &[(CONFIG_VAR, &star_section_cfg.to_string_lossy())],
+            false,
+        )));
+    }
+
+    #[test]
+    fn project_priority_inside_generated_subtree_with_independent_git_root() {
+        // Arrange
+        let t = Scratch::new();
+        fs::create_dir(t.0.join(".git")).unwrap();
+        let tools = t.0.join("tools");
+        t.write("tools/.hookah.toml", "");
+        t.write(
+            "tools/cache/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        let checkout = t.0.join("tools/cache/checkout");
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        let tools_slash = tools.to_string_lossy().replace('\\', "/");
+        let cfg = t.write(
+            "user.toml",
+            &format!(
+                "[[project]]\npath = {tools_slash:?}\nmodels = [\"gpt-5\"]\n\
+                 [[project]]\npath = \"{{git_root}}/tools\"\nmodels = [\"*\"]\n"
+            ),
+        );
+        let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], cfg!(windows));
+
+        // Act
+        let tools_env = resolve(&tools, &h);
+        let checkout_env = resolve(&checkout, &h);
+        let dynamic_scan = has_model_filter_in_trees_until(std::slice::from_ref(&tools), &h, None);
+
+        // Assert
+        assert!(tools_env.models.filter.is_all());
+        assert!(!checkout_env.models.filter.is_all());
+        assert_eq!(dynamic_scan, TreeFilterScan::Found);
+
+        // Control: when the second rule is also static `tools_slash`, the whole subtree is All.
+        fs::write(
+            &cfg,
+            format!(
+                "[[project]]\npath = {tools_slash:?}\nmodels = [\"gpt-5\"]\n\
+                 [[project]]\npath = {tools_slash:?}\nmodels = [\"*\"]\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            has_model_filter_in_trees_until(std::slice::from_ref(&tools), &h, None),
+            TreeFilterScan::None
+        );
+    }
+
+    #[test]
+    fn deferred_nested_config_found_in_warmup_and_two_worker_parallel_phase() {
+        run_bounded_in_subprocess(
+            "config::env::tests::deferred_nested_config_found_in_warmup_and_two_worker_parallel_phase",
+            || {
+                // Arrange: shallow deferred case (warmup).
+                let shallow = Scratch::new();
+                fs::create_dir(shallow.0.join(".git")).unwrap();
+                shallow.write(
+                    "cache/CACHEDIR.TAG",
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                );
+                shallow.write("cache/component/.hookah.toml", "");
+                let rule =
+                    "[[project]]\npath = \"{git_root}/**/component\"\nmodels = [\"gpt-5\"]\n";
+                let cfg_shallow = shallow.write("user.toml", rule);
+                let h_shallow = host(
+                    &[(CONFIG_VAR, &cfg_shallow.to_string_lossy())],
+                    cfg!(windows),
+                );
+
+                // Act & Assert: shallow deferred discovery.
+                let resolved_shallow = resolve(&shallow.0.join("cache/component"), &h_shallow);
+                assert!(!resolved_shallow.models.filter.is_all());
+                assert!(
+                    resolved_shallow
+                        .models
+                        .source
+                        .as_deref()
+                        .is_some_and(|s| s.contains("[[project]]"))
+                );
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&shallow.0),
+                        &h_shallow,
+                        None,
+                        || panic!("worker_count must not run during shallow warmup"),
+                        Instant::now,
+                    ),
+                    TreeFilterScan::Found
+                );
+
+                // Arrange: deep deferred case beyond 64-dir warmup with 2 workers.
+                let deep = Scratch::new();
+                fs::create_dir(deep.0.join(".git")).unwrap();
+                let mut chain = deep.0.clone();
+                for i in 0..64 {
+                    chain = chain.join(format!("d{i}"));
+                }
+                let cache = chain.join("cache");
+                let component = cache.join("component");
+                fs::create_dir_all(&component).unwrap();
+                fs::write(
+                    cache.join("CACHEDIR.TAG"),
+                    "Signature: 8a477f597d28d172789f06886806bc55\n",
+                )
+                .unwrap();
+                fs::write(component.join(PROJECT_FILE), "").unwrap();
+                let cfg_deep = deep.write("user.toml", rule);
+                let h_deep = host(&[(CONFIG_VAR, &cfg_deep.to_string_lossy())], cfg!(windows));
+
+                // Act & Assert: two workers drain deferred queue and find restriction; "*" override clears.
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&deep.0),
+                        &h_deep,
+                        None,
+                        || 2,
+                        Instant::now,
+                    ),
+                    TreeFilterScan::Found
+                );
+                let component_slash = component.to_string_lossy().replace('\\', "/");
+                fs::write(
+                    &cfg_deep,
+                    format!("{rule}[[project]]\npath = {component_slash:?}\nmodels = [\"*\"]\n"),
+                )
+                .unwrap();
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&deep.0),
+                        &h_deep,
+                        None,
+                        || 2,
+                        Instant::now,
+                    ),
+                    TreeFilterScan::None
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn empty_first_root_does_not_starve_restricted_second_root_and_deadline_bounds_empty_root() {
+        // Arrange
+        let empty = Scratch::new();
+        let restricted = Scratch::new();
+        restricted.write("nested/.hookah.toml", "models = [\"gpt-5\"]\n");
+        let h = host(&[], false);
+        let base = Instant::now();
+        let future = base + std::time::Duration::from_secs(60);
+
+        // Act & Assert: empty root honors expired vs future deadline without invoking worker_count.
+        assert_eq!(
+            has_model_filter_in_trees_with(
+                std::slice::from_ref(&empty.0),
                 &h,
-                Some(Instant::now()),
+                Some(base),
+                || panic!("worker_count must not run on expired preflight"),
+                || base,
             ),
             TreeFilterScan::TimedOut
         );
-        // Without a deadline, the completed unrestricted scan returns `None`.
         assert_eq!(
-            has_model_filter_in_trees_until(std::slice::from_ref(&wide.0), &h, None),
+            has_model_filter_in_trees_with(
+                std::slice::from_ref(&empty.0),
+                &h,
+                Some(future),
+                || panic!("worker_count must not run on fast path"),
+                || base,
+            ),
             TreeFilterScan::None
         );
-        // Round-robin BFS finds the nested filter in the second root promptly despite a wide
-        // unrestricted first root.
+
+        // Act & Assert: empty first root advances round-robin to restricted second root.
         assert_eq!(
-            has_model_filter_in_trees_until(&[wide.0.clone(), filtered.0.clone()], &h, None),
+            has_model_filter_in_trees_until(&[empty.0.clone(), restricted.0.clone()], &h, None),
             TreeFilterScan::Found
+        );
+    }
+
+    #[test]
+    fn serial_and_parallel_phases_advance_roots_and_enforce_deadlines() {
+        run_bounded_in_subprocess(
+            "config::env::tests::serial_and_parallel_phases_advance_roots_and_enforce_deadlines",
+            || {
+                // Arrange: empty root + 65-deep chain with restricted leaf.
+                let empty = Scratch::new();
+                let chain_root = Scratch::new();
+                let mut dir = chain_root.0.clone();
+                for i in 0..65 {
+                    dir = dir.join(format!("d{i}"));
+                }
+                fs::create_dir_all(&dir).unwrap();
+                let h = host(&[], false);
+                let base = Instant::now();
+                let future = base + std::time::Duration::from_secs(60);
+
+                // Act & Assert: unrestricted 65-deep chain drains cleanly with 2 workers.
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&chain_root.0),
+                        &h,
+                        Some(future),
+                        || 2,
+                        || base,
+                    ),
+                    TreeFilterScan::None
+                );
+
+                // Add restriction at depth 65.
+                fs::write(dir.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
+
+                let caller = std::thread::current().id();
+                let used_worker_thread = AtomicBool::new(false);
+                let now = || {
+                    if std::thread::current().id() != caller {
+                        used_worker_thread.store(true, Ordering::SeqCst);
+                    }
+                    base
+                };
+
+                // One worker keeps scanning on the caller and advances across roots.
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        &[empty.0.clone(), chain_root.0.clone()],
+                        &h,
+                        Some(future),
+                        || 1,
+                        now,
+                    ),
+                    TreeFilterScan::Found
+                );
+                assert!(!used_worker_thread.load(Ordering::SeqCst));
+
+                // Two workers use the parallel phase to find the deep restriction.
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&chain_root.0),
+                        &h,
+                        Some(future),
+                        || 2,
+                        now,
+                    ),
+                    TreeFilterScan::Found
+                );
+                assert!(used_worker_thread.load(Ordering::SeqCst));
+
+                // Serial phase must not start item 66 after deadline expires during item 65.
+                let serial_deadline_root = Scratch::new();
+                let mut d = serial_deadline_root.0.clone();
+                for i in 0..65 {
+                    d = d.join(format!("s{i}"));
+                }
+                let next_leaf = d.join("s65");
+                fs::create_dir_all(&next_leaf).unwrap();
+                fs::write(d.join(PROJECT_FILE), "[env]\nTRIGGER = \"${EXPIRE_NOW}\"\n").unwrap();
+                fs::write(next_leaf.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
+                let expired = std::sync::Arc::new(AtomicBool::new(false));
+                let trigger = std::sync::Arc::clone(&expired);
+                let h_trigger = Host {
+                    var: Box::new(move |name| {
+                        if name == "EXPIRE_NOW" {
+                            trigger.store(true, Ordering::SeqCst);
+                        }
+                        None
+                    }),
+                    windows: false,
+                };
+                let after = base + std::time::Duration::from_secs(120);
+                assert_eq!(
+                    has_model_filter_in_trees_with(
+                        std::slice::from_ref(&serial_deadline_root.0),
+                        &h_trigger,
+                        Some(future),
+                        || 1,
+                        || {
+                            if expired.load(Ordering::SeqCst) {
+                                after
+                            } else {
+                                base
+                            }
+                        },
+                    ),
+                    TreeFilterScan::TimedOut
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn cachedir_tag_validation_and_depth_zero_cache_root() {
+        // Arrange: wrong signature of full length does not prune.
+        let bad_tag = Scratch::new();
+        bad_tag.write(
+            "cache/CACHEDIR.TAG",
+            "Signature: 00000000000000000000000000000000_extra\n",
+        );
+        bad_tag.write("cache/component/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        // Arrange: valid CACHEDIR.TAG at explicit scan root (depth 0) does not prune children.
+        let root_cache = Scratch::new();
+        root_cache.write(
+            "CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        root_cache.write("component/.hookah.toml", "models = [\"gpt-5\"]\n");
+        let h = host(&[], false);
+
+        // Act & Assert
+        assert!(has_model_filter_in_tree(&bad_tag.0, &h));
+        assert!(has_model_filter_in_tree(&root_cache.0, &h));
+    }
+
+    #[test]
+    fn generated_and_vcs_marker_type_and_identity_table() {
+        let h = host(&[], false);
+
+        // pyvenv.cfg: directory decoy leaves filter visible; regular file prunes.
+        let pyvenv_dir = Scratch::new();
+        fs::create_dir_all(pyvenv_dir.0.join("env/pyvenv.cfg")).unwrap();
+        pyvenv_dir.write("env/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&pyvenv_dir.0, &h));
+
+        // node_modules: README file decoy and src/ dir decoy leave filter visible; real markers prune.
+        let nm_file_decoy = Scratch::new();
+        nm_file_decoy.write("node_modules/README", "hello\n");
+        nm_file_decoy.write("node_modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&nm_file_decoy.0, &h));
+        assert!(has_model_filter_in_tree(&nm_file_decoy.0, &host(&[], true)));
+
+        let nm_dir_decoy = Scratch::new();
+        fs::create_dir_all(nm_dir_decoy.0.join("node_modules/src")).unwrap();
+        nm_dir_decoy.write("node_modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&nm_dir_decoy.0, &h));
+
+        let nm_bin_control = Scratch::new();
+        fs::create_dir_all(nm_bin_control.0.join("node_modules/.bin")).unwrap();
+        nm_bin_control.write("node_modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(!has_model_filter_in_tree(&nm_bin_control.0, &h));
+
+        // .hg: ordinary file, unrelated dir, and regular file named `store` do not prune.
+        let hg_file_decoy = Scratch::new();
+        hg_file_decoy.write(".hg/notes.txt", "x\n");
+        hg_file_decoy.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&hg_file_decoy.0, &h));
+
+        let hg_dir_decoy = Scratch::new();
+        fs::create_dir_all(hg_dir_decoy.0.join(".hg/other")).unwrap();
+        hg_dir_decoy.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&hg_dir_decoy.0, &h));
+
+        let hg_store_file_decoy = Scratch::new();
+        hg_store_file_decoy.write(".hg/store", "not a dir\n");
+        hg_store_file_decoy.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&hg_store_file_decoy.0, &h));
+
+        let hg_requires_control = Scratch::new();
+        hg_requires_control.write(".hg/requires", "dotencode\n");
+        hg_requires_control.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(!has_model_filter_in_tree(&hg_requires_control.0, &h));
+
+        let hg_store_dir_control = Scratch::new();
+        fs::create_dir_all(hg_store_dir_control.0.join(".hg/store")).unwrap();
+        hg_store_dir_control.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(!has_model_filter_in_tree(&hg_store_dir_control.0, &h));
+
+        // .svn: ordinary file does not prune; wc.db prunes.
+        let svn_file_decoy = Scratch::new();
+        svn_file_decoy.write(".svn/notes.txt", "x\n");
+        svn_file_decoy.write(".svn/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(has_model_filter_in_tree(&svn_file_decoy.0, &h));
+
+        let svn_control = Scratch::new();
+        svn_control.write(".svn/wc.db", "");
+        svn_control.write(".svn/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+        assert!(!has_model_filter_in_tree(&svn_control.0, &h));
+    }
+
+    #[test]
+    fn case_variant_markers_and_path_identity() {
+        // Arrange: direct path identity check independent of filesystem casing.
+        let id = Scratch::new();
+        let file_a = id.write("alpha.txt", "a");
+        assert!(same_path_entry(&file_a, &file_a));
+        assert!(!same_path_entry(&file_a, &id.0.join("missing.txt")));
+        #[cfg(unix)]
+        {
+            let file_b = id.write("beta.txt", "b");
+            assert!(!same_path_entry(&file_a, &file_b));
+        }
+
+        // Probe whether temp volume is case-sensitive.
+        let probe = Scratch::new();
+        let lower_probe = probe.write("case_probe", "1");
+        let case_sensitive = !same_path_entry(&lower_probe, &probe.0.join("CASE_PROBE"));
+
+        let nm_upper_marker = Scratch::new();
+        nm_upper_marker.write("node_modules/.PACKAGE-LOCK.JSON", "{}");
+        nm_upper_marker.write("node_modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        let nm_upper_bin = Scratch::new();
+        fs::create_dir_all(nm_upper_bin.0.join("node_modules/.BIN")).unwrap();
+        nm_upper_bin.write("node_modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        let hg_upper_marker = Scratch::new();
+        hg_upper_marker.write(".hg/REQUIRES", "dotencode\n");
+        hg_upper_marker.write(".hg/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        let svn_upper_marker = Scratch::new();
+        svn_upper_marker.write(".svn/WC.DB", "");
+        svn_upper_marker.write(".svn/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        let upper_nm_dir = Scratch::new();
+        upper_nm_dir.write("Node_Modules/.package-lock.json", "{}");
+        upper_nm_dir.write("Node_Modules/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+
+        let unix_host = host(&[], false);
+        let win_host = host(&[], true);
+
+        // Windows matching always treats ASCII case variants as canonical markers.
+        assert!(!has_model_filter_in_tree(&nm_upper_marker.0, &win_host));
+        assert!(!has_model_filter_in_tree(&nm_upper_bin.0, &win_host));
+        assert!(!has_model_filter_in_tree(&hg_upper_marker.0, &win_host));
+        assert!(!has_model_filter_in_tree(&svn_upper_marker.0, &win_host));
+        assert!(!has_model_filter_in_tree(&upper_nm_dir.0, &win_host));
+
+        // Non-Windows matching depends on whether the volume actually aliases the names.
+        assert_eq!(
+            has_model_filter_in_tree(&nm_upper_marker.0, &unix_host),
+            case_sensitive
+        );
+        assert_eq!(
+            has_model_filter_in_tree(&nm_upper_bin.0, &unix_host),
+            case_sensitive
+        );
+        assert_eq!(
+            has_model_filter_in_tree(&hg_upper_marker.0, &unix_host),
+            case_sensitive
+        );
+        assert_eq!(
+            has_model_filter_in_tree(&svn_upper_marker.0, &unix_host),
+            case_sensitive
+        );
+        assert_eq!(
+            has_model_filter_in_tree(&upper_nm_dir.0, &unix_host),
+            case_sensitive
+        );
+
+        if case_sensitive {
+            // Distinct uppercase `.GIT/` is not a Git marker on a case-sensitive volume.
+            let upper_git = Scratch::new();
+            upper_git.write(".GIT/pkg/.hookah.toml", "models = [\"gpt-5\"]\n");
+            assert!(has_model_filter_in_tree(&upper_git.0, &unix_host));
+
+            // Lowercase config with All next to distinct uppercase directory does not hide children.
+            for (lower_name, upper_name) in [
+                (PROJECT_FILE, ".HOOKAH.TOML"),
+                (LOCAL_FILE, ".HOOKAH.LOCAL.TOML"),
+            ] {
+                let both = Scratch::new();
+                both.write(lower_name, "models = [\"*\"]\n");
+                both.write(
+                    &format!("{upper_name}/child/.hookah.toml"),
+                    "models = [\"gpt-5\"]\n",
+                );
+                assert!(
+                    has_model_filter_in_tree(&both.0, &unix_host),
+                    "{lower_name} + {upper_name}"
+                );
+            }
+        } else {
+            // A case alias to a directory is not a config file; keep walking its children.
+            for marker in [".HOOKAH.TOML", ".HOOKAH.LOCAL.TOML"] {
+                let alias = Scratch::new();
+                alias.write(
+                    &format!("sub/{marker}/child/.hookah.toml"),
+                    "models = [\"gpt-5\"]\n",
+                );
+                assert!(has_model_filter_in_tree(&alias.0, &unix_host), "{marker}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_and_git_markers_and_non_utf8_dir_frontier() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        // Dangling symlinks named `.hookah.toml`, `.hookah.local.toml`, or `.git` do not mark a
+        // root, so an unmarked static rule for a child still matches.
+        for marker in [PROJECT_FILE, LOCAL_FILE, ".git"] {
+            let t = Scratch::new();
+            let child = t.0.join("sub/child");
+            fs::create_dir_all(&child).unwrap();
+            symlink(t.0.join("missing-target"), t.0.join("sub").join(marker)).unwrap();
+            let child_slash = child.to_string_lossy().replace('\\', "/");
+            let cfg = t.write(
+                "user.toml",
+                &format!("[[project]]\npath = {child_slash:?}\nmodels = [\"gpt-5\"]\n"),
+            );
+            let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], false);
+            assert!(
+                has_model_filter_in_tree(&t.0, &h),
+                "dangling {marker} must not block unmarked child"
+            );
+        }
+
+        // Live symlink to a config file marks a root and is discovered.
+        let live_cfg = Scratch::new();
+        let target_cfg = live_cfg.write("shared.toml", "models = [\"gpt-5\"]\n");
+        fs::create_dir_all(live_cfg.0.join("sub")).unwrap();
+        symlink(&target_cfg, live_cfg.0.join("sub").join(PROJECT_FILE)).unwrap();
+        assert!(has_model_filter_in_tree(&live_cfg.0, &host(&[], false)));
+
+        let check_live_git_marker = |marker: &str| {
+            let live_git = Scratch::new();
+            live_git.write(PROJECT_FILE, "models = [\"*\"]\n");
+            let git_target = live_git.0.join("real-git-dir");
+            fs::create_dir_all(&git_target).unwrap();
+            fs::create_dir_all(live_git.0.join("sub")).unwrap();
+            symlink(&git_target, live_git.0.join("sub").join(marker)).unwrap();
+            let cfg_global = live_git.write("user.toml", "models = [\"gpt-5\"]\n");
+            let h_global = host(&[(CONFIG_VAR, &cfg_global.to_string_lossy())], false);
+            assert!(has_model_filter_in_tree(&live_git.0, &h_global), "{marker}");
+        };
+        check_live_git_marker(".git");
+
+        // Case-insensitive volume: dangling `.GIT` does not mark a root; live `.GIT` symlink does.
+        let probe = Scratch::new();
+        let lp = probe.write("case_probe", "1");
+        if same_path_entry(&lp, &probe.0.join("CASE_PROBE")) {
+            let dangling_upper_git = Scratch::new();
+            let child = dangling_upper_git.0.join("sub/child");
+            fs::create_dir_all(&child).unwrap();
+            symlink(
+                dangling_upper_git.0.join("missing"),
+                dangling_upper_git.0.join("sub/.GIT"),
+            )
+            .unwrap();
+            let child_slash = child.to_string_lossy().replace('\\', "/");
+            let cfg = dangling_upper_git.write(
+                "user.toml",
+                &format!("[[project]]\npath = {child_slash:?}\nmodels = [\"gpt-5\"]\n"),
+            );
+            let h = host(&[(CONFIG_VAR, &cfg.to_string_lossy())], false);
+            assert!(has_model_filter_in_tree(&dangling_upper_git.0, &h));
+
+            check_live_git_marker(".GIT");
+        }
+
+        // Non-UTF-8 directory discovery and frontier eligibility (only real dirs enqueued).
+        let raw_dir = Scratch::new();
+        let good_dir = raw_dir.0.join("normal_dir");
+        fs::create_dir(&good_dir).unwrap();
+        raw_dir.write("normal_file.txt", "plain");
+        symlink(&good_dir, raw_dir.0.join("dir_link")).unwrap();
+
+        let bad_dir_name = OsString::from_vec(vec![b'd', b'_', 0xff]);
+        let bad_file_name = OsString::from_vec(vec![b'f', b'_', 0xff]);
+        let bad_dir = raw_dir.0.join(&bad_dir_name);
+        let mut expected = vec![good_dir];
+        let h = host(&[], false);
+        if fs::create_dir(&bad_dir).is_ok() {
+            fs::write(bad_dir.join(PROJECT_FILE), "models = [\"gpt-5\"]\n").unwrap();
+            let _ = fs::write(raw_dir.0.join(&bad_file_name), "plain");
+            assert!(has_model_filter_in_tree(&raw_dir.0, &h));
+            expected.push(bad_dir);
+        }
+
+        let mut out_q = Vec::new();
+        let mut out_d = Vec::new();
+        let found = scan_one_dir(
+            ScanItem {
+                root_idx: 0,
+                dir: raw_dir.0.clone(),
+                nested: false,
+                check_unmarked: false,
+                rule_only: false,
+            },
+            &Unpruned::default(),
+            None,
+            &h,
+            &mut out_q,
+            &mut out_d,
+        );
+        assert!(!found);
+        assert!(out_d.is_empty());
+        let mut queued: Vec<PathBuf> = out_q.into_iter().map(|i| i.dir).collect();
+        queued.sort();
+        expected.sort();
+        assert_eq!(queued, expected);
+    }
+
+    #[test]
+    fn shared_queues_readiness_and_pop_batch_contract() {
+        let item = |root_idx: usize, name: &str| ScanItem {
+            root_idx,
+            dir: PathBuf::from(name),
+            nested: true,
+            check_unmarked: false,
+            rule_only: false,
+        };
+
+        // Empty root list returns false without panicking.
+        let mut empty_sq = SharedQueues {
+            roots: Vec::new(),
+            next_root: 0,
+            active_workers: 0,
+            draining_deferred: false,
+        };
+        let mut empty_out = Vec::new();
+        assert!(!empty_sq.pop_batch(false, 2, &mut empty_out));
+        assert!(empty_out.is_empty());
+
+        // [empty, 3-item] normal queues, empty deferred queues.
+        let mut sq = SharedQueues {
+            roots: vec![
+                RootQueue {
+                    queue: VecDeque::new(),
+                    deferred: VecDeque::new(),
+                },
+                RootQueue {
+                    queue: VecDeque::from([item(1, "a"), item(1, "b"), item(1, "c")]),
+                    deferred: VecDeque::new(),
+                },
+            ],
+            next_root: 0,
+            active_workers: 0,
+            draining_deferred: false,
+        };
+        let mut deferred_out = Vec::new();
+        assert!(!sq.pop_batch(true, 2, &mut deferred_out));
+        assert!(deferred_out.is_empty());
+
+        // Pop batch of max 2 from [empty, 3-item] returns first 2 in FIFO order, leaving 3rd.
+        let mut batch = Vec::new();
+        assert!(sq.pop_batch(false, 2, &mut batch));
+        let names: Vec<PathBuf> = batch.into_iter().map(|i| i.dir).collect();
+        assert_eq!(names, vec![PathBuf::from("a"), PathBuf::from("b")]);
+
+        // Drain remaining normal item; subsequent normal pop returns false.
+        let mut rest = Vec::new();
+        assert!(sq.pop_batch(false, 2, &mut rest));
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].dir, PathBuf::from("c"));
+        let mut none = Vec::new();
+        assert!(!sq.pop_batch(false, 2, &mut none));
+        assert!(!sq.pop_batch(true, 2, &mut none));
+
+        sq.roots[1].deferred.push_back(item(1, "def"));
+        assert!(!sq.pop_batch(false, 2, &mut none));
+        assert!(sq.pop_batch(true, 2, &mut deferred_out));
+        assert_eq!(deferred_out.len(), 1);
+        assert_eq!(deferred_out[0].dir, PathBuf::from("def"));
+    }
+
+    #[test]
+    fn preflight_deadline_aborts_before_user_config_and_root_resolution() {
+        // Arrange
+        let restricted = Scratch::new();
+        restricted.write(PROJECT_FILE, "models = [\"gpt-5\"]\n");
+        let base = Instant::now();
+        let preflight_touched = std::sync::Arc::new(AtomicBool::new(false));
+        let touched = std::sync::Arc::clone(&preflight_touched);
+        let h = Host {
+            var: Box::new(move |name| {
+                if name != MODELS_VAR {
+                    touched.store(true, Ordering::SeqCst);
+                }
+                None
+            }),
+            windows: false,
+        };
+
+        // Act
+        let scan = has_model_filter_in_trees_with(
+            std::slice::from_ref(&restricted.0),
+            &h,
+            Some(base),
+            || panic!("worker_count must not run on expired preflight"),
+            || base,
+        );
+
+        // Assert
+        assert_eq!(scan, TreeFilterScan::TimedOut);
+        assert!(!preflight_touched.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn direct_root_deadline_aborts_between_roots_before_later_restricted_root() {
+        // Arrange
+        let first = Scratch::new();
+        first.write(PROJECT_FILE, "[env]\nTRIGGER = \"${EXPIRE_NOW}\"\n");
+        let second = Scratch::new();
+        second.write(PROJECT_FILE, "models = [\"gpt-5\"]\n");
+        let base = Instant::now();
+        let deadline = base + std::time::Duration::from_secs(10);
+        let after = base + std::time::Duration::from_secs(20);
+        let expired = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&expired);
+        let h = Host {
+            var: Box::new(move |name| {
+                if name == "EXPIRE_NOW" {
+                    trigger.store(true, Ordering::SeqCst);
+                }
+                None
+            }),
+            windows: false,
+        };
+
+        let roots = [first.0.clone(), second.0.clone()];
+
+        // Act
+        let timed_out = has_model_filter_in_trees_with(
+            &roots,
+            &h,
+            Some(deadline),
+            || panic!("worker_count must not run on direct root timeout"),
+            || {
+                if expired.load(Ordering::SeqCst) {
+                    after
+                } else {
+                    base
+                }
+            },
+        );
+        let without_deadline = has_model_filter_in_trees_until(&roots, &h, None);
+
+        // Assert
+        assert_eq!(timed_out, TreeFilterScan::TimedOut);
+        assert_eq!(without_deadline, TreeFilterScan::Found);
+    }
+
+    #[test]
+    fn warmup_boundary_invokes_worker_count_only_past_64_directories() {
+        // Arrange: 64 directories (root + 63 nested) fits in warmup; 65th spills past warmup.
+        let t = Scratch::new();
+        let mut leaf = t.0.clone();
+        for i in 0..63 {
+            leaf = leaf.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&leaf).unwrap();
+        let h = host(&[], false);
+
+        // Act & Assert: 64 directories completes in warmup without invoking worker_count.
+        let called_64 = AtomicBool::new(false);
+        assert_eq!(
+            has_model_filter_in_trees_with(
+                std::slice::from_ref(&t.0),
+                &h,
+                None,
+                || {
+                    called_64.store(true, Ordering::SeqCst);
+                    1
+                },
+                Instant::now,
+            ),
+            TreeFilterScan::None
+        );
+        assert!(!called_64.load(Ordering::SeqCst));
+
+        // Act & Assert: 65th directory crosses the 64-dir warmup boundary and invokes worker_count.
+        fs::create_dir_all(leaf.join("d63")).unwrap();
+        let called_65 = AtomicBool::new(false);
+        assert_eq!(
+            has_model_filter_in_trees_with(
+                std::slice::from_ref(&t.0),
+                &h,
+                None,
+                || {
+                    called_65.store(true, Ordering::SeqCst);
+                    1
+                },
+                Instant::now,
+            ),
+            TreeFilterScan::None
+        );
+        assert!(called_65.load(Ordering::SeqCst));
+    }
+
+    fn run_bounded_in_subprocess(test_name: &str, body: impl FnOnce()) {
+        if std::env::var_os("HOOKAH_TEST_IN_SUBPROCESS").is_some() {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let watchdog = std::thread::spawn(move || {
+                if matches!(
+                    done_rx.recv_timeout(std::time::Duration::from_millis(3500)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    std::process::exit(124);
+                }
+            });
+            body();
+            let _ = done_tx.send(());
+            watchdog.join().unwrap();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .env("HOOKAH_TEST_IN_SUBPROCESS", "1")
+            .args(["--exact", test_name, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "bounded subprocess for {test_name} failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn unmarked_directories_do_not_trigger_redundant_resolution() {
+        use std::sync::atomic::AtomicUsize;
+
+        let make_probe_host = |cfg: &Path, count: &std::sync::Arc<AtomicUsize>| {
+            let cfg = cfg.to_string_lossy().into_owned();
+            let count = std::sync::Arc::clone(count);
+            Host {
+                var: Box::new(move |name| {
+                    if name == CONFIG_VAR {
+                        return Some(cfg.clone());
+                    }
+                    if name == "RESOLVE_PROBE" {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None
+                }),
+                windows: false,
+            }
+        };
+
+        // Case A: enclosing Git root prevents unmarked descendant resolution even when a dynamic
+        // rule pattern matches the descendant path.
+        let enclosed = Scratch::new();
+        fs::create_dir_all(enclosed.0.join(".git")).unwrap();
+        let scan_dir = enclosed.0.join("sub");
+        fs::create_dir_all(scan_dir.join("unmarked_match")).unwrap();
+        let cfg_a = enclosed.write(
+            "user-a.toml",
+            "[[project]]\npath = \"${RESOLVE_PROBE}\"\n\
+             [[project]]\npath = \"{git_root}\"\nmodels = [\"gpt-5\"]\n\
+             [[project]]\npath = \"{git_root}\"\nmodels = [\"*\"]\n",
+        );
+        let count_a = std::sync::Arc::new(AtomicUsize::new(0));
+        let host_a = make_probe_host(&cfg_a, &count_a);
+        assert_eq!(
+            has_model_filter_in_trees_until(std::slice::from_ref(&scan_dir), &host_a, None),
+            TreeFilterScan::None
+        );
+        assert_eq!(count_a.load(Ordering::SeqCst), 1);
+
+        // Case B: unmarked root with a static rule only resolves matching unmarked children,
+        // not unrelated unmarked siblings.
+        let unmarked = Scratch::new();
+        let target_path = unmarked.0.join("target");
+        fs::create_dir_all(unmarked.0.join("other")).unwrap();
+        let target_slash = target_path.to_string_lossy().replace('\\', "/");
+        let cfg_b = unmarked.write(
+            "user-b.toml",
+            &format!(
+                "[[project]]\npath = \"${{RESOLVE_PROBE}}\"\n\
+                 [[project]]\npath = {target_slash:?}\nmodels = [\"gpt-5\"]\n"
+            ),
+        );
+        let count_b = std::sync::Arc::new(AtomicUsize::new(0));
+        let host_b = make_probe_host(&cfg_b, &count_b);
+        assert_eq!(
+            has_model_filter_in_trees_until(std::slice::from_ref(&unmarked.0), &host_b, None),
+            TreeFilterScan::None
+        );
+        assert_eq!(count_b.load(Ordering::SeqCst), 1);
+
+        // Case C: entering a nested Git root disables unmarked checks for its children.
+        let nested_git = Scratch::new();
+        let sub_repo = nested_git.0.join("sub_repo");
+        fs::create_dir_all(sub_repo.join(".git")).unwrap();
+        let inner = sub_repo.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let inner_slash = inner.to_string_lossy().replace('\\', "/");
+        let cfg_c = nested_git.write(
+            "user-c.toml",
+            &format!(
+                "[[project]]\npath = \"${{RESOLVE_PROBE}}\"\n\
+                 [[project]]\npath = {inner_slash:?}\nmodels = [\"gpt-5\"]\n"
+            ),
+        );
+        let count_c = std::sync::Arc::new(AtomicUsize::new(0));
+        let host_c = make_probe_host(&cfg_c, &count_c);
+        assert_eq!(
+            has_model_filter_in_trees_until(std::slice::from_ref(&nested_git.0), &host_c, None),
+            TreeFilterScan::None
+        );
+        // Only the direct root and `sub_repo` (which marks a root) are resolved; `inner` is not.
+        assert_eq!(count_c.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn parallel_scan_drains_multiple_deferred_batches_with_two_workers_and_normal_first() {
+        run_bounded_in_subprocess(
+            "config::env::tests::parallel_scan_drains_multiple_deferred_batches_with_two_workers_and_normal_first",
+            || {
+                use std::sync::Barrier;
+                use std::sync::atomic::AtomicUsize;
+
+                let make_item = |name: &str| ScanItem {
+                    root_idx: 0,
+                    dir: PathBuf::from(name),
+                    nested: true,
+                    check_unmarked: false,
+                    rule_only: false,
+                };
+
+                // Part 1: >16 deferred items are drained concurrently by 2 workers (second worker
+                // enters the `draining_deferred` path and accounts for its active batch).
+                let deferred_items: VecDeque<ScanItem> =
+                    (0..24).map(|i| make_item(&format!("d{i}"))).collect();
+                let barrier = Barrier::new(2);
+                let visited = AtomicUsize::new(0);
+                let scan = run_parallel_scan(
+                    vec![RootQueue {
+                        queue: VecDeque::new(),
+                        deferred: deferred_items,
+                    }],
+                    0,
+                    2,
+                    None,
+                    &Instant::now,
+                    &|item, _, _| {
+                        visited.fetch_add(1, Ordering::SeqCst);
+                        if item.dir == Path::new("d0") || item.dir == Path::new("d16") {
+                            barrier.wait();
+                        }
+                        false
+                    },
+                );
+                assert_eq!(scan, TreeFilterScan::None);
+                assert_eq!(visited.load(Ordering::SeqCst), 24);
+
+                // Part 2: normal work finishes before any deferred work is popped by an idle peer.
+                let normal_items: VecDeque<ScanItem> =
+                    (0..17).map(|i| make_item(&format!("n{i}"))).collect();
+                let deferred_only = VecDeque::from([make_item("deferred_item")]);
+                let normal_barrier = Barrier::new(2);
+                let deferred_touched = AtomicBool::new(false);
+                let scan_normal_first = run_parallel_scan(
+                    vec![RootQueue {
+                        queue: normal_items,
+                        deferred: deferred_only,
+                    }],
+                    0,
+                    2,
+                    None,
+                    &Instant::now,
+                    &|item, _, _| {
+                        let name = item.dir.to_string_lossy();
+                        if name == "deferred_item" {
+                            deferred_touched.store(true, Ordering::SeqCst);
+                            return false;
+                        }
+                        if name == "n0" || name == "n16" {
+                            normal_barrier.wait();
+                            return false;
+                        }
+                        std::thread::yield_now();
+                        name == "n15"
+                    },
+                );
+                assert_eq!(scan_normal_first, TreeFilterScan::Found);
+                assert!(!deferred_touched.load(Ordering::SeqCst));
+            },
+        );
+    }
+
+    #[test]
+    fn parallel_scan_stops_peer_batch_after_found_or_timeout() {
+        // Arrange & Act & Assert: pure stop-predicate truth table covers both cancellation flags
+        // deterministically without scheduler timing assumptions.
+        assert!(!scan_stopped(
+            &AtomicBool::new(false),
+            &AtomicBool::new(false)
+        ));
+        assert!(scan_stopped(
+            &AtomicBool::new(true),
+            &AtomicBool::new(false)
+        ));
+        assert!(scan_stopped(
+            &AtomicBool::new(false),
+            &AtomicBool::new(true)
+        ));
+        assert!(scan_stopped(&AtomicBool::new(true), &AtomicBool::new(true)));
+
+        // End-to-end two-worker cancellation outcomes (Found and TimedOut) in a bounded subprocess.
+        run_bounded_in_subprocess(
+            "config::env::tests::parallel_scan_stops_peer_batch_after_found_or_timeout",
+            || {
+                use std::sync::Barrier;
+
+                let make_normal_32 = || {
+                    vec![RootQueue {
+                        queue: (0..32)
+                            .map(|i| ScanItem {
+                                root_idx: 0,
+                                dir: PathBuf::from(format!("n{i}")),
+                                nested: true,
+                                check_unmarked: false,
+                                rule_only: false,
+                            })
+                            .collect(),
+                        deferred: VecDeque::new(),
+                    }]
+                };
+
+                let found_barrier = Barrier::new(2);
+                let scan_found = run_parallel_scan(
+                    make_normal_32(),
+                    0,
+                    2,
+                    None,
+                    &Instant::now,
+                    &|item, _, _| {
+                        let name = item.dir.to_string_lossy();
+                        if name == "n0" {
+                            found_barrier.wait();
+                            return true;
+                        }
+                        if name == "n16" {
+                            found_barrier.wait();
+                        }
+                        false
+                    },
+                );
+                assert_eq!(scan_found, TreeFilterScan::Found);
+
+                let base = Instant::now();
+                let deadline = base + std::time::Duration::from_secs(10);
+                let after = base + std::time::Duration::from_secs(20);
+                let timeout_barrier = Barrier::new(2);
+                let expiring_worker: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+                let scan_timeout = run_parallel_scan(
+                    make_normal_32(),
+                    0,
+                    2,
+                    Some(deadline),
+                    &|| {
+                        let current = std::thread::current().id();
+                        if *expiring_worker.lock().unwrap() == Some(current) {
+                            after
+                        } else {
+                            base
+                        }
+                    },
+                    &|item, _, _| {
+                        let name = item.dir.to_string_lossy();
+                        if name == "n0" {
+                            *expiring_worker.lock().unwrap() = Some(std::thread::current().id());
+                            timeout_barrier.wait();
+                        } else if name == "n16" {
+                            timeout_barrier.wait();
+                        }
+                        false
+                    },
+                );
+                assert_eq!(scan_timeout, TreeFilterScan::TimedOut);
+            },
+        );
+    }
+
+    #[test]
+    fn parallel_scan_terminates_cleanly_in_bounded_subprocess() {
+        run_bounded_in_subprocess(
+            "config::env::tests::parallel_scan_terminates_cleanly_in_bounded_subprocess",
+            || {
+                let make_items = |prefix: &str, count: usize| -> VecDeque<ScanItem> {
+                    (0..count)
+                        .map(|i| ScanItem {
+                            root_idx: 0,
+                            dir: PathBuf::from(format!("{prefix}{i}")),
+                            nested: true,
+                            check_unmarked: false,
+                            rule_only: false,
+                        })
+                        .collect()
+                };
+                let scan = run_parallel_scan(
+                    vec![RootQueue {
+                        queue: make_items("n", 24),
+                        deferred: make_items("d", 24),
+                    }],
+                    0,
+                    2,
+                    None,
+                    &Instant::now,
+                    &|_, _, _| false,
+                );
+                assert_eq!(scan, TreeFilterScan::None);
+            },
         );
     }
 }

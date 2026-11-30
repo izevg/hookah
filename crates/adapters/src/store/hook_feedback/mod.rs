@@ -319,4 +319,77 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn peek_antigravity_scopes_returns_scoped_feedback_and_repeats_without_consuming() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_PEEK_SCOPES_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            // Arrange
+            let root = cache.parent().unwrap().join("workspace");
+            let scope_alpha = root.join("packages").join("alpha");
+            let scope_beta = root.join("packages").join("beta");
+            let conversation = "conv-peek-scopes";
+            fs::create_dir_all(&root).unwrap();
+
+            assert!(
+                HookFeedback::peek_antigravity_scopes(&root, conversation)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!cache.exists());
+
+            let feedback = HookFeedback::antigravity(&root, conversation).unwrap();
+            feedback
+                .push_scoped("alpha finding".into(), scope_alpha.clone())
+                .unwrap();
+            feedback
+                .push_scoped("beta finding".into(), scope_beta.clone())
+                .unwrap();
+
+            // Act
+            let first = HookFeedback::peek_antigravity_scopes(&root, conversation).unwrap();
+            let second = HookFeedback::peek_antigravity_scopes(&root, conversation).unwrap();
+
+            // Assert
+            assert_eq!(first, vec![scope_alpha, scope_beta]);
+            assert_eq!(second, first);
+            assert_eq!(
+                feedback.take().unwrap(),
+                vec!["alpha finding", "beta finding"]
+            );
+            assert!(
+                HookFeedback::peek_antigravity_scopes(&root, conversation)
+                    .unwrap()
+                    .is_empty()
+            );
+            return;
+        }
+
+        // Arrange
+        let base = std::env::temp_dir().join(format!(
+            "hookah-peek-antigravity-scopes-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cache = base.join("cache");
+        let test_name = "store::hook_feedback::tests::peek_antigravity_scopes_returns_scoped_feedback_and_repeats_without_consuming";
+
+        // Act
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_CACHE, &cache)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&base);
+
+        // Assert
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -356,4 +356,87 @@ mod tests {
         assert_eq!(parsed.model.model.as_deref(), Some("claude-haiku-4-5"));
         assert!(parsed.model.model_switch);
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"session_id":"s","cwd":"/w/app","hook_event_name":"SessionStart",
+            "model":"claude-sonnet-4-6","transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(parsed.model.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(parsed.model.transcript, Some(abs("/w/app/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("s"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w/app")));
+
+        let absent = os_json(r#"{"cwd":"/w/app","hook_event_name":"PostToolUse"}"#);
+        assert_eq!(parse_event(&absent).unwrap().model.session, None);
+
+        let empty = os_json(r#"{"session_id":"","cwd":"/w/app","hook_event_name":"PostToolUse"}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd =
+            os_json(r#"{"session_id":"s","cwd":"rel","hook_event_name":"SessionStart"}"#);
+        assert_eq!(parse_event(&relative_cwd).unwrap().model.cwd, None);
+    }
+
+    #[test]
+    fn subagent_transcript_selection_handles_valid_ids_empty_values_and_missing_parent() {
+        // Already-prefixed agent_id keeps single `agent-` prefix.
+        let prefixed = os_json(
+            r#"{"session_id":"s","cwd":"/w","hook_event_name":"PostToolUse",
+            "agent_id":"agent-a1b2c3","transcript_path":"/w/main.jsonl",
+            "tool_name":"Edit","tool_input":{"file_path":"/w/a.rs"}}"#,
+        );
+        let parsed = parse_event(&prefixed).unwrap();
+        assert!(parsed.model.is_subagent);
+        assert_eq!(
+            parsed.model.transcript,
+            Some(abs("/w/main/subagents/agent-a1b2c3.jsonl"))
+        );
+
+        // Empty and whitespace-only agent_id values never yield a subagent transcript.
+        let empty_sub_stop = os_json(
+            r#"{"session_id":"s","cwd":"/w","hook_event_name":"SubagentStop",
+            "agent_id":"","transcript_path":"/w/main.jsonl"}"#,
+        );
+        let parsed = parse_event(&empty_sub_stop).unwrap();
+        assert!(parsed.model.is_subagent);
+        assert_eq!(parsed.model.transcript, None);
+
+        let blank_agent_id = os_json(
+            r#"{"session_id":"s","cwd":"/w","hook_event_name":"PostToolUse",
+            "agent_id":"   ","transcript_path":"/w/main.jsonl",
+            "tool_name":"Edit","tool_input":{"file_path":"/w/a.rs"}}"#,
+        );
+        let parsed = parse_event(&blank_agent_id).unwrap();
+        assert!(parsed.model.is_subagent);
+        assert_eq!(parsed.model.transcript, None);
+
+        // Path separators or traversal segments in agent_id are rejected.
+        for bad_id in ["a/b", r"a\\b", "a..b"] {
+            let json = os_json(&format!(
+                r#"{{"session_id":"s","cwd":"/w","hook_event_name":"SubagentStop",
+                "agent_id":"{bad_id}","transcript_path":"/w/main.jsonl"}}"#
+            ));
+            let parsed = parse_event(&json).unwrap();
+            assert!(parsed.model.is_subagent, "{bad_id}");
+            assert_eq!(parsed.model.transcript, None, "{bad_id}");
+        }
+
+        // Missing, empty, or root-only parent transcript paths return no subagent transcript.
+        for parent in [
+            r#""#,
+            r#","transcript_path":"""#,
+            r#","transcript_path":"/""#,
+        ] {
+            let json = os_json(&format!(
+                r#"{{"session_id":"s","cwd":"/w","hook_event_name":"SubagentStop",
+                "agent_id":"a1b2c3"{parent}}}"#
+            ));
+            let parsed = parse_event(&json).unwrap();
+            assert!(parsed.model.is_subagent, "{parent}");
+            assert_eq!(parsed.model.transcript, None, "{parent}");
+        }
+    }
 }

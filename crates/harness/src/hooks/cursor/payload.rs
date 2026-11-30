@@ -282,4 +282,71 @@ mod tests {
         let parsed = parse_event(&os_json(AFTER_FILE_EDIT)).unwrap();
         assert_eq!(parsed.model.model.as_deref(), Some("claude-sonnet"));
     }
+
+    #[test]
+    fn extracts_model_hint_fields_with_workspace_filtering_and_session_fallback() {
+        let full = os_json(
+            r#"{"conversation_id":"conv-1","model":"claude-sonnet","hook_event_name":"afterFileEdit",
+            "workspace_roots":["/work/app","/work/app","/work/other"],
+            "transcript_path":"t.jsonl","file_path":"/work/app/src/main.rs"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(parsed.model.model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(parsed.model.transcript, Some(abs("/work/app/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("conv-1"));
+        assert_eq!(parsed.model.cwd, Some(abs("/work/app")));
+        assert_eq!(
+            parsed.model.roots,
+            vec![abs("/work/app"), abs("/work/other")]
+        );
+
+        // Relative and blank workspace values are excluded while falling back to the first
+        // absolute workspace root for cwd.
+        let with_relative =
+            os_json(r#"{"hook_event_name":"stop","workspace_roots":["rel","/work/app"]}"#);
+        let parsed = parse_event(&with_relative).unwrap();
+        assert_eq!(parsed.model.roots, vec![abs("/work/app")]);
+        assert_eq!(parsed.model.cwd, Some(abs("/work/app")));
+
+        let with_blank =
+            os_json(r#"{"hook_event_name":"stop","workspace_roots":["","/work/app"]}"#);
+        let parsed = parse_event(&with_blank).unwrap();
+        assert_eq!(parsed.model.roots, vec![abs("/work/app")]);
+        assert_eq!(parsed.model.cwd, Some(abs("/work/app")));
+
+        let only_invalid = os_json(
+            r#"{"hook_event_name":"beforeShellExecution","workspace_roots":["rel",""],"transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&only_invalid).unwrap();
+        assert!(parsed.model.roots.is_empty());
+        assert_eq!(parsed.model.cwd, None);
+        assert_eq!(parsed.model.transcript, None);
+
+        // Absent and empty session identifiers independently yield None; session_id is fallback.
+        let fallback_session = os_json(
+            r#"{"hook_event_name":"sessionStart","session_id":"ses-2","workspace_roots":["/work/app"]}"#,
+        );
+        assert_eq!(
+            parse_event(&fallback_session)
+                .unwrap()
+                .model
+                .session
+                .as_deref(),
+            Some("ses-2")
+        );
+
+        let absent_session =
+            os_json(r#"{"hook_event_name":"stop","workspace_roots":["/work/app"]}"#);
+        assert_eq!(parse_event(&absent_session).unwrap().model.session, None);
+
+        let empty_conv = os_json(
+            r#"{"hook_event_name":"stop","conversation_id":"","workspace_roots":["/work/app"]}"#,
+        );
+        assert_eq!(parse_event(&empty_conv).unwrap().model.session, None);
+
+        let empty_session = os_json(
+            r#"{"hook_event_name":"sessionStart","session_id":"","workspace_roots":["/work/app"]}"#,
+        );
+        assert_eq!(parse_event(&empty_session).unwrap().model.session, None);
+    }
 }

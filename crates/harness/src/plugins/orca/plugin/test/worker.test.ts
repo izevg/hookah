@@ -95,6 +95,7 @@ test('the panel lists local worktrees only, with their status', async () => {
   const { worker } = await setupWorker()
   const answer = await worker.request('hookah.list')
   assert.equal(answer.error, null)
+  assert.equal(answer.focusedWorkspaceId, 'w1')
   assert.deepEqual(
     answer.worktrees.map((w) => [w.workspaceId, w.overall, w.problems, w.running]),
     [
@@ -109,8 +110,51 @@ test('a missing hookah is reported, not thrown', async () => {
   const { worker } = await setupWorker()
   main.runner.exec = async () => ({ code: null, stdout: '', stderr: '', failed: 'spawn hookah ENOENT' })
   const answer = await worker.request('hookah.list')
-  assert.deepEqual(answer.worktrees, [])
+  assert.equal(answer.focusedWorkspaceId, 'w1')
+  assert.deepEqual(answer.worktrees.map((w) => w.workspaceId), ['w1', 'w2'])
   assert.match(String(answer.error), /cannot run `hookah`/)
+  await worker.deactivate()
+})
+
+test('a failed status read is distinct from a worktree without a result', async () => {
+  const { worker, fake } = await setupWorker()
+  main.runner.exec = async (file, args, options) => {
+    if (args[0] === 'status' && options.cwd === '/repo/feat') {
+      return { code: 2, stdout: '', stderr: "error: unrecognized subcommand 'status'", failed: null }
+    }
+    return fake.exec(file, args, options)
+  }
+  const answer = await worker.request('hookah.list')
+  assert.equal(answer.error, null)
+  assert.deepEqual(
+    answer.worktrees.map((w) => [w.workspaceId, w.overall, w.statusError]),
+    [['w1', null, 'this hookah is too old: update it'], ['w2', null, null]]
+  )
+  await worker.deactivate()
+})
+
+test('an explicit non-local focus never substitutes a matching local name or branch', async () => {
+  // setupWorker supplies "feat" as the context name and branch even for this remote ID.
+  const { worker, fake } = await setupWorker({}, 'w3')
+  assert.equal((await worker.request('hookah.list')).focusedWorkspaceId, null)
+  assert.equal(String(await worker.command('hookah.check')), 'hookah: no worktree is focused')
+  assert.equal(fake.calls.some((call) => call.startsWith('check')), false)
+  await worker.deactivate()
+})
+
+test('a panel check that cannot launch exposes its error alongside the saved result', async () => {
+  const { worker, fake } = await setupWorker()
+  main.runner.exec = async (file, args, options) => {
+    if (args[0] === 'check') return { code: null, stdout: '', stderr: '', failed: 'check timed out' }
+    return fake.exec(file, args, options)
+  }
+  assert.equal((await worker.request('hookah.check', { workspaceId: 'w1' })).started, true)
+  await tick()
+  const answer = await worker.request('hookah.list')
+  assert.deepEqual(
+    answer.worktrees.map((w) => [w.workspaceId, w.overall, w.checkError]),
+    [['w1', 'fail', 'check timed out'], ['w2', null, null]]
+  )
   await worker.deactivate()
 })
 
@@ -274,5 +318,22 @@ test('an agent that finishes makes the panel look again', async () => {
     receivedAt: 2
   })
   assert.equal(worker.posts.length, quiet)
+  await worker.deactivate()
+})
+
+test('a focus change refreshes the panel once, even as the terminal list changes', async () => {
+  const { worker } = await setupWorker()
+  const before = worker.posts.length
+  const first = { workspaceId: 'w2', branch: 'fix', displayName: 'fix', terminals: [] }
+  await worker.emit('workspace.changed', { context: first })
+  assert.equal(worker.posts.length, before + 1)
+
+  await worker.emit('workspace.changed', { context: { ...first, terminals: [{ id: 't1' }] } })
+  assert.equal(worker.posts.length, before + 1)
+
+  await worker.emit('workspace.changed', {
+    context: { workspaceId: 'w1', branch: 'feat', displayName: 'feat', terminals: [] }
+  })
+  assert.equal(worker.posts.length, before + 2)
   await worker.deactivate()
 })

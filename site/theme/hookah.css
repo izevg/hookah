@@ -1,0 +1,250 @@
+.hookah-diagram {
+    --diagram-border: color-mix(in srgb, var(--fg) 26%, var(--bg));
+    --diagram-surface: color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --diagram-card: color-mix(in srgb, var(--fg) 9%, var(--bg));
+    --diagram-accent: var(--links);
+    --diagram-good: #27835c;
+    --diagram-warning: #b76823;
+    --diagram-highlight: color-mix(in srgb, var(--diagram-accent) 14%, var(--bg));
+    --diagram-gap: 1.6rem;
+    border: 1px solid var(--diagram-border);
+    border-radius: 1rem;
+    background: var(--diagram-surface);
+    margin-block: 2rem;
+    padding: clamp(1.2rem, 3vw, 2.2rem);
+}
+
+.hookah-diagram :where(ol, ul) {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.hookah-diagram :where(li) {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.hookah-diagram :where(li) > strong:first-child {
+    display: block;
+    margin-block-end: 0.3rem;
+}
+
+.hookah-diagram--workflow,
+.hookah-diagram--outcomes,
+.hookah-diagram--mutation > ul {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--diagram-gap);
+}
+
+.hookah-diagram--workflow > .hookah-diagram,
+.hookah-diagram--outcomes {
+    border: 0;
+    border-radius: 0;
+    background: none;
+    margin: 0;
+    padding: 0;
+}
+
+.hookah-diagram--workflow h3 {
+    margin: 0 0 1.2rem;
+    font-size: 1em;
+}
+
+.hookah-diagram--workflow ol {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(4, minmax(5.8rem, auto));
+    row-gap: 2rem;
+}
+
+.hookah-diagram--workflow li,
+.hookah-diagram--mutation li,
+.hookah-diagram--architecture li {
+    border: 1px solid var(--diagram-border);
+    border-radius: 0.75rem;
+    background: var(--diagram-card);
+    padding: 1rem 1.2rem;
+}
+
+.hookah-diagram--workflow li {
+    display: grid;
+    place-items: center;
+    grid-column: 1;
+    position: relative;
+    text-align: center;
+}
+
+.hookah-diagram--workflow li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    bottom: -1.3rem;
+    left: calc(50% - 0.35rem);
+    width: 0.7rem;
+    height: 0.7rem;
+    border: solid var(--diagram-border);
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+}
+
+.hookah-diagram--hookah-lane ol {
+    grid-template-columns: minmax(0, 1fr) 1.4rem;
+}
+
+.hookah-diagram--hookah-lane ol::after {
+    content: "";
+    grid-column: 2;
+    grid-row: 1 / 4;
+    margin-block: 2.85rem;
+    border: solid var(--diagram-accent);
+    border-width: 2px 2px 2px 0;
+    border-radius: 0 0.65rem 0.65rem 0;
+}
+
+.hookah-diagram--hookah-lane li:first-child::before {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 0.35rem) -0.78rem auto auto;
+    width: 0.7rem;
+    height: 0.7rem;
+    border: solid var(--diagram-accent);
+    border-width: 0 0 2px 2px;
+    transform: rotate(45deg);
+}
+
+.hookah-diagram--hookah-lane li:nth-child(2),
+.hookah-diagram--pipeline li:nth-child(3) {
+    border-color: var(--diagram-accent);
+    background: var(--diagram-highlight);
+}
+
+.hookah-diagram--timeline > ol,
+.hookah-diagram--pipeline > ol {
+    counter-reset: hookah-stage;
+    display: grid;
+    gap: var(--diagram-gap);
+}
+
+.hookah-diagram--timeline > ol > li,
+.hookah-diagram--pipeline > ol > li {
+    counter-increment: hookah-stage;
+    position: relative;
+    padding: 0.65rem 0.8rem 0.65rem 4.6rem;
+}
+
+.hookah-diagram--timeline > ol > li::before,
+.hookah-diagram--pipeline > ol > li::before {
+    position: absolute;
+    inset: 0.55rem auto auto 0.8rem;
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    width: 2.7rem;
+    height: 2.7rem;
+    border: 1px solid var(--diagram-border);
+    border-radius: 50%;
+    content: counter(hookah-stage);
+    font-weight: 600;
+}
+
+.hookah-diagram--timeline > ol > li:not(:last-child)::after,
+.hookah-diagram--pipeline > ol > li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    inset: 3.45rem auto 0.1rem 1.8rem;
+    width: 0.7rem;
+    background: var(--diagram-border);
+    clip-path: polygon(43% 0, 57% 0, 57% 65%, 100% 65%, 50% 100%, 0 65%, 43% 65%);
+}
+
+.hookah-diagram--pipeline li:nth-child(3) {
+    border: 1px solid var(--diagram-accent);
+    border-radius: 0.65rem;
+}
+
+.hookah-diagram--outcomes {
+    border-top: 1px solid var(--diagram-border);
+    margin-top: 1.6rem;
+    padding-top: 1.6rem;
+}
+
+.hookah-diagram--outcomes > ul {
+    display: contents;
+}
+
+.hookah-diagram--outcomes li,
+.hookah-diagram--mutation li:last-child {
+    border-inline-start: 3px solid var(--diagram-warning);
+    padding-inline-start: 1rem;
+}
+
+.hookah-diagram--outcomes li:first-child,
+.hookah-diagram--mutation li:not(:last-child) {
+    border-inline-start: 3px solid var(--diagram-good);
+}
+
+.hookah-diagram--mutation li:last-child {
+    grid-column: 1 / -1;
+}
+
+.hookah-diagram code {
+    color: inherit;
+    background: transparent;
+}
+
+.hookah-diagram--mutation li:not(:last-child) > code {
+    display: block;
+    margin-block: 0.35rem;
+}
+
+.hookah-diagram--architecture > ul {
+    display: grid;
+    gap: var(--diagram-gap);
+    text-align: center;
+}
+
+.hookah-diagram--architecture > ul > li {
+    position: relative;
+}
+
+.hookah-diagram--architecture > ul > li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    inset: 100% auto auto 50%;
+    height: var(--diagram-gap);
+    border-inline-start: 1px solid var(--diagram-border);
+}
+
+.hookah-diagram--architecture li > ul {
+    display: grid;
+    gap: 1rem;
+    margin-top: 0.8rem;
+}
+
+.hookah-diagram--architecture > ul > li:nth-child(3) > ul {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.hookah-diagram--architecture > ul > li:last-child {
+    border-style: dashed;
+    border-color: var(--diagram-accent);
+}
+
+.hookah-diagram--architecture > ul > li:last-child li {
+    border-color: var(--diagram-accent);
+    background: var(--diagram-highlight);
+}
+
+@media (max-width: 620px) {
+    .hookah-diagram--workflow,
+    .hookah-diagram--outcomes,
+    .hookah-diagram--mutation > ul,
+    .hookah-diagram--architecture > ul > li:nth-child(3) > ul {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .hookah-diagram--workflow {
+        row-gap: 2.4rem;
+    }
+}

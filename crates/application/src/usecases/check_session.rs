@@ -950,4 +950,193 @@ mod tests {
         w.record_fails = true;
         assert_eq!(run(&w), Outcome::pass());
     }
+
+    mod dir_filter {
+        use std::path::PathBuf;
+
+        use hookah_domain::project::Manifest;
+        use hookah_domain::status::Standing;
+
+        use super::*;
+
+        #[test]
+        fn discover_scopes_returns_unique_config_dirs_before_filtering() {
+            // Arrange
+            let mut w = world();
+            w.files = vec![
+                "/r/src/a.rs".into(),
+                "/r/src/b.rs".into(),
+                "/r/tests/t.rs".into(),
+                "/r/README.md".into(),
+            ];
+            let allow = |dir: &Path| dir != Path::new("/r/tests");
+
+            // Act
+            let scopes = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .discover_scopes(Path::new("/r"));
+
+            // Assert
+            assert_eq!(scopes, [PathBuf::from("/r/src"), PathBuf::from("/r/tests")]);
+        }
+
+        #[test]
+        fn discover_scopes_falls_back_to_root_when_no_checkable_files_changed() {
+            // Arrange
+            let mut w = world();
+            w.files = vec!["/r/README.md".into()];
+
+            // Act
+            let scopes = CheckSession::new(w.ports(), 20).discover_scopes(Path::new("/r"));
+
+            // Assert
+            assert_eq!(scopes, [PathBuf::from("/r")]);
+        }
+
+        #[test]
+        fn discover_scopes_falls_back_to_root_on_enumeration_error() {
+            // Arrange
+            let mut w = world();
+            w.files_fail = true;
+
+            // Act
+            let scopes = CheckSession::new(w.ports(), 20).discover_scopes(Path::new("/r"));
+
+            // Assert
+            assert_eq!(scopes, [PathBuf::from("/r")]);
+        }
+
+        #[test]
+        fn enumeration_error_passes_when_root_is_denied() {
+            // Arrange
+            let mut w = world();
+            w.files_fail = true;
+            let allow = |dir: &Path| dir != Path::new("/r");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            assert!(w.statuses.borrow().is_empty());
+        }
+
+        #[test]
+        fn enumeration_error_degrades_when_root_is_allowed() {
+            // Arrange
+            let mut w = world();
+            w.files_fail = true;
+            let allow = |dir: &Path| dir == Path::new("/r");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert!(
+                matches!(outcome.verdict, Verdict::Degraded(r) if r.contains("reading changes"))
+            );
+        }
+
+        #[test]
+        fn dir_filter_checks_only_allowed_changed_scopes() {
+            // Arrange
+            let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+            w.manifests
+                .push(Manifest::from_path(Path::new("/r/b/Cargo.toml")).unwrap());
+            w.files = vec!["/r/a/src/one.rs".into(), "/r/b/src/two.rs".into()];
+            let allow = |dir: &Path| dir == Path::new("/r/a/src");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            assert_eq!(w.calls(), ["lint src/one.rs"]);
+            let statuses = w.statuses.borrow();
+            assert!(statuses.contains_key(Path::new("/r/a")));
+            assert!(!statuses.contains_key(Path::new("/r/b")));
+        }
+
+        #[test]
+        fn denied_changed_files_do_not_record_clean_status() {
+            // Arrange
+            let mut w = world();
+            w.files = vec!["/r/src/a.rs".into()];
+            record(
+                &w.ports(),
+                Path::new("/r"),
+                Phase::Edit,
+                &Verdict::Degraded("old".into()),
+            );
+            let allow = |dir: &Path| dir != Path::new("/r/src");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            assert!(w.calls().is_empty());
+            let status = &w.statuses.borrow()[Path::new("/r")];
+            assert_eq!(status.phase, Phase::Edit);
+            assert_eq!(status.standing, Standing::Degraded);
+        }
+
+        #[test]
+        fn clean_session_preserves_old_status_when_request_root_is_denied() {
+            // Arrange
+            let mut w = world();
+            w.files = vec![];
+            record(
+                &w.ports(),
+                Path::new("/r"),
+                Phase::Edit,
+                &Verdict::Degraded("old".into()),
+            );
+            let allow = |dir: &Path| dir != Path::new("/r");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            let status = &w.statuses.borrow()[Path::new("/r")];
+            assert_eq!(status.phase, Phase::Edit);
+            assert_eq!(status.standing, Standing::Degraded);
+        }
+
+        #[test]
+        fn clean_session_preserves_old_status_when_project_root_is_denied() {
+            // Arrange
+            let mut w = world();
+            w.files = vec![];
+            record(
+                &w.ports(),
+                Path::new("/r"),
+                Phase::Edit,
+                &Verdict::Degraded("old".into()),
+            );
+            let allow = |dir: &Path| dir == Path::new("/r/sub");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r/sub"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            let status = &w.statuses.borrow()[Path::new("/r")];
+            assert_eq!(status.phase, Phase::Edit);
+            assert_eq!(status.standing, Standing::Degraded);
+        }
+    }
 }

@@ -2,7 +2,7 @@
 # SUMMARY.md are copied into target/site/src. This file is copied next to them.
 [book]
 title = "hookah"
-description = "Run lint, format, and related tests on every file an AI coding agent edits."
+description = "Run project checks after an agent edit and before the agent finishes a turn."
 language = "en"
 src = "src"
 
@@ -11,6 +11,7 @@ site-url = "/hookah/"
 git-repository-url = "https://github.com/izevg/hookah"
 default-theme = "light"
 preferred-dark-theme = "navy"
+additional-css = ["theme/hookah.css"]
 
 [output.html.search]
 enable = true

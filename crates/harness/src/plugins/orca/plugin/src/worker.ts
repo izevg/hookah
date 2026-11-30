@@ -32,8 +32,13 @@ function userSetupCommand(harness: string): string {
   return `\`hookah setup ${harness} --scope user\``
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const running = new Set<string>()
+  const checkErrors = new Map<string, string>()
   const told = new Set<string>()
 
   async function settings(): Promise<Settings> {
@@ -78,18 +83,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     return byName.length === 1 ? byName[0] : null
   }
 
-  async function focused(): Promise<Worktree | null> {
+  async function focused(list?: Worktree[]): Promise<Worktree | null> {
     const ctx = await orca.host.call('workspace.readContext')
     if (ctx === null) return null
-    return find(await worktrees(), ctx.workspaceId, ctx.branch, ctx.displayName)
+    const local = list ?? await worktrees()
+    // When Orca provides an ID, never substitute a local worktree with the same branch or name.
+    return ctx.workspaceId ? find(local, ctx.workspaceId) : find(local, null, ctx.branch, ctx.displayName)
   }
 
   async function projects(path: string): Promise<ProjectRow[]> {
     return (await hookah()).status(path)
   }
 
-  function row(w: Worktree, rows: ProjectRow[]): WorktreeRow {
-    return { workspaceId: w.id, name: w.name, branch: w.branch, path: w.path, running: running.has(w.id), projects: rows, ...summarize(rows) }
+  function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
+    return {
+      workspaceId: w.id, name: w.name, branch: w.branch, path: w.path, running: running.has(w.id),
+      statusError, checkError: checkErrors.get(w.id) ?? null, projects: rows, ...summarize(rows)
+    }
   }
 
   function changed(workspaceId: string | null): void {
@@ -108,7 +118,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const l = label(summarize(rows))
       await orca.host.call('statusBar.update', { id: 'status', text: l.text, tone: l.tone, icon: l.icon, tooltip: describe(w.name, rows) })
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e)
+      const message = errorMessage(e)
       orca.log(`status bar: ${message}`)
       await orca.host.call('statusBar.update', { id: 'status', text: 'hookah: unavailable', tone: 'warning', icon: 'warning', tooltip: message }).catch(() => undefined)
     }
@@ -117,6 +127,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Runs `hookah check --changed` in the background; false when one is running already. */
   function startCheck(w: Worktree): boolean {
     if (running.has(w.id)) return false
+    checkErrors.delete(w.id)
     running.add(w.id)
     changed(w.id)
     void (async () => {
@@ -127,7 +138,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const result = await client.check(w.path, timeout)
         message = result.output.trim() || (result.passed ? 'ok' : 'failed')
       } catch (e) {
-        message = e instanceof Error ? e.message : String(e)
+        message = errorMessage(e)
+        checkErrors.set(w.id, message)
       } finally {
         running.delete(w.id)
       }
@@ -141,19 +153,34 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('hookah.list', async () => {
     try {
-      const list = (await worktrees()).slice(0, MAX_WORKTREES)
-      const client = await hookah()
+      const local = await worktrees()
+      const focus = await focused(local)
+      const focusedWorkspaceId = focus?.id ?? null
+      const list = (focus === null ? local : [focus, ...local.filter((w) => w.id !== focus.id)])
+        .slice(0, MAX_WORKTREES)
+      if (list.length === 0) return { worktrees: [], focusedWorkspaceId, error: null }
+      let client: Hookah
+      try {
+        client = await hookah()
+      } catch (e) {
+        return { worktrees: list.map((w) => row(w, [])), focusedWorkspaceId, error: errorMessage(e) }
+      }
       const rows: WorktreeRow[] = new Array(list.length)
       let next = 0
       const worker = async (): Promise<void> => {
         for (let i = next++; i < list.length; i = next++) {
-          rows[i] = row(list[i], await client.status(list[i].path).catch(() => []))
+          const worktree = list[i]
+          try {
+            rows[i] = row(worktree, await client.status(worktree.path))
+          } catch (e) {
+            rows[i] = row(worktree, [], errorMessage(e))
+          }
         }
       }
       await Promise.all(Array.from({ length: Math.min(PARALLEL, list.length) }, worker))
-      return { worktrees: rows, error: null }
+      return { worktrees: rows, focusedWorkspaceId, error: null }
     } catch (e) {
-      return { worktrees: [], error: e instanceof Error ? e.message : String(e) }
+      return { worktrees: [], focusedWorkspaceId: null, error: errorMessage(e) }
     }
   })
 
@@ -217,9 +244,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       settle(e.workspaceListId ?? e.workspaceId)
     }
   })
-  orca.events.on('workspace.changed', () => void refreshStatusBar())
+  let previousFocus: string | null | undefined
+  orca.events.on('workspace.changed', ({ context }) => {
+    const focus = context === null ? null : JSON.stringify([context.workspaceId, context.branch, context.displayName])
+    if (focus === previousFocus) return
+    previousFocus = focus
+    changed(null)
+  })
   orca.events.on('workspace.created', (e) => changed(e.workspaceListId ?? e.workspaceId))
-  orca.events.on('workspace.removed', (e) => changed(e.workspaceListId ?? e.workspaceId))
+  orca.events.on('workspace.removed', (e) => {
+    const id = e.workspaceListId ?? e.workspaceId
+    checkErrors.delete(id)
+    changed(id)
+  })
 
   // ---- hook: set hookah up before an agent starts ------------------------------------------
 
@@ -254,7 +291,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
     } catch (e) {
-      orca.log(`agent.launch.before: ${e instanceof Error ? e.message : String(e)}`)
+      orca.log(`agent.launch.before: ${errorMessage(e)}`)
     }
   })
 

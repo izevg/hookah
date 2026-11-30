@@ -108,7 +108,9 @@ pub fn latest_model_state(path: &Path) -> TranscriptRead {
         if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
             let complete_end = if !pending.is_empty() {
                 let last_nl = chunk.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
-                if let Some(entry) = pending.inspect_with_prefix(&chunk[last_nl + 1..]) {
+                if let Some(entry) =
+                    pending.inspect_with_prefix(&chunk[last_nl.saturating_add(1)..])
+                {
                     return TranscriptRead::Found(entry);
                 }
                 pending.clear();
@@ -124,7 +126,7 @@ pub fn latest_model_state(path: &Path) -> TranscriptRead {
                 };
             }
 
-            let complete_start = first_nl + 1;
+            let complete_start = first_nl.saturating_add(1);
             if let Some(complete) = chunk.get(complete_start..complete_end) {
                 let Ok(offset_delta) = u64::try_from(complete_start) else {
                     return TranscriptRead::Unreadable;
@@ -887,5 +889,14 @@ mod tests {
             })
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn raw_model_prefilter_requires_the_complete_quoted_marker() {
+        assert!(contains_model_marker(br#"{"model":"gpt-5"}"#));
+        assert!(contains_model_marker(b"\"model\"\xff"));
+        assert!(!contains_model_marker(br#"{"model_name":"gpt-5"}"#));
+        assert!(!contains_model_marker(br#"{"text":"a model reply"}"#));
+        assert!(!contains_model_marker(b"model"));
     }
 }

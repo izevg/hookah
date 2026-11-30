@@ -397,6 +397,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use hookah_application::StartRequest;
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -415,6 +417,26 @@ mod tests {
             var: Box::new(|_| None),
             windows: false,
         }
+    }
+
+    fn run_in_isolated_cache(env_key: &str, test_name: &str, scratch_name: &str) {
+        let dir = scratch(scratch_name);
+        let cache = dir.join("cache");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(env_key, &cache)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .env("HOOKAH_CONFIG", dir.join("no-user-config.toml"))
+            .env_remove("HOOKAH_MODELS")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(dir);
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]
@@ -551,5 +573,300 @@ mod tests {
         let filtered = filter_edits(Invocation::EditBatch(vec![req_a.clone(), req_b]), &gate);
         assert_eq!(filtered, Invocation::EditBatch(vec![req_a]));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn probe_and_gate_flags_distinguish_unrestricted_from_restricted_scopes() {
+        // Arrange
+        let dir = scratch("probe-flags");
+        let unrestricted = dir.join("unrestricted");
+        let restricted = dir.join("restricted");
+        fs::create_dir_all(&unrestricted).unwrap();
+        fs::create_dir_all(&restricted).unwrap();
+        fs::write(
+            restricted.join(".hookah.toml"),
+            "models = [\"claude-sonnet-*\"]\n",
+        )
+        .unwrap();
+        let transcript = dir.join("session.jsonl");
+        fs::write(
+            &transcript,
+            r#"{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[]}}"#,
+        )
+        .unwrap();
+        let transcript_hint = ModelHint {
+            transcript: Some(transcript),
+            ..ModelHint::default()
+        };
+        let denied_hint = ModelHint {
+            model: Some("claude-opus-4-6".into()),
+            ..ModelHint::default()
+        };
+        let global_host = Host {
+            var: Box::new(|name| (name == "HOOKAH_MODELS").then(|| "claude-sonnet-*".into())),
+            windows: false,
+        };
+
+        // Act & Assert: unrestricted scope stays unrestricted and does not mark allowed until checked.
+        let unrestricted_gate =
+            ModelGate::with_host("claude", &transcript_hint, quiet_host(), false);
+        assert!(!unrestricted_gate.any_allowed());
+        assert!(!unrestricted_gate.any_restricted());
+        assert!(!unrestricted_gate.has_global_filter());
+        assert!(!unrestricted_gate.probe_restricted(&unrestricted));
+        assert!(!unrestricted_gate.any_restricted());
+        assert!(unrestricted_gate.allows(&unrestricted));
+        assert!(unrestricted_gate.any_allowed());
+        assert!(!unrestricted_gate.any_restricted());
+
+        // Act & Assert: probing a restricted scope marks restriction without resolving transcript or allowing.
+        let probe_gate = ModelGate::with_host("claude", &transcript_hint, quiet_host(), false);
+        assert!(probe_gate.probe_restricted(&restricted));
+        assert!(probe_gate.any_restricted());
+        assert!(probe_gate.has_global_filter());
+        assert!(!probe_gate.any_allowed());
+        assert!(probe_gate.resolved_model.borrow().is_none());
+
+        // Act & Assert: denied restricted check records restriction while keeping any_allowed false.
+        let denied_gate = ModelGate::with_host("claude", &denied_hint, quiet_host(), false);
+        assert!(!denied_gate.allows(&restricted));
+        assert!(!denied_gate.any_allowed());
+        assert!(denied_gate.any_restricted());
+
+        // Act & Assert: global env filter reports has_global_filter without probing a directory.
+        let global_gate = ModelGate::with_host("claude", &denied_hint, global_host, false);
+        assert!(global_gate.has_global_filter());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn with_arrival_preserves_event_timestamp_against_newer_cache_record() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_WITH_ARRIVAL_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            // Arrange
+            let root = cache.parent().unwrap().join("workspace");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join(".hookah.toml"), "models = [\"claude-*\"]\n").unwrap();
+            session_model::record_at(
+                "antigravity",
+                "arrival-order",
+                "claude-opus-4-6",
+                session_model::now_ns(),
+                true,
+                None,
+            );
+            let older_hint = ModelHint {
+                model: Some("gemini-4-neon-low".into()),
+                session: Some("arrival-order".into()),
+                ..ModelHint::default()
+            };
+            let older_gate = ModelGate::with_arrival("antigravity", &older_hint, 1);
+
+            // Act
+            let _ = record_antigravity_model_until(&[root], &older_hint, &older_gate, true, None);
+            let lookup = ModelHint {
+                session: Some("arrival-order".into()),
+                ..ModelHint::default()
+            };
+            let resolved = resolve_model_with_source("antigravity", &lookup);
+
+            // Assert
+            assert_eq!(
+                resolved,
+                Some(("claude-opus-4-6".into(), ModelSource::SessionCache))
+            );
+            return;
+        }
+
+        run_in_isolated_cache(
+            CHILD_CACHE,
+            "hooks::model::tests::with_arrival_preserves_event_timestamp_against_newer_cache_record",
+            "with-arrival",
+        );
+    }
+
+    #[test]
+    fn record_antigravity_model_if_absent_seeds_only_when_restricted_and_absent() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_IF_ABSENT_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            // Arrange
+            let base = cache.parent().unwrap();
+            let unrestricted = base.join("unrestricted");
+            let restricted = base.join("restricted");
+            fs::create_dir(&unrestricted).unwrap();
+            fs::create_dir(&restricted).unwrap();
+            fs::write(restricted.join(".hookah.toml"), "models = [\"gemini-*\"]\n").unwrap();
+
+            let unrestricted_hint = ModelHint {
+                model: Some("gemini-4-neon-low".into()),
+                session: Some("unrestricted-absent".into()),
+                ..ModelHint::default()
+            };
+            let restricted_hint = ModelHint {
+                model: Some("gemini-4-neon-low".into()),
+                session: Some("restricted-absent".into()),
+                ..ModelHint::default()
+            };
+            let overwrite_hint = ModelHint {
+                model: Some("claude-opus-4-6".into()),
+                session: Some("restricted-absent".into()),
+                ..ModelHint::default()
+            };
+
+            // Act & Assert: unrestricted gate does not seed an absent cache.
+            let unrestricted_gate =
+                ModelGate::with_host("antigravity", &unrestricted_hint, quiet_host(), false);
+            assert!(unrestricted_gate.allows(&unrestricted));
+            record_antigravity_model_if_absent(&unrestricted_hint, &unrestricted_gate, true);
+            assert!(!session_model::exists("antigravity", "unrestricted-absent"));
+            assert!(!cache.exists());
+
+            // Act & Assert: restricted gate seeds an absent cache, then refuses to overwrite it.
+            let restricted_gate =
+                ModelGate::with_host("antigravity", &restricted_hint, quiet_host(), false);
+            assert!(restricted_gate.allows(&restricted));
+            record_antigravity_model_if_absent(&restricted_hint, &restricted_gate, true);
+            assert!(session_model::exists("antigravity", "restricted-absent"));
+
+            let lookup = ModelHint {
+                session: Some("restricted-absent".into()),
+                ..ModelHint::default()
+            };
+            assert_eq!(
+                resolve_model_with_source("antigravity", &lookup),
+                Some(("gemini-4-neon-low".into(), ModelSource::SessionCache))
+            );
+
+            record_antigravity_model_if_absent(&overwrite_hint, &restricted_gate, true);
+            assert_eq!(
+                resolve_model_with_source("antigravity", &lookup),
+                Some(("gemini-4-neon-low".into(), ModelSource::SessionCache))
+            );
+            return;
+        }
+
+        run_in_isolated_cache(
+            CHILD_CACHE,
+            "hooks::model::tests::record_antigravity_model_if_absent_seeds_only_when_restricted_and_absent",
+            "if-absent",
+        );
+    }
+
+    #[test]
+    fn record_session_model_sets_from_switch_flag_by_event_transition() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_RECORD_TRANSITION_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            // Arrange
+            let base = cache.parent().unwrap();
+            let dir = base.join("project");
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(".hookah.toml"), "models = [\"claude-*\"]\n").unwrap();
+            let transcript = base.join("session.jsonl");
+            fs::write(
+                &transcript,
+                r#"{"type":"assistant","message":{"model":"claude-opus-4-6","content":[]}}"#,
+            )
+            .unwrap();
+
+            // Sub-case A: repeated SessionStart over an existing cache keeps from_switch = false,
+            // so an untimestamped transcript entry supersedes the cache when no offset was recorded.
+            let start_seed = ModelHint {
+                model: Some("claude-haiku-4-5".into()),
+                session: Some("s-start".into()),
+                ..ModelHint::default()
+            };
+            let start_gate_1 = ModelGate::with_arrival("claude", &start_seed, 10);
+            record_session_model(
+                "claude",
+                &Invocation::Start(StartRequest::new(dir.clone(), "s-start")),
+                &start_seed,
+                &start_gate_1,
+            );
+            let start_refresh = ModelHint {
+                model: Some("claude-sonnet-4-6".into()),
+                session: Some("s-start".into()),
+                ..ModelHint::default()
+            };
+            let start_gate_2 = ModelGate::with_arrival("claude", &start_refresh, 20);
+            record_session_model(
+                "claude",
+                &Invocation::Start(StartRequest::new(dir.clone(), "s-start")),
+                &start_refresh,
+                &start_gate_2,
+            );
+            let start_lookup = ModelHint {
+                session: Some("s-start".into()),
+                transcript: Some(transcript.clone()),
+                ..ModelHint::default()
+            };
+            assert_eq!(
+                resolve_model_with_source("claude", &start_lookup),
+                Some((
+                    "claude-opus-4-6".into(),
+                    ModelSource::Transcript(transcript.clone())
+                ))
+            );
+
+            // Sub-case B: mid-session Edit refreshing an existing cache sets from_switch = true,
+            // so it supersedes an untimestamped transcript entry.
+            let edit_seed = ModelHint {
+                model: Some("claude-haiku-4-5".into()),
+                session: Some("s-edit".into()),
+                ..ModelHint::default()
+            };
+            let edit_gate_1 = ModelGate::with_arrival("claude", &edit_seed, 10);
+            record_session_model(
+                "claude",
+                &Invocation::Start(StartRequest::new(dir.clone(), "s-edit")),
+                &edit_seed,
+                &edit_gate_1,
+            );
+            let edit_refresh = ModelHint {
+                model: Some("claude-sonnet-4-6".into()),
+                session: Some("s-edit".into()),
+                ..ModelHint::default()
+            };
+            let edit_gate_2 = ModelGate::with_arrival("claude", &edit_refresh, 20);
+            record_session_model(
+                "claude",
+                &Invocation::Edit(EditRequest::new(dir.join("src/lib.rs"), &dir)),
+                &edit_refresh,
+                &edit_gate_2,
+            );
+            let edit_lookup = ModelHint {
+                session: Some("s-edit".into()),
+                transcript: Some(transcript),
+                ..ModelHint::default()
+            };
+            assert_eq!(
+                resolve_model_with_source("claude", &edit_lookup),
+                Some(("claude-sonnet-4-6".into(), ModelSource::SessionCache))
+            );
+
+            // Sub-case C: fresh switch without cwd/roots and without global filter writes nothing.
+            let no_global_hint = ModelHint {
+                model: Some("claude-sonnet-4-6".into()),
+                session: Some("s-no-global".into()),
+                model_switch: true,
+                ..ModelHint::default()
+            };
+            let no_global_gate =
+                ModelGate::with_host("claude", &no_global_hint, quiet_host(), false);
+            record_session_model(
+                "claude",
+                &Invocation::Ignore,
+                &no_global_hint,
+                &no_global_gate,
+            );
+            assert!(!session_model::exists("claude", "s-no-global"));
+            return;
+        }
+
+        run_in_isolated_cache(
+            CHILD_CACHE,
+            "hooks::model::tests::record_session_model_sets_from_switch_flag_by_event_transition",
+            "record-transition",
+        );
     }
 }

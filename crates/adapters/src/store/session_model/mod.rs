@@ -421,19 +421,8 @@ fn write_record_serialized(
     let tmp = temp_path(path);
     let saved = fs::write(&tmp, &bytes).and_then(|()| {
         if only_if_absent {
-            match fs::hard_link(&tmp, path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(_) => match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                {
-                    Ok(mut file) => file.write_all(&bytes),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                    Err(e) => Err(e),
-                },
-            }
+            fs::hard_link(&tmp, path)
+                .or_else(|_| create_new_record(path, |file| file.write_all(&bytes)))
         } else {
             fs::rename(&tmp, path)
         }
@@ -442,6 +431,28 @@ fn write_record_serialized(
         let _ = fs::remove_file(&tmp);
     }
     saved
+}
+
+fn create_new_record(
+    path: &Path,
+    write_body: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            let result = write_body(&mut file);
+            drop(file);
+            if result.is_err() {
+                let _ = fs::remove_file(path);
+            }
+            result
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_record(path: &Path) -> Option<Record> {
@@ -882,6 +893,520 @@ mod tests {
             .as_deref(),
             Some("claude-opus-4-6"),
             "older writer must re-check timestamp under the per-session lock after transcript I/O"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_cache_apis_are_readonly_until_written_and_respect_precedence() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_SESSION_MODEL_CACHE_DIR";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE) {
+            let cache = PathBuf::from(cache);
+
+            // Read-only lookups report absent and create no cache directory.
+            assert!(!exists("claude", "ses-pub"));
+            assert!(!exists("", "ses-pub"));
+            assert!(!exists("claude", ""));
+            assert_eq!(resolve("claude", Some("ses-pub"), None, true), None);
+            assert!(!cache.exists());
+
+            // `record` persists the model and makes `exists`/`resolve` observe it.
+            record("claude", "ses-pub", "claude-sonnet-4-6", false, None);
+            assert!(exists("claude", "ses-pub"));
+            assert!(!exists("", "ses-pub"));
+            assert!(!exists("claude", ""));
+            assert_eq!(
+                resolve("claude", Some("ses-pub"), None, true).as_deref(),
+                Some("claude-sonnet-4-6")
+            );
+
+            // `record_at` persists and refuses older arrivals.
+            record_at(
+                "claude",
+                "ses-at",
+                "claude-opus-4-6",
+                2_000_000_000,
+                true,
+                None,
+            );
+            record_at(
+                "claude",
+                "ses-at",
+                "claude-haiku-4-5",
+                1_000_000_000,
+                true,
+                None,
+            );
+            assert_eq!(
+                resolve("claude", Some("ses-at"), None, true).as_deref(),
+                Some("claude-opus-4-6")
+            );
+
+            // `record_if_absent` writes only when no cache file exists yet.
+            record_if_absent(
+                "claude",
+                "ses-once",
+                "claude-sonnet-4-6",
+                1_000_000_000,
+                false,
+                None,
+            );
+            record_if_absent(
+                "claude",
+                "ses-once",
+                "claude-opus-4-6",
+                2_000_000_000,
+                false,
+                None,
+            );
+            assert_eq!(
+                resolve("claude", Some("ses-once"), None, true).as_deref(),
+                Some("claude-sonnet-4-6")
+            );
+            return;
+        }
+
+        // Isolate HOOKAH_CACHE_DIR in a child test process (unsafe_code is forbidden).
+        let dir = scratch("public-api");
+        let cache = dir.join("cache");
+        let test_name = "store::session_model::tests::public_cache_apis_are_readonly_until_written_and_respect_precedence";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_CACHE, &cache)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn newer_and_equal_arrival_timestamps_update_cached_model_while_older_is_ignored() {
+        let dir = scratch("timestamp-order");
+        let sessions = dir.join("sessions");
+
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-order",
+            "claude-sonnet-4-6",
+            1_000_000_000,
+            false,
+            None,
+            false,
+        );
+        // Newer arrival supersedes the prior cached model.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-order",
+            "claude-opus-4-6",
+            2_000_000_000,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-order"), None, true),
+            Some(ResolvedModel {
+                model: "claude-opus-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Equal timestamp uses serialized last-write wins.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-order",
+            "claude-haiku-4-5",
+            2_000_000_000,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-order"), None, true),
+            Some(ResolvedModel {
+                model: "claude-haiku-4-5".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Older arrival never rolls back the cached model.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-order",
+            "gemini-4-neon-low",
+            1_500_000_000,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-order"), None, true),
+            Some(ResolvedModel {
+                model: "claude-haiku-4-5".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_offset_boundaries_handle_exact_end_partial_json_and_truncation() {
+        let dir = scratch("offset-bounds");
+        let sessions = dir.join("sessions");
+        let transcript = dir.join("t.jsonl");
+
+        // Transcript ends at the exact byte offset of the latest real model line (no trailing `\n`).
+        let initial = r#"{"type":"assistant","message":{"model":"claude-opus-4-6","content":[]}}"#;
+        fs::write(&transcript, initial).unwrap();
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-bounds",
+            "claude-sonnet-4-6",
+            1_000_000_000,
+            false,
+            Some(&transcript),
+            false,
+        );
+
+        // Exact snapshotted offset: cached model supersedes the unchanged transcript entry.
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "claude",
+                Some("ses-bounds"),
+                Some(&transcript),
+                true,
+            ),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Trailing partial JSON grows the file past the snapshot without advancing the last real
+        // model offset, so the cached model still wins.
+        let with_partial =
+            format!("{initial}\n{{\"type\":\"assistant\",\"message\":{{\"model\":\"claude-haiku");
+        fs::write(&transcript, with_partial).unwrap();
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "claude",
+                Some("ses-bounds"),
+                Some(&transcript),
+                true,
+            ),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Truncating/rewriting the transcript to a shorter valid model record invalidates the
+        // older offset snapshot and lets the transcript take over.
+        let shorter = r#"{"type":"assistant","message":{"model":"gpt-5","content":[]}}"#;
+        assert!(shorter.len() < initial.len());
+        fs::write(&transcript, shorter).unwrap();
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "claude",
+                Some("ses-bounds"),
+                Some(&transcript),
+                true,
+            ),
+            Some(ResolvedModel {
+                model: "gpt-5".into(),
+                origin: ModelOrigin::Transcript,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blank_harness_session_or_model_is_ignored_without_creating_or_clobbering_cache() {
+        let dir = scratch("blank-inputs");
+        let sessions = dir.join("sessions");
+
+        record_in_at(
+            &sessions,
+            "",
+            "ses-1",
+            "claude-opus-4-6",
+            1_000_000_000,
+            false,
+            None,
+            false,
+        );
+        record_in_at(
+            &sessions,
+            "claude",
+            "",
+            "claude-opus-4-6",
+            1_000_000_000,
+            false,
+            None,
+            false,
+        );
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-1",
+            "  \t ",
+            1_000_000_000,
+            false,
+            None,
+            false,
+        );
+        assert!(!sessions.exists());
+
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-1",
+            "claude-opus-4-6",
+            1_000_000_000,
+            false,
+            None,
+            false,
+        );
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-1",
+            "   ",
+            2_000_000_000,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-1"), None, true),
+            Some(ResolvedModel {
+                model: "claude-opus-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_record_trims_model_whitespace_and_orders_by_at_ms() {
+        let dir = scratch("legacy-whitespace");
+        let sessions = dir.join("sessions");
+        let rec_path = record_file(&sessions, "claude", "ses-legacy");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            &rec_path,
+            r#"{"model":"  claude-sonnet-4-6  ","at_ms":2000,"from_switch":false}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-legacy"), None, true),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Older arrival (1000 ms < 2000 ms) does not overwrite the legacy at_ms record.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-legacy",
+            "claude-haiku-4-5",
+            1_000_000_000,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-legacy"), None, true),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Newer arrival (3000 ms > 2000 ms) updates the legacy record.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-legacy",
+            "claude-opus-4-6",
+            3_000_000_000,
+            false,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-legacy"), None, true),
+            Some(ResolvedModel {
+                model: "claude-opus-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Whitespace-only legacy records are treated as absent.
+        let empty_path = record_file(&sessions, "claude", "ses-blank-legacy");
+        fs::write(
+            &empty_path,
+            r#"{"model":"   ","at_ms":2000,"from_switch":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "claude",
+                Some("ses-blank-legacy"),
+                None,
+                true,
+            ),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_lock_preserves_prior_cached_model_and_if_absent_cleans_up_temp_file() {
+        let dir = scratch("lock-and-tmp");
+        let sessions = dir.join("sessions");
+
+        // `only_if_absent` creates the record and removes its staged temp file.
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-lock",
+            "claude-opus-4-6",
+            1_000_000_000,
+            false,
+            None,
+            true,
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temp files: {leftover_tmps:?}"
+        );
+
+        // Replace the lock file with a directory so acquiring the lock fails open.
+        let rec_path = record_file(&sessions, "claude", "ses-lock");
+        let lock_path = rec_path.with_extension("lock");
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-lock",
+            "claude-haiku-4-5",
+            2_000_000_000,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-lock"), None, true),
+            Some(ResolvedModel {
+                model: "claude-opus-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_new_fallback_cleans_up_incomplete_file_on_write_error_and_preserves_existing() {
+        let dir = scratch("create-new-fallback");
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let rec_path = record_file(&sessions, "claude", "ses-retry");
+
+        // Failed write after exclusive create removes the incomplete file so a retry can succeed.
+        let failed = create_new_record(&rec_path, |file| {
+            file.write_all(b"{\"model\":")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected write failure",
+            ))
+        });
+        assert!(failed.is_err());
+        assert!(!rec_path.exists());
+
+        record_in_at(
+            &sessions,
+            "claude",
+            "ses-retry",
+            "claude-sonnet-4-6",
+            1_000_000_000,
+            false,
+            None,
+            true,
+        );
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-retry"), None, true),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Existing destination returns Ok(()) on AlreadyExists and keeps the prior content intact.
+        let existing = create_new_record(&rec_path, |file| file.write_all(b"corrupt"));
+        assert!(existing.is_ok());
+        assert_eq!(
+            resolve_in(Some(&sessions), "claude", Some("ses-retry"), None, true),
+            Some(ResolvedModel {
+                model: "claude-sonnet-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
+        );
+
+        // Non-AlreadyExists open errors propagate without creating or touching anything.
+        let missing_parent =
+            create_new_record(&dir.join("missing/rec.json"), |file| file.write_all(b"{}"));
+        assert!(missing_parent.is_err());
+
+        // Successful write persists the new file.
+        let fresh_path = record_file(&sessions, "claude", "ses-fresh-fallback");
+        let created = create_new_record(&fresh_path, |file| {
+            file.write_all(br#"{"model":"claude-opus-4-6","at_ms":1,"from_switch":false}"#)
+        });
+        assert!(created.is_ok());
+        assert_eq!(
+            resolve_in(
+                Some(&sessions),
+                "claude",
+                Some("ses-fresh-fallback"),
+                None,
+                true,
+            ),
+            Some(ResolvedModel {
+                model: "claude-opus-4-6".into(),
+                origin: ModelOrigin::SessionCache,
+            })
         );
 
         let _ = fs::remove_dir_all(&dir);

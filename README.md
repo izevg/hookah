@@ -4,20 +4,21 @@
 
 # hookah
 
-**Relax. The hooks catch the bugs.**
+**Project checks in coding agent hooks.**
 
-A single-binary CLI that AI coding agents call from their hooks after every file edit. It runs your
-project's own format, lint, typecheck, architecture, test, and mutation checks on what changed and
-feeds failures straight back to the agent, so it fixes them immediately.
+Hookah is a single-binary CLI that runs your project's configured checks when a coding agent
+edits a file or tries to finish a turn. It returns a compact report through the agent's harness.
 
 [![CI](https://github.com/izevg/hookah/actions/workflows/ci.yml/badge.svg)](https://github.com/izevg/hookah/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/izevg/hookah?include_prereleases&sort=semver)](https://github.com/izevg/hookah/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-lightgrey.svg)
-![mutants: 0 survived](https://img.shields.io/badge/mutants-0%20survived-brightgreen.svg)
+[![Mutation testing](https://img.shields.io/badge/mutation-testing-blue.svg)](docs/mutation.md)
 
 </div>
+
+[Documentation](https://izevg.github.io/hookah/) · [Русский обзор](docs/ru/overview.md)
 
 > **AI agents:** to install and configure hookah, follow
 > <https://izevg.github.io/hookah/setup/agents.html> (raw markdown:
@@ -38,17 +39,20 @@ feeds failures straight back to the agent, so it fixes them immediately.
 
 ## Why
 
-Agents write code fast and leave a trail: a type error three files away, a new lint warning, a
-test they quietly weakened. `hookah` closes the loop. Each time the agent edits a file, the
-harness calls `hookah`, which runs the project's own tools on that change and answers in a few
-lines. What the agent sees after an edit that breaks a call site:
+A file edit can introduce a new lint warning, break a call site, or leave a weak test. Hookah
+runs configured checks from the agent's hooks and can return findings while the agent is still
+working. The [visual overview](https://izevg.github.io/hookah/#why) shows where the checks fit.
+
+<!-- hookah:include workflow -->
+
+An edit that breaks a call site can produce this report.
 
 ```text
 hookah: 1 problem. Fix before continuing.
 src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 ```
 
-And when the agent finishes with tests that no longer prove anything (mutation testing at stop):
+At stop, mutation testing can show a change that the tests did not detect.
 
 ```text
 hookah: 9 problems. Fix before finishing.
@@ -58,8 +62,7 @@ src/lib.rs:19: [mutation] mutant survived: replace > with < in clamp
 ...
 ```
 
-The agent reads that as hook feedback and fixes the code before moving on. No raw tool output, no
-old warnings from code it did not touch.
+The harness sends a compact report. The agent can use it to make another edit.
 
 ## Install
 
@@ -162,12 +165,11 @@ harness.
 2. **Detect.** Read the manifest and config files to find the project's own formatter, linter,
    and test runner. The project's own scripts and configs come first; `.hookah.toml` overrides
    auto-detection.
-3. **Target.** Narrow every tool to the changed file: format and lint the file, then select only
-   the related tests (`vitest related`, `jest --findRelatedTests`, per-package/per-crate test
-   runs). If no related test can be found, run no tests rather than the whole suite.
-4. **Report.** Report only findings that this change introduced, compared against a baseline, so
-   old warnings don't send the agent off fixing unrelated code. Output is compact
-   (`file:line: message`) and capped, with a "+N more" line when it is cut.
+3. **Target.** Run checks for the edited file. At stop, select related tests (`vitest related`,
+   `jest --findRelatedTests`, per-package/per-crate test runs). If no related test can be found,
+   the test phase is skipped.
+4. **Report.** Use the session baseline to filter old static findings when it is ready. Output is
+   compact (`file:line: message`) and capped, with a "+N more" line when it is cut.
 
 **Light by default.** `hookah` helps, it does not gatekeep. Only light tests run: integration,
 end-to-end, and browser tests, full suites, and benches never do. And only small changes get the
@@ -178,15 +180,31 @@ with `HOOKAH_TEST_BUDGET`, `HOOKAH_MUTATION_MAX_FILES`, and `HOOKAH_MUTATION_MAX
 switches a check off). See [Light by default](docs/architecture.md#light-by-default-hookah-helps-it-doesnt-gatekeep)
 and [configuration](docs/configuration.md#budgets).
 
-Two phases keep each hook fast:
+<!-- hookah:include timeline -->
+
+The main checks run in two phases.
 
 | Phase   | Agent event                      | Runs                                | Budget     |
 |---------|----------------------------------|-------------------------------------|------------|
-| `edit`  | after a file write/edit          | format + lint of the changed file   | ~1-3 s     |
-| `stop`  | when the agent declares it's done | light tests related to all files changed in the session; mutation testing of small changes | bounded by timeout and budgets |
+| `edit`  | after a file write/edit          | format, lint, typecheck, and architecture checks for the edited file | ~1–3 s target |
+| `stop`  | when the agent tries to finish   | static and unused-code checks, related light tests, and mutation testing on eligible changes | bounded by timeout and budgets |
 
-If the agent edits five files during a refactor, the tests don't run on each half-finished step.
-They run once, when the agent says it's done, and a red result blocks the finish.
+During a refactor, each edit can return a static finding. The stop phase runs related tests
+against the accumulated changes. The [harness](#supported-agent-harnesses) determines how it
+returns findings and whether it can delay the stop.
+
+### A mutation test for a boundary condition
+
+A Python test that only expects `True` at `age = 25` passes for both `age >= 18` and `age > 18`.
+The changed condition survives until a test also checks `age = 18`.
+
+<!-- hookah:include mutation -->
+
+### Filter hooks by model
+
+Set `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` to run hooks for selected
+models. Manual `hookah check` remains available. See
+[model filtering](docs/configuration.md#filtering-by-model-models) for precedence and harness support.
 
 <details>
 <summary>Guarantees</summary>
@@ -200,6 +218,8 @@ They run once, when the agent says it's done, and a red result blocks the finish
   [self-update](docs/setup/update.md), from the official releases, which you can switch off.
 
 </details>
+
+<!-- hookah:include pipeline -->
 
 ## Samples
 

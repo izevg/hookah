@@ -234,4 +234,39 @@ mod tests {
             Some("anthropic/claude-sonnet-4-6")
         );
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"v":1,"event":"edit","cwd":"/w","files":["a.ts"],"session_id":"ses_1","model":"anthropic/claude-sonnet-4-6"}"#,
+        );
+        let parsed = parse_event_for(&full, "opencode").unwrap();
+        assert_eq!(
+            parsed.model.model.as_deref(),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+        assert_eq!(parsed.model.session.as_deref(), Some("ses_1"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w")));
+
+        let absent = os_json(r#"{"v":1,"event":"stop","cwd":"/w"}"#);
+        assert_eq!(
+            parse_event_for(&absent, "opencode").unwrap().model.session,
+            None
+        );
+
+        let empty = os_json(r#"{"v":1,"event":"stop","cwd":"/w","session_id":""}"#);
+        assert_eq!(
+            parse_event_for(&empty, "opencode").unwrap().model.session,
+            None
+        );
+
+        let relative_cwd = os_json(r#"{"v":1,"event":"start","cwd":"rel","session_id":"ses_1"}"#);
+        assert_eq!(
+            parse_event_for(&relative_cwd, "opencode")
+                .unwrap()
+                .model
+                .cwd,
+            None
+        );
+    }
 }

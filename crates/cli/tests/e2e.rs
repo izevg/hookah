@@ -2333,3 +2333,126 @@ fn antigravity_pre_invocation_waiting_on_feedback_lock_does_not_overwrite_newer_
         "older PreInvocation must not overwrite newer Claude model after feedback lock release"
     );
 }
+
+#[test]
+fn config_hook_reports_model_switch_ignore_batch_and_manifestless_start() {
+    // Arrange
+    let f = Fixture::new("config-hook-variants", CLEAN_LIB);
+    f.write(".hookah.toml", "models = []\n");
+    fs::create_dir_all(f.path("child/src")).unwrap();
+    f.write("child/.hookah.toml", "models = [\"claude-sonnet-*\"]\n");
+    f.write("child/src/lib.rs", CLEAN_LIB);
+    f.write("child/src/extra.rs", CLEAN_LIB);
+
+    // Act & Assert: Claude PostModelSwitch reports `event: model-switch`.
+    let switch_payload = serde_json::json!({
+        "session_id": "diag-variants",
+        "cwd": f.root,
+        "hook_event_name": "PostModelSwitch",
+        "model": "claude-sonnet-4-6"
+    })
+    .to_string();
+    let switch_out = stdout(&f.hookah(&["config", "--hook", "claude"], &switch_payload));
+    assert!(switch_out.contains("event: model-switch\n"), "{switch_out}");
+    assert!(
+        switch_out.contains("model: claude-sonnet-4-6 (payload)\n"),
+        "{switch_out}"
+    );
+
+    // Act & Assert: Claude non-edit PostToolUse reports `event: ignore`.
+    let ignore_payload = serde_json::json!({
+        "session_id": "diag-variants",
+        "cwd": f.root,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Read",
+        "tool_input": {"file_path": f.path("src/lib.rs")}
+    })
+    .to_string();
+    let ignore_out = stdout(&f.hookah(&["config", "--hook", "claude"], &ignore_payload));
+    assert!(ignore_out.contains("event: ignore\n"), "{ignore_out}");
+
+    // Act & Assert: EditBatch collects and deduplicates each file's config directory.
+    let batch_payload = serde_json::json!({
+        "v": 1,
+        "event": "edit",
+        "cwd": f.root,
+        "files": ["child/src/lib.rs", "child/src/extra.rs"],
+        "model": "claude-sonnet-4-6"
+    })
+    .to_string();
+    let batch_out = stdout(&f.hookah(&["config", "--hook", "opencode"], &batch_payload));
+    assert!(batch_out.contains("event: edit\n"), "{batch_out}");
+    assert!(
+        batch_out.contains("child/src\n") && batch_out.contains("decision: allow"),
+        "{batch_out}"
+    );
+    assert_eq!(
+        batch_out.matches("child/src\n").count(),
+        1,
+        "duplicate batch scope should be deduplicated: {batch_out}"
+    );
+
+    // Act & Assert: Start on a manifest-less workspace outside the repo evaluates that root
+    // rather than falling back to cwd.
+    let plain = std::env::temp_dir().join(format!("hookah-e2e-plain-start-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&plain);
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join(".hookah.toml"), "models = [\"gemini-4-*\"]\n").unwrap();
+    let plain_payload = serde_json::json!({
+        "conversationId": "diag-plain",
+        "workspacePaths": [&plain],
+        "modelName": "gemini-4-neon-low"
+    })
+    .to_string();
+    let plain_out = stdout(&f.hookah(&["config", "--hook", "antigravity"], &plain_payload));
+    let _ = fs::remove_dir_all(&plain);
+    assert!(plain_out.contains("event: start\n"), "{plain_out}");
+    assert!(
+        plain_out.contains("hookah-e2e-plain-start-") && plain_out.contains("decision: allow"),
+        "{plain_out}"
+    );
+    assert!(
+        !f.cache().exists(),
+        "config --hook diagnostics must stay read-only"
+    );
+}
+
+#[test]
+fn skipped_edit_emits_config_warning_once_to_stderr() {
+    // Arrange
+    let f = Fixture::new("skipped-edit-warning", CLEAN_LIB);
+    fs::create_dir_all(f.path("child/src")).unwrap();
+    f.write("child/.hookah.toml", "models = [\"claude-sonnet-*\"]\n");
+    f.write("child/.hookah.local.toml", "models = [\n");
+    f.write("child/src/lib.rs", "pub fn answer()->i32{52}\n");
+    f.write("child/src/extra.rs", "pub fn extra()->i32{53}\n");
+    let payload = serde_json::json!({
+        "v": 1,
+        "event": "edit",
+        "cwd": f.root,
+        "files": ["child/src/lib.rs", "child/src/extra.rs"],
+        "model": "claude-opus-4-6"
+    })
+    .to_string();
+
+    // Act
+    let out = f.hookah(&["hook", "opencode"], &payload);
+
+    // Assert
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("hookah: warning: config:") && err.contains("ignoring it"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("hookah: warning: config:").count(),
+        1,
+        "duplicate config warning should be emitted once: {err}"
+    );
+    assert_eq!(
+        f.read("child/src/lib.rs"),
+        "pub fn answer()->i32{52}\n",
+        "excluded model must not format the file"
+    );
+}

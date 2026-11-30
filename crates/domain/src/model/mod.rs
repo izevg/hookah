@@ -131,32 +131,31 @@ pub fn model_matches(pattern: &str, model: &str) -> bool {
 
 /// Iterative glob matcher supporting `*` and `?` in linear/quadratic worst-case time.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = text.chars().collect();
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<usize> = None;
-    let mut backtrack = 0;
+    let mut pat = pattern.chars();
+    let mut txt = text.chars();
+    let mut star: Option<(std::str::Chars<'_>, std::str::Chars<'_>)> = None;
 
-    while t < txt.len() {
-        if p < pat.len() && (pat[p] == '?' || pat[p] == txt[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pat.len() && pat[p] == '*' {
-            star = Some(p);
-            p += 1;
-            backtrack = t;
-        } else if let Some(s) = star {
-            p = s + 1;
-            backtrack += 1;
-            t = backtrack;
-        } else {
-            return false;
+    while let Some(tc) = txt.clone().next() {
+        match pat.clone().next() {
+            Some('*') => {
+                pat.next();
+                star = Some((pat.clone(), txt.clone()));
+            }
+            Some(pc) if pc == '?' || pc == tc => {
+                pat.next();
+                txt.next();
+            }
+            _ => {
+                let Some((star_pat, star_txt)) = &mut star else {
+                    return false;
+                };
+                star_txt.next();
+                pat = star_pat.clone();
+                txt = star_txt.clone();
+            }
         }
     }
-    while p < pat.len() && pat[p] == '*' {
-        p += 1;
-    }
-    p == pat.len()
+    pat.all(|c| c == '*')
 }
 
 #[cfg(test)]
@@ -167,6 +166,7 @@ mod tests {
     fn default_filter_allows_everything_including_unknown_models() {
         let filter = ModelFilter::default();
         assert!(filter.is_all());
+        assert!(!filter.is_empty());
         assert_eq!(filter.patterns(), None);
         assert!(filter.allows(None));
         assert!(filter.allows(Some("")));
@@ -184,6 +184,7 @@ mod tests {
     fn empty_only_filter_matches_nothing() {
         let filter = ModelFilter::from_patterns(Vec::<String>::new());
         assert!(!filter.is_all());
+        assert!(filter.is_empty());
         assert_eq!(filter.patterns(), Some(&[][..]));
         assert!(!filter.allows(None));
         assert!(!filter.allows(Some("gpt-5")));
@@ -192,6 +193,8 @@ mod tests {
     #[test]
     fn only_filter_skips_unknown_or_blank_models() {
         let filter = ModelFilter::from_patterns(["gpt-5*".into()]);
+        assert!(!filter.is_all());
+        assert!(!filter.is_empty());
         assert!(!filter.allows(None));
         assert!(!filter.allows(Some("")));
         assert!(!filter.allows(Some("   ")));
@@ -252,10 +255,54 @@ mod tests {
     }
 
     #[test]
+    fn blank_boundaries_and_nonmatching_bare_patterns_return_false() {
+        // Arrange / Act / Assert: blank pattern or blank model never matches, even with `*`.
+        assert!(!model_matches("*", ""));
+        assert!(!model_matches("*", "   "));
+        assert!(!model_matches("", "gpt-5"));
+        assert!(!model_matches("   ", "gpt-5"));
+
+        // Nonmatching bare patterns must not match provider-qualified model identifiers.
+        assert!(!model_matches("gpt-5*", "anthropic/claude-opus-4-6"));
+        assert!(!model_matches(
+            "claude-sonnet-*",
+            "anthropic/claude-opus-4-6"
+        ));
+        assert!(!model_matches("claude-sonnet-*", "anthropic/"));
+    }
+
+    #[test]
     fn repeated_stars_do_not_backtrack_exponentially() {
         let pat = "*a*a*a*a*a*a*a*a*a*a*b";
         let text = "a".repeat(64);
         assert!(!model_matches(pat, &text));
+    }
+
+    #[test]
+    fn wildcard_star_matches_literal_star_in_text() {
+        assert!(model_matches("a*b", "a*xb"));
+        assert!(model_matches("a*b", "ab"));
+        assert!(!model_matches("a*b", "a*xc"));
+    }
+
+    #[test]
+    fn wildcard_handles_unicode_consecutive_stars_and_trailing_stars() {
+        // Multi-byte Unicode scalar values match `?` as one character and `*` across runs.
+        assert!(model_matches("m?del", "mödel"));
+        assert!(!model_matches("m??del", "mödel"));
+        assert!(model_matches("*🚀*", "gpt-5-🚀-beta"));
+        assert!(!model_matches("é*", "Éx"));
+
+        // Consecutive, leading, and trailing stars preserve exact matching boundaries.
+        assert!(model_matches("a***b", "ab"));
+        assert!(model_matches("a***b", "axxxb"));
+        assert!(model_matches("gpt-5***", "gpt-5"));
+        assert!(model_matches("***", "gpt-5"));
+        assert!(!model_matches("a*?", "a"));
+        assert!(model_matches("a*?", "ab"));
+        assert!(model_matches("?", "a"));
+        assert!(!model_matches("?", "ab"));
+        assert!(model_matches("a*b", "a*b*b"));
     }
 
     #[test]

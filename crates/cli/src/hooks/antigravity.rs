@@ -1,13 +1,13 @@
 //! Wire Antigravity's hook events and its per-conversation feedback to the use cases.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hookah_adapters::store::hook_feedback::HookFeedback;
 use hookah_adapters::store::session_model;
 use hookah_application::{StartRequest, StopRequest};
 use hookah_harness::antigravity::{self, Event};
-use hookah_harness::protocol::{Invocation, Response, blocking_report, merge_outcomes};
+use hookah_harness::protocol::{Invocation, ModelHint, Response, blocking_report, merge_outcomes};
 
 use crate::hooks::model::{self, ModelGate};
 use crate::{run_invocation, warning};
@@ -87,34 +87,15 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             }
             response
         }
-        Event::BeforeModel => {
-            let pending_scopes =
-                HookFeedback::peek_antigravity_scopes(root, &payload.session).unwrap_or_default();
-            for scope in &pending_scopes {
-                gate.probe_restricted(scope);
-            }
-            let recorded = model::record_antigravity_model_until(
-                &payload.roots,
-                &payload.model,
-                &gate,
-                true,
-                scan_deadline(),
-            );
-            let response = match feedback().and_then(|store| {
-                store.take_where(|scope| gate.allows(scope.unwrap_or(root.as_path())))
-            }) {
-                Ok(messages) if !messages.is_empty() => antigravity::inject(messages.join("\n")),
-                Ok(_) => antigravity::acknowledge(),
-                Err(error) => Response {
-                    stderr: feedback_warning(error),
-                    ..antigravity::acknowledge()
-                },
-            };
-            if !recorded && gate.any_restricted() {
-                model::record_antigravity_model_if_absent(&payload.model, &gate, true);
-            }
-            response
-        }
+        Event::BeforeModel => handle_before_model(
+            root,
+            &payload.roots,
+            &payload.session,
+            &payload.model,
+            &gate,
+            scan_deadline(),
+            || {},
+        ),
         Event::Stop { eligible: true } => {
             model::record_antigravity_model_until(
                 &payload.roots,
@@ -174,6 +155,181 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
     }
 }
 
+fn handle_before_model(
+    root: &Path,
+    roots: &[PathBuf],
+    session: &str,
+    model_hint: &ModelHint,
+    gate: &ModelGate<'_>,
+    scan_deadline: Option<Instant>,
+    before_dequeue: impl FnOnce(),
+) -> Response {
+    let pending_scopes = HookFeedback::peek_antigravity_scopes(root, session).unwrap_or_default();
+    for scope in &pending_scopes {
+        gate.probe_restricted(scope);
+    }
+    let recorded =
+        model::record_antigravity_model_until(roots, model_hint, gate, true, scan_deadline);
+    before_dequeue();
+    let response = match HookFeedback::antigravity(root, session)
+        .and_then(|store| store.take_where(|scope| gate.allows(scope.unwrap_or(root))))
+    {
+        Ok(messages) if !messages.is_empty() => antigravity::inject(messages.join("\n")),
+        Ok(_) => antigravity::acknowledge(),
+        Err(error) => Response {
+            stderr: feedback_warning(error),
+            ..antigravity::acknowledge()
+        },
+    };
+    if !recorded {
+        model::record_antigravity_model_if_absent(model_hint, gate, true);
+    }
+    response
+}
+
 fn feedback_warning(error: std::io::Error) -> String {
     format!("hookah: antigravity could not relay feedback: {error}\n")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hookah-antigravity-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn before_model_records_model_only_when_delayed_feedback_hits_restricted_scope() {
+        const CHILD_DIR: &str = "HOOKAH_TEST_ANTIGRAVITY_DELAYED_DIR";
+        if let Some(base) = std::env::var_os(CHILD_DIR) {
+            let base = PathBuf::from(base);
+            let root = base.join("unrestricted-root");
+            let restricted_scope = base.join("restricted-scope");
+            let open_scope = base.join("open-scope");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(&restricted_scope).unwrap();
+            fs::create_dir_all(&open_scope).unwrap();
+            fs::write(
+                restricted_scope.join(".hookah.toml"),
+                "models = [\"gemini-4-*\"]\n",
+            )
+            .unwrap();
+
+            // Arrange: delayed feedback arrives after peek and before dequeue for a restricted
+            // scope outside the scanned workspace root.
+            let restricted_session = "ses-delayed-restricted";
+            let restricted_hint = ModelHint {
+                model: Some("gemini-4-neon-medium".into()),
+                session: Some(restricted_session.into()),
+                ..ModelHint::default()
+            };
+            let restricted_gate = ModelGate::with_arrival("antigravity", &restricted_hint, 1_000);
+            let roots = vec![root.clone()];
+
+            // Act
+            let response = handle_before_model(
+                &root,
+                &roots,
+                restricted_session,
+                &restricted_hint,
+                &restricted_gate,
+                None,
+                || {
+                    HookFeedback::antigravity(&root, restricted_session)
+                        .unwrap()
+                        .push_scoped(
+                            "delayed restricted finding".into(),
+                            restricted_scope.clone(),
+                        )
+                        .unwrap();
+                },
+            );
+
+            // Assert
+            assert!(
+                response.stdout.contains("delayed restricted finding"),
+                "expected injected feedback, got: {}",
+                response.stdout
+            );
+            assert!(
+                session_model::exists("antigravity", restricted_session),
+                "fallback must persist session model when delayed feedback hits restricted scope"
+            );
+            assert_eq!(
+                session_model::resolve("antigravity", Some(restricted_session), None, true)
+                    .as_deref(),
+                Some("gemini-4-neon-medium")
+            );
+
+            // Arrange: delayed feedback for an unrestricted scope must not create a session cache.
+            let open_session = "ses-delayed-open";
+            let open_hint = ModelHint {
+                model: Some("gemini-4-neon-medium".into()),
+                session: Some(open_session.into()),
+                ..ModelHint::default()
+            };
+            let open_gate = ModelGate::with_arrival("antigravity", &open_hint, 2_000);
+
+            // Act
+            let open_response = handle_before_model(
+                &root,
+                &roots,
+                open_session,
+                &open_hint,
+                &open_gate,
+                None,
+                || {
+                    HookFeedback::antigravity(&root, open_session)
+                        .unwrap()
+                        .push_scoped("delayed open finding".into(), open_scope.clone())
+                        .unwrap();
+                },
+            );
+
+            // Assert
+            assert!(
+                open_response.stdout.contains("delayed open finding"),
+                "expected injected feedback, got: {}",
+                open_response.stdout
+            );
+            assert!(
+                !session_model::exists("antigravity", open_session),
+                "unrestricted delayed feedback must not write a session-model cache file"
+            );
+            return;
+        }
+
+        // Isolate HOOKAH_CACHE_DIR and HOOKAH_CONFIG in a child test process.
+        let dir = scratch("delayed-feedback");
+        let cache = dir.join("cache");
+        let test_name = "hooks::antigravity::tests::before_model_records_model_only_when_delayed_feedback_hits_restricted_scope";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_DIR, &dir)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .env("HOOKAH_CONFIG", dir.join("no-user-config.toml"))
+            .env_remove("HOOKAH_MODELS")
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

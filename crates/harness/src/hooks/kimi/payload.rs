@@ -160,4 +160,85 @@ mod tests {
         };
         assert_eq!(r.session.as_deref(), Some("session_abc"));
     }
+
+    #[test]
+    fn extracts_model_hints_across_recognized_events_and_cleans_session() {
+        let start = os_json(
+            r#"{"hook_event_name":"SessionStart","session_id":"ses-1","cwd":"/work/app",
+            "model":"kimi-k2","transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&start).unwrap();
+        assert_eq!(
+            parsed.invocation,
+            Invocation::Start(StartRequest::new(abs("/work/app"), "ses-1"))
+        );
+        assert_eq!(parsed.model.model.as_deref(), Some("kimi-k2"));
+        assert_eq!(parsed.model.transcript, Some(abs("/work/app/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("ses-1"));
+        assert_eq!(parsed.model.cwd, Some(abs("/work/app")));
+
+        for (tool, model) in [
+            ("Write", "kimi-k2-0711"),
+            ("Edit", "kimi-k2-0905"),
+            ("WriteFile", "kimi-k2-thinking"),
+            ("StrReplaceFile", "kimi-k2-turbo"),
+        ] {
+            let json = os_json(&format!(
+                r#"{{"hook_event_name":"PostToolUse","session_id":"ses-1","cwd":"/work/app",
+                "model":"{model}","transcript_path":"/work/app/t.jsonl",
+                "tool_name":"{tool}","tool_input":{{"path":"src/a.py"}}}}"#
+            ));
+            let parsed = parse_event(&json).unwrap();
+            assert_eq!(
+                parsed.invocation,
+                Invocation::Edit(
+                    EditRequest::new(abs("/work/app/src/a.py"), abs("/work/app"))
+                        .with_session(Some("ses-1".into()))
+                ),
+                "{tool}"
+            );
+            assert_eq!(parsed.model.model.as_deref(), Some(model), "{tool}");
+            assert_eq!(
+                parsed.model.transcript,
+                Some(abs("/work/app/t.jsonl")),
+                "{tool}"
+            );
+            assert_eq!(parsed.model.session.as_deref(), Some("ses-1"), "{tool}");
+            assert_eq!(parsed.model.cwd, Some(abs("/work/app")), "{tool}");
+        }
+
+        let absent = os_json(r#"{"hook_event_name":"Stop","cwd":"/work/app","model":"kimi-k2"}"#);
+        let parsed = parse_event(&absent).unwrap();
+        assert_eq!(parsed.invocation, Invocation::Ignore);
+        assert_eq!(parsed.model.session, None);
+        assert_eq!(parsed.model.model.as_deref(), Some("kimi-k2"));
+
+        let empty = os_json(r#"{"hook_event_name":"Stop","session_id":"","cwd":"/work/app"}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd =
+            os_json(r#"{"hook_event_name":"Stop","session_id":"ses-1","cwd":"rel"}"#);
+        assert_eq!(parse_event(&relative_cwd).unwrap().model.cwd, None);
+    }
+
+    #[test]
+    fn ignores_unrecognized_events_and_tools_even_when_tool_input_carries_a_path() {
+        let wrong_tool = os_json(
+            r#"{"hook_event_name":"PostToolUse","cwd":"/w","tool_name":"Read",
+            "tool_input":{"path":"/w/a.py"}}"#,
+        );
+        assert_eq!(
+            parse_event(&wrong_tool).unwrap().invocation,
+            Invocation::Ignore
+        );
+
+        let wrong_event = os_json(
+            r#"{"hook_event_name":"PreToolUse","cwd":"/w","tool_name":"Write",
+            "tool_input":{"path":"/w/a.py"}}"#,
+        );
+        assert_eq!(
+            parse_event(&wrong_event).unwrap().invocation,
+            Invocation::Ignore
+        );
+    }
 }

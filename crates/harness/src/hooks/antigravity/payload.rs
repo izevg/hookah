@@ -293,4 +293,38 @@ mod tests {
         let fallback = decode(r#""modelName":"  ","model":"gemini-4-pro""#);
         assert_eq!(fallback.model.model.as_deref(), Some("gemini-4-pro"));
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_cleans_absent_or_empty_session() {
+        // Arrange / Act
+        let parsed = parse(&os_json(
+            r#"{"conversationId":"s","workspacePaths":["/w","/other"],"modelName":"gemini-4-neon-low","transcriptPath":"t.jsonl"}"#,
+        ))
+        .unwrap();
+
+        // Assert
+        assert_eq!(parsed.model.model.as_deref(), Some("gemini-4-neon-low"));
+        assert_eq!(parsed.model.transcript, Some(abs("/w/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("s"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w")));
+        assert_eq!(parsed.model.roots, vec![abs("/w"), abs("/other")]);
+
+        // Absent and empty conversationId both yield no session hint.
+        let absent = parse(&os_json(r#"{"workspacePaths":["/w"]}"#)).unwrap();
+        assert_eq!(absent.model.session, None);
+        assert_eq!(absent.model.cwd, Some(abs("/w")));
+        assert_eq!(absent.model.roots, vec![abs("/w")]);
+
+        let empty = parse(&os_json(r#"{"conversationId":"","workspacePaths":["/w"]}"#)).unwrap();
+        assert_eq!(empty.model.session, None);
+
+        // Relative-only workspace paths leave cwd, roots, and relative transcript unset.
+        let relative =
+            parse(r#"{"conversationId":"s","workspacePaths":["rel"],"transcriptPath":"t.jsonl"}"#)
+                .unwrap();
+        assert_eq!(relative.model.session.as_deref(), Some("s"));
+        assert_eq!(relative.model.cwd, None);
+        assert!(relative.model.roots.is_empty());
+        assert_eq!(relative.model.transcript, None);
+    }
 }

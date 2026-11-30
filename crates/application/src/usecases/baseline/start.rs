@@ -255,4 +255,185 @@ mod tests {
         let roots: Vec<_> = w.spawned.borrow().iter().map(|(r, _)| r.clone()).collect();
         assert_eq!(roots, [PathBuf::from("/r/p0"), "/r/p1".into()]);
     }
+
+    struct ScopedLocator {
+        inner: World,
+        nested_fails: bool,
+        failing_dir: Option<PathBuf>,
+    }
+
+    impl crate::ports::ProjectLocator for ScopedLocator {
+        fn manifests_above(&self, f: &Path) -> Result<Vec<Manifest>, crate::PortError> {
+            if self
+                .failing_dir
+                .as_ref()
+                .is_some_and(|dir| f.starts_with(dir))
+            {
+                return Err(crate::PortError::new("walk failed"));
+            }
+            self.inner.manifests_above(f)
+        }
+
+        fn nested_roots(&self, cwd: &Path, depth: usize) -> Result<Vec<PathBuf>, crate::PortError> {
+            if self.nested_fails {
+                return Err(crate::PortError::new("walk failed"));
+            }
+            self.inner.nested_roots(cwd, depth)
+        }
+    }
+
+    fn numbered_monorepo(count: usize, include_root: bool) -> World {
+        let mut w = world();
+        w.manifests.clear();
+        if include_root {
+            w.manifests
+                .push(Manifest::from_path(Path::new("/r/Cargo.toml")).unwrap());
+        }
+        for i in 0..count {
+            let dir = format!("/r/p{i}");
+            w.manifests
+                .push(Manifest::from_path(&PathBuf::from(format!("{dir}/Cargo.toml"))).unwrap());
+            w.nested.push(dir.into());
+        }
+        w
+    }
+
+    #[test]
+    fn discover_roots_returns_all_candidates_before_filter_and_project_cap() {
+        // Arrange
+        let mut w = numbered_monorepo(10, true);
+        w.nested.push("/r/p0".into());
+        let allow = |dir: &Path| dir != Path::new("/r/p0") && dir != Path::new("/r/p5");
+        let expected: Vec<PathBuf> = std::iter::once(PathBuf::from("/r"))
+            .chain((0..10).map(|i| PathBuf::from(format!("/r/p{i}"))))
+            .collect();
+
+        // Act
+        let discovered = StartSession::new(w.ports())
+            .with_dir_filter(&allow)
+            .discover_roots(Path::new("/r"));
+
+        // Assert
+        assert_eq!(discovered, expected);
+    }
+
+    #[test]
+    fn dir_filter_enqueues_allowed_roots_only_without_spending_the_cap() {
+        // Arrange
+        let w = numbered_monorepo(9, false);
+        let allow = |dir: &Path| dir != Path::new("/r/p0");
+        let expected: Vec<PathBuf> = (1..9).map(|i| PathBuf::from(format!("/r/p{i}"))).collect();
+
+        // Act
+        let outcome = StartSession::new(w.ports())
+            .with_dir_filter(&allow)
+            .run(&StartRequest::new("/r", "s"));
+
+        // Assert
+        assert_eq!(outcome, Outcome::pass());
+        let roots: Vec<_> = w.spawned.borrow().iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(roots, expected);
+        assert_eq!(
+            w.baseline_state_at(Path::new("/r/p0"), "s"),
+            BaselineState::Absent
+        );
+    }
+
+    #[test]
+    fn nested_search_failure_passes_when_cwd_is_denied() {
+        // Arrange
+        let w = world();
+        let locator = ScopedLocator {
+            inner: world(),
+            nested_fails: true,
+            failing_dir: None,
+        };
+        let mut ports = w.ports();
+        ports.locator = &locator;
+        let allow = |dir: &Path| dir != Path::new("/r");
+
+        // Act
+        let outcome = StartSession::new(ports)
+            .with_dir_filter(&allow)
+            .run(&StartRequest::new("/r", "s"));
+
+        // Assert
+        assert_eq!(outcome, Outcome::pass());
+        assert!(w.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn nested_search_failure_degrades_when_cwd_is_allowed() {
+        // Arrange
+        let w = world();
+        let locator = ScopedLocator {
+            inner: world(),
+            nested_fails: true,
+            failing_dir: None,
+        };
+        let mut ports = w.ports();
+        ports.locator = &locator;
+        let allow = |dir: &Path| dir == Path::new("/r");
+
+        // Act
+        let outcome = StartSession::new(ports)
+            .with_dir_filter(&allow)
+            .run(&StartRequest::new("/r", "s"));
+
+        // Assert
+        assert!(matches!(outcome.verdict, Verdict::Degraded(r) if r.contains("nested")));
+        assert_eq!(*w.spawned.borrow(), [("/r".into(), "s".to_string())]);
+    }
+
+    #[test]
+    fn locator_failure_passes_when_failing_dir_is_denied() {
+        // Arrange
+        let mut inner = world();
+        inner.manifests = vec![Manifest::from_path(Path::new("/r/good/Cargo.toml")).unwrap()];
+        inner.nested = vec!["/r/bad".into(), "/r/good".into()];
+        let w = world();
+        let locator = ScopedLocator {
+            inner,
+            nested_fails: false,
+            failing_dir: Some("/r/bad".into()),
+        };
+        let mut ports = w.ports();
+        ports.locator = &locator;
+        let allow = |dir: &Path| dir != Path::new("/r/bad");
+
+        // Act
+        let outcome = StartSession::new(ports)
+            .with_dir_filter(&allow)
+            .run(&StartRequest::new("/r", "s"));
+
+        // Assert
+        assert_eq!(outcome, Outcome::pass());
+        assert_eq!(*w.spawned.borrow(), [("/r/good".into(), "s".to_string())]);
+    }
+
+    #[test]
+    fn locator_failure_degrades_when_failing_dir_is_allowed() {
+        // Arrange
+        let mut inner = world();
+        inner.manifests = vec![Manifest::from_path(Path::new("/r/good/Cargo.toml")).unwrap()];
+        inner.nested = vec!["/r/bad".into(), "/r/good".into()];
+        let w = world();
+        let locator = ScopedLocator {
+            inner,
+            nested_fails: false,
+            failing_dir: Some("/r/bad".into()),
+        };
+        let mut ports = w.ports();
+        ports.locator = &locator;
+        let allow = |dir: &Path| dir == Path::new("/r/bad");
+
+        // Act
+        let outcome = StartSession::new(ports)
+            .with_dir_filter(&allow)
+            .run(&StartRequest::new("/r", "s"));
+
+        // Assert
+        assert!(matches!(outcome.verdict, Verdict::Degraded(r) if r.contains("locating")));
+        assert!(w.spawned.borrow().is_empty());
+    }
 }

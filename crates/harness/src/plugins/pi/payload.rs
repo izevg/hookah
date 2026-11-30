@@ -225,4 +225,24 @@ mod tests {
         let parsed = parse_event(&json).unwrap();
         assert_eq!(parsed.model.model.as_deref(), Some("openai/gpt-5.3-codex"));
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"v":1,"event":"stop","cwd":"/w","session_id":"ses_1","model":"openai/gpt-5.3-codex"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(parsed.model.model.as_deref(), Some("openai/gpt-5.3-codex"));
+        assert_eq!(parsed.model.session.as_deref(), Some("ses_1"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w")));
+
+        let absent = os_json(r#"{"v":1,"event":"stop","cwd":"/w"}"#);
+        assert_eq!(parse_event(&absent).unwrap().model.session, None);
+
+        let empty = os_json(r#"{"v":1,"event":"stop","cwd":"/w","session_id":""}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd = os_json(r#"{"v":1,"event":"start","cwd":"rel","session_id":"ses_1"}"#);
+        assert_eq!(parse_event(&relative_cwd).unwrap().model.cwd, None);
+    }
 }

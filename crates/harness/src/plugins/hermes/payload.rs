@@ -219,4 +219,27 @@ mod tests {
             Some("anthropic/claude-opus-4-6")
         );
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"v":1,"event":"edit","cwd":"/w","files":["a.py"],"session_id":"s1","model":"anthropic/claude-opus-4-6"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(
+            parsed.model.model.as_deref(),
+            Some("anthropic/claude-opus-4-6")
+        );
+        assert_eq!(parsed.model.session.as_deref(), Some("s1"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w")));
+
+        let absent = os_json(r#"{"v":1,"event":"stop","cwd":"/w"}"#);
+        assert_eq!(parse_event(&absent).unwrap().model.session, None);
+
+        let empty = os_json(r#"{"v":1,"event":"stop","cwd":"/w","session_id":""}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd = os_json(r#"{"v":1,"event":"start","cwd":"rel","session_id":"s1"}"#);
+        assert_eq!(parse_event(&relative_cwd).unwrap().model.cwd, None);
+    }
 }

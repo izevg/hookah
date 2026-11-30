@@ -13,11 +13,17 @@ use std::path::Path;
 use serde_json::Value;
 
 /// Bytes read per backward chunk. Large enough to cover most recent turns in one read.
-const CHUNK_BYTES: u64 = 64 * 1024;
-/// Upper bound on total bytes scanned from the tail of a transcript.
+const CHUNK_BYTES: u64 = 65_536;
+/// Upper bound on total bytes searched for records from the tail of a transcript.
+///
+/// When the scan stops at this budget with a candidate record at the start of the scanned tail,
+/// one additional preceding byte is read solely to verify that the candidate starts on a line
+/// boundary; that lookbehind byte is not searched for records.
 const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 /// Placeholder Claude Code writes on synthetic local messages rather than a real LLM turn.
 const SYNTHETIC_MODEL: &str = "<synthetic>";
+/// Raw ASCII key marker used to skip non-model spans before UTF-8 decoding and JSON parsing.
+const MODEL_KEY_MARKER: &[u8] = b"\"model\"";
 
 /// The most recent real model record found in a transcript JSONL file, along with its end byte
 /// offset and optional entry timestamp so callers can tell whether a newer real model turn was
@@ -74,79 +80,182 @@ pub fn latest_model_state(path: &Path) -> TranscriptRead {
         return TranscriptRead::Empty;
     }
 
-    let mut pos = len;
-    let mut scanned = 0u64;
-    let mut carry: Vec<u8> = Vec::new();
+    let scan_start = len.saturating_sub(MAX_SCAN_BYTES);
+    let Ok(scan_len) = usize::try_from(len - scan_start) else {
+        return TranscriptRead::Unreadable;
+    };
+    let Ok(chunk_bytes) = usize::try_from(CHUNK_BYTES) else {
+        return TranscriptRead::Unreadable;
+    };
+    let mut pending = PendingLine::new();
 
-    while pos > 0 && scanned < MAX_SCAN_BYTES {
-        let take = pos.min(CHUNK_BYTES).min(MAX_SCAN_BYTES - scanned);
-        pos -= take;
-        scanned += take;
-
-        let Ok(take_usize) = usize::try_from(take) else {
+    for offset_from_end in (0..scan_len).step_by(chunk_bytes) {
+        let take_usize = (scan_len - offset_from_end).min(chunk_bytes);
+        let Ok(offset_from_end_u64) = u64::try_from(offset_from_end) else {
             return TranscriptRead::Unreadable;
         };
-        let mut buf = vec![0u8; take_usize];
-        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut buf).is_err() {
+        let Ok(take_u64) = u64::try_from(take_usize) else {
+            return TranscriptRead::Unreadable;
+        };
+        let chunk_end = len - offset_from_end_u64;
+        let pos = chunk_end - take_u64;
+
+        let mut chunk = vec![0u8; take_usize];
+        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut chunk).is_err() {
             return TranscriptRead::Unreadable;
         }
-        buf.extend_from_slice(&carry);
 
-        if pos > 0 {
-            if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-                let Ok(offset_delta) = u64::try_from(nl + 1) else {
+        if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
+            let complete_end = if !pending.is_empty() {
+                let last_nl = chunk.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
+                if let Some(entry) = pending.inspect_with_prefix(&chunk[last_nl + 1..]) {
+                    return TranscriptRead::Found(entry);
+                }
+                pending.clear();
+                last_nl
+            } else {
+                chunk.len()
+            };
+
+            if pos == 0 {
+                return match scan_lines_reverse(&chunk[..complete_end], 0) {
+                    Some(entry) => TranscriptRead::Found(entry),
+                    None => TranscriptRead::Empty,
+                };
+            }
+
+            let complete_start = first_nl + 1;
+            if let Some(complete) = chunk.get(complete_start..complete_end) {
+                let Ok(offset_delta) = u64::try_from(complete_start) else {
                     return TranscriptRead::Unreadable;
                 };
                 let slice_base = pos.saturating_add(offset_delta);
-                if let Some(entry) = scan_lines_reverse(&buf[nl + 1..], slice_base) {
+                if let Some(entry) = scan_lines_reverse(complete, slice_base) {
                     return TranscriptRead::Found(entry);
                 }
-                // Keep the newline so `buf` stays a contiguous file slice starting at `pos`.
-                carry = buf[..=nl].to_vec();
-            } else {
-                // One line exceeds a chunk: carry it back until we reach its start.
-                carry = buf;
             }
-        } else {
-            return match scan_lines_reverse(&buf, 0) {
+
+            if first_nl != 0 {
+                let Ok(first_nl_u64) = u64::try_from(first_nl) else {
+                    return TranscriptRead::Unreadable;
+                };
+                chunk.truncate(first_nl);
+                pending.push(chunk, pos.saturating_add(first_nl_u64));
+            }
+        } else if pos == 0 {
+            let found = if pending.is_empty() {
+                inspect_line(&chunk, chunk_end)
+            } else {
+                pending.inspect_with_prefix(&chunk)
+            };
+            return match found {
                 Some(entry) => TranscriptRead::Found(entry),
                 None => TranscriptRead::Empty,
             };
+        } else {
+            pending.push(chunk, chunk_end);
         }
     }
 
-    if !carry.is_empty()
-        && let Some(entry) = scan_lines_reverse(&carry, pos)
+    if !pending.is_empty()
+        && let Some(entry) = pending.inspect_with_prefix(&[])
     {
-        return TranscriptRead::Found(entry);
+        // `scan_start > 0` holds here (the `pos == 0` branch above returns early). Read the
+        // single preceding byte to confirm `pending` begins on a line boundary rather than
+        // mid-line; this 1-byte lookbehind validates the cutoff and is not searched for records.
+        let mut prev = [0u8; 1];
+        if file.seek(SeekFrom::Start(scan_start - 1)).is_err()
+            || file.read_exact(&mut prev).is_err()
+        {
+            return TranscriptRead::Unreadable;
+        }
+        if prev[0] == b'\n' {
+            return TranscriptRead::Found(entry);
+        }
     }
     TranscriptRead::Empty
 }
 
+/// Accumulates suffix chunks of a single line crossing backward chunk boundaries without
+/// quadratic copying. Chunks are stored newest-first and assembled at most once on inspection.
+struct PendingLine {
+    chunks: Vec<Vec<u8>>,
+    end_offset: u64,
+}
+
+impl PendingLine {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            end_offset: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn push(&mut self, chunk: Vec<u8>, chunk_end_offset: u64) {
+        if self.chunks.is_empty() {
+            self.end_offset = chunk_end_offset;
+        }
+        self.chunks.push(chunk);
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.end_offset = 0;
+    }
+
+    fn inspect_with_prefix(&self, prefix: &[u8]) -> Option<TranscriptModel> {
+        if let [chunk] = self.chunks.as_slice()
+            && prefix.is_empty()
+        {
+            return inspect_line(chunk, self.end_offset);
+        }
+        let total_len = std::iter::once(prefix.len())
+            .chain(self.chunks.iter().map(Vec::len))
+            .sum();
+        let mut assembled = Vec::with_capacity(total_len);
+        assembled.extend_from_slice(prefix);
+        for chunk in self.chunks.iter().rev() {
+            assembled.extend_from_slice(chunk);
+        }
+        inspect_line(&assembled, self.end_offset)
+    }
+}
+
 fn scan_lines_reverse(bytes: &[u8], base_offset: u64) -> Option<TranscriptModel> {
     let mut end = bytes.len();
-    while end > 0 {
-        let start = bytes[..end]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |nl| nl + 1);
-        let line_bytes = &bytes[start..end];
-        let text = String::from_utf8_lossy(line_bytes);
-        let trimmed = text.trim();
-        if !trimmed.is_empty()
-            && trimmed.contains("\"model\"")
-            && let Some((model, timestamp_ms)) = model_from_line(trimmed)
-        {
-            let end_u64 = u64::try_from(end).ok()?;
-            return Some(TranscriptModel {
-                model,
-                end_offset: base_offset.saturating_add(end_u64),
-                timestamp_ms,
-            });
+    for line_bytes in bytes.rsplit(|&b| b == b'\n') {
+        let end_u64 = u64::try_from(end).ok()?;
+        if let Some(entry) = inspect_line(line_bytes, base_offset.saturating_add(end_u64)) {
+            return Some(entry);
         }
-        end = start.saturating_sub(1);
+        end = end.saturating_sub(line_bytes.len() + 1);
     }
     None
+}
+
+fn inspect_line(line_bytes: &[u8], end_offset: u64) -> Option<TranscriptModel> {
+    if !contains_model_marker(line_bytes) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(line_bytes);
+    let trimmed = text.trim();
+    let (model, timestamp_ms) = model_from_line(trimmed)?;
+    Some(TranscriptModel {
+        model,
+        end_offset,
+        timestamp_ms,
+    })
+}
+
+/// Raw ASCII byte prefilter equivalent to `String::from_utf8_lossy(bytes).contains("\"model\"")`.
+fn contains_model_marker(haystack: &[u8]) -> bool {
+    haystack
+        .windows(MODEL_KEY_MARKER.len())
+        .any(|window| window == MODEL_KEY_MARKER)
 }
 
 fn model_from_line(line: &str) -> Option<(String, Option<u128>)> {
@@ -200,20 +309,18 @@ fn parse_rfc3339_ms(raw: &str) -> Option<u128> {
     let mut idx = 19;
     let mut millis: i64 = 0;
     if bytes.get(idx) == Some(&b'.') {
-        idx += 1;
-        let frac_start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if idx == frac_start {
+        let rest = &bytes[idx + 1..];
+        let frac_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if frac_len == 0 {
             return None;
         }
-        let frac = &bytes[frac_start..idx];
-        let mut scale = 100i64;
-        for &digit in frac.iter().take(3) {
-            millis += i64::from(digit - b'0') * scale;
-            scale /= 10;
-        }
+        millis = rest[..frac_len]
+            .iter()
+            .take(3)
+            .zip([100i64, 10, 1])
+            .map(|(&digit, scale)| i64::from(digit - b'0') * scale)
+            .sum();
+        idx += 1 + frac_len;
     }
 
     let offset_secs: i64 = match bytes.get(idx)? {
@@ -346,11 +453,7 @@ mod tests {
         let first = latest_model_entry(&path).unwrap();
         assert_eq!(first.model, "claude-opus-4-6");
         assert_eq!(first.end_offset, assistant.len() as u64);
-        assert_eq!(
-            first.timestamp_ms,
-            parse_rfc3339_ms("2026-04-01T12:00:00.500Z")
-        );
-        assert!(first.timestamp_ms.is_some());
+        assert_eq!(first.timestamp_ms, Some(1_775_044_800_500));
 
         // Appending user and synthetic entries does not advance the real model entry's offset.
         let mut content = format!("{assistant}\n");
@@ -389,5 +492,400 @@ mod tests {
             Some(3_600_000)
         );
         assert_eq!(parse_rfc3339_ms("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn multi_chunk_tail_model_reports_exact_end_offset_and_timestamp() {
+        // Arrange
+        let prefix = format!(r#"{{"type":"user","text":"{}"}}"#, "a".repeat(70 * 1024));
+        let assistant = r#"{"type":"assistant","timestamp":"2026-04-01T12:34:56.500Z","message":{"model":"claude-opus-4-6","content":[]}}"#;
+        let trailing = r#"{"type":"user","message":{"role":"user","content":"done"}}"#;
+        let content = format!("{prefix}\n{assistant}\n{trailing}\n");
+        let path = temp_file("multi-chunk-offset", &content);
+        let expected_end_offset = (prefix.len() + 1 + assistant.len()) as u64;
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: Some(1_775_046_896_500),
+            })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn finds_model_entry_at_exact_max_scan_window_boundary() {
+        // Arrange
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let prefix = "{\"type\":\"user\",\"text\":\"older\"}\n";
+        let assistant = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let tail_prefix = "{\"type\":\"user\",\"text\":\"";
+        let tail_suffix = "\"}\n";
+        let pad_len = TWO_MIB - (assistant.len() + 1) - tail_prefix.len() - tail_suffix.len();
+        let content = format!(
+            "{prefix}{assistant}\n{tail_prefix}{}{tail_suffix}",
+            "b".repeat(pad_len)
+        );
+        let path = temp_file("exact-max-scan-boundary", &content);
+        let expected_end_offset = (prefix.len() + assistant.len()) as u64;
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn stops_scanning_when_model_entry_precedes_max_scan_window() {
+        // Arrange
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let assistant = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let pad_len = TWO_MIB + 1024;
+        let content = format!(
+            "{assistant}\n{{\"type\":\"user\",\"text\":\"{}\"}}\n",
+            "c".repeat(pad_len)
+        );
+        let path = temp_file("beyond-max-scan", &content);
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(state, TranscriptRead::Empty);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn latest_model_state_distinguishes_empty_and_unreadable_transcripts() {
+        // Arrange
+        let empty = temp_file("state-empty", "");
+        let missing = Path::new("/nonexistent/hookah-transcript-state.jsonl");
+
+        // Act
+        let empty_state = latest_model_state(&empty);
+        let missing_state = latest_model_state(missing);
+
+        // Assert
+        assert_eq!(empty_state, TranscriptRead::Empty);
+        assert_eq!(missing_state, TranscriptRead::Unreadable);
+        let _ = fs::remove_file(empty);
+    }
+
+    #[test]
+    fn parses_rfc3339_timestamps_across_months_minutes_and_offset_boundaries() {
+        // Arrange / Act / Assert
+        assert_eq!(
+            parse_rfc3339_ms("1970-02-01T00:00:00Z"),
+            Some(31 * 86_400_000)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("1970-03-01T00:00:00Z"),
+            Some(59 * 86_400_000)
+        );
+        assert_eq!(
+            parse_rfc3339_ms("2024-03-01T00:00:00Z"),
+            Some(1_709_251_200_000)
+        );
+        assert_eq!(parse_rfc3339_ms("1970-01-01T23:59:60Z"), Some(86_400_000));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.123456Z"), Some(123));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T05:30:00+05:30"), Some(0));
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:00+23:59"), Some(60_000));
+    }
+
+    #[test]
+    fn rejects_malformed_rfc3339_timestamps() {
+        // Arrange / Act / Assert
+        assert_eq!(parse_rfc3339_ms("1970/01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01/01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01X00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00-00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00-00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-32T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T24:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:60:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:61Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:01.25"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Zextra"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:00+01:00extra"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:00+01-00"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-03T00:00:00+24:00"), None);
+        assert_eq!(parse_rfc3339_ms("1970-01-02T00:00:00+00:60"), None);
+    }
+
+    #[test]
+    fn rejects_truncated_line_suffix_at_max_scan_window_boundary() {
+        // Arrange
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let prefix_body = r#"{"type":"user","text":"older"}"#;
+        let assistant = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let tail_prefix = "{\"type\":\"user\",\"text\":\"";
+        let tail_suffix = "\"}\n";
+        let pad_len = TWO_MIB - (assistant.len() + 1) - tail_prefix.len() - tail_suffix.len();
+        let tail = format!("{tail_prefix}{}{tail_suffix}", "b".repeat(pad_len));
+
+        let newline_content = format!("{prefix_body}\n{assistant}\n{tail}");
+        let truncated_content = format!("{prefix_body}x{assistant}\n{tail}");
+        assert_eq!(newline_content.len(), truncated_content.len());
+        let expected_end_offset = (prefix_body.len() + 1 + assistant.len()) as u64;
+
+        let newline_path = temp_file("exact-boundary-newline-twin", &newline_content);
+        let truncated_path = temp_file("exact-boundary-truncated-twin", &truncated_content);
+
+        // Act
+        let newline_state = latest_model_state(&newline_path);
+        let truncated_state = latest_model_state(&truncated_path);
+
+        // Assert
+        assert_eq!(
+            newline_state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        assert_eq!(truncated_state, TranscriptRead::Empty);
+        let _ = fs::remove_file(newline_path);
+        let _ = fs::remove_file(truncated_path);
+    }
+
+    #[test]
+    fn keeps_later_valid_record_and_offset_when_max_scan_window_starts_mid_line() {
+        // Arrange
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let prefix_body = r#"{"type":"user","text":"older"}"#;
+        let truncated = r#"{"type":"assistant","message":{"model":"claude-haiku-4-5"}}"#;
+        let later = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let tail_prefix = "{\"type\":\"user\",\"text\":\"";
+        let tail_suffix = "\"}\n";
+        let pad_len = TWO_MIB
+            - (truncated.len() + 1)
+            - (later.len() + 1)
+            - tail_prefix.len()
+            - tail_suffix.len();
+        let content = format!(
+            "{prefix_body}x{truncated}\n{later}\n{tail_prefix}{}{tail_suffix}",
+            "b".repeat(pad_len)
+        );
+        let path = temp_file("mid-line-with-later-valid", &content);
+        let expected_end_offset =
+            (prefix_body.len() + 1 + truncated.len() + 1 + later.len()) as u64;
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn finds_model_in_multi_chunk_oversized_line_with_split_model_key() {
+        // Arrange: place `"model"` so it straddles the 64 KiB backward chunk boundary inside a
+        // 3-chunk (>128 KiB) assistant record.
+        let chunk = CHUNK_BYTES as usize;
+        let prefix = "{\"type\":\"user\",\"text\":\"older\"}\n";
+        let head_prefix = r#"{"type":"assistant","timestamp":"2026-04-01T12:34:56.500Z","pad":""#;
+        let split_before = r#"","message":{"mo"#;
+        let split_after = r#"del":"claude-opus-4-6","tail":""#;
+        let tail_close = "\"}}\n";
+        // Ensure `split_after` + `tail_pad` + `tail_close` equals exactly `chunk` bytes so the
+        // first backward read starts right at `del"`, splitting `"model"` across chunks 1 and 2.
+        let tail_pad_len = chunk - split_after.len() - tail_close.len();
+        let head_pad_len = chunk + 1024;
+        let oversized = format!(
+            "{head_prefix}{}{split_before}{split_after}{}{tail_close}",
+            "a".repeat(head_pad_len),
+            "b".repeat(tail_pad_len),
+        );
+        let content = format!("{prefix}{oversized}");
+        let path = temp_file("oversized-split-model-key", &content);
+        let expected_end_offset = (content.len() - 1) as u64;
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: Some(1_775_046_896_500),
+            })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn finds_model_in_lf_free_single_and_multi_chunk_transcripts() {
+        // Arrange
+        let single = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let single_path = temp_file("lf-free-single", single);
+
+        let chunk = CHUNK_BYTES as usize;
+        let split_before = r#"{"type":"assistant","pad":""#;
+        let mid_before = r#"","message":{"mo"#;
+        let split_after = r#"del":"claude-sonnet-4-6","tail":""#;
+        let tail_close = "\"}}";
+        let tail_pad_len = chunk - split_after.len() - tail_close.len();
+        let multi = format!(
+            "{split_before}{}{mid_before}{split_after}{}{tail_close}",
+            "p".repeat(1024),
+            "q".repeat(tail_pad_len),
+        );
+        let multi_path = temp_file("lf-free-multi", &multi);
+
+        // Act
+        let single_state = latest_model_state(&single_path);
+        let multi_state = latest_model_state(&multi_path);
+
+        // Assert
+        assert_eq!(
+            single_state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: single.len() as u64,
+                timestamp_ms: None,
+            })
+        );
+        assert_eq!(
+            multi_state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-sonnet-4-6".to_owned(),
+                end_offset: multi.len() as u64,
+                timestamp_ms: None,
+            })
+        );
+        let _ = fs::remove_file(single_path);
+        let _ = fs::remove_file(multi_path);
+    }
+
+    #[test]
+    fn finds_model_between_newlines_when_trailing_line_crosses_chunk_boundary() {
+        // Arrange: chunk 1 ends inside a non-model line with no trailing LF; chunk 2 contains
+        // a prefix partial line, `\n`, the valid assistant line, `\n`, and the crossing line's
+        // prefix.
+        let chunk = CHUNK_BYTES as usize;
+        let earlier = format!("{{\"type\":\"user\",\"text\":\"{}\"}}", "a".repeat(chunk));
+        let assistant = r#"{"type":"assistant","message":{"model":"claude-opus-4-6"}}"#;
+        let crossing_tail = format!(
+            "{{\"type\":\"user\",\"text\":\"{}\"}}",
+            "z".repeat(chunk + 512)
+        );
+        let content = format!("{earlier}\n{assistant}\n{crossing_tail}");
+        let path = temp_file("middle-complete-with-crossing-tail", &content);
+        let expected_end_offset = (earlier.len() + 1 + assistant.len()) as u64;
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn validates_one_byte_lookbehind_for_multi_chunk_line_at_max_scan_boundary() {
+        // Arrange: a >64 KiB assistant line begins at the exact 2 MiB cutoff, paired with a
+        // mid-line twin that replaces the preceding `\n` with `x`.
+        let max_scan = MAX_SCAN_BYTES as usize;
+        let prefix_body = r#"{"type":"user","text":"older"}"#;
+        let assistant = format!(
+            "{{\"type\":\"assistant\",\"pad\":\"{}\",\"message\":{{\"model\":\"claude-opus-4-6\"}}}}",
+            "m".repeat(CHUNK_BYTES as usize + 1024),
+        );
+        let tail_prefix = "{\"type\":\"user\",\"text\":\"";
+        let tail_suffix = "\"}\n";
+        let pad_len = max_scan - (assistant.len() + 1) - tail_prefix.len() - tail_suffix.len();
+        let tail = format!("{tail_prefix}{}{tail_suffix}", "b".repeat(pad_len));
+
+        let newline_content = format!("{prefix_body}\n{assistant}\n{tail}");
+        let truncated_content = format!("{prefix_body}x{assistant}\n{tail}");
+        let expected_end_offset = (prefix_body.len() + 1 + assistant.len()) as u64;
+
+        let newline_path = temp_file("multi-chunk-boundary-newline", &newline_content);
+        let truncated_path = temp_file("multi-chunk-boundary-truncated", &truncated_content);
+
+        // Act
+        let newline_state = latest_model_state(&newline_path);
+        let truncated_state = latest_model_state(&truncated_path);
+
+        // Assert
+        assert_eq!(
+            newline_state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        assert_eq!(truncated_state, TranscriptRead::Empty);
+        let _ = fs::remove_file(newline_path);
+        let _ = fs::remove_file(truncated_path);
+    }
+
+    #[test]
+    fn preserves_utf8_lossy_decoding_for_invalid_bytes() {
+        // Arrange
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"type":"assistant","message":{"model":"claude-opus-4-6","text":""#,
+        );
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        bytes.extend_from_slice(b"\"}}");
+        let expected_end_offset = bytes.len() as u64;
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"text\":\"");
+        bytes.extend_from_slice(&[0x80, 0xFF]);
+        bytes.extend_from_slice(b"\"}\n");
+
+        let path = temp_file("invalid-utf8", "");
+        fs::write(&path, &bytes).unwrap();
+
+        // Act
+        let state = latest_model_state(&path);
+
+        // Assert
+        assert_eq!(
+            state,
+            TranscriptRead::Found(TranscriptModel {
+                model: "claude-opus-4-6".to_owned(),
+                end_offset: expected_end_offset,
+                timestamp_ms: None,
+            })
+        );
+        let _ = fs::remove_file(path);
     }
 }

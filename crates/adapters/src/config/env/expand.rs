@@ -213,8 +213,9 @@ impl CompiledPattern {
             let n = self.leading.len().min(dir_segs.len());
             chunk_matches(&self.leading[..n], &dir_segs[..n])
         } else {
-            self.leading.len() > dir_segs.len()
-                && chunk_matches(&self.leading[..dir_segs.len()], dir_segs)
+            self.leading
+                .get(..dir_segs.len())
+                .is_some_and(|prefix| chunk_matches(prefix, dir_segs))
         }
     }
 }
@@ -246,19 +247,10 @@ fn match_raw_segs(pat_segs: &[&str], path_segs: &[&str]) -> bool {
     }
     let mut pos = first_ds;
     let mut rem_min = min_segs - first_ds;
-    let mut idx = first_ds + 1;
-    while idx < pat_segs.len() {
-        while idx < pat_segs.len() && pat_segs[idx] == "**" {
-            idx += 1;
-        }
-        if idx >= pat_segs.len() {
-            break;
-        }
-        let start = idx;
-        while idx < pat_segs.len() && pat_segs[idx] != "**" {
-            idx += 1;
-        }
-        let chunk = &pat_segs[start..idx];
+    for chunk in pat_segs[first_ds..]
+        .split(|&s| s == "**")
+        .filter(|c| !c.is_empty())
+    {
         let len = chunk.len();
         rem_min -= len;
         let max_start = path_segs.len() - len - rem_min;
@@ -309,7 +301,8 @@ pub fn may_match_tree(pattern: &str, dir: &str, windows: bool) -> bool {
         let n = first_ds.min(dir_segs.len());
         raw_chunk_matches(&pat[..n], &dir_segs[..n])
     } else {
-        pat.len() > dir_segs.len() && raw_chunk_matches(&pat[..dir_segs.len()], &dir_segs)
+        pat.get(..dir_segs.len())
+            .is_some_and(|prefix| raw_chunk_matches(prefix, &dir_segs))
     }
 }
 
@@ -539,5 +532,108 @@ mod tests {
                 "may_match_tree {pat} vs {path}"
             );
         }
+    }
+
+    #[test]
+    fn windows_forward_slash_paths_ignore_case() {
+        let pattern = "C:/Work/Corp";
+        let path = "c:/work/corp/app";
+
+        let windows_match = matches(pattern, path, true);
+        let unix_match = matches(pattern, path, false);
+        let normalized_win = normalize_cow("C:/Work/Corp/", true);
+        let normalized_unix = normalize_cow("/w/corp/", false);
+
+        assert!(windows_match);
+        assert!(!unix_match);
+        assert_eq!(normalized_win.as_ref(), "c:/work/corp");
+        assert!(matches!(
+            normalized_unix,
+            std::borrow::Cow::Borrowed("/w/corp")
+        ));
+    }
+
+    #[test]
+    fn double_star_matches_zero_segments_at_minimum_path_length() {
+        let pattern = "/w/**/app";
+        let path = "/w/app";
+        let compiled = CompiledPattern::new(pattern, false);
+        let segs: Vec<&str> = path.split('/').collect();
+
+        let compiled_result = compiled.matches_segs(&segs);
+        let raw_result = matches(pattern, path, false);
+        let raw_segs_result = matches_against_segs(pattern, &segs, false);
+
+        assert!(compiled_result);
+        assert!(raw_result);
+        assert!(raw_segs_result);
+    }
+
+    #[test]
+    fn double_star_matches_multi_segment_chunks() {
+        let pattern = "/w/**/a/b";
+        let matching = "/w/x/a/b";
+        let non_matching = "/w/x/a/c";
+        let compiled = CompiledPattern::new(pattern, false);
+        let matching_segs: Vec<&str> = matching.split('/').collect();
+        let non_matching_segs: Vec<&str> = non_matching.split('/').collect();
+
+        assert!(compiled.matches_segs(&matching_segs));
+        assert!(matches(pattern, matching, false));
+        assert!(matches_against_segs(pattern, &matching_segs, false));
+        assert!(!compiled.matches_segs(&non_matching_segs));
+        assert!(!matches(pattern, non_matching, false));
+        assert!(!matches_against_segs(pattern, &non_matching_segs, false));
+    }
+
+    #[test]
+    fn multiple_double_star_chunks_reject_missing_middle_chunk() {
+        let pattern = "/w/**/a/**/b";
+        let path = "/w/x/b";
+        let compiled = CompiledPattern::new(pattern, false);
+        let segs: Vec<&str> = path.split('/').collect();
+
+        let compiled_result = compiled.matches_segs(&segs);
+        let raw_result = matches(pattern, path, false);
+        let raw_segs_result = matches_against_segs(pattern, &segs, false);
+
+        assert!(!compiled_result);
+        assert!(!raw_result);
+        assert!(!raw_segs_result);
+    }
+
+    #[test]
+    fn multiple_double_star_chunks_require_distinct_segments() {
+        let pattern = "/w/**/a/**/a";
+        let single = "/w/x/a/y";
+        let distinct = "/w/x/a/y/a";
+        let compiled = CompiledPattern::new(pattern, false);
+        let single_segs: Vec<&str> = single.split('/').collect();
+        let distinct_segs: Vec<&str> = distinct.split('/').collect();
+
+        assert!(!compiled.matches_segs(&single_segs));
+        assert!(!matches(pattern, single, false));
+        assert!(!matches_against_segs(pattern, &single_segs, false));
+        assert!(compiled.matches_segs(&distinct_segs));
+        assert!(matches(pattern, distinct, false));
+        assert!(matches_against_segs(pattern, &distinct_segs, false));
+    }
+
+    #[test]
+    fn adjacent_double_stars_terminate_and_match_consistently() {
+        let pattern = "/w/**/**/**/a/**/b";
+        let matching = "/w/x/a/y/b";
+        let non_matching = "/w/x/a/y/c";
+        let compiled = CompiledPattern::new(pattern, false);
+        let matching_segs: Vec<&str> = matching.split('/').collect();
+        let non_matching_segs: Vec<&str> = non_matching.split('/').collect();
+
+        assert!(compiled.matches_segs(&matching_segs));
+        assert!(matches(pattern, matching, false));
+        assert!(matches_against_segs(pattern, &matching_segs, false));
+        assert!(!compiled.matches_segs(&non_matching_segs));
+        assert!(!matches(pattern, non_matching, false));
+        assert!(!matches_against_segs(pattern, &non_matching_segs, false));
+        assert!(matches("/w/**/**", "/w", false));
     }
 }

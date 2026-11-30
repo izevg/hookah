@@ -213,4 +213,30 @@ mod tests {
         let parsed = parse_event(&os_json(&payload(PATCH))).unwrap();
         assert_eq!(parsed.model.model.as_deref(), Some("gpt-5"));
     }
+
+    #[test]
+    fn extracts_model_hint_fields_and_ignores_absent_or_empty_session() {
+        let full = os_json(
+            r#"{"session_id":"s","cwd":"/w/app","hook_event_name":"SessionStart",
+            "model":"gpt-5","transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&full).unwrap();
+        assert_eq!(parsed.model.model.as_deref(), Some("gpt-5"));
+        assert_eq!(parsed.model.transcript, Some(abs("/w/app/t.jsonl")));
+        assert_eq!(parsed.model.session.as_deref(), Some("s"));
+        assert_eq!(parsed.model.cwd, Some(abs("/w/app")));
+
+        let absent = os_json(r#"{"cwd":"/w/app","hook_event_name":"Stop"}"#);
+        assert_eq!(parse_event(&absent).unwrap().model.session, None);
+
+        let empty = os_json(r#"{"session_id":"","cwd":"/w/app","hook_event_name":"Stop"}"#);
+        assert_eq!(parse_event(&empty).unwrap().model.session, None);
+
+        let relative_cwd = os_json(
+            r#"{"session_id":"s","cwd":"rel","hook_event_name":"SessionStart","transcript_path":"t.jsonl"}"#,
+        );
+        let parsed = parse_event(&relative_cwd).unwrap();
+        assert_eq!(parsed.model.cwd, None);
+        assert_eq!(parsed.model.transcript, None);
+    }
 }

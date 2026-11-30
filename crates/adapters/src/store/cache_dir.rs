@@ -484,6 +484,94 @@ mod tests {
     }
 
     #[test]
+    fn shared_purge_recognizes_session_model_files_only_with_prefix_hex_stem_and_suffix() {
+        // Arrange
+        let base = scratch("session-model-forms");
+        let valid_json = base.join("session-model-0123456789abcdef.json");
+        let valid_lock = base.join("session-model-fedcba9876543210.lock");
+        let preserved_files = [
+            base.join("other-0123456789abcdef.json"),
+            base.join("0123456789abcdef.lock"),
+            base.join("session-model-0123456789abcdef"),
+            base.join("session-model-0123456789abcdef.txt"),
+            base.join("session-model-0123456789abcdef.json.bak"),
+            base.join("session-model-0123456789abcdeg.json"),
+            base.join("session-model-0123456789ABCDEF.lock"),
+            base.join("session-model-0123456789abcde.json"),
+            base.join("session-model-0123456789abcdef0.lock"),
+            base.join("session-model-.json"),
+        ];
+        let dir_with_model_name = base.join("session-model-0011223344556677.json");
+
+        fs::write(&valid_json, "{}").unwrap();
+        fs::write(&valid_lock, "").unwrap();
+        for path in &preserved_files {
+            fs::write(path, "keep").unwrap();
+        }
+        fs::create_dir_all(&dir_with_model_name).unwrap();
+
+        // Act
+        let purge = purge_in(base.clone(), true);
+        let planned = purge.paths.clone();
+        purge.run().unwrap();
+
+        // Assert
+        assert_eq!(planned, vec![valid_json.clone(), valid_lock.clone()]);
+        assert!(!valid_json.exists());
+        assert!(!valid_lock.exists());
+        for path in &preserved_files {
+            assert!(path.is_file(), "expected {} to remain", path.display());
+        }
+        assert!(dir_with_model_name.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sessions_cache_path_computes_dir_without_creating_while_sessions_cache_dir_creates_it() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_SESSIONS_CACHE_DIR";
+        if let Some(expected) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            // Arrange
+            assert!(!expected.exists());
+
+            // Act
+            let path = sessions_cache_path().unwrap();
+            let existed_after_path = expected.exists();
+            let dir = sessions_cache_dir().unwrap();
+            let is_dir_after_create = expected.is_dir();
+
+            // Assert
+            assert_eq!(path, expected);
+            assert!(!existed_after_path);
+            assert_eq!(dir, expected);
+            assert!(is_dir_after_create);
+            return;
+        }
+
+        // Arrange
+        let base = scratch("sessions-cache");
+        let cache = base.join("configured-cache");
+        let test_name = "store::cache_dir::tests::sessions_cache_path_computes_dir_without_creating_while_sessions_cache_dir_creates_it";
+
+        // Act
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_CACHE, &cache)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&base);
+
+        // Assert
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn a_user_chosen_directory_that_ends_up_empty_goes_too_but_an_untouched_one_stays() {
         let base = scratch("empty");
         fs::create_dir_all(base.join("0123456789abcdef")).unwrap();

@@ -294,7 +294,8 @@ pub(crate) fn record_antigravity_model_if_absent(
 /// record so temporary `HOOKAH_MODELS="*"` overrides cannot leave a stale model behind.
 ///
 /// Bounding workspace discovery by `deadline` prevents oversized workspaces from exceeding
-/// Antigravity's hook timeout. Returns `true` when a record was written.
+/// Antigravity's hook timeout. An incomplete scan only refreshes an existing record. Returns
+/// `true` when a record was written.
 pub(crate) fn record_antigravity_model_until(
     roots: &[PathBuf],
     hint: &ModelHint,
@@ -315,7 +316,7 @@ pub(crate) fn record_antigravity_model_until(
     if should_update_existing
         || matches!(
             gate.workspaces_have_filter_until(roots, deadline),
-            TreeFilterScan::Found | TreeFilterScan::TimedOut
+            TreeFilterScan::Found
         )
     {
         session_model::record_at(
@@ -414,6 +415,45 @@ mod tests {
             var: Box::new(|_| None),
             windows: false,
         }
+    }
+
+    #[test]
+    fn a_scan_timeout_does_not_create_a_model_cache() {
+        const CHILD_CACHE: &str = "HOOKAH_TEST_SCAN_TIMEOUT_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD_CACHE).map(PathBuf::from) {
+            let root = cache.parent().unwrap().join("workspace");
+            fs::create_dir(&root).unwrap();
+            let hint = ModelHint {
+                model: Some("gemini-4-neon-low".into()),
+                session: Some("timeout-without-filter".into()),
+                ..ModelHint::default()
+            };
+            let gate = ModelGate::with_host("antigravity", &hint, quiet_host(), false);
+
+            let wrote_model =
+                record_antigravity_model_until(&[root], &hint, &gate, true, Some(Instant::now()));
+
+            assert!(!wrote_model);
+            assert!(!cache.exists());
+            return;
+        }
+
+        // Cache settings come from the process environment, so isolate the filesystem check.
+        let dir = scratch("scan-timeout");
+        let cache = dir.join("cache");
+        let test_name = "hooks::model::tests::a_scan_timeout_does_not_create_a_model_cache";
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_CACHE, &cache)
+            .env("HOOKAH_CACHE_DIR", &cache)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
     }
 
     #[test]

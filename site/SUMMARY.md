@@ -1,6 +1,7 @@
 # Summary
 
 [hookah](README.md)
+- [Обзор на русском](ru/overview.md)
 
 # Install
 

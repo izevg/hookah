@@ -8,6 +8,21 @@ of the harness configs (JSON, TOML, YAML, the opencode, Hermes, and OpenClaw plu
 files of a multi-file plugin (`hookah plugin orca --out`), which keeps
 config-file editing out of the crates that run on every hook call. The rules themselves are in [AGENTS.md](../AGENTS.md#architecture-ddd--clean--hexagonal).
 
+<!-- hookah:start architecture -->
+
+- **Agent integrations.** For example, Claude Code, Codex, Cursor, and opencode call Hookah from
+  their hooks or plugins.
+- **CLI.** Handles commands and wires the components together.
+- **Integrations and I/O.**
+  - **Harness.** Receives agent events and returns verdicts.
+  - **Adapters.** Runs tools and works with Git, files, processes, and the cache.
+  - **Setup.** Configures harness hooks at install time.
+- **Core.**
+  - **Application.** Orchestrates checks and defines interfaces for adapters.
+  - **Domain.** Defines check rules, budgets, and verdicts.
+
+<!-- hookah:end architecture -->
+
 The `harness` crate groups its modules by integration mechanism: `hooks/` holds the command-hook
 harnesses (`antigravity`, `claude`, `codex`, `cursor`, `kimi`, `qoder`, `zcode`), and `plugins/`
 holds the code plugins and extensions (`hermes`, `openclaw`, `opencode`, `orca`, `pi`). `lib.rs` re-exports every harness at

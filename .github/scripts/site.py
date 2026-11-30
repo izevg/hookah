@@ -29,6 +29,12 @@ LINK = re.compile(r"(\]\()([^)\s]+)((?:\s+\"[^\"]*\")?\))")
 SRC_ATTR = re.compile(r"""(\b(?:src|href)=")([^"]+)(")""")
 EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//|#)", re.I)
 
+OVERVIEW_SECTION = re.compile(
+    r"^<!-- hookah:include (workflow|timeline|mutation|pipeline) -->$", re.MULTILINE
+)
+DIAGRAM_MARKER = re.compile(r"<!-- hookah:(start|end) ([a-z-]+) -->")
+DIAGRAMS = {"workflow", "lane", "hookah-lane", "timeline", "outcomes", "mutation", "pipeline", "architecture"}
+
 DESCRIPTIONS = {
     "README.md": "what hookah is, install commands, and a quick start",
     "setup/agents.md": "the exact procedure an agent follows to install and configure hookah",
@@ -90,6 +96,8 @@ def to_book_link(repo_file):
         if not path:
             return path
         resolved = Path(os.path.normpath(here / path))
+        if resolved == Path("README.md"):
+            return Path(os.path.relpath("index.md", new_here)).as_posix()
         target = ROOT / resolved
         if resolved.parts[:1] == ("docs",):
             return Path(os.path.relpath(resolved.relative_to("docs"), new_here)).as_posix()
@@ -149,11 +157,15 @@ def assemble():
         else:
             shutil.copy2(source, dest)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = OVERVIEW_SECTION.sub(
+        lambda match: (ROOT / "site" / "overview" / f"{match.group(1)}.md").read_text(encoding="utf-8"),
+        readme,
+    )
     (SRC / "README.md").write_text(rewrite_links(readme, to_book_link("README.md")), encoding="utf-8")
     (SRC / "changelog.md").write_text(changelog(), encoding="utf-8")
     shutil.copy2(ROOT / "site" / "SUMMARY.md", SRC / "SUMMARY.md")
     shutil.copy2(ROOT / "site" / "book.toml", OUT / "book.toml")
-    (OUT / "theme").mkdir()
+    shutil.copytree(ROOT / "site" / "theme", OUT / "theme")
     shutil.copy2(ROOT / "docs" / "assets" / "logo.svg", OUT / "theme" / "favicon.svg")
 
 
@@ -174,7 +186,32 @@ def raw_url(path):
     return f"{SITE_URL}/{'index.md' if path == 'README.md' else path}"
 
 
+def style_diagrams():
+    """Wrap marked Markdown in HTML after mdBook renders its lists and headings."""
+    for page in BOOK.rglob("*.html"):
+        text = page.read_text(encoding="utf-8")
+        if "<!-- hookah:" not in text:
+            continue
+        stack = []
+
+        def replace(match):
+            boundary, kind = match.groups()
+            if boundary == "start" and kind in DIAGRAMS:
+                stack.append(kind)
+                return f'<div class="hookah-diagram hookah-diagram--{kind}">'
+            if boundary == "end" and stack and stack[-1] == kind:
+                stack.pop()
+                return "</div>"
+            sys.exit(f"site: {page.relative_to(BOOK)}: invalid diagram marker {match.group(0)}")
+
+        styled = DIAGRAM_MARKER.sub(replace, text)
+        if stack:
+            sys.exit(f"site: {page.relative_to(BOOK)}: unclosed diagram {stack[-1]}")
+        page.write_text(styled, encoding="utf-8")
+
+
 def finish():
+    style_diagrams()
     for source in SRC.rglob("*.md"):
         rel = source.relative_to(SRC)
         if rel.name == "SUMMARY.md":
@@ -186,14 +223,16 @@ def finish():
         shutil.copy2(ROOT / "site" / name, BOOK / name)
     (BOOK / ".nojekyll").write_text("", encoding="utf-8")
 
-    entries = summary_entries()
+    # Keep the agent-facing bundle in the canonical English language.
+    entries = [entry for entry in summary_entries() if entry[2] != "ru/overview.md"]
     lines = [
         "# hookah",
         "",
-        "> hookah is a single-binary CLI that AI coding agents call from their hooks after every file edit. "
-        "It runs the project's own format, lint, typecheck, test, and mutation tools on what changed and "
-        "feeds only the new failures back to the agent. It supports Claude Code, Codex CLI, Cursor, Qoder, ZCode, Kimi "
-        "Code, Antigravity CLI, opencode, Hermes Agent, Pi, and OpenClaw, on Rust, Node (TypeScript/JavaScript), Python, and Java projects.",
+        "> Hookah runs configured project checks from coding agent hooks. The edit hook runs static "
+        "checks for the edited file. The stop hook checks the session's changed files, selects related "
+        "light tests, and can run mutation testing when a test changed and the change fits the budget. "
+        "The harness receives a compact report. Hookah supports Rust, Node (TypeScript/JavaScript), "
+        "Python, and Java projects.",
         "",
         f"To install and configure hookah, follow [Let your agent install it]({SITE_URL}/setup/agents.md) "
         "step by step. In short: install the binary "

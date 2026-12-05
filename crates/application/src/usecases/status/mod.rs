@@ -43,6 +43,28 @@ pub struct ProjectStatus {
     pub recorded: Option<RecordedStatus>,
 }
 
+/// The project that holds `dir` (if any), then the projects nested below it, deduplicated and capped.
+pub(crate) fn project_roots(ports: &Ports<'_>, dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Ok(nested) = ports.locator.nested_roots(dir, NESTED_DEPTH) {
+        dirs.extend(nested);
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let file = probe(&dir);
+        let Ok(manifests) = ports.locator.manifests_above(&file) else {
+            continue;
+        };
+        if let Some(project) = locate_project(&file, &manifests)
+            && !roots.contains(&project.root)
+        {
+            roots.push(project.root);
+        }
+    }
+    roots.truncate(MAX_PROJECTS);
+    roots
+}
+
 /// Reads the recorded statuses of the projects under a directory.
 pub struct ReadStatus<'a> {
     ports: Ports<'a>,
@@ -57,24 +79,7 @@ impl<'a> ReadStatus<'a> {
     /// The project that holds `dir` (if any), then the projects nested below it, each with its
     /// latest status. A monorepo root holds no project itself and lists its members.
     pub fn run(&self, dir: &Path) -> Vec<ProjectStatus> {
-        let mut dirs = vec![dir.to_path_buf()];
-        if let Ok(nested) = self.ports.locator.nested_roots(dir, NESTED_DEPTH) {
-            dirs.extend(nested);
-        }
-        let mut roots: Vec<PathBuf> = Vec::new();
-        for dir in dirs {
-            let file = probe(&dir);
-            let Ok(manifests) = self.ports.locator.manifests_above(&file) else {
-                continue;
-            };
-            if let Some(project) = locate_project(&file, &manifests)
-                && !roots.contains(&project.root)
-            {
-                roots.push(project.root);
-            }
-        }
-        roots.truncate(MAX_PROJECTS);
-        roots
+        project_roots(&self.ports, dir)
             .into_iter()
             .map(|root| ProjectStatus {
                 recorded: self.ports.statuses.latest(&root),

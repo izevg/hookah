@@ -21,30 +21,25 @@ fn word_len(input: &str) -> usize {
     input
         .char_indices()
         .find(|&(_, c)| {
-            !(c == '_'
-                || c == '$'
-                || c.is_alphanumeric()
-                || (c as u32 >= 0x300 && c as u32 <= 0x36f))
+            !(c == '_' || c == '$' || c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c))
         })
         .map_or(input.len(), |(offset, _)| offset)
 }
 
 fn number_len(input: &str) -> usize {
     let bytes = input.as_bytes();
-    let mut end = 1;
-    while let Some(&byte) = bytes.get(end) {
+    for (end, &byte) in bytes.iter().enumerate().skip(1) {
         let previous = bytes[end - 1];
         if byte.is_ascii_alphanumeric()
             || byte == b'_'
             || (byte == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit))
             || (matches!(byte, b'+' | b'-') && matches!(previous, b'e' | b'E' | b'p' | b'P'))
         {
-            end += 1;
-        } else {
-            break;
+            continue;
         }
+        return end;
     }
-    end
+    bytes.len().max(1)
 }
 
 fn symbol(input: &str) -> &str {
@@ -98,6 +93,64 @@ fn quoted(input: &str, delimiter: &str, multiline: bool) -> (usize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_stop_at_punctuation_on_utf8_boundaries() {
+        for (input, word) in [
+            ("$café_2!", "$café_2"),
+            ("e\u{300}\u{36f}→", "e\u{300}\u{36f}"),
+            ("e\u{2ff}", "e"),
+            ("e\u{370}", "e\u{370}"),
+            ("e\u{37e}", "e"),
+            ("→name", ""),
+            ("name", "name"),
+        ] {
+            assert_eq!(word_len(input), word.len(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_handle_separators_exponents_and_member_access() {
+        for (input, number) in [
+            ("0xFF_FFu32 + 1", "0xFF_FFu32"),
+            ("10.25E-3+1", "10.25E-3"),
+            ("6e+2.thing", "6e+2"),
+            ("0x1p-4", "0x1p-4"),
+            ("0x1P+7", "0x1P+7"),
+            ("12..15", "12"),
+            ("3.", "3"),
+            ("42", "42"),
+        ] {
+            assert_eq!(number_len(input), number.len(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn symbols_choose_the_longest_operator_or_one_unicode_scalar() {
+        for operator in [
+            "!==", "!=", "%=", "&&=", "&&", "&=", "**=", "*=", "**", "++", "+=", "->", "--", "-=",
+            "...", "..=", "..", "/=", "//", "::", ":=", "<<=", "<=", "<<", "===", "=>", "==",
+            ">>>=", ">>=", ">>>", ">=", ">>", "??=", "?.", "??", "^=", "||=", "||", "|=", "!", "→",
+        ] {
+            assert_eq!(symbol(&format!("{operator}xyz")), operator);
+        }
+    }
+
+    #[test]
+    fn quoted_strings_handle_escapes_newlines_and_eof() {
+        for (input, delimiter, multiline, expected, closed) in [
+            (r#""a\"b\\"rest"#, "\"", false, r#""a\"b\\""#, true),
+            ("'a\\\nb' more", "'", false, "'a\\\nb'", true),
+            ("'a\nb'", "'", false, "'a", false),
+            ("'''a\n''b'''!", "'''", true, "'''a\n''b'''", true),
+            ("\"é\\", "\"", false, "\"é\\", false),
+        ] {
+            assert_eq!(
+                quoted(input, delimiter, multiline),
+                (expected.len(), closed)
+            );
+        }
+    }
 
     #[test]
     fn brace_literals_keep_comment_markers_out_of_comments() {

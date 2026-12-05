@@ -100,8 +100,11 @@ impl BraceLexer<'_> {
                 }
                 self.punctuation(text);
             }
+            debug_assert!(self.scanner.rest().len() < input.len());
         }
-        self.scanner.lexed.incomplete |= interpolation.is_some();
+        if interpolation.is_some() {
+            self.scanner.lexed.incomplete = true;
+        }
     }
 
     fn punctuation(&mut self, text: &str) {
@@ -139,7 +142,7 @@ impl BraceLexer<'_> {
                     return;
                 }
                 Some(b'$') => {
-                    if end > 0 {
+                    if let 1.. = end {
                         self.scanner.token(end, TokenClass::LITERAL);
                     }
                     self.scanner.token(2, symbol_class("${"));
@@ -148,7 +151,7 @@ impl BraceLexer<'_> {
                     prefix = 0;
                 }
                 _ => {
-                    if end > 0 {
+                    if let 1.. = end {
                         self.scanner.token(end, TokenClass::LITERAL);
                     }
                     self.scanner.lexed.incomplete = true;
@@ -163,9 +166,7 @@ impl BraceLexer<'_> {
             return false;
         }
         let end = self.scanner.rest().len();
-        if end > 0 {
-            self.scanner.token(end, TokenClass::LITERAL);
-        }
+        self.scanner.token(end, TokenClass::LITERAL);
         self.scanner.lexed.incomplete = true;
         true
     }
@@ -196,14 +197,13 @@ impl BraceLexer<'_> {
                 b'"' | b'\'' => {
                     let quote = &input[..1];
                     let end = input[1..].find(quote).map(|offset| offset + 2);
-                    self.scanner.lexed.incomplete |= end.is_none();
                     self.scanner
                         .token(end.unwrap_or(input.len()), TokenClass::LITERAL);
                 }
                 _ if byte.is_ascii_whitespace() => self.scanner.advance(1),
                 _ => {
                     let len = jsx_name_len(input);
-                    if len > 0 {
+                    if let 1.. = len {
                         self.scanner.token(len, TokenClass::IDENT);
                     } else {
                         let text = symbol(input);
@@ -211,6 +211,7 @@ impl BraceLexer<'_> {
                     }
                 }
             }
+            debug_assert!(self.scanner.rest().len() < input.len());
         }
         self.scanner.lexed.incomplete = true;
     }
@@ -222,7 +223,7 @@ impl BraceLexer<'_> {
                 let len = jsx_name_len(closing);
                 self.scanner.lexed.incomplete |= &closing[..len] != name;
                 self.scanner.token(2, symbol_class("</"));
-                if len > 0 {
+                if let 1.. = len {
                     self.scanner.token(len, TokenClass::IDENT);
                 }
                 let end = self.scanner.rest();
@@ -250,6 +251,7 @@ impl BraceLexer<'_> {
                     }
                 }
             }
+            debug_assert!(self.scanner.rest().len() < input.len());
         }
         self.scanner.lexed.incomplete = true;
     }
@@ -315,6 +317,7 @@ fn block_comment(input: &str, nested: bool) -> (usize, bool) {
     let mut at = 2;
     let bytes = input.as_bytes();
     while at + 1 < bytes.len() {
+        let start = at;
         match &bytes[at..at + 2] {
             b"/*" if nested => {
                 depth += 1;
@@ -329,6 +332,7 @@ fn block_comment(input: &str, nested: bool) -> (usize, bool) {
             }
             _ => at += 1,
         }
+        debug_assert!(at > start);
     }
     (input.len(), false)
 }
@@ -389,7 +393,10 @@ fn rust_identifier(input: &str, language: Language) -> Option<usize> {
         .strip_prefix("r#")
         .or_else(|| input.strip_prefix('\''))?;
     let n = word_len(rest);
-    (n > 0).then_some(input.len() - rest.len() + n)
+    match n {
+        0 => None,
+        _ => Some(input.len() - rest.len() + n),
+    }
 }
 
 fn regex_len(input: &str) -> Option<usize> {
@@ -418,4 +425,312 @@ fn regex_len(input: &str) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens<'a>(lexed: &Lexed<'a>) -> Vec<(&'a str, bool)> {
+        lexed.tokens.iter().map(|t| (t.text, t.literal())).collect()
+    }
+
+    #[test]
+    fn comments_preserve_documentation_flags_and_line_spans() {
+        let source = concat!(
+            "//! first\n",
+            "/// second\n",
+            "//// ordinary\n",
+            "// ordinary\n",
+            "let x = 1; /* outer\n  /* nested */ end */\n",
+            "/** docs */ /*** ordinary */ /*! more */",
+        );
+        let result = lex(source, Language::Rust, false);
+        assert!(!result.incomplete);
+        assert_eq!(result.code_lines, [5]);
+        assert_eq!(result.comment_lines, 7);
+        let comments: Vec<_> = result
+            .comments
+            .iter()
+            .map(|c| (c.text, c.line, c.end_line, c.doc, c.trailing))
+            .collect();
+        assert_eq!(
+            comments,
+            [
+                ("//! first", 1, 1, true, false),
+                ("/// second", 2, 2, true, false),
+                ("//// ordinary", 3, 3, false, false),
+                ("// ordinary", 4, 4, false, false),
+                ("/* outer\n  /* nested */ end */", 5, 6, false, true),
+                ("/** docs */", 7, 7, true, false),
+                ("/*** ordinary */", 7, 7, false, false),
+                ("/*! more */", 7, 7, true, false),
+            ]
+        );
+
+        let result = lex("/* outer /* inner */ next", Language::Node, false);
+        assert_eq!(result.comments[0].text, "/* outer /* inner */");
+        assert_eq!(tokens(&result), [("next", false)]);
+        assert!(!result.incomplete);
+        for source in ["/*", "/*x", "/* outer /* nested */"] {
+            let result = lex(source, Language::Rust, false);
+            assert!(result.incomplete, "{source:?}");
+            assert_eq!(result.comments[0].text, source);
+        }
+    }
+
+    #[test]
+    fn rust_literals_and_raw_identifiers_keep_prefixes_and_unicode() {
+        let source = concat!(
+            "r#type 'life 'é' '\\n' b'x' ",
+            "r\"zero\" br#\"a\"b\"# cr##\"a\"#b\"## b\"byte\" c\"c string\" ",
+            "\"first\nsecond\" r# '",
+        );
+        let result = lex(source, Language::Rust, false);
+        assert!(!result.incomplete);
+        assert_eq!(result.code_lines, [1, 2]);
+        assert_eq!(
+            tokens(&result),
+            [
+                ("r#type", false),
+                ("'life", false),
+                ("'é'", true),
+                ("'\\n'", true),
+                ("b'x'", true),
+                ("r\"zero\"", true),
+                ("br#\"a\"b\"#", true),
+                ("cr##\"a\"#b\"##", true),
+                ("b\"byte\"", true),
+                ("c\"c string\"", true),
+                ("\"first\nsecond\"", true),
+                ("r", false),
+                ("#", false),
+                ("'", false),
+            ]
+        );
+        assert!(result.tokens[0].ident());
+        assert!(result.tokens[1].ident());
+        for source in ["r##\"missing\"#", "br#\"missing", "\"missing"] {
+            let result = lex(source, Language::Rust, false);
+            assert!(result.incomplete);
+            assert_eq!(tokens(&result), [(source, true)]);
+        }
+        let result = lex("r#type", Language::Java, false);
+        assert_eq!(
+            tokens(&result),
+            [("r", false), ("#", false), ("type", false)]
+        );
+    }
+
+    #[test]
+    fn java_text_blocks_span_lines_and_unfinished_quotes_recover() {
+        let result = lex(
+            "\"\"\"\n// text\n\"\"\" \"line\nnext /* ok */",
+            Language::Java,
+            false,
+        );
+        assert!(result.incomplete);
+        assert_eq!(
+            tokens(&result),
+            [
+                ("\"\"\"\n// text\n\"\"\"", true),
+                ("\"line", true),
+                ("next", false),
+            ]
+        );
+        assert_eq!(result.code_lines, [1, 2, 3, 4]);
+        assert_eq!(result.comments.len(), 1);
+        assert_eq!(result.comments[0].text, "/* ok */");
+        assert_eq!(result.tokens[0].end_line, 3);
+    }
+
+    #[test]
+    fn regex_requires_expression_context_and_stops_at_nonflags() {
+        let result = lex(
+            r"if (ok) /a\/b[//]/gi; (x) / y / z; [/(ab)/i, /c/2]",
+            Language::Node,
+            false,
+        );
+        assert!(!result.incomplete);
+        assert!(result.comments.is_empty());
+        let literals: Vec<_> = result
+            .tokens
+            .iter()
+            .filter(|t| t.literal())
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(literals, [r"/a\/b[//]/gi", "/(ab)/i", "/c/", "2"]);
+        assert_eq!(result.tokens.iter().filter(|t| t.is("/")).count(), 2);
+        for input in ["/unfinished", "/a\nb/", "/a\rb/", "/[a/b"] {
+            assert_eq!(regex_len(input), None, "{input:?}");
+        }
+        assert_eq!(regex_len(r"/a\[/u+"), Some(6));
+        assert_eq!(regex_len(r"/[a\]/x]/g rest"), Some(10));
+        assert_eq!(
+            tokens(&lex("/x/", Language::Java, false)),
+            [("/", false), ("x", false), ("/", false)]
+        );
+    }
+
+    #[test]
+    fn template_chunks_preserve_escape_and_interpolation_boundaries() {
+        let source = concat!(
+            "`cost $5 \\${raw} \\`tick ${",
+            "{a: {b: 1}}.a",
+            "}${/re/.test(x)}\nend` / 2",
+        );
+        let result = lex(source, Language::Node, false);
+        assert!(!result.incomplete);
+        assert_eq!(
+            tokens(&result),
+            [
+                ("`cost $5 \\${raw} \\`tick ", true),
+                ("${", false),
+                ("{", false),
+                ("a", false),
+                (":", false),
+                ("{", false),
+                ("b", false),
+                (":", false),
+                ("1", true),
+                ("}", false),
+                ("}", false),
+                (".", false),
+                ("a", false),
+                ("}", false),
+                ("${", false),
+                ("/re/", true),
+                (".", false),
+                ("test", false),
+                ("(", false),
+                ("x", false),
+                (")", false),
+                ("}", false),
+                ("\nend`", true),
+                ("/", false),
+                ("2", true),
+            ]
+        );
+        assert_eq!(result.code_lines, [1, 2]);
+        for (source, last) in [
+            ("`unfinished", "`unfinished"),
+            ("`${x", "x"),
+            ("`${x}", "}"),
+            ("`${x}tail", "tail"),
+        ] {
+            let result = lex(source, Language::Node, false);
+            assert!(result.incomplete, "{source:?}");
+            assert_eq!(result.tokens.last().map(|t| t.text), Some(last));
+            assert!(result.tokens.iter().all(|t| !t.text.is_empty()));
+        }
+    }
+
+    #[test]
+    fn jsx_children_attributes_and_closing_tags_use_exact_boundaries() {
+        let source = "<><ns:panel-item data.$x='// text' value={/a/}>\n  <Leaf />é< 2{v}</ns:panel-item \n ></>";
+        let result = lex(source, Language::Node, true);
+        assert!(!result.incomplete);
+        assert!(result.comments.is_empty());
+        assert_eq!(
+            tokens(&result),
+            [
+                ("<", false),
+                (">", false),
+                ("<", false),
+                ("ns:panel-item", false),
+                ("data.$x", false),
+                ("=", false),
+                ("'// text'", true),
+                ("value", false),
+                ("=", false),
+                ("{", false),
+                ("/a/", true),
+                ("}", false),
+                (">", false),
+                ("<", false),
+                ("Leaf", false),
+                ("/>", false),
+                ("é", true),
+                ("< 2", true),
+                ("{", false),
+                ("v", false),
+                ("}", false),
+                ("</", false),
+                ("ns:panel-item", false),
+                (">", false),
+                ("</", false),
+                (">", false),
+            ]
+        );
+        assert_eq!(result.code_lines, [1, 2, 3]);
+        assert_eq!(result.tokens[23].line, 3);
+    }
+
+    #[test]
+    fn jsx_reports_invalid_tags_and_recovers_after_a_mismatch() {
+        for (source, last) in [
+            ("<A></B>", ">"),
+            ("<A></A x", "x"),
+            ("<A attr=\"unfinished", "\"unfinished"),
+            ("<A attr", "attr"),
+            ("<A>unfinished", "unfinished"),
+            ("<A>{", "{"),
+            ("<A>{x", "x"),
+        ] {
+            let result = lex(source, Language::Node, true);
+            assert!(result.incomplete, "{source:?}");
+            assert_eq!(result.tokens.last().map(|t| t.text), Some(last));
+        }
+        let result = lex("<A></B>; <A></A>", Language::Node, true);
+        assert!(result.incomplete);
+        assert_eq!(result.tokens.last().map(|t| t.text), Some(">"));
+    }
+
+    #[test]
+    fn jsx_disambiguates_tags_comparisons_and_ts_generics() {
+        for input in ["<>", "<a>(hi)", "<Component >", "<a x", "<Leaf/>"] {
+            assert!(jsx_open(input), "{input:?}");
+        }
+        for input in [
+            "<",
+            "<1",
+            "<π>",
+            "<T>(x)",
+            "<T>   (x)",
+            "<T extends X>",
+            "<T const X>",
+            "<A+>",
+        ] {
+            assert!(!jsx_open(input), "{input:?}");
+        }
+        let result = lex("a < b > c; <T>(x) => x", Language::Node, true);
+        assert!(!result.incomplete);
+        assert_eq!(result.tokens.iter().filter(|t| t.is("<")).count(), 2);
+        let result = lex("<A/>", Language::Node, false);
+        assert_eq!(
+            tokens(&result),
+            [("<", false), ("A", false), ("/", false), (">", false)]
+        );
+    }
+
+    #[test]
+    fn recursive_constructs_mark_the_exact_depth_limit_as_incomplete() {
+        let template = |n: usize| format!("{}x{}", "`${".repeat(n), "}`".repeat(n));
+        let jsx = |n: usize| format!("{}<B/>{}", "<A>".repeat(n), "</A>".repeat(n));
+        for (source, jsx, incomplete) in [
+            (template(128), false, false),
+            (template(129), false, true),
+            (jsx(127), true, false),
+            (jsx(128), true, true),
+            (
+                format!("{}<A>{{`x`}}</A>{}", "<A>".repeat(127), "</A>".repeat(127)),
+                true,
+                true,
+            ),
+        ] {
+            let result = lex(&source, Language::Node, jsx);
+            assert_eq!(result.incomplete, incomplete, "{source:?}");
+            assert!(result.tokens.iter().all(|t| !t.text.is_empty()));
+        }
+    }
 }

@@ -115,3 +115,101 @@ fn unique_lines(ranges: &mut [(u32, u32)]) -> u32 {
     }
     total
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::slop::clones::Source;
+    use std::path::Path;
+
+    #[test]
+    fn containment_includes_endpoints_and_requires_the_same_file() {
+        let parent = Group {
+            length: 8,
+            members: vec![Member { file: 1, start: 4 }, Member { file: 2, start: 10 }],
+        };
+        for (file, start, length, expected) in [
+            (0, 4, 3, false),
+            (1, 3, 3, false),
+            (1, 4, 8, true),
+            (1, 8, 4, true),
+            (1, 8, 5, false),
+            (1, 12, 2, false),
+            (2, 10, 8, true),
+        ] {
+            assert_eq!(contained(&parent, Member { file, start }, length), expected);
+        }
+    }
+
+    #[test]
+    fn finalization_keeps_only_maximal_groups_above_the_member_and_length_minima() {
+        let source = Source {
+            codes: vec![1; 20],
+            lines: (1..=20).map(|line| (line, line)).collect(),
+            cuts: Vec::new(),
+        };
+        let inputs = ["a.ts", "b.ts", "c.ts"].map(|path| Input {
+            path: Path::new(path),
+            source: &source,
+        });
+        let group = |length, members: &[(usize, usize)]| Group {
+            length,
+            members: members
+                .iter()
+                .map(|&(file, start)| Member { file, start })
+                .collect(),
+        };
+        let groups = vec![
+            group(7, &[(0, 0), (0, 1), (0, 7), (1, 0)]),
+            group(4, &[(0, 3), (1, 3)]),
+            group(4, &[(0, 3), (2, 3)]),
+            group(3, &[(0, 15), (1, 15)]),
+            group(5, &[(2, 14), (2, 14)]),
+        ];
+        let thresholds = SlopThresholds {
+            min_clone_tokens: 4,
+            ..SlopThresholds::default()
+        };
+
+        let result = finalize(groups, &inputs, &thresholds, &mut 100).unwrap();
+
+        assert_eq!(
+            result
+                .groups
+                .iter()
+                .map(|group| (group.id.as_str(), group.token_count))
+                .collect::<Vec<_>>(),
+            [("clone-group-1", 7), ("clone-group-2", 4)]
+        );
+        assert_eq!(result.duplicated_lines, [14, 7, 4]);
+        assert_eq!(
+            result.groups[0]
+                .members
+                .iter()
+                .map(|member| {
+                    (
+                        member.path.as_path(),
+                        member.start_line,
+                        member.end_line,
+                        member.line_count,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (Path::new("a.ts"), 1, 7, 7),
+                (Path::new("a.ts"), 8, 14, 7),
+                (Path::new("b.ts"), 1, 7, 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn distinct_lines_counts_merged_ranges_and_single_line_extensions() {
+        assert_eq!(unique_lines(&mut []), 0);
+        assert_eq!(
+            unique_lines(&mut [(6, 8), (2, 4), (3, 5), (3, 4), (9, 9), (12, 12)]),
+            9
+        );
+    }
+}

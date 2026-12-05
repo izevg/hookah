@@ -217,18 +217,19 @@ fn project_clones(
         }
     }
     for group in &result.groups {
-        let mut at = 0;
-        while at < group.members.len() {
-            let path = &group.members[at].path;
-            let end = at + group.members[at..].partition_point(|member| &member.path == path);
+        for local in group
+            .members
+            .chunk_by(|left, right| left.path == right.path)
+        {
+            let path = &local[0].path;
             if let Ok(index) = files.binary_search_by(|file| file.path.cmp(path)) {
-                let mut members = group.members[at..end].to_vec();
+                let mut members = local.to_vec();
                 // Keep one peer in each file view. The project holds the full member list.
-                let peer = if at == 0 {
-                    group.members.get(end)
-                } else {
-                    group.members.first()
-                };
+                let peer = group
+                    .members
+                    .first()
+                    .filter(|member| &member.path != path)
+                    .or_else(|| group.members.get(local.len()));
                 if let Some(peer) = peer {
                     members.push(peer.clone());
                 }
@@ -238,7 +239,6 @@ fn project_clones(
                     members,
                 });
             }
-            at = end;
         }
     }
     (result.groups, total, state)
@@ -254,9 +254,162 @@ fn order_findings(file: &mut FileSlop) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn project_clone_views_include_local_occurrences_and_one_peer() {
+        let config = SlopConfig {
+            thresholds: hookah_domain::slop::SlopThresholds {
+                min_clone_tokens: 15,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entries = ["c.ts", "a.ts", "b.ts"].map(|path| SourceFile {
+            path: path.into(),
+            language: Language::Node,
+            is_test: false,
+        });
+        let fragment = "// @ts-ignore\nlet x: any = 1;\nlet y = 2;\nlet z = 3;\n";
+
+        let report = project(entries.into(), &config, |path| {
+            Ok(if path == Path::new("a.ts") {
+                format!("{fragment}throw Error();\n{fragment}")
+            } else {
+                fragment.into()
+            })
+        })
+        .unwrap();
+
+        assert_eq!(report.production_clones.len(), 1);
+        let group = &report.production_clones[0];
+        assert_eq!(group.members.len(), 4);
+        assert_eq!(report.production_duplicated_lines, 12);
+        assert_eq!(report.files[0].duplicated_lines, 6);
+        for (file, members) in report.files.iter().zip([
+            vec![
+                group.members[0].clone(),
+                group.members[1].clone(),
+                group.members[2].clone(),
+            ],
+            vec![group.members[2].clone(), group.members[0].clone()],
+            vec![group.members[3].clone(), group.members[0].clone()],
+        ]) {
+            assert_eq!(
+                file.clones,
+                [CloneGroup {
+                    id: group.id.clone(),
+                    token_count: group.token_count,
+                    members,
+                }]
+            );
+            assert_eq!(
+                file.findings
+                    .iter()
+                    .take(3)
+                    .map(|f| (f.location.line, f.rule.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some(1), Some("slop/escape-hatch")),
+                    (Some(2), Some("slop/duplication")),
+                    (Some(2), Some("slop/escape-hatch")),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_production_state_only_propagates_to_complete_production_files() {
+        let entries = [
+            ("a.ts", false),
+            ("b.test.ts", true),
+            ("c.ts", false),
+            ("d.ts", false),
+        ]
+        .map(|(path, is_test)| SourceFile {
+            path: path.into(),
+            language: Language::Node,
+            is_test,
+        });
+
+        let report = project(entries.into(), &SlopConfig::default(), |path| {
+            Ok(match path.to_str().unwrap() {
+                "a.ts" => "/* unterminated",
+                "d.ts" => "function open() {",
+                _ => "let x = 1;",
+            }
+            .into())
+        })
+        .unwrap();
+
+        assert!(matches!(
+            report.duplication_state,
+            AnalysisState::Incomplete(_)
+        ));
+        assert_eq!(report.files[0].state, report.duplication_state);
+        assert_eq!(report.files[1].state, AnalysisState::Complete);
+        assert_eq!(report.files[2].state, report.duplication_state);
+        assert_eq!(report.files[3].state, report.duplication_state);
+    }
+
+    #[test]
+    fn jsx_accessibility_is_opt_in_and_applies_only_to_jsx() {
+        let source = "const result = <div onClick={go}>go</div>;";
+        for (name, enabled, expected) in [
+            ("app.tsx", true, 1),
+            ("app.jsx", true, 1),
+            ("app.tsx", false, 0),
+            ("app.ts", true, 0),
+        ] {
+            let mut config = SlopConfig::default();
+            config.rules.ui_a11y = enabled;
+            let report = file(Path::new(name), false, Language::Node, source, &config);
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .filter(|finding| {
+                        finding.rule.as_deref() == Some("slop/ui-clickable-non-interactive")
+                    })
+                    .count(),
+                expected,
+                "{name}, ui_a11y={enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_function_structure_with_only_one_structure_rule_enabled() {
+        let source = concat!(
+            "fn f() {\n",
+            "// upstream contract\nrun();\n",
+            "// external state\nrun();\n",
+            "// fixed schedule\nrun();\n",
+            "// why this stays explicit\nrun();\n",
+            "}\n",
+        );
+        let path = Path::new("sample.rs");
+
+        let mut config = SlopConfig::default();
+        config.rules.escapes = false;
+        config.rules.complexity = false;
+        let comments = file(path, false, Language::Rust, source, &config);
+        assert_eq!(comments.slop_comment_count, 1);
+        assert_eq!(
+            comments.findings[0].rule.as_deref(),
+            Some("slop/comment-density")
+        );
+        assert!(comments.functions.is_empty());
+
+        config.rules.comments = false;
+        config.rules.complexity = true;
+        let complexity = file(path, false, Language::Rust, source, &config);
+        assert_eq!(complexity.functions[0].name, "f");
+        assert!(complexity.findings.is_empty());
+    }
 
     #[test]
     fn rule_toggles_are_independent() {

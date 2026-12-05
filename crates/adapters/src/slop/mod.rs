@@ -303,6 +303,156 @@ mod tests {
     }
 
     #[test]
+    fn configured_analyzer_resolves_settings_and_audits_both_targets() {
+        let fixture = Fixture::new("configured");
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        fs::write(
+            root.join(".hookah.toml"),
+            "[slop.rules]\ncomments = false\n[slop.thresholds]\nmax_cc = 3\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let path = Path::new("src/check.test.ts");
+        fs::write(
+            root.join(path),
+            "// Step 1: read\nfunction check(value: any) { return value; }",
+        )
+        .unwrap();
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Node,
+            manifests: Vec::new(),
+        };
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        });
+
+        let config = analyzer.config_for(&project);
+        assert_eq!(config.thresholds.max_cc, 3);
+        assert!(!config.rules.comments);
+        assert_eq!(
+            analyzer.resolve_target(&root, Path::new("src")).unwrap(),
+            SlopTarget::Directory("src".into())
+        );
+        assert_eq!(
+            analyzer.resolve_target(&root, &root.join(path)).unwrap(),
+            SlopTarget::File {
+                path: path.into(),
+                is_test: true,
+            }
+        );
+
+        let file = analyzer
+            .analyze_file(&project, path, true, &config)
+            .unwrap();
+        let audit = analyzer.analyze_project(&project, &config).unwrap();
+
+        assert_eq!(file.path, path);
+        assert!(file.is_test);
+        assert_eq!(file.state, AnalysisState::Complete);
+        assert_eq!(file.escape_count, 1);
+        assert_eq!(file.slop_comment_count, 0);
+        assert_eq!(file.functions[0].name, "check");
+        assert_eq!(audit.files, [file]);
+        let missing = analyzer
+            .resolve_target(&root, Path::new("missing.ts"))
+            .unwrap_err();
+        assert!(missing.to_string().contains("Could not read"));
+        assert!(missing.to_string().contains("missing.ts"));
+    }
+
+    #[test]
+    fn skipped_files_keep_the_requested_identity_and_status() {
+        let fixture = Fixture::new("skipped");
+        fs::create_dir(fixture.path().join("folder.rs")).unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Rust,
+            manifests: Vec::new(),
+        };
+        let enabled = SlopConfig::default();
+        let disabled = SlopConfig {
+            mode: SlopMode::Off,
+            ..SlopConfig::default()
+        };
+
+        for (name, config, state) in [
+            ("readme.txt", &enabled, AnalysisState::Unsupported),
+            ("missing.rs", &disabled, AnalysisState::NotApplicable),
+            (
+                "src/target/missing.rs",
+                &enabled,
+                AnalysisState::NotApplicable,
+            ),
+            ("folder.rs", &enabled, AnalysisState::NotApplicable),
+        ] {
+            let path = Path::new(name);
+            let report = NativeSlopAnalyzer
+                .analyze_file(&project, path, true, config)
+                .unwrap();
+            assert_eq!(
+                report,
+                FileSlop {
+                    path: path.into(),
+                    is_test: true,
+                    state,
+                    ..FileSlop::default()
+                }
+            );
+        }
+        assert_eq!(
+            NativeSlopAnalyzer
+                .analyze_project(&project, &disabled)
+                .unwrap(),
+            ProjectSlop::default()
+        );
+    }
+
+    #[test]
+    fn classifies_source_names_before_analysis() {
+        let mut config = SlopConfig::default();
+        for name in [
+            ".hidden.rs",
+            "api.generated.py",
+            "bundle.min.js",
+            "types.d.ts",
+            "types.d.mts",
+            "types.d.cts",
+            "README.md",
+            "style.css",
+        ] {
+            assert_eq!(source_language(Path::new(name), &config), None, "{name}");
+        }
+        assert_eq!(
+            source_language(Path::new("lib.rs"), &config),
+            Some(Language::Rust)
+        );
+        config.rules.ui_a11y = true;
+        assert_eq!(
+            source_language(Path::new("style.css"), &config),
+            Some(Language::Ui)
+        );
+    }
+
+    #[test]
+    fn ecosystem_test_names_are_recognized_without_a_test_directory() {
+        for (language, name) in [
+            (Language::Node, "checkout.test.ts"),
+            (Language::Node, "checkout.spec.ts"),
+            (Language::Python, "test_checkout.py"),
+            (Language::Python, "checkout_test.py"),
+            (Language::Rust, "checkout_test.rs"),
+            (Language::Java, "CheckoutTest.java"),
+            (Language::Java, "CheckoutIT.java"),
+            (Language::Java, "app/src/test/java/Checkout.java"),
+        ] {
+            assert!(is_test(Path::new(name), language), "{name}");
+        }
+        assert!(!is_test(Path::new("style.css"), Language::Ui));
+    }
+
+    #[test]
     fn test_directories_apply_across_ecosystems() {
         for (language, file) in [
             (Language::Node, "checkout.ts"),

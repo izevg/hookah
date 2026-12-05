@@ -123,6 +123,36 @@ mod tests {
     }
 
     #[test]
+    fn cloning_distinguishes_token_and_work_budget_exhaustion() {
+        let code = source("let a = 1;\nlet b = 2;\nlet c = 3;");
+        let inputs = ["a.ts", "b.ts"].map(|name| Input {
+            path: Path::new(name),
+            source: &code,
+        });
+        let mut thresholds = SlopThresholds {
+            min_clone_tokens: code.len(),
+            max_tokens_budget: code.len() * 2 - 1,
+            ..SlopThresholds::default()
+        };
+        let mut budget = 5;
+
+        let token_limited = find(&inputs, &thresholds, &mut budget);
+        assert_eq!(
+            token_limited.state,
+            AnalysisState::Incomplete("Clone token budget exhausted".into())
+        );
+        assert_eq!(budget, 5);
+
+        thresholds.max_tokens_budget += 1;
+        let work_limited = find(&inputs, &thresholds, &mut budget);
+        assert_eq!(
+            work_limited.state,
+            AnalysisState::Incomplete("Clone match work budget exhausted".into())
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
     fn exact_and_renamed_content_share_one_maximal_group() {
         let template = |name: &str, number| {
             format!(
@@ -183,7 +213,7 @@ mod tests {
         let groups = vec![Group {
             length: 100,
             members: vec![
-                Member { file: 0, start: 30 },
+                Member { file: 0, start: 99 },
                 Member { file: 0, start: 10 },
                 Member {
                     file: 0,

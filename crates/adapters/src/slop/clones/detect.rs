@@ -229,3 +229,257 @@ fn insert_group(
     });
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::slop::clones::Source;
+    use std::path::Path;
+
+    fn source(codes: &[u32]) -> Source {
+        Source {
+            codes: codes.into(),
+            lines: (1..=codes.len() as u32).map(|line| (line, line)).collect(),
+            cuts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_independent_of_the_preceding_tokens() {
+        let left = source(&[2, 3, 4]);
+        let right = source(&[8, 9, 2, 3, 4, 5]);
+        let inputs = [
+            Input {
+                path: Path::new("a.ts"),
+                source: &left,
+            },
+            Input {
+                path: Path::new("b.ts"),
+                source: &right,
+            },
+        ];
+        let hashes = Fingerprints::new(&inputs);
+
+        let first = hashes.hash(Member { file: 0, start: 0 }, 3);
+        let preceded = hashes.hash(Member { file: 1, start: 2 }, 3);
+        let different = hashes.hash(Member { file: 1, start: 3 }, 3);
+
+        assert_eq!(first, preceded);
+        assert_ne!(first, different);
+    }
+
+    #[test]
+    fn visits_prior_windows_with_distinct_or_absent_predecessors() {
+        let first = Member { file: 0, start: 1 };
+        let second = Member { file: 1, start: 1 };
+        let third = Member { file: 2, start: 0 };
+        let mut windows = Windows::Single(5, first);
+        let visit = |windows: &Windows, predecessor| {
+            let mut visited = Vec::new();
+            windows
+                .leftmost(predecessor, |member| {
+                    visited.push(member);
+                    Ok(())
+                })
+                .unwrap();
+            visited
+        };
+
+        assert_eq!(visit(&windows, 5), []);
+        assert_eq!(visit(&windows, 6), [first]);
+        assert_eq!(visit(&windows, 0), [first]);
+        windows.insert(5, second);
+        windows.insert(0, third);
+        assert_eq!(visit(&windows, 5), [third]);
+        assert_eq!(visit(&windows, 0), [third, first, second]);
+        assert_eq!(visit(&Windows::Single(0, third), 0), [third]);
+    }
+
+    #[test]
+    fn requires_both_occurrences_to_meet_the_line_and_token_minimum() {
+        let long = source(&[9, 1, 2]);
+        let short = Source {
+            lines: vec![(1, 1); 2],
+            ..source(&[1, 2])
+        };
+        let exact = source(&[1, 2]);
+        let input = |file, source| Input {
+            path: Path::new(file),
+            source,
+        };
+        let thresholds = SlopThresholds {
+            min_clone_tokens: 2,
+            min_clone_lines: 2,
+            ..SlopThresholds::default()
+        };
+
+        let (a, b, c) = (
+            input("a.ts", &long),
+            input("b.ts", &short),
+            input("c.ts", &exact),
+        );
+        assert!(matches(&[a, b], &thresholds, &mut 100).unwrap().is_empty());
+        assert!(matches(&[b, a], &thresholds, &mut 100).unwrap().is_empty());
+        let identical = matches(&[c, c], &thresholds, &mut 100).unwrap();
+        assert_eq!(identical.len(), 1);
+        assert_eq!(identical[0].length, 2);
+        let trailing = matches(&[a, c], &thresholds, &mut 100).unwrap();
+        assert_eq!(trailing.len(), 1);
+        assert_eq!(
+            trailing[0].members,
+            [Member { file: 0, start: 1 }, Member { file: 1, start: 0 }]
+        );
+    }
+
+    #[test]
+    fn detects_interior_windows_only_when_their_predecessors_differ() {
+        let first = source(&[9, 1, 2]);
+        let other = source(&[8, 1, 2]);
+        let options = SlopThresholds {
+            min_clone_tokens: 2,
+            min_clone_lines: 2,
+            ..SlopThresholds::default()
+        };
+        let a = Input {
+            path: Path::new("a.ts"),
+            source: &first,
+        };
+        for (source, start, length) in [(&first, 0, 3), (&other, 1, 2)] {
+            let b = Input {
+                path: Path::new("b.ts"),
+                source,
+            };
+            let groups = matches(&[a, b], &options, &mut 100).unwrap();
+
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].length, length);
+            assert_eq!(
+                groups[0].members,
+                [Member { file: 0, start }, Member { file: 1, start }]
+            );
+        }
+    }
+
+    #[test]
+    fn short_files_do_not_consume_work_budget() {
+        let short = source(&[1, 2]);
+        let options = SlopThresholds {
+            min_clone_tokens: 3,
+            ..SlopThresholds::default()
+        };
+        let input = Input {
+            path: Path::new("short.ts"),
+            source: &short,
+        };
+
+        let groups = matches(&[input], &options, &mut 0).unwrap();
+
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn extension_stops_at_cuts_overlaps_and_token_mismatches() {
+        let segmented = Source {
+            cuts: vec![3],
+            ..source(&[1, 2, 1, 1, 2, 3])
+        };
+        let other = source(&[1, 2, 1, 1, 2, 4]);
+        let inputs = [
+            Input {
+                path: Path::new("a.ts"),
+                source: &segmented,
+            },
+            Input {
+                path: Path::new("b.ts"),
+                source: &other,
+            },
+        ];
+        let first = Member { file: 0, start: 0 };
+        let cut = Member { file: 0, start: 3 };
+        let other_start = Member { file: 1, start: 0 };
+        let mut budget = 100;
+
+        assert_eq!(codes(&inputs, first), [1, 2, 1]);
+        assert_eq!(codes(&inputs, cut), [1, 2, 3]);
+        assert_eq!(
+            extend(&inputs, first, other_start, 2, &mut budget).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            extend(&inputs, first, cut, 2, &mut budget).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            extend(&inputs, first, Member { file: 0, start: 1 }, 2, &mut budget).unwrap(),
+            None
+        );
+        assert_eq!(
+            extend(&inputs, first, Member { file: 1, start: 1 }, 2, &mut budget).unwrap(),
+            None
+        );
+        let adjacent = source(&[1, 2, 1, 2, 3]);
+        let inputs = [Input {
+            path: Path::new("a.ts"),
+            source: &adjacent,
+        }];
+        assert_eq!(
+            extend(&inputs, first, Member { file: 0, start: 2 }, 2, &mut budget).unwrap(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn rejects_overlapping_windows_that_both_start_inside_a_file() {
+        let repeated = source(&[9, 1, 1, 1, 1]);
+        let input = Input {
+            path: Path::new("a.ts"),
+            source: &repeated,
+        };
+        let left = Member { file: 0, start: 1 };
+        let right = Member { file: 0, start: 2 };
+
+        let result = extend(&[input], left, right, 2, &mut 100).unwrap();
+
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn groups_equal_content_even_when_hashes_collide() {
+        let first = source(&[1, 32]);
+        let collision = source(&[2, 1]);
+        let inputs = [
+            Input {
+                path: Path::new("a.ts"),
+                source: &first,
+            },
+            Input {
+                path: Path::new("b.ts"),
+                source: &first,
+            },
+            Input {
+                path: Path::new("c.ts"),
+                source: &collision,
+            },
+            Input {
+                path: Path::new("d.ts"),
+                source: &collision,
+            },
+        ];
+        let [a, b, c, d] = [0, 1, 2, 3].map(|file| Member { file, start: 0 });
+        let mut candidates = Vec::new();
+        let mut budget = 10;
+
+        insert_group(&inputs, &mut candidates, a, b, 2, &mut budget).unwrap();
+        insert_group(&inputs, &mut candidates, a, b, 2, &mut budget).unwrap();
+        insert_group(&inputs, &mut candidates, b, a, 2, &mut budget).unwrap();
+        assert_eq!(budget, 10);
+        insert_group(&inputs, &mut candidates, c, d, 2, &mut budget).unwrap();
+        insert_group(&inputs, &mut candidates, b, b, 2, &mut budget).unwrap();
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].members, [a, b, a, b, b, a, b, b]);
+        assert_eq!(candidates[1].members, [c, d]);
+        assert_eq!(budget, 6);
+    }
+}

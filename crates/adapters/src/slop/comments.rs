@@ -15,26 +15,25 @@ pub(super) fn findings(
     let mut findings = Vec::new();
     let license_end = license_header(lexed);
     let mut scopes = Vec::new();
-    let mut body_index = 0;
+    let mut bodies = structure.bodies.iter().enumerate().peekable();
     let mut statistics: Vec<_> = structure
         .bodies
         .iter()
         .map(|_| CommentStats::default())
         .collect();
-    let mut next_token = 0;
+    let mut tokens = lexed.tokens.iter().enumerate().peekable();
 
     for (index, comment) in lexed.comments.iter().enumerate() {
         if comment.doc || comment.line <= license_end {
             continue;
         }
         let text = content(comment.text);
-        while structure
-            .bodies
-            .get(body_index)
-            .is_some_and(|body| body.start_line <= comment.line)
-        {
-            scopes.push(body_index);
-            body_index += 1;
+        while let Some(&(index, body)) = bodies.peek() {
+            if body.start_line > comment.line {
+                break;
+            }
+            scopes.push(index);
+            bodies.next();
         }
         while scopes
             .last()
@@ -42,13 +41,15 @@ pub(super) fn findings(
         {
             scopes.pop();
         }
-        while lexed
-            .tokens
-            .get(next_token)
-            .is_some_and(|token| token.line <= comment.end_line)
+        while tokens
+            .peek()
+            .is_some_and(|(_, token)| token.line <= comment.end_line)
         {
-            next_token += 1;
+            tokens.next();
         }
+        let next_token = tokens
+            .peek()
+            .map_or(lexed.tokens.len(), |&(index, _)| index);
         let previous = index.checked_sub(1).and_then(|i| lexed.comments.get(i));
         let next = lexed.comments.get(index + 1);
 
@@ -527,6 +528,326 @@ mod tests {
         .into_iter()
         .filter_map(|finding| finding.rule)
         .collect()
+    }
+
+    #[test]
+    fn banners_require_enough_separators_and_an_uppercase_heading() {
+        for (text, expected) in [
+            ("===", true),
+            ("--", false),
+            ("= BUILD ==", true),
+            ("==== BUILD =", true),
+            ("BUILD ===", false),
+            ("=== BUILD", false),
+            ("= BUILD =", false),
+            ("== 2026 ==", false),
+            ("== Build ==", false),
+        ] {
+            assert_eq!(banner(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn sequence_requires_ordered_nearby_non_doc_comments() {
+        for (text, expected) in [
+            ("Step 9: load", true),
+            ("Rank 9: load", false),
+            ("Step nine: load", false),
+            ("Step 9 extra: load", false),
+            ("Step 9", false),
+        ] {
+            assert_eq!(numbered_step(text), expected, "{text}");
+        }
+
+        let comment = |text, line, doc| Comment {
+            text,
+            line,
+            end_line: line,
+            doc,
+            trailing: false,
+        };
+        let current = comment("// Next, review", 10, false);
+        for (previous, text, line, doc, expected) in [
+            (true, "// First: load", 2, false, true),
+            (true, "// First load", 1, false, false),
+            (true, "// First load", 2, true, false),
+            (true, "// Next load", 2, false, false),
+            (false, "// Finally: save", 18, false, true),
+            (false, "// Finally save", 19, false, false),
+            (false, "// Finally save", 18, true, false),
+            (false, "// Next save", 18, false, false),
+        ] {
+            let peer = comment(text, line, doc);
+            let (earlier, later) = if previous {
+                (Some(&peer), None)
+            } else {
+                (None, Some(&peer))
+            };
+            assert_eq!(
+                narration(content(current.text), &current, earlier, later),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn end_markers_require_a_block_name_or_identifier() {
+        for (text, expected) in [
+            ("End of function.", true),
+            ("end parseResult;", true),
+            ("end parse_result", true),
+            ("end Parse", false),
+            ("end the request", false),
+            ("end parse-Result", false),
+            ("start parse_result", false),
+        ] {
+            assert_eq!(end_marker(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn license_header_stops_at_the_first_code_line_or_blank_gap() {
+        for (source, end) in [
+            (
+                "// SPDX-License-Identifier: MIT\n\n// Distribution terms\nlet x;\n// Footer",
+                3,
+            ),
+            ("// Copyright 2026\n\n\n// Main logic\nlet x;", 1),
+            ("// Copyright 2026\nlet x; // Footer", 1),
+            ("let x; // Copyright 2026", 0),
+            ("// Main logic\nlet x;", 0),
+        ] {
+            assert_eq!(
+                license_header(&lex(source, Language::Node)),
+                end,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn obvious_comments_require_local_identifier_matches_and_no_reasoning() {
+        for (source, expected) in [
+            ("// Validate user\nvalidateUser();", true),
+            ("// Parse2 value\nparse2Value();", true),
+            ("// The user and account\nuse(user, account);", true),
+            ("// --- user account\nuse(user, account);", true),
+            ("// Assign user account\nlet user_account = read();", true),
+            ("// Assign user account\nuse(user, account);", false),
+            ("// User assign account\nlet user_account = read();", false),
+            ("// Track the user and account\ntrack(user, account);", true),
+            (
+                "// Track the user and our account\ntrack(user, account);",
+                true,
+            ),
+            (
+                "// Track each user account state\ntrack(user, account, state);",
+                true,
+            ),
+            (
+                "// Track each user account state\ntrack(user, account);",
+                false,
+            ),
+            ("// User\nuse(user);", false),
+            ("// User account\nconsole.log('user account');", false),
+            ("// User account\nuse(user);\nuse(account);", false),
+            ("// User account\n\nuse(user, account);", false),
+            ("// User account!\nuse(user, account);", false),
+            (
+                "// User account because it can expire\nuse(user, account);",
+                false,
+            ),
+            ("let x; // User account\nuse(user, account);", false),
+            ("/* User account\n*/\nuse(user, account);", false),
+        ] {
+            let lexed = lex(source, Language::Node);
+            let comment = &lexed.comments[0];
+            let offset = lexed
+                .tokens
+                .partition_point(|token| token.line <= comment.end_line);
+            assert_eq!(
+                obvious(content(comment.text), comment, &lexed, offset),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_statement_requires_a_complete_statement_on_the_requested_line() {
+        for (source, line, expected) in [
+            ("run();\nother();", 1, true),
+            ("run();", 2, false),
+            ("run(); other();", 1, false),
+            ("if (yes) run();", 1, false),
+            ("}", 1, false),
+            (";", 1, false),
+            ("const x = { ready: true };", 1, false),
+            ("const x = \x60first\nsecond\x60;", 1, false),
+            ("", 1, false),
+        ] {
+            assert_eq!(
+                single_statement(&lex(source, Language::Node), 0, line),
+                expected,
+                "{source}"
+            );
+        }
+        assert!(single_statement(&lex("fn()", Language::Node), 0, 1));
+    }
+
+    #[test]
+    fn density_ratio_requires_ten_code_lines_and_exceeding_the_limit() {
+        for (code_lines, comment_lines, expected) in
+            [(9, 4, false), (10, 3, false), (10, 4, false), (10, 5, true)]
+        {
+            let source = format!(
+                "def f():\n{}{}",
+                "    # External state\n".repeat(comment_lines),
+                "    run()\n".repeat(code_lines - 1),
+            );
+            assert_eq!(
+                rules(&source, Language::Python)
+                    .iter()
+                    .any(|rule| rule == "slop/comment-density"),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_are_attributed_to_the_innermost_current_function() {
+        let source = concat!(
+            "fn outer() { // opening context\n",
+            "    fn inner() {\n",
+            "        // outside information\n",
+            "        run();\n",
+            "        // upstream contract\n",
+            "        run();\n",
+            "        // external state\n",
+            "        run();\n",
+            "        // fixed schedule\n",
+            "        run();\n",
+            "    } // closing context\n",
+            "    run();\n",
+            "}\n",
+            "fn later() { run(); }\n",
+            "// outer file context\n",
+        );
+        let lexed = lex(source, Language::Rust);
+        let structure = extract(&lexed, Language::Rust);
+        let report = findings(
+            Path::new("sample.rs"),
+            &lexed,
+            &structure,
+            &SlopThresholds::default(),
+        );
+        assert_eq!(
+            report
+                .iter()
+                .filter(|finding| finding.rule.as_deref() == Some("slop/comment-density"))
+                .map(|finding| finding.location.line)
+                .collect::<Vec<_>>(),
+            [Some(3)]
+        );
+    }
+
+    #[test]
+    fn density_includes_comments_on_the_function_boundaries() {
+        let source = concat!(
+            "fn f() { // opening context\n",
+            "run(); // upstream contract\n",
+            "run(); // external state\n",
+            "run(); // fixed schedule\n",
+            "run();\nrun();\nrun();\nrun();\nrun();\n",
+            "} // closing context\n",
+        );
+        let report = rules(source, Language::Rust);
+        assert_eq!(report, ["slop/comment-density"]);
+    }
+
+    #[test]
+    fn inline_blocks_count_distinct_lines_and_report_each_crossing_once() {
+        let mut stats = CommentStats::default();
+        let mut report = Vec::new();
+        let thresholds = SlopThresholds {
+            max_inline_comment_block: 2,
+            ..SlopThresholds::default()
+        };
+        for (start, end, trailing, total, block) in [
+            (3, 4, false, 2, 2),
+            (5, 5, false, 3, 3),
+            (6, 6, false, 4, 4),
+            (6, 6, true, 4, 0),
+            (7, 7, false, 5, 1),
+            (10, 12, false, 8, 3),
+            (15, 17, false, 11, 3),
+        ] {
+            stats.record(
+                &Comment {
+                    text: "",
+                    line: start,
+                    end_line: end,
+                    trailing,
+                    doc: false,
+                },
+                &Lexed::default(),
+                0,
+                &thresholds,
+                Path::new("sample.rs"),
+                &mut report,
+            );
+            assert_eq!((stats.lines, stats.block), (total, block), "line {start}");
+            if start == 7 {
+                assert_eq!(stats.block_start, 7);
+            }
+        }
+        assert_eq!(
+            report.iter().map(|f| f.location.line).collect::<Vec<_>>(),
+            [Some(3), Some(10), Some(15)]
+        );
+    }
+
+    #[test]
+    fn alternating_count_excludes_trailing_comments_multiline_comments_and_gaps() {
+        let path = Path::new("sample.ts");
+        for (source, expected) in [
+            ("// a\nrun();\n// b\nrun();\n// c\nrun();\n// d\nrun();", 4),
+            ("// a\nrun();\n// b\nrun();\n// c\nrun();", 3),
+            (
+                "x(); // a\nrun();\n// b\nrun();\n// c\nrun();\n// d\nrun();",
+                3,
+            ),
+            (
+                "/* a\n*/\nrun();\n// b\nrun();\n// c\nrun();\n// d\nrun();",
+                3,
+            ),
+            (
+                "// a\n\nrun();\n// b\nrun();\n// c\nrun();\n// d\nrun();",
+                3,
+            ),
+            (
+                "// a\nrun();\n\n// b\nrun();\n// c\nrun();\n// d\nrun();",
+                3,
+            ),
+        ] {
+            let lexed = lex(source, Language::Node);
+            let mut stats = CommentStats::default();
+            for comment in &lexed.comments {
+                let offset = lexed
+                    .tokens
+                    .partition_point(|token| token.line <= comment.end_line);
+                stats.record(
+                    comment,
+                    &lexed,
+                    offset,
+                    &SlopThresholds::default(),
+                    path,
+                    &mut Vec::new(),
+                );
+            }
+            assert_eq!(stats.alternating_max, expected, "{source}");
+        }
     }
 
     #[test]

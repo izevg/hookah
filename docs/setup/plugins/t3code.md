@@ -49,6 +49,12 @@ The terminal displays the selected URL. An explicit port must be available.
 
 ## Read the dashboard
 
+![Hookah dashboard inside a narrow T3 Code Browser sidebar showing the Overview tab and Sloppiness Index gauge](../../assets/panels/t3-overview.png)
+
+![Hookah dashboard in a standalone desktop browser showing the wide Overview layout](../../assets/panels/t3-desktop.png)
+
+![Hookah dashboard Slop tab showing dimension bars, sortable hotspots, and findings explorer](../../assets/panels/t3-slop.png)
+
 - **Overview** shows the last recorded check, active findings, detected tools and agent hooks,
   and overall and changed-file Sloppiness Index scores.
 - **Slop** breaks down the score and lets you sort file hotspots and search findings for either

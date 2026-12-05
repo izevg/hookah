@@ -13,12 +13,14 @@ protocol of its own for `hookah` to speak, so there are two layers, and they do 
    [opencode](opencode.md), and [ZCode](../hooks/zcode.md).
 2. **The Orca plugin adds what only Orca knows.** It is a small Orca plugin that ships inside the
    `hookah` binary. It never touches your code. It does three things:
-   - shows the latest `hookah` verdict of every worktree, in a sidebar panel and in the status bar;
+   - shows the health of the focused project in a sidebar panel and the latest check in the status bar;
    - adds palette commands to check a worktree and to set up hooks for it;
    - suggests hook setup by default and can set up `hookah` right before Orca starts an agent.
 
-The plugin only runs the `hookah` binary: `hookah status --json` to read, `hookah check --changed`
-to check, `hookah setup` to configure. Every rule stays in `hookah` itself.
+The plugin runs the `hookah` binary. It reads saved checks with `hookah status --json`,
+detects tools with `hookah detect` and hooks with `hookah setup --detect`, and reads sloppiness
+scores with `hookah slop --json`. **Check now** runs `hookah check --changed` and **Setup hooks**
+runs `hookah setup` for the installed agents that need project hooks.
 
 ### What it shows
 
@@ -29,15 +31,22 @@ finishes a turn, a workspace is created or removed, or the focus moves.
 - **Status bar item.** `hookah: 3 problems` (red), `hookah: ok` (green), `hookah: skipped` (a run
   was degraded, which never blocks the agent), or `hookah` (nothing recorded yet) for the focused
   worktree. Hover for the first report lines; press it for the same text as a message.
-- **Sidebar panel "hookah".** The focused local worktree shows **Check now** as soon as you open
-  the panel. Each recorded project result shows its scope, age, and any findings or reason it
-  was skipped. The panel explains when a worktree has no saved check or when it cannot read
-  status or run a check. Other worktrees with results appear underneath. Select a row to inspect
-  it, or expand the list to include worktrees without results. **Refresh** rereads saved status.
+- **Sidebar panel "hookah".** The dashboard follows the focused local worktree. It shows the
+  latest check result and age, detected tool health per project root, and installed agents'
+  hook status. Missing tools have install hints. **Setup hooks** writes missing project hooks
+  for the worktree shown in the panel. **Active findings** appears when a check recorded
+  findings or a skip reason, or when reading status or starting a check failed.
+- **Sloppiness.** When the binary supports it, the panel reports the worktree-wide score and a
+  separate score for changed files. Lower scores are better. The card shows dimension scores
+  and up to five hotspot files. A partial score indicates incomplete analysis. Older binaries
+  still show check results, tools, and agent hook status.
+- **Project worktrees.** When the focused Orca project has other local worktrees, select a row
+  to inspect one without changing Orca's focus. **Back to focused** returns to the focused
+  worktree. **Refresh** reruns detection and rereads the selected worktree's results.
 
-The status is the latest run only. An edit-hook run says something about the edited file, a stop
-run (or **Check now**) about everything changed. A stop run on a clean tree records a pass, so a
-fixed problem disappears once the worktree is checked again.
+Tool health uses the latest recorded result and its visible findings. An edit-hook run covers
+the edited file. A stop run or **Check now** covers changed files. A stop run on a clean tree
+records a pass, so a fixed problem disappears once the worktree is checked again.
 
 ### Palette commands
 
@@ -115,12 +124,9 @@ Under the plugin in Orca's Settings:
 
 ### Verify
 
-The plugin was verified on Orca 1.4.277 for macOS. The live checks covered installation and
-upgrade, worktree verdicts in the sidebar and status bar, and project hook setup before the
-Antigravity launch command.
-
 1. In a worktree, ask an agent to edit a file with a problem. The status bar item turns red.
-2. Open the **hookah** panel from the right sidebar: the worktree row says `failing`.
+2. Open the **hookah** panel from the right sidebar. The dashboard shows the problem count and
+   the findings for the focused worktree.
 3. Run **hookah: check this worktree** from the palette. A notification shows the report.
 
 From a terminal, the same facts are one command away:

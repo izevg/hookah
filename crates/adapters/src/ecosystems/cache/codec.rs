@@ -50,6 +50,7 @@ enum KindDto {
     Unused,
     Test,
     Mutation,
+    Slop,
 }
 
 impl From<CheckKind> for KindDto {
@@ -62,6 +63,7 @@ impl From<CheckKind> for KindDto {
             CheckKind::Unused => Self::Unused,
             CheckKind::Test => Self::Test,
             CheckKind::Mutation => Self::Mutation,
+            CheckKind::Slop => Self::Slop,
         }
     }
 }
@@ -76,6 +78,7 @@ impl From<KindDto> for CheckKind {
             KindDto::Unused => Self::Unused,
             KindDto::Test => Self::Test,
             KindDto::Mutation => Self::Mutation,
+            KindDto::Slop => Self::Slop,
         }
     }
 }

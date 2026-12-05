@@ -21,6 +21,8 @@ pub enum Notice {
     /// What the self-update has to say: a version was installed, one is available, or updating
     /// does not work. Informational; shown to the user at a session start.
     Update(String),
+    /// A non-blocking advisory for the model.
+    Advisory(String),
 }
 
 impl fmt::Display for Notice {
@@ -40,6 +42,7 @@ impl fmt::Display for Notice {
                 t.name,
                 t.hint
             ),
+            Self::Advisory(message) => f.write_str(message),
             Self::Degraded(reason) | Self::Update(reason) => write!(f, "hookah: {reason}"),
         }
     }

@@ -29,6 +29,7 @@ impl Baseline {
                 | CheckKind::Typecheck
                 | CheckKind::Architecture
                 | CheckKind::Unused
+                | CheckKind::Slop
         )
     }
 

@@ -29,3 +29,5 @@ pub mod status;
 pub mod toolchain;
 pub mod update;
 pub mod verdict;
+
+pub use finding::slop;

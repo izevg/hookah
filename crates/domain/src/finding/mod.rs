@@ -7,6 +7,7 @@
 pub mod baseline;
 pub mod fingerprint;
 pub mod location;
+pub mod slop;
 
 pub use location::Location;
 

@@ -15,6 +15,7 @@ pub mod config;
 pub mod ecosystems;
 pub mod fs;
 pub mod process;
+pub mod slop;
 pub mod store;
 pub mod transcript;
 pub mod update;

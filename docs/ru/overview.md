@@ -82,6 +82,53 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 
 <!-- hookah:end mutation -->
 
+## Нативный анализ качества кода (Sloppiness Index)
+
+Помимо внешних линтеров и тестов, в Hookah встроен собственный анализатор на чистом Rust,
+который оценивает production-код по шкале от `0` до `100` (чем ниже, тем чище) без запуска
+компиляторов и рантаймов. В хуках он работает в неблокирующем режиме `warn` по умолчанию и
+показывает только новые или ухудшившиеся хотспоты относительно бейзлайна сессии.
+
+<!-- hookah:start slop -->
+
+- **Сложность и эрозия** `45%` `CC > 10 · вложенность > 4 · масса = CC · √SLOC`
+  Находит разросшиеся функции и глубокое ветвление до того, как они закрепятся в архитектуре.
+- **Дублирование** `25%` `клоны Type-2 · Rabin–Karp · по языкам`
+  Ловит скопированную логику, даже если переименованы переменные и литералы.
+- **AI-гигиена** `15%` `баннеры · пересказ шагов · плотные комментарии`
+  Подсвечивает декоративные разделители и комментарии, пересказывающие следующую строку кода.
+- **Обходы проверок** `15%` `any · unsafe · общий noqa · проглоченные ошибки (2×)`
+  Находит подавления проверок и молча проглоченные исключения и ошибки.
+- **Индекс Sloppiness 0–100 — чем меньше, тем лучше.** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
+  Работает на Rust, TypeScript/JavaScript (JSX/TSX), Python и Java без внешних зависимостей.
+  Команда `hookah slop` проверяет проект или `--changed`-дифф, а `hookah ui` открывает дашборд.
+
+<!-- hookah:end slop -->
+
+Подробный разбор алгоритма, формул, клон-детектора и флагов CLI:
+[Sloppiness analysis](../slop/index.md).
+
+## Поддерживаемые агенты и панели
+
+Hookah подключается через нативные хуки или плагины каждого агента, а для оркестраторов
+предоставляет живые панели мониторинга.
+
+| Интеграция | Как подключается | Настройка |
+|---|---|---|
+| Claude Code | `PostToolUse`, `Stop` | [Claude Code](../setup/hooks/cli/claude-code.md) |
+| Codex CLI | `PostToolUse`, `Stop` в `config.toml` / `hooks.json` | [Codex CLI](../setup/hooks/cli/codex.md) |
+| Cursor | `afterFileEdit`, `stop`, `sessionStart` | [Cursor](../setup/hooks/ide/cursor.md) |
+| Qoder | `PostToolUse`, `Stop` в `.qoder/settings.json` | [Qoder](../setup/hooks/cli/qoder.md) |
+| ZCode | `SessionStart`, `PostToolUse`, `Stop` | [ZCode](../setup/hooks/zcode.md) |
+| Kimi Code | `PostToolUse` в `config.toml` (beta) | [Kimi Code](../setup/hooks/cli/kimi.md) |
+| Antigravity CLI | `SessionStart`, `PostToolUse`, `PreInvocation`, `Stop` | [Antigravity CLI](../setup/hooks/cli/antigravity/index.md) |
+| opencode | встроенный плагин (`hookah plugin opencode`) | [opencode](../setup/plugins/opencode.md) |
+| Hermes Agent | встроенный плагин (`hookah setup hermes`) | [Hermes Agent](../setup/assistants/hermes.md) |
+| Pi | встроенное расширение (`hookah plugin pi`) | [Pi](../setup/plugins/pi.md) |
+| OpenClaw | встроенный плагин (`hookah plugin openclaw`) | [OpenClaw](../setup/assistants/openclaw.md) |
+| Orca | боковая панель и статус-бар (`hookah plugin orca`) + хуки агентов | [Orca](../setup/plugins/orca.md) |
+| T3 Code | локальный веб-дашборд в Browser-панели (`hookah ui --install-t3`) + хуки агентов | [T3 Code](../setup/plugins/t3code.md) |
+
 ## Поддерживаемые проекты
 
 Hookah определяет инструменты по манифестам и конфигурации проекта.
@@ -136,7 +183,7 @@ models = ["claude-sonnet-*", "gpt-5*"]
 - **CLI.** Обрабатывает команды и связывает компоненты.
 - **Интеграции и ввод-вывод.**
   - **Harness.** Принимает события агента и возвращает результат.
-  - **Adapters.** Запускает инструменты и работает с Git, файлами и кешем.
+  - **Adapters.** Запускает инструменты, читает Git/кеш и подключает чистый Rust-крейт **Slop**.
   - **Setup.** Настраивает хуки при установке.
 - **Ядро.**
   - **Application.** Описывает сценарии проверок и интерфейсы для адаптеров.
@@ -157,8 +204,12 @@ hookah setup --detect
 hookah setup claude
 hookah detect src/main.rs
 hookah check src/main.rs
+hookah slop --changed
+hookah ui --open          # или hookah ui --install-t3 для T3 Code
 ```
 
-[Инструкция по настройке для агентов](../setup/agents.md).
+Полезные разделы: [настройка для агентов](../setup/agents.md),
+[конфигурация](../configuration.md), [обновление](../setup/update.md),
+[удаление](../setup/uninstall.md).
 
 </div>

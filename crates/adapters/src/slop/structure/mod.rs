@@ -85,9 +85,7 @@ impl Delimiters {
     }
 
     fn after_group(&self, at: usize) -> usize {
-        self.partner(at)
-            .filter(|&link| link > at)
-            .map_or(at + 1, |link| link + 1)
+        self.partner(at).unwrap_or(at).max(at).saturating_add(1)
     }
 }
 
@@ -112,7 +110,9 @@ fn angle_end(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> Option<u
                 _ => {}
             }
         }
-        at = pairs.after_group(at);
+        let next = pairs.after_group(at);
+        debug_assert!(next > at);
+        at = next;
     }
     None
 }
@@ -129,40 +129,174 @@ fn parameter_count(
     let mut count = 0;
     while at <= end {
         if at == end || is(tokens, at, ",") {
-            let receiver = match language {
-                Language::Python => {
-                    at == part + 1 && matches!(tokens[part].text, "self" | "cls")
-                        || at > part + 1
-                            && matches!(tokens[part].text, "self" | "cls")
-                            && is(tokens, part + 1, ":")
-                }
-                Language::Rust => tokens[part..at]
-                    .iter()
-                    .take_while(|t| !t.is(":"))
-                    .any(|t| t.is("self")),
-                _ => false,
-            };
+            let parameter = &tokens[part..at];
             let marker = language == Language::Python
-                && at == part + 1
-                && matches!(tokens[part].text, "/" | "*");
-            count += u32::from(at > part && (part != start || !receiver) && !marker);
+                && matches!(parameter, [token] if matches!(token.text, "/" | "*"));
+            if !parameter.is_empty()
+                && !marker
+                && (part != start || !is_receiver(parameter, language))
+            {
+                count += 1;
+            }
             part = at + 1;
         } else if language != Language::Python
             && is(tokens, at, "<")
             && let Some(next) = angle_end(tokens, pairs, at).filter(|&next| next <= end)
         {
+            debug_assert!(next > at);
             at = next;
             continue;
         }
-        at = pairs.after_group(at);
+        let next = pairs.after_group(at);
+        debug_assert!(next > at);
+        at = next;
     }
     count
+}
+
+fn is_receiver(parameter: &[Token<'_>], language: Language) -> bool {
+    match language {
+        Language::Python => {
+            matches!(
+                parameter.first().map(|token| token.text),
+                Some("self" | "cls")
+            ) && (parameter.len() == 1 || is(parameter, 1, ":"))
+        }
+        Language::Rust => parameter
+            .iter()
+            .take_while(|token| !token.is(":"))
+            .any(|token| token.is("self")),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::slop::lexer::lex;
+
+    pub(super) fn assert_functions(
+        result: &Structure,
+        expected: &[(&str, u32, u32, u32, u32, u32, u32)],
+        bodies: &[(u32, u32)],
+    ) {
+        assert_eq!(
+            result
+                .functions
+                .iter()
+                .map(|f| (
+                    f.name.as_str(),
+                    f.start_line,
+                    f.end_line,
+                    f.sloc,
+                    f.cc,
+                    f.max_nesting,
+                    f.param_count,
+                ))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        assert_eq!(
+            result
+                .bodies
+                .iter()
+                .map(|body| (body.start_line, body.end_line))
+                .collect::<Vec<_>>(),
+            bodies,
+        );
+    }
+
+    #[test]
+    fn delimiter_pairs_are_bidirectional_and_only_forward_groups_are_skipped() {
+        let lexed = lex(r#"(["not a delimiter: ]"]{`${x}`})"#, Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+        assert!(!pairs.incomplete);
+        assert!(is(&lexed.tokens, 0, "("));
+        assert!(!is(&lexed.tokens, 0, ")"));
+        assert!(!is(&lexed.tokens, lexed.tokens.len(), ")"));
+        assert_eq!(pairs.partner(0), Some(lexed.tokens.len() - 1));
+        assert_eq!(pairs.partner(1), Some(3));
+        assert_eq!(pairs.partner(2), None);
+        assert_eq!(pairs.partner(3), Some(1));
+        assert_eq!(pairs.partner(lexed.tokens.len()), None);
+        assert_eq!(pairs.after_group(1), 4);
+        assert_eq!(pairs.after_group(2), 3);
+        assert_eq!(pairs.after_group(3), 4);
+    }
+
+    #[test]
+    fn incomplete_delimiters_preserve_functions_and_ui_ignores_structure() {
+        for source in [
+            "function done() {} (",
+            "function done() {} ]",
+            "function done() {} ([)]",
+        ] {
+            let lexed = lex(source, Language::Node);
+            let result = extract(&lexed, Language::Node);
+            assert!(result.incomplete, "{source}");
+            assert_functions(&result, &[("done", 1, 1, 1, 1, 0, 0)], &[(1, 1)]);
+
+            let ui = extract(&lexed, Language::Ui);
+            assert!(!ui.incomplete, "{source}");
+            assert_functions(&ui, &[], &[]);
+        }
+    }
+
+    #[test]
+    fn angle_groups_skip_nested_delimiters_and_stop_at_header_boundaries() {
+        for (source, expected) in [
+            ("<Map<A, Vec<B>>> next", Some(9)),
+            ("<Wrap<A>, B> next", Some(8)),
+            ("<A<\"=\", (A; B)>> next", Some(11)),
+            ("<A>> next", Some(3)),
+            ("<A; >", None),
+            ("<A => >", None),
+            ("<A = >", None),
+            ("<A) >", None),
+            ("<A] >", None),
+            ("<A} >", None),
+            ("<A", None),
+        ] {
+            let lexed = lex(source, Language::Node);
+            let pairs = Delimiters::new(&lexed.tokens);
+            assert_eq!(angle_end(&lexed.tokens, &pairs, 0), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn parameter_count_skips_only_receivers_markers_and_complete_generic_groups() {
+        for (language, source, count) in [
+            (
+                Language::Python,
+                "(self: T, /, a: dict[A, B], *, b=1, cls: T, **extra,)",
+                4,
+            ),
+            (Language::Python, "(cls: T, other,)", 1),
+            (Language::Python, "(other, self, cls, /, *)", 3),
+            (Language::Python, "(self=0, a=1 < 2, b=3 > 0)", 3),
+            (Language::Python, "(a=x < y, b: c > d)", 2),
+            (
+                Language::Rust,
+                "(&'a mut self, value: Wrap<A, B>, x: self::X,)",
+                2,
+            ),
+            (Language::Rust, "(self: Box<Self>, value: X)", 1),
+            (Language::Node, "(a: Box<A, B>, b = () => [1, 2])", 2),
+            (Language::Node, "(a: Box<A, B) >", 2),
+            (Language::Node, "(,)", 0),
+        ] {
+            let lexed = lex(source, language);
+            let pairs = Delimiters::new(&lexed.tokens);
+            let Some(end) = pairs.partner(0) else {
+                panic!("Missing parameter closing delimiter in {source}");
+            };
+            assert_eq!(
+                parameter_count(&lexed.tokens, &pairs, 1, end, language),
+                count,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn nested_functions_have_their_own_decisions_and_nesting() {

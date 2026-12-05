@@ -26,13 +26,15 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
     let mut skip_while = vec![false; tokens.len()];
 
     for (index, token) in tokens.iter().enumerate() {
-        while active.last().is_some_and(|frame| frame.end < index) {
-            if let Some(frame) = active.pop() {
-                controls.truncate(frame.control_base);
-            }
+        while let Some(frame) = active.last().filter(|frame| frame.end < index) {
+            controls.truncate(frame.control_base);
+            active.pop();
         }
         let control_base = active.last().map_or(0, |frame| frame.control_base);
-        while controls.len() > control_base && controls.last().is_some_and(|&end| end < index) {
+        while controls[control_base..]
+            .last()
+            .is_some_and(|&end| end < index)
+        {
             controls.pop();
         }
         while spans.peek().is_some_and(|span| span.start == index) {
@@ -75,12 +77,12 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
             braces.pop();
         }
         let kind = control(token.text, language);
-        if kind == Some(Control::Catch) && language != Language::Rust {
-            let body = pairs.after_group(index + 1);
-            let body = if is(tokens, index + 1, "(") {
-                body
+        if kind == Some(Control::Catch) {
+            let head = index + 1;
+            let body = if is(tokens, head, "(") {
+                pairs.after_group(head)
             } else {
-                index + 1
+                head
             };
             if is(tokens, body, "{") && is(tokens, body + 1, "}") {
                 result.swallowed.push(SwallowedError {
@@ -100,9 +102,11 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         let mut nested_until = None;
         let mut trailing_while = false;
         if let Some(kind) = kind {
-            let member = index > 0 && matches!(tokens[index - 1].text, "." | "?." | "::");
-            let is_method_name = active.last().is_some_and(|frame| frame.body > index);
-            if !member && !is_method_name {
+            let member = index
+                .checked_sub(1)
+                .is_some_and(|prior| matches!(tokens[prior].text, "." | "?." | "::"));
+            let in_header = active.last().is_some_and(|frame| index < frame.body);
+            if !(member || in_header) {
                 trailing_while = token.is("while") && skip_while[index];
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
@@ -185,7 +189,9 @@ fn control_body(
                 .get(body)
                 .is_some_and(|token| token.literal() || !matches!(token.text, "{" | "}" | ";"))
             {
-                body = pairs.after_group(body);
+                let next = pairs.after_group(body);
+                debug_assert!(next > body);
+                body = next;
             }
             if !is(tokens, body, "{") {
                 return None;
@@ -204,8 +210,7 @@ fn control_body(
             pairs.partner(head)? + 1
         }
         (_, Control::Try | Control::Catch) if is(tokens, next, "(") => pairs.partner(next)? + 1,
-        (_, Control::Try | Control::Catch) if is(tokens, next, "{") => next,
-        _ => return None,
+        (_, Control::Try | Control::Catch) => next,
     };
     if is(tokens, body, "{") {
         return Some((body, pairs.partner(body)?));
@@ -224,21 +229,24 @@ fn control_body(
         if is(tokens, end, "{") {
             return Some((body, pairs.partner(end)?));
         }
-        end = pairs.after_group(end);
+        let next = pairs.after_group(end);
+        debug_assert!(next > end);
+        end = next;
     }
     None
 }
 
 fn decision(tokens: &[Token<'_>], at: usize, language: Language, arm: bool) -> bool {
     let text = tokens[at].text;
-    if at > 0 && matches!(tokens[at - 1].text, "." | "?." | "::") && text != "?" {
+    let previous = at.checked_sub(1).map(|prior| tokens[prior]);
+    if previous.is_some_and(|token| matches!(token.text, "." | "?." | "::")) && text != "?" {
         return false;
     }
     match language {
         // Rust's try operator propagates errors and is excluded from CC.
         Language::Rust => {
             matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
-                || (arm && at > 0 && !is(tokens, at - 1, "_"))
+                || (arm && previous.is_some_and(|token| !token.is("_")))
         }
         // A do-while loop contributes one decision, at its 'do' token.
         Language::Node | Language::Java => {
@@ -293,6 +301,7 @@ fn empty_err_arm(tokens: &[Token<'_>], pairs: &Delimiters, arrow: usize) -> bool
 fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -> Vec<Span<'a>> {
     let mut found = Vec::new();
     let ends = expression_ends(tokens, language, pairs);
+    // Only switch braces track whether an arm is waiting for its separator.
     let mut java_switch = Vec::new();
     let mut java_pending_switch = None;
     let mut type_alias_end = 0;
@@ -313,7 +322,7 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
                     next
                 };
                 if is(tokens, equals, "=") {
-                    type_alias_end = ends[equals + 1];
+                    type_alias_end = ends[equals];
                 }
             }
         }
@@ -325,28 +334,25 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
                 java_pending_switch = Some(body);
             }
             match text {
-                "{" => java_switch.push((java_pending_switch == Some(index), false)),
+                "{" => java_switch.push((java_pending_switch == Some(index)).then_some(false)),
                 "}" => {
                     java_switch.pop();
                 }
-                "case" | "default" if java_switch.last().is_some_and(|&(switch, _)| switch) => {
-                    if let Some((_, arm)) = java_switch.last_mut() {
+                "case" | "default" => {
+                    if let Some(Some(arm)) = java_switch.last_mut() {
                         *arm = true;
                     }
                 }
-                ":" if java_switch.last().is_some_and(|&(switch, _)| switch) => {
-                    if let Some((_, arm)) = java_switch.last_mut() {
+                ":" => {
+                    if let Some(Some(arm)) = java_switch.last_mut() {
                         *arm = false;
                     }
                 }
-                "->" if java_switch
-                    .last()
-                    .is_some_and(|&(switch, arm)| switch && arm) =>
-                {
-                    if let Some((_, arm)) = java_switch.last_mut() {
+                "->" => {
+                    if let Some(Some(arm @ true)) = java_switch.last_mut() {
                         *arm = false;
+                        continue;
                     }
-                    continue;
                 }
                 _ => {}
             }
@@ -441,10 +447,12 @@ fn rust_closure<'a>(
             if token.is("|") {
                 break;
             }
-            if !token.literal() && matches!(token.text, ";" | "}" | ")" | "=>" | "=") {
+            if matches!(token.text, ";" | "}" | ")" | "=>" | "=") {
                 return None;
             }
-            close = pairs.after_group(close);
+            let next = pairs.after_group(close);
+            debug_assert!(next > close);
+            close = next;
         }
         (
             close + 1,
@@ -458,7 +466,7 @@ fn rust_closure<'a>(
         )
     };
     if is(tokens, body, "->") {
-        body = body_after_type(tokens, pairs, body + 1)?;
+        body = body_after_type(tokens, pairs, body)?;
     }
     let end = body_end(tokens, pairs, ends, body)?;
     Some(Span {
@@ -483,8 +491,9 @@ fn method<'a>(
     let prev = start.checked_sub(1).and_then(|i| tokens.get(i));
     let function_keyword = prev.is_some_and(|token| token.is("function"))
         || (prev.is_some_and(|token| token.is("*"))
-            && start >= 2
-            && is(tokens, start - 2, "function"));
+            && start
+                .checked_sub(2)
+                .is_some_and(|prior| is(tokens, prior, "function")));
     let anonymous =
         name == "function" || (name == "*" && prev.is_some_and(|token| token.is("function")));
     if !anonymous
@@ -521,8 +530,8 @@ fn method<'a>(
     let body = close + 1;
     let end_of_header = match tokens.get(body)?.text {
         "{" => Some(body),
-        "throws" if language == Language::Java => body_after_type(tokens, pairs, body + 1),
-        ":" if language == Language::Node => body_after_type(tokens, pairs, body + 1),
+        "throws" if language == Language::Java => body_after_type(tokens, pairs, body),
+        ":" if language == Language::Node => body_after_type(tokens, pairs, body),
         _ => None,
     }?;
     if language == Language::Node && is(tokens, end_of_header + 1, "=>") {
@@ -594,14 +603,18 @@ fn body_after_type(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> O
                     return Some(at);
                 }
                 "<" => {
-                    at = angle_end(tokens, pairs, at)?;
+                    let next = angle_end(tokens, pairs, at)?;
+                    debug_assert!(next > at);
+                    at = next;
                     continue;
                 }
                 ";" | "}" | ")" | "=>" | "=" => return None,
                 _ => {}
             }
         }
-        at = pairs.after_group(at);
+        let next = pairs.after_group(at);
+        debug_assert!(next > at);
+        at = next;
     }
     None
 }
@@ -620,8 +633,10 @@ fn arrow<'a>(
         (0..previous)
             .rev()
             .take_while(|&index| !matches!(tokens[index].text, "=" | ";" | "{" | "}" | "=>"))
-            .find(|&index| is(tokens, index, ":") && index > 0 && is(tokens, index - 1, ")"))
-            .map(|index| index - 1)
+            .find_map(|index| {
+                let prior = index.checked_sub(1)?;
+                (is(tokens, index, ":") && is(tokens, prior, ")")).then_some(prior)
+            })
     } else {
         None
     };
@@ -667,10 +682,10 @@ fn body_end(
 }
 
 fn assigned_name<'a>(tokens: &[Token<'a>], start: usize) -> &'a str {
-    let mut at = start;
-    while at > 0 && matches!(tokens[at - 1].text, "async" | "move") {
-        at -= 1;
-    }
+    let at = tokens[..start]
+        .iter()
+        .rposition(|token| !matches!(token.text, "async" | "move"))
+        .map_or(0, |prior| prior + 1);
     if at >= 2 && matches!(tokens[at - 1].text, "=" | ":") && word(&tokens[at - 2]) {
         tokens[at - 2].text
     } else {
@@ -685,4 +700,624 @@ fn word(token: &Token<'_>) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slop::lexer::lex;
+    use crate::slop::structure::tests::assert_functions;
+
+    #[test]
+    fn typescript_arrow_ends_at_the_next_statement_after_type_assertions() {
+        let source = concat!(
+            "type Mapper<T> = (value: T) => T\n",
+            "const evaluate = async (value: Num): Num =>\n",
+            "  value\n",
+            "  satisfies Num\n",
+            "const identity = value => value\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("evaluate", 2, 4, 3, 1, 0, 1),
+                ("identity", 5, 5, 1, 1, 0, 1),
+            ],
+            &[(3, 4), (5, 5)],
+        );
+    }
+
+    #[test]
+    fn javascript_controls_count_do_while_once_and_report_empty_handlers() {
+        let source = concat!(
+            "const generate = function* (seed = 0) {\n",
+            "  // Generate only when data is available.\n",
+            "  do {\n",
+            "    if (seed) yield seed;\n",
+            "  } while (seed);\n",
+            "  for await (const item of items) return item;\n",
+            "  try {\n",
+            "    if (seed) throw Error();\n",
+            "  } catch (error) {}\n",
+            "  const options: {flag?: boolean} = {};\n",
+            "  return seed ? options?.if() ?? seed : seed;\n",
+            "};\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("generate", 1, 12, 11, 9, 2, 1)], &[(1, 12)]);
+        assert_eq!(
+            result
+                .swallowed
+                .iter()
+                .map(|error| (error.line, error.message))
+                .collect::<Vec<_>>(),
+            [(9, "Catch body is empty")],
+        );
+    }
+
+    #[test]
+    fn java_switch_arrows_are_arms_and_nested_lambdas_still_count() {
+        let source = concat!(
+            "class Dispatch {\n",
+            "  int simulate(List<? extends E> events) throws IOException {\n",
+            "    switch (events.size()) {\n",
+            "      case 0 -> run();\n",
+            "      default -> {\n",
+            "        var apply = a -> a > 0 ? a : 0;\n",
+            "        if (events.isEmpty()) return 0;\n",
+            "      }\n",
+            "    }\n",
+            "    switch (events.size()) {\n",
+            "      case 1: var adjust = a -> a; break;\n",
+            "      default: break;\n",
+            "    }\n",
+            "    return 1;\n",
+            "  }\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Java);
+        let result = extract(&lexed, Language::Java, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("simulate", 2, 15, 14, 4, 2, 1),
+                ("apply", 6, 6, 1, 2, 0, 1),
+                ("adjust", 11, 11, 1, 1, 0, 1),
+            ],
+            &[(2, 15), (6, 6), (11, 11)],
+        );
+    }
+
+    #[test]
+    fn rust_closures_keep_typed_and_expression_bodies_separate_from_match_arms() {
+        let source = concat!(
+            "fn evaluate<T>(item: T) -> Result<(), E> {\n",
+            "    let execute = move || -> Result<(), E> { try_run()?; Ok(()) };\n",
+            "    let step = |value|\n",
+            "        value || ready();\n",
+            "    match item {\n",
+            "        Result::Err(_) => {},\n",
+            "        Ok(_) => { if step(true) {} },\n",
+            "        _ => (),\n",
+            "    }\n",
+            "    execute()\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Rust);
+        let result = extract(&lexed, Language::Rust, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("evaluate", 1, 11, 11, 4, 2, 1),
+                ("execute", 2, 2, 1, 1, 0, 0),
+                ("step", 3, 4, 2, 2, 0, 1),
+            ],
+            &[(1, 11), (2, 2), (4, 4)],
+        );
+        assert_eq!(
+            result
+                .swallowed
+                .iter()
+                .map(|error| (error.line, error.message))
+                .collect::<Vec<_>>(),
+            [(6, "Err match arm ignores the error")],
+        );
+    }
+
+    #[test]
+    fn control_bodies_end_at_balanced_blocks_semicolons_and_line_breaks() {
+        for (language, source, kind, expected) in [
+            (
+                Language::Node,
+                "if (ok) run(); next()",
+                Control::Conditional,
+                Some(("run", ";")),
+            ),
+            (
+                Language::Node,
+                "if (ok)\n run()\n next()",
+                Control::Conditional,
+                Some(("run", ")")),
+            ),
+            (
+                Language::Node,
+                "if (ok) }",
+                Control::Conditional,
+                Some(("}", ")")),
+            ),
+            (
+                Language::Node,
+                "if (ok) return { value: 0 };",
+                Control::Conditional,
+                Some(("return", "}")),
+            ),
+            (Language::Node, "if (ok) run()", Control::Conditional, None),
+            (
+                Language::Node,
+                "if (ok) { run()",
+                Control::Conditional,
+                None,
+            ),
+            (Language::Node, "if ok {}", Control::Conditional, None),
+            (Language::Node, "if (ok {}", Control::Conditional, None),
+            (Language::Node, "else if (ok) {}", Control::Else, None),
+            (
+                Language::Node,
+                "else { run(); }",
+                Control::Else,
+                Some(("{", "}")),
+            ),
+            (
+                Language::Node,
+                "for await (const item of items) {}",
+                Control::Loop,
+                Some(("{", "}")),
+            ),
+            (
+                Language::Java,
+                "try (var item = open()) {}",
+                Control::Try,
+                Some(("{", "}")),
+            ),
+            (
+                Language::Java,
+                "try (var item = open()) run();",
+                Control::Try,
+                None,
+            ),
+            (
+                Language::Java,
+                "switch (value) run();",
+                Control::Match,
+                None,
+            ),
+            (
+                Language::Rust,
+                "if check(call()) {}",
+                Control::Conditional,
+                Some(("{", "}")),
+            ),
+            (Language::Rust, "if check(); {}", Control::Conditional, None),
+            (
+                Language::Rust,
+                "if check() } {}",
+                Control::Conditional,
+                None,
+            ),
+        ] {
+            let lexed = lex(source, language);
+            let pairs = Delimiters::new(&lexed.tokens);
+            let body = control_body(&lexed.tokens, &pairs, 0, kind, language);
+
+            assert_eq!(
+                body.map(|(start, end)| (lexed.tokens[start].text, lexed.tokens[end].text)),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_multiline_unbraced_control_ends_at_its_body_not_its_header() {
+        let lexed = lex("if (ok)\n run()\n next()", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert_eq!(
+            control_body(
+                &lexed.tokens,
+                &pairs,
+                0,
+                Control::Conditional,
+                Language::Node
+            ),
+            Some((4, 6)),
+        );
+    }
+
+    #[test]
+    fn a_try_resource_header_must_have_parentheses() {
+        let lexed = lex("try [resource] {}", Language::Java);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert_eq!(
+            control_body(&lexed.tokens, &pairs, 0, Control::Try, Language::Java),
+            None
+        );
+    }
+
+    #[test]
+    fn empty_rust_error_arms_require_a_direct_pattern_and_an_entire_empty_body() {
+        for (source, expected) in [
+            ("Err(_) => {},", true),
+            ("{ Err(_) => (), }", true),
+            ("{ Err(_) => () }", true),
+            ("{ Result::Err(_) => {} }", true),
+            ("{ Ok(_), Err(error) => {}, }", true),
+            ("{ Ok(_) | Err(_) => () }", false),
+            ("{ Other(Err(_)) => {} }", false),
+            ("{ _ => () }", false),
+            ("{ Err(_) => () + () }", false),
+            ("{ Err(_) => { report() } }", false),
+            ("(value) => {}", false),
+            ("Err(_) => ()", false),
+            ("Err(_) =>", false),
+            (") => {}", false),
+            ("=> {}", false),
+        ] {
+            let lexed = lex(source, Language::Rust);
+            let pairs = Delimiters::new(&lexed.tokens);
+            let Some(arrow) = lexed.tokens.iter().position(|token| token.is("=>")) else {
+                panic!("Missing arm arrow in {source}");
+            };
+
+            assert_eq!(
+                empty_err_arm(&lexed.tokens, &pairs, arrow),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn decisions_exclude_members_wildcards_and_optional_parameter_markers() {
+        for (language, source, decision_index, expected) in [
+            (Language::Node, "if (flag)", 0, true),
+            (Language::Node, "object.if()", 2, false),
+            (Language::Node, "object?.if()", 2, false),
+            (Language::Node, "object?.if()", 1, true),
+            (Language::Node, "left ??= right", 1, true),
+            (Language::Node, "field?: boolean", 1, false),
+            (Language::Node, "value ? yes : no", 1, true),
+            (Language::Java, "Map<? super E>", 2, false),
+            (Language::Java, "Map<E, ?>", 4, false),
+            (Language::Java, "flag ? yes : no", 1, true),
+            (Language::Rust, "module::case", 2, false),
+            (Language::Rust, "run()?", 3, false),
+            (Language::Rust, "item && ready", 1, true),
+            (Language::Python, "if flag", 0, false),
+        ] {
+            let lexed = lex(source, language);
+
+            assert_eq!(
+                decision(&lexed.tokens, decision_index, language, false),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn brace_methods_need_declaration_headers_and_keep_assigned_names() {
+        let source = concat!(
+            "function* stream<T extends Pair<A, B>>(value: T): T { yield value; }\n",
+            "const handlers = { event: async function (value) { return value; }, }\n",
+            "const echo = function(value): {value: T} { return {value}; };\n",
+            "const object = { $work<T>(request: T) { return request; } };\n",
+            "consume(function () {});\n",
+            "object.event()\n",
+            "{ unrelated(); }\n",
+            "new Stream()\n",
+            "{ unrelated(); }\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("stream", 1, 1, 1, 1, 0, 1),
+                ("event", 2, 2, 1, 1, 0, 1),
+                ("echo", 3, 3, 1, 1, 0, 1),
+                ("$work", 4, 4, 1, 1, 0, 1),
+                ("<anonymous:5>", 5, 5, 1, 1, 0, 0),
+            ],
+            &[(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)],
+        );
+    }
+
+    #[test]
+    fn adjacent_loops_and_else_arms_keep_separate_nesting() {
+        let source = concat!(
+            "function choose(flag) {\n",
+            "    if (flag) run();\n",
+            "    while (flag) { if (ready()) run(); }\n",
+            "    if (flag) {} else { if (ready()) run(); }\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("choose", 1, 5, 5, 6, 2, 1)], &[(1, 5)]);
+    }
+
+    #[test]
+    fn top_level_rust_closure_begins_measuring_at_its_first_control() {
+        let source = "|| if ready() { if enabled() { 1 } else { 0 } } else { 0 }";
+        let lexed = lex(source, Language::Rust);
+        let result = extract(&lexed, Language::Rust, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("<anonymous:1>", 1, 1, 1, 3, 2, 0)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn rust_match_in_a_const_generic_header_is_outside_the_function_body() {
+        let source = "fn build() -> Array<{ match input { Err(_) => (), _ => () }; 1 }> {}";
+        let lexed = lex(source, Language::Rust);
+        let result = extract(&lexed, Language::Rust, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("build", 1, 1, 1, 1, 0, 0)], &[(1, 1)]);
+        assert!(result.swallowed.is_empty());
+    }
+
+    #[test]
+    fn control_keywords_respect_the_brace_language() {
+        for (language, keyword, expected) in [
+            (Language::Node, "else", Some(Control::Else)),
+            (Language::Node, "try", Some(Control::Try)),
+            (Language::Node, "finally", Some(Control::Catch)),
+            (Language::Node, "switch", Some(Control::Match)),
+            (Language::Node, "match", None),
+            (Language::Rust, "do", None),
+            (Language::Rust, "switch", None),
+            (Language::Rust, "catch", None),
+            (Language::Rust, "match", Some(Control::Match)),
+        ] {
+            assert!(
+                control(keyword, language) == expected,
+                "{language:?} {keyword}"
+            );
+        }
+    }
+
+    #[test]
+    fn branching_tokens_in_template_text_stay_literal() {
+        let source = "function f() { return `${first}if${second}`; }";
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("f", 1, 1, 1, 1, 0, 0)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn catch_and_finally_do_not_add_nesting_to_their_controls() {
+        let source = concat!(
+            "function handle() {\n",
+            "  try {} catch (error) { if (shouldThrow) throw error; }\n",
+            "  finally { if (open) close(); }\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("handle", 1, 4, 4, 4, 1, 0)], &[(1, 4)]);
+        assert!(result.swallowed.is_empty());
+    }
+
+    #[test]
+    fn arrows_inside_match_arm_blocks_are_not_match_arms() {
+        let source =
+            "fn run() { match input { Ok(_) => { pattern! { Err(_) => () } }, Err(_) => () } }";
+        let lexed = lex(source, Language::Rust);
+        let result = extract(&lexed, Language::Rust, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("run", 1, 1, 1, 3, 1, 0)], &[(1, 1)]);
+        assert_eq!(result.swallowed.len(), 1);
+        assert_eq!(
+            result.swallowed[0].message,
+            "Err match arm ignores the error"
+        );
+    }
+
+    #[test]
+    fn javascript_asi_requires_a_line_break_and_accepts_literals_and_closed_groups() {
+        for (source, end) in [
+            ("(flag) return value;", 5),
+            ("123\nnext();", 1),
+            ("run()\nnext();", 3),
+            ("value\nnext();", 1),
+        ] {
+            let lexed = lex(source, Language::Node);
+            let pairs = Delimiters::new(&lexed.tokens);
+
+            assert_eq!(
+                expression_ends(&lexed.tokens, Language::Node, &pairs)[0],
+                end,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_type_alias_requires_an_identifier_before_its_assignment() {
+        let source = "type 0 = (input) => input;";
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("<anonymous:1>", 1, 1, 1, 1, 0, 1)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn java_switch_returns_to_arm_context_after_a_nested_block() {
+        let source = concat!(
+            "int route(Tag tag) {\n",
+            "  return switch (tag) {\n",
+            "    case START -> { yield 1; }\n",
+            "    case STOP -> 0;\n",
+            "    default -> 2;\n",
+            "  };\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Java);
+        let result = extract(&lexed, Language::Java, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("route", 1, 7, 7, 3, 1, 1)], &[(1, 7)]);
+    }
+
+    #[test]
+    fn an_empty_spaced_rust_closure_has_no_parameters() {
+        let source = "let compute = | | -> (bool, usize) { (true, 1) };";
+        let lexed = lex(source, Language::Rust);
+        let result = extract(&lexed, Language::Rust, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("compute", 1, 1, 1, 1, 0, 0)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn generator_functions_and_methods_use_their_own_header_start() {
+        let source = concat!(
+            "function *\n",
+            "    stream(value) { yield value; }\n",
+            "class Machine {\n",
+            "    *\n",
+            "    step(value) { yield value; }\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[("stream", 1, 2, 2, 1, 0, 1), ("step", 5, 5, 1, 1, 0, 1)],
+            &[(2, 2), (5, 5)],
+        );
+    }
+
+    #[test]
+    fn method_return_headers_are_language_specific() {
+        for (language, source) in [
+            (Language::Node, "function bad() throws Trouble {}"),
+            (Language::Java, "Answer bad(): Answer {}"),
+            (Language::Node, "function bad() { => fragment }"),
+        ] {
+            let lexed = lex(source, language);
+            let result = extract(&lexed, language, &Delimiters::new(&lexed.tokens));
+
+            assert_functions(&result, &[], &[]);
+        }
+    }
+
+    #[test]
+    fn a_call_before_a_new_block_does_not_become_a_method() {
+        let source = concat!(
+            "probe()\n",
+            "{ unrelated(); }\n",
+            "function run()\n",
+            "{ return 1; }\n",
+            "const saved = function()\n",
+            "{ return 2; };\n",
+            "class Sample {\n",
+            "    read()\n",
+            "    : Result { return 3; }\n",
+            "    quick() {}\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("run", 3, 4, 2, 1, 0, 0),
+                ("saved", 5, 6, 2, 1, 0, 0),
+                ("read", 8, 9, 2, 1, 0, 0),
+                ("quick", 10, 10, 1, 1, 0, 0),
+            ],
+            &[(4, 4), (6, 6), (9, 9), (10, 10)],
+        );
+    }
+
+    #[test]
+    fn malformed_type_headers_cannot_cross_statement_boundaries() {
+        let lexed = lex("A < T; R >", Language::Node);
+        assert_eq!(generic_open(&lexed.tokens, 5), None);
+
+        for source in [
+            "Result; other {}",
+            "Result = value {}",
+            "Result => value {}",
+            "Result) {}",
+            "Result} {}",
+        ] {
+            let lexed = lex(source, Language::Node);
+            let pairs = Delimiters::new(&lexed.tokens);
+            assert_eq!(body_after_type(&lexed.tokens, &pairs, 0), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn object_return_type_does_not_start_the_function_body() {
+        let source = concat!(
+            "const measure = function (seed): { result: number }\n",
+            "{\n",
+            "  return { result: seed ? 1 : 0 };\n",
+            "};\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("measure", 1, 4, 4, 2, 0, 1)], &[(2, 4)]);
+    }
+
+    #[test]
+    fn a_ternary_colon_does_not_start_an_arrow_return_type() {
+        let source = "const result = choose ? true : value => value;";
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("<anonymous:1>", 1, 1, 1, 1, 0, 1)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn expression_functions_include_decisions_at_their_last_token() {
+        let source = "const read = () => model?.;\nconst next = () => fallback;\n";
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[("read", 1, 1, 1, 2, 0, 0), ("next", 2, 2, 1, 1, 0, 0)],
+            &[(1, 1), (2, 2)],
+        );
+    }
+
+    #[test]
+    fn an_unbraced_control_includes_a_nested_header_at_its_last_token() {
+        let source = concat!(
+            "function run(ok) {\n",
+            "  if (ok) while\n",
+            "    (ready()) work();\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("run", 1, 4, 4, 3, 2, 1)], &[(1, 4)]);
+    }
 }

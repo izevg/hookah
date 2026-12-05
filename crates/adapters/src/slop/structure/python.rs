@@ -28,18 +28,21 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
             }
         }
         let base = active.last().map_or(0, |frame| frame.control_base);
-        while controls.len() > base && controls.last().is_some_and(|&end| end <= index) {
+        while controls[base..].last().is_some_and(|&end| end <= index) {
             controls.pop();
         }
         let head = statement.start + usize::from(is(tokens, statement.start, "async"));
-        let label = tokens[head.min(statement.end - 1)].text;
+        let label = tokens[head..statement.end]
+            .first()
+            .map_or("", |token| token.text);
         let mut start = statement.start;
         if label == "def"
             && let Some(colon) = statement.colon
         {
             if let Some(function) = function(lexed, pairs, &statements, index, head) {
+                let body_start = colon + 1;
                 result.bodies.push(FunctionBody {
-                    start_line: tokens[colon].line + u32::from(colon + 1 == statement.end),
+                    start_line: tokens[colon].line + u32::from(body_start == statement.end),
                     end_line: function.end_line,
                 });
                 active.push(Frame {
@@ -48,7 +51,7 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
                     control_base: controls.len(),
                 });
                 result.functions.push(function);
-                start = colon + 1;
+                start = body_start;
             }
         } else if label == "except"
             && let Some(colon) = statement.colon
@@ -85,9 +88,7 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
             let depth = (controls.len() - frame.control_base) as u32 + 1;
             result.functions[frame.function].max_nesting =
                 result.functions[frame.function].max_nesting.max(depth);
-            if statement.suite_end > index + 1 {
-                controls.push(statement.suite_end);
-            }
+            controls.push(statement.suite_end);
         }
     }
     result
@@ -169,6 +170,7 @@ fn statements(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Statement> {
                 }
             }
             let next = pairs.after_group(end);
+            debug_assert!(next > end);
             let continued = is(tokens, end, "\\");
             end = next;
             if !continued
@@ -191,23 +193,22 @@ fn statements(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Statement> {
         }
         let head = start + usize::from(is(tokens, start, "async"));
         let compound = tokens.get(head).is_some_and(|token| {
-            !token.literal()
-                && matches!(
-                    token.text,
-                    "def"
-                        | "class"
-                        | "if"
-                        | "elif"
-                        | "else"
-                        | "for"
-                        | "while"
-                        | "try"
-                        | "except"
-                        | "finally"
-                        | "with"
-                        | "match"
-                        | "case"
-                )
+            matches!(
+                token.text,
+                "def"
+                    | "class"
+                    | "if"
+                    | "elif"
+                    | "else"
+                    | "for"
+                    | "while"
+                    | "try"
+                    | "except"
+                    | "finally"
+                    | "with"
+                    | "match"
+                    | "case"
+            )
         });
         if compound && colon == Some(end - 1) {
             stack.push(index);
@@ -219,6 +220,7 @@ fn statements(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Statement> {
             colon: colon.filter(|_| compound),
             suite_end: index + 1,
         });
+        debug_assert!(end > start);
         start = end;
     }
     for index in stack {
@@ -276,18 +278,22 @@ fn lambda(
     limit: usize,
 ) -> Option<(FunctionMetrics, usize, usize)> {
     let tokens = &lexed.tokens;
+    let header = &tokens[..limit];
     let mut colon = start + 1;
     let mut nested = 0_u32;
     while colon < limit {
-        if is(tokens, colon, "lambda") {
+        let token = header[colon];
+        if token.is("lambda") {
             nested += 1;
-        } else if is(tokens, colon, ":") {
+        } else if token.is(":") {
             if nested == 0 {
                 break;
             }
             nested -= 1;
         }
-        colon = pairs.after_group(colon);
+        let next = pairs.after_group(colon);
+        debug_assert!(next > colon);
+        colon = next;
     }
     let body = colon + 1;
     let end = ends.get(body).copied()?.min(limit);
@@ -315,4 +321,233 @@ fn lambda(
         body,
         end,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slop::lexer::lex;
+    use crate::slop::structure::tests::assert_functions;
+
+    #[test]
+    fn async_generic_def_spans_continued_and_nested_suites() {
+        let source = concat!(
+            "async def read[T](cls: type, /, stream: T, *, limit=0):\n",
+            "    # Reads the stream without blocking.\n",
+            "    async for item in stream:\n",
+            "        if item and \\\n",
+            "            limit:\n",
+            "            def check(a): return a if a else 0\n",
+            "            while limit: limit -= 1\n",
+            "    return limit\n",
+            "def final(): return 0\n",
+        );
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("read", 1, 8, 7, 5, 3, 2),
+                ("check", 6, 6, 1, 2, 0, 1),
+                ("final", 9, 9, 1, 1, 0, 0),
+            ],
+            &[(2, 8), (6, 6), (9, 9)],
+        );
+    }
+
+    #[test]
+    fn only_guarded_or_non_wildcard_cases_add_decisions() {
+        let source = concat!(
+            "def route(event):\n",
+            "    match event:\n",
+            "        case [value] if value or event:\n",
+            "            return value\n",
+            "        case _ if event: return event\n",
+            "        case _: return 0\n",
+            "    value: str = 'if and or case'\n",
+        );
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("route", 1, 7, 7, 6, 1, 1)], &[(2, 7)]);
+    }
+
+    #[test]
+    fn empty_handlers_include_inline_and_indented_placeholder_suites() {
+        let source = concat!(
+            "def handle():\n",
+            "    try:\n",
+            "        run()\n",
+            "    except ValueError: pass;\n",
+            "    except TypeError:\n",
+            "        ...\n",
+            "    except LookupError:\n",
+            "        pass\n",
+            "        raise\n",
+            "    except RuntimeError: 'pass'\n",
+            "    finally:\n",
+            "        close()\n",
+        );
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("handle", 1, 12, 12, 5, 1, 0)], &[(2, 12)]);
+        assert_eq!(
+            result
+                .swallowed
+                .iter()
+                .map(|error| (error.line, error.message))
+                .collect::<Vec<_>>(),
+            [
+                (4, "Exception handler ignores the error"),
+                (5, "Exception handler ignores the error")
+            ],
+        );
+    }
+
+    #[test]
+    fn lambda_defaults_and_expression_terminators_preserve_exact_ranges() {
+        let source = concat!(
+            "def use(flag):\n",
+            "    outer = lambda callback=lambda: flag: callback()\n",
+            "    pair = (lambda a, b: (\n",
+            "        a if b else 0\n",
+            "    ), lambda: flag)\n",
+            "    consume(lambda: flag); return flag or outer()\n",
+        );
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("use", 1, 6, 6, 2, 0, 1),
+                ("outer", 2, 2, 1, 1, 0, 1),
+                ("callback", 2, 2, 1, 1, 0, 0),
+                ("<lambda:3>", 3, 5, 3, 2, 0, 2),
+                ("<lambda:5>", 5, 5, 1, 1, 0, 0),
+                ("<lambda:6>", 6, 6, 1, 1, 0, 0),
+            ],
+            &[(2, 6), (2, 2), (2, 2), (3, 5), (5, 5), (6, 6)],
+        );
+    }
+
+    #[test]
+    fn malformed_headers_do_not_hide_later_definitions() {
+        let source = "def missing:\n    pass\nx = lambda:\ndef recovered(): pass\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("recovered", 4, 4, 1, 1, 0, 0)], &[(4, 4)]);
+    }
+
+    #[test]
+    fn same_line_lambda_leaves_later_statements_to_the_enclosing_function() {
+        let source =
+            "def enabled(flag):\n    use = lambda value: value; return flag and use(flag)\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[("enabled", 1, 2, 2, 2, 0, 1), ("use", 2, 2, 1, 1, 0, 1)],
+            &[(2, 2), (2, 2)],
+        );
+    }
+
+    #[test]
+    fn case_requires_a_compound_statement_and_ignores_bare_wildcards() {
+        for (source, at, head, colon, expected) in [
+            ("case 0:", 0, 0, Some(2), true),
+            ("case _:", 0, 0, Some(2), false),
+            ("case _ if x:", 0, 0, Some(4), true),
+            ("case = binding", 0, 0, None, false),
+            ("attribute.case:", 2, 0, Some(3), false),
+            ("x: case", 2, 0, Some(1), false),
+            ("obj.or", 2, 0, None, false),
+        ] {
+            let lexed = lex(source, Language::Python);
+            assert_eq!(
+                decision(&lexed.tokens, at, head, colon),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn lambda_colons_do_not_end_the_enclosing_control_header() {
+        let source = concat!(
+            "def process():\n",
+            "    if lambda value: value:\n",
+            "        while ready:\n",
+            "            run()\n",
+            "    return ready\n",
+        );
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[
+                ("process", 1, 5, 5, 3, 2, 0),
+                ("<lambda:2>", 2, 2, 1, 1, 0, 1),
+            ],
+            &[(2, 5), (2, 2)],
+        );
+    }
+
+    #[test]
+    fn incomplete_trailing_continuation_keeps_the_preceding_definition() {
+        let source = "def kept(): pass\npending = \\";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("kept", 1, 1, 1, 1, 0, 0)], &[(1, 1)]);
+    }
+
+    #[test]
+    fn an_inline_definition_never_owns_later_indented_statements() {
+        let source = "def inline(): pass\n    unexpected = 1\ndef kept(): pass\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[("inline", 1, 1, 1, 1, 0, 0), ("kept", 3, 3, 1, 1, 0, 0)],
+            &[(1, 1), (3, 3)],
+        );
+    }
+
+    #[test]
+    fn nested_lambda_defaults_end_before_the_outer_body_begins() {
+        let source = "outer = lambda callback=lambda: \\\n    ready: callback()\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(
+            &result,
+            &[("outer", 1, 2, 2, 1, 0, 1), ("callback", 1, 2, 2, 1, 0, 0)],
+            &[(2, 2), (1, 2)],
+        );
+    }
+
+    #[test]
+    fn an_inline_control_expires_before_the_next_statement() {
+        let source = "def run(ok):\n    if ok: tick()\n    while ok:\n        tick()\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("run", 1, 4, 4, 3, 1, 1)], &[(2, 4)]);
+    }
+
+    #[test]
+    fn an_unfinished_lambda_stops_before_the_next_statement() {
+        let source = "pending = lambda value\nready = lambda value: value\n";
+        let lexed = lex(source, Language::Python);
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        assert_functions(&result, &[("ready", 2, 2, 1, 1, 0, 1)], &[(2, 2)]);
+    }
 }

@@ -2,7 +2,8 @@
 //!
 //! Locate the project, detect the toolchain, then format and lint the changed file. A formatter
 //! that rewrites the file yields a `FileRewritten` notice. Changed lines are read after
-//! formatting so they match the final text. Errors anywhere never fail the verdict. Tools the
+//! formatting so they match the final text, then native sloppiness analysis checks the edited
+//! file. Errors anywhere never fail the verdict. Tools the
 //! project lacks become non-blocking `MissingTool` notices.
 //!
 //! With a session baseline, only static findings that are new against it are reported (any
@@ -10,8 +11,10 @@
 //! gets its baseline job started by its first edit, which is itself not baseline-filtered.
 
 use hookah_domain::path::display_path;
+use hookah_domain::project::Project;
 use hookah_domain::project::locate_project;
-use hookah_domain::session::{ChangedLines, Phase};
+use hookah_domain::session::{ChangedLines, FileRole, Phase};
+use hookah_domain::slop::{SlopMode, hotspot_findings, is_hotspot_rule};
 use hookah_domain::toolchain::CheckKind;
 use hookah_domain::verdict::{Notice, ReportingFilter};
 
@@ -82,17 +85,78 @@ impl<'a> CheckEdit<'a> {
         if let Some(baseline) = baseline {
             filter = filter.with_baseline(baseline);
         }
-        match self.ports.changes.changed_lines(&project.root, file) {
-            Ok(lines) => filter.track(rel, lines),
+        let edit_lines = match self.ports.changes.changed_lines(&project.root, file) {
+            Ok(lines) => lines,
             Err(e) => {
                 log.fail(format!("reading changes: {e}"));
-                filter.track(rel, ChangedLines::Ranges(vec![]));
+                ChangedLines::Ranges(vec![])
+            }
+        };
+        filter.track(rel, edit_lines.clone());
+        log.filter(&filter, &project.root, &request.display_root);
+        self.check_slop(&project, request, &edit_lines, &filter, &mut log);
+        let outcome = log.finish(self.report_limit);
+        record(
+            &self.ports,
+            &project.root,
+            Phase::Edit,
+            &outcome.verdict,
+            None,
+        );
+        outcome
+    }
+
+    fn check_slop(
+        &self,
+        project: &Project,
+        request: &EditRequest,
+        edit_lines: &ChangedLines,
+        filter: &ReportingFilter,
+        log: &mut RunLog,
+    ) {
+        let config = self.ports.slop.config_for(project);
+        if config.mode == SlopMode::Off {
+            return;
+        }
+        let file = &request.file;
+        let is_test = self.ports.detector.classify(project, file, edit_lines) == FileRole::Test;
+        let file_slop = match self
+            .ports
+            .slop
+            .analyze_file(project, file, is_test, &config)
+        {
+            Ok(file_slop) => file_slop,
+            Err(e) => {
+                log.fail(format!("slop: {e}"));
+                return;
+            }
+        };
+        let mut hotspots = Vec::new();
+        if config.rules.complexity {
+            let snapshot = filter.slop_snapshot();
+            hotspots = hotspot_findings(&file_slop, &config.thresholds, snapshot);
+            if snapshot.is_none() {
+                let changed = edit_lines.count() != Some(0);
+                hotspots.retain(|f| {
+                    filter.keeps(f) || (changed && f.rule.as_deref() == Some("slop/file-size"))
+                });
             }
         }
-        log.filter(&filter, &project.root, &request.display_root);
-        let outcome = log.finish(self.report_limit);
-        record(&self.ports, &project.root, Phase::Edit, &outcome.verdict);
-        outcome
+        let mut findings = filter.apply(
+            file_slop
+                .findings
+                .into_iter()
+                .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
+                .collect(),
+        );
+        findings.extend(hotspots);
+        log.report_slop(
+            config.mode,
+            findings,
+            &project.root,
+            &request.display_root,
+            self.report_limit,
+        );
     }
 }
 
@@ -126,6 +190,91 @@ mod tests {
 
     fn run_with(w: &World, file: &str, root: &str) -> Outcome {
         CheckEdit::new(w.ports(), 20).run(&EditRequest::new(file, root))
+    }
+
+    fn slop_file(cc: u32, sloc: u32) -> hookah_domain::slop::FileSlop {
+        use hookah_domain::slop::{FileSlop, FunctionMetrics};
+        FileSlop {
+            path: "src/a.rs".into(),
+            sloc,
+            functions: vec![FunctionMetrics {
+                name: "parse".into(),
+                start_line: 4,
+                cc,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn slop_edit_modes_only_analyze_the_edited_file() {
+        use hookah_domain::slop::SlopMode;
+
+        let mut w = world();
+        w.test_files.push("/r/src/a.rs".into());
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(4, 4).unwrap()]);
+        w.slop_files
+            .insert("/r/src/a.rs".into(), slop_file(14, 440));
+
+        assert_eq!(run(&w), Outcome::pass());
+        assert!(w.slop_file_calls.borrow().is_empty());
+
+        w.slop_config.mode = SlopMode::Warn;
+        let warn = run(&w);
+        assert_eq!(warn.verdict, Verdict::Pass);
+        assert_eq!(warn.notices.len(), 2);
+        assert!(
+            matches!(&warn.notices[0], Notice::Advisory(m) if m.contains("File has 440 source lines"))
+        );
+        assert!(matches!(&warn.notices[1], Notice::Advisory(m) if m.contains("complexity 14")));
+        assert_eq!(
+            *w.slop_file_calls.borrow(),
+            [(Path::new("/r/src/a.rs").to_path_buf(), true)]
+        );
+
+        w.slop_config.mode = SlopMode::Block;
+        let block = run(&w);
+        assert!(matches!(block.verdict, Verdict::Fail(r) if r.findings().len() == 2));
+        assert_eq!(w.slop_project_calls.get(), 0);
+
+        w.slop_fails = true;
+        assert_eq!(run(&w), Outcome::degraded("slop: analysis failed"));
+    }
+
+    #[test]
+    fn slop_edit_compares_hotspots_to_the_session_snapshot() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{ProjectSlop, SlopMode, snapshot_from_project};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(9, 9).unwrap()]);
+        let request = EditRequest::new("/r/src/a.rs", "/r").with_session(Some("s".into()));
+        for (before, after, expected) in [(16, 12, None), (12, 14, Some("complexity 14"))] {
+            let snapshot = snapshot_from_project(
+                &ProjectSlop {
+                    files: vec![slop_file(before, 450)],
+                    ..Default::default()
+                },
+                &w.slop_config.thresholds,
+            );
+            w.set_baseline(
+                "s",
+                BaselineState::Ready(Baseline::default().with_slop(snapshot)),
+            );
+            w.slop_files
+                .insert("/r/src/a.rs".into(), slop_file(after, 440));
+            let warn = CheckEdit::new(w.ports(), 20).run(&request);
+            assert_eq!(warn.verdict, Verdict::Pass);
+            match expected {
+                Some(text) => {
+                    assert!(matches!(&warn.notices[..], [Notice::Advisory(m)] if m.contains(text)))
+                }
+                None => assert!(warn.notices.is_empty()),
+            }
+        }
     }
 
     fn lint(sev: Severity, path: &str, line: u32) -> Finding {

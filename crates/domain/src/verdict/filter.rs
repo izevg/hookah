@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::finding::baseline::Baseline;
 use crate::finding::{Finding, Severity};
 use crate::session::ChangedLines;
+use crate::slop::SlopSnapshot;
 use crate::toolchain::CheckKind;
 
 /// Decides which findings to report, given the changed files of one project.
@@ -41,6 +42,11 @@ impl ReportingFilter {
     /// Whether a baseline decides what is reported.
     pub fn has_baseline(&self) -> bool {
         self.baseline.is_some()
+    }
+
+    /// The numeric sloppiness baseline, when available.
+    pub fn slop_snapshot(&self) -> Option<&SlopSnapshot> {
+        self.baseline.as_ref().and_then(Baseline::slop)
     }
 
     /// Records a changed file (path relative to the project root) and its changed lines.

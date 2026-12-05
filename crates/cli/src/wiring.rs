@@ -7,6 +7,7 @@ use hookah_adapters::config::env::{Host, ProjectEnvRunner};
 use hookah_adapters::ecosystems::Ecosystems;
 use hookah_adapters::fs::{FileHasher, FsLocator};
 use hookah_adapters::process::{BackgroundSpawner, ProcessRunner};
+use hookah_adapters::slop::ConfiguredSlopAnalyzer;
 use hookah_adapters::store::baseline::FileBaselineStore;
 use hookah_adapters::store::status::FileStatusStore;
 use hookah_adapters::update::SystemClock;
@@ -30,6 +31,7 @@ pub struct Adapters {
     baselines: FileBaselineStore,
     spawner: BackgroundSpawner,
     statuses: FileStatusStore,
+    slop: ConfiguredSlopAnalyzer,
 }
 
 impl Adapters {
@@ -49,6 +51,7 @@ impl Adapters {
             baselines: &self.baselines,
             spawner: &self.spawner,
             statuses: &self.statuses,
+            slop: &self.slop,
         }
     }
 }
@@ -63,6 +66,7 @@ pub fn build() -> Adapters {
         hasher: FileHasher,
         baselines: FileBaselineStore::new(),
         statuses: FileStatusStore::new(),
+        slop: ConfiguredSlopAnalyzer::new(Host::from_process()),
         spawner: BackgroundSpawner::new(
             std::env::current_exe().unwrap_or_else(|_| "hookah".into()),
             foreground_baseline(),

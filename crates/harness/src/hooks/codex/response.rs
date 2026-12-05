@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_response,
+    report_feedback, start_response, stop_warnings,
 };
 
 /// Renders `outcome` for Codex CLI.
@@ -60,7 +60,11 @@ fn allow(outcome: &Outcome, edit_phase: bool) -> Response {
             json!({"hookEventName": "PostToolUse", "additionalContext": context}),
         );
     }
-    let warnings = degraded_warnings(outcome);
+    let warnings = if edit_phase {
+        degraded_warnings(outcome)
+    } else {
+        stop_warnings(outcome)
+    };
     if !warnings.is_empty() {
         out.insert("systemMessage".into(), Value::String(warnings.join("\n")));
     }

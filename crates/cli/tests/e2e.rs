@@ -110,6 +110,7 @@ impl Fixture {
             // Never the developer's own user config or model override; a test overrides explicitly.
             .env("HOOKAH_CONFIG", self.cache().join("no-user-config.toml"))
             .env_remove("HOOKAH_MODELS")
+            .env_remove("HOOKAH_SLOP_MODE")
             .envs(env.iter().copied())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -177,6 +178,66 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn slop_advisories_are_nonblocking_by_default_and_persist_the_stop_index() {
+    let f = Fixture::new("slop-modes", CLEAN_LIB);
+    f.write(
+        "src/lib.rs",
+        "// ====================\npub fn answer() -> i32 {\n    42\n}\n",
+    );
+    let edit = f.edit_payload("src/lib.rs");
+    let stop = f.stop_payload(false);
+
+    let warn = f.hookah(&["hook", "claude"], &edit);
+    assert_eq!(warn.status.code(), Some(0), "{}", stderr(&warn));
+    let reply: serde_json::Value = serde_json::from_slice(&warn.stdout).unwrap();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("slop/comment-banner"), "{reply}");
+
+    let warn = f.hookah(&["hook", "claude"], &stop);
+    assert_eq!(warn.status.code(), Some(0), "{}", stderr(&warn));
+    let reply: serde_json::Value = serde_json::from_slice(&warn.stdout).unwrap();
+    assert!(
+        reply["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("slop/comment-banner"),
+        "{reply}"
+    );
+    let status = f.hookah(&["status", "--json"], "");
+    let reply: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(reply["overall"], "pass");
+    assert!(
+        reply["projects"][0]["status"]["slop_index"]
+            .as_u64()
+            .is_some(),
+        "{reply}"
+    );
+
+    f.write(".hookah.toml", "[slop]\nmode = \"block\"\n");
+    let block = f.hookah(&["hook", "claude"], &edit);
+    assert_eq!(
+        block.status.code(),
+        Some(2),
+        "{}{}",
+        stdout(&block),
+        stderr(&block)
+    );
+    assert!(stderr(&block).contains("slop/comment-banner"));
+
+    let off = f.hookah_with(&["hook", "claude"], &stop, &[("HOOKAH_SLOP_MODE", "off")]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert!(!stdout(&off).contains("slop/comment-banner"));
+    let config = f.hookah_with(&["config"], "", &[("HOOKAH_SLOP_MODE", "off")]);
+    assert!(
+        stdout(&config).contains("slop: off (default)  (HOOKAH_SLOP_MODE)"),
+        "{}",
+        stdout(&config)
+    );
 }
 
 #[test]

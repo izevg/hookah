@@ -15,7 +15,43 @@ use hookah_application::ports::SlopAnalyzer;
 use hookah_domain::project::Project;
 use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, SlopMode};
 
+use crate::config::env::{self, Host};
 use lexer::Language;
+
+/// Native analyzer with configuration resolved for each project.
+pub struct ConfiguredSlopAnalyzer {
+    host: Host,
+}
+
+impl ConfiguredSlopAnalyzer {
+    pub fn new(host: Host) -> Self {
+        Self { host }
+    }
+}
+
+impl SlopAnalyzer for ConfiguredSlopAnalyzer {
+    fn config_for(&self, project: &Project) -> SlopConfig {
+        env::resolve(&project.root, &self.host).slop.config
+    }
+
+    fn analyze_file(
+        &self,
+        project: &Project,
+        file: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<FileSlop, PortError> {
+        NativeSlopAnalyzer.analyze_file(project, file, is_test, config)
+    }
+
+    fn analyze_project(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<ProjectSlop, PortError> {
+        NativeSlopAnalyzer.analyze_project(project, config)
+    }
+}
 
 /// Source analyzer that reads files directly and runs no external tools.
 #[derive(Debug, Default, Clone, Copy)]

@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_response,
+    report_feedback, start_response, stop_warnings,
 };
 
 pub(super) fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
@@ -41,7 +41,13 @@ pub(super) fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
             }
         }
     }
-    for warning in degraded_warnings(outcome) {
+    let warnings =
+        if matches!(invocation, Invocation::Stop { .. }) && blocking_report(outcome).is_none() {
+            stop_warnings(outcome)
+        } else {
+            degraded_warnings(outcome)
+        };
+    for warning in warnings {
         response.stderr.push_str(&warning);
         response.stderr.push('\n');
     }

@@ -8,6 +8,10 @@ use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
 use crate::error::PortError;
 
 pub trait SlopAnalyzer {
+    fn config_for(&self, _project: &Project) -> SlopConfig {
+        SlopConfig::default()
+    }
+
     fn analyze_file(
         &self,
         project: &Project,

@@ -57,6 +57,8 @@ pub struct Status {
     pub detail: Option<String>,
     /// The first rendered report lines (`path:line: message`), at most [`STATUS_LINES`].
     pub lines: Vec<String>,
+    /// The project sloppiness index, when the run measured it.
+    pub slop_index: Option<u8>,
 }
 
 impl Status {
@@ -78,7 +80,14 @@ impl Status {
             problems,
             detail,
             lines,
+            slop_index: None,
         }
+    }
+
+    /// Attaches the sloppiness index measured by the run.
+    pub fn with_slop_index(mut self, index: Option<u8>) -> Self {
+        self.slop_index = index;
+        self
     }
 }
 

@@ -37,6 +37,8 @@ struct Record {
     problems: usize,
     detail: Option<String>,
     lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slop_index: Option<u8>,
 }
 
 /// Stores statuses as files in the project cache directory.
@@ -95,6 +97,7 @@ fn write_in(dir: &Path, status: &Status, at_ms: u64) -> Result<(), PortError> {
         problems: status.problems,
         detail: status.detail.clone(),
         lines: status.lines.clone(),
+        slop_index: status.slop_index,
     };
     let text = serde_json::to_string(&record)
         .map_err(|e| PortError::new(format!("cannot encode the status: {e}")))?;
@@ -123,6 +126,7 @@ fn read_in(dir: &Path) -> Option<RecordedStatus> {
             problems: record.problems,
             detail: record.detail,
             lines: record.lines,
+            slop_index: record.slop_index,
         },
     })
 }
@@ -146,6 +150,23 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn a_slop_index_round_trips_and_legacy_records_still_load() {
+        let d = dir("slop");
+        let store = FileStatusStore::in_dir(&d);
+        let root = Path::new("/p");
+        let status = failing().with_slop_index(Some(0));
+        store.record(root, &status).unwrap();
+        assert_eq!(store.latest(root).unwrap().status, status);
+
+        fs::write(d.join(FILE), r#"{"v":1,"at_ms":42,"phase":"edit","standing":"pass","problems":0,"detail":null,"lines":[]}"#).unwrap();
+        assert_eq!(
+            store.latest(root).unwrap().status,
+            Status::of(Phase::Edit, &hookah_domain::verdict::Verdict::Pass)
+        );
+        let _ = fs::remove_dir_all(d);
+    }
+
     fn failing() -> Status {
         Status {
             phase: Phase::Stop,
@@ -153,6 +174,7 @@ mod tests {
             problems: 3,
             detail: None,
             lines: vec!["src/a.rs:4: message".into()],
+            slop_index: None,
         }
     }
 
@@ -179,6 +201,7 @@ mod tests {
             problems: 0,
             detail: Some("slow".into()),
             lines: vec![],
+            slop_index: None,
         };
         store.record(Path::new("/p"), &pass).unwrap();
         assert_eq!(store.latest(Path::new("/p")).unwrap().status, pass);

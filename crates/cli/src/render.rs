@@ -142,6 +142,16 @@ pub fn config(found: &ProjectEnv, check_model: Option<&str>) -> String {
         }
     }
     out.push_str(&format_models_line(found));
+    let slop = &found.slop;
+    out.push_str(&format!(
+        "slop: {} ({})",
+        slop.config.mode.name(),
+        slop.config.profile.name()
+    ));
+    if let Some(source) = &slop.source {
+        out.push_str(&format!("  ({source})"));
+    }
+    out.push('\n');
     if let Some(raw) = check_model {
         let trimmed = raw.trim();
         let candidate = (!trimmed.is_empty()).then_some(trimmed);
@@ -253,14 +263,18 @@ pub fn status_json(root: &Path, found: &[ProjectStatus]) -> String {
         .iter()
         .map(|p| {
             let status = p.recorded.as_ref().map(|r| {
-                json!({
+                let mut status = json!({
                     "phase": r.status.phase.name(),
                     "standing": r.status.standing.name(),
                     "problems": r.status.problems,
                     "detail": r.status.detail,
                     "at_ms": r.at_ms,
                     "lines": r.status.lines,
-                })
+                });
+                if let Some(index) = r.status.slop_index {
+                    status["slop_index"] = json!(index);
+                }
+                status
             });
             json!({"root": p.root.display().to_string(), "status": status})
         })
@@ -334,6 +348,7 @@ mod tests {
                     standing,
                     problems,
                     detail: detail.map(str::to_owned),
+                    slop_index: None,
                     lines: if problems > 0 {
                         vec!["a.rs:1: msg".into()]
                     } else {

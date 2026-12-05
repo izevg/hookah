@@ -29,6 +29,7 @@ use hookah_application::error::PortError;
 use hookah_application::ports::{BaselineState, BaselineStore};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
+use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
 use serde::{Deserialize, Serialize};
 
 use super::cache_dir::project_cache_dir;
@@ -53,7 +54,71 @@ enum Record {
     Ready {
         v: u32,
         counts: BTreeMap<String, u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slop: Option<StoredSlopSnapshot>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSlopSnapshot {
+    index: u8,
+    functions: Vec<StoredFunctionSnapshot>,
+    file_sloc: BTreeMap<PathBuf, u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredFunctionSnapshot {
+    path: PathBuf,
+    name: String,
+    cc: u32,
+    max_nesting: u32,
+    sloc: u32,
+    param_count: u32,
+}
+
+impl From<&SlopSnapshot> for StoredSlopSnapshot {
+    fn from(snapshot: &SlopSnapshot) -> Self {
+        Self {
+            index: snapshot.index,
+            functions: snapshot
+                .functions
+                .iter()
+                .map(|((path, name), metrics)| StoredFunctionSnapshot {
+                    path: path.clone(),
+                    name: name.clone(),
+                    cc: metrics.cc,
+                    max_nesting: metrics.max_nesting,
+                    sloc: metrics.sloc,
+                    param_count: metrics.param_count,
+                })
+                .collect(),
+            file_sloc: snapshot.file_sloc.clone(),
+        }
+    }
+}
+
+impl From<StoredSlopSnapshot> for SlopSnapshot {
+    fn from(stored: StoredSlopSnapshot) -> Self {
+        Self {
+            index: stored.index,
+            functions: stored
+                .functions
+                .into_iter()
+                .map(|function| {
+                    (
+                        (function.path, function.name),
+                        FunctionSnapshot {
+                            cc: function.cc,
+                            max_nesting: function.max_nesting,
+                            sloc: function.sloc,
+                            param_count: function.param_count,
+                        },
+                    )
+                })
+                .collect(),
+            file_sloc: stored.file_sloc,
+        }
+    }
 }
 
 /// Stores baselines as files in the project cache directory.
@@ -106,7 +171,11 @@ impl BaselineStore for FileBaselineStore {
         write_in(
             &self.dir(root)?,
             session,
-            &Record::Ready { v: VERSION, counts },
+            &Record::Ready {
+                v: VERSION,
+                counts,
+                slop: baseline.slop().map(StoredSlopSnapshot::from),
+            },
         )
     }
 
@@ -164,11 +233,17 @@ fn state_in(dir: &Path, session: &str, now: SystemTime) -> BaselineState {
             }
         }
         Record::Failed { reason, .. } => BaselineState::Failed(reason),
-        Record::Ready { counts, .. } => BaselineState::Ready(Baseline::from_counts(
-            counts
-                .into_iter()
-                .map(|(f, c)| (Fingerprint::from_stored(f), c)),
-        )),
+        Record::Ready { counts, slop, .. } => {
+            let baseline = Baseline::from_counts(
+                counts
+                    .into_iter()
+                    .map(|(f, c)| (Fingerprint::from_stored(f), c)),
+            );
+            BaselineState::Ready(match slop {
+                Some(slop) => baseline.with_slop(slop.into()),
+                None => baseline,
+            })
+        }
     }
 }
 
@@ -286,6 +361,38 @@ mod tests {
             )
         };
         Baseline::from_findings([&f(1), &f(2)])
+    }
+
+    #[test]
+    fn a_slop_snapshot_round_trips_and_legacy_records_still_load() {
+        use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
+
+        let t = Temp::new("slop");
+        let store = FileBaselineStore::in_dir(&t.0);
+        let file = PathBuf::from("src/a.rs");
+        let snapshot = SlopSnapshot {
+            index: 28,
+            functions: BTreeMap::from([(
+                (file.clone(), "parse".into()),
+                FunctionSnapshot {
+                    cc: 14,
+                    max_nesting: 3,
+                    sloc: 80,
+                    param_count: 6,
+                },
+            )]),
+            file_sloc: BTreeMap::from([(file, 450)]),
+        };
+        let baseline = sample().with_slop(snapshot);
+        store.save(root(), "new", &baseline).unwrap();
+        assert_eq!(store.state(root(), "new"), BaselineState::Ready(baseline));
+
+        fs::write(
+            t.0.join("old.json"),
+            r#"{"v":1,"status":"ready","counts":{"lint|a.rs||m":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.state(root(), "old"), BaselineState::Ready(sample()));
     }
 
     fn age(path: &Path, by: Duration) {

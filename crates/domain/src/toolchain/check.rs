@@ -64,5 +64,7 @@ mod tests {
         assert_eq!(CheckKind::Mutation.description(), "mutation testing");
         assert_eq!(CheckKind::Unused.name(), "unused");
         assert_eq!(CheckKind::Unused.description(), "unused code check");
+        assert_eq!(CheckKind::Slop.name(), "slop");
+        assert_eq!(CheckKind::Slop.description(), "sloppiness check");
     }
 }

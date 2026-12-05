@@ -106,6 +106,7 @@ pub(crate) mod fakes {
         pub slop_configs_used: RefCell<Vec<SlopConfig>>,
         pub slop_files: HashMap<PathBuf, FileSlop>,
         pub slop_project: ProjectSlop,
+        pub slop_analyzed_projects: RefCell<Vec<Project>>,
         pub slop_fails: bool,
         pub slop_file_calls: RefCell<Vec<(PathBuf, bool)>>,
         pub slop_project_calls: Cell<usize>,
@@ -150,6 +151,7 @@ pub(crate) mod fakes {
                 slop_configs_used: RefCell::new(vec![]),
                 slop_files: HashMap::new(),
                 slop_project: ProjectSlop::default(),
+                slop_analyzed_projects: RefCell::new(vec![]),
                 slop_fails: false,
                 slop_file_calls: RefCell::new(vec![]),
                 slop_project_calls: Cell::new(0),
@@ -239,10 +241,13 @@ pub(crate) mod fakes {
 
         fn analyze_project(
             &self,
-            _: &Project,
+            project: &Project,
             config: &SlopConfig,
         ) -> Result<ProjectSlop, PortError> {
             self.slop_configs_used.borrow_mut().push(config.clone());
+            self.slop_analyzed_projects
+                .borrow_mut()
+                .push(project.clone());
             self.slop_project_calls
                 .set(self.slop_project_calls.get() + 1);
             if self.slop_fails {

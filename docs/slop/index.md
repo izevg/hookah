@@ -5,19 +5,160 @@ repeated code, low-value comments, and bypasses of safety checks. It reads sourc
 compilers, linters, or language runtimes. Hook analysis fails open on internal errors. The default
 `warn` mode sends findings to the agent as advisories and lets the hook continue.
 
-## Score
+## How it works
 
-The sloppiness index runs from 0 to 100, with lower scores indicating less measured debt.
-Scoring version `0.1.0-provisional` combines four dimensions. Whole-project and changed-file
-scores use production files. Tests can still appear in the file breakdown and report findings.
-A single-file audit uses a file-specific scale and scores the selected file directly.
+The analyzer runs in four stages on every audit, without starting a compiler or language runtime:
 
-| Dimension | Weight | Measures |
+1. **Lexing and classification.** Each supported source file (Rust, TypeScript, JavaScript, JSX, TSX,
+   Python, Java) is tokenized by a native Rust lexer. Comments, strings, template literals, raw
+   strings, and JSX/TSX elements are tracked directly so keywords inside strings or comments never
+   inflate complexity.
+2. **Structural extraction.** A lightweight parser walks the token stream to find functions, measure
+   source lines of code (SLOC), count parameters, track maximum nesting depth, and compute
+   cyclomatic complexity (CC). In Rust files, inline `#[cfg(test)]` items are separated from
+   production code using three-valued logic (`test` is true, `not(test)` is false, other `cfg`
+   flags are unknown), so unit tests living in `src/*.rs` do not distort production metrics.
+3. **Rule and clone evaluation.** Independent checks inspect function metrics, comment patterns,
+   safety escapes (blanket lint/type suppressions, unchecked operations, and swallowed errors),
+   optional `ui_a11y` checks, and duplicated blocks across files.
+4. **Scoring and baseline diffing.** Production metrics are combined into the 0–100 Sloppiness Index
+   and compared against the session baseline (`SlopSnapshot`) when running inside agent hooks.
+
+![Hookah Slop tab showing the four scored dimensions, file hotspots, and findings explorer](../assets/panels/t3-slop.png)
+
+## Score and math
+
+The Sloppiness Index runs from `0` to `100`, where **lower is better**. Scoring version
+`0.1.0-provisional` combines four weighted dimensions. Whole-project and `--changed` scores measure
+**production files only** (test files can still emit findings and appear in JSON output, or in text
+output with `--include-tests`). A single-file audit scores that file directly on a smaller file-level
+count scale.
+
+| Dimension | Weight | What it measures |
 | --- | ---: | --- |
-| Complexity Erosion | 45% | Share of function complexity mass above the cyclomatic complexity limit, plus the number of functions above it |
-| Duplication | 25% | Density of duplicated source lines and the number of clone groups |
-| AI Hygiene | 15% | Number and density of comment findings |
-| Safety Escapes | 15% | Suppressions, unchecked operations, and swallowed errors |
+| Complexity Erosion | 45% | Share of function complexity mass above `max_cc`, plus how many functions exceed `max_cc` |
+| Duplication | 25% | Share of duplicated production lines, plus the number of clone groups |
+| AI Hygiene | 15% | Density and count of low-value comment findings (banners, narration, dense inline chatter) |
+| Safety Escapes | 15% | Density and count of safety bypasses and swallowed errors (swallowed errors count 2×) |
+
+### Why every dimension blends ratio and count (50 / 50)
+
+Every dimension averages two \\(0\text{–}100\\) sub-scores: a **ratio or density score**
+(concentration of debt) and a **count score** (total volume of debt):
+
+\\[
+\text{dimension}\_{\text{norm}} = \frac{\text{ratio or density score} + \text{count score}}{2}
+\\]
+
+Blending both avoids two common failure modes of single-metric scores:
+
+- **Density alone** lets a 100,000-line monorepo hide 50 huge god functions behind a tiny percentage,
+  while harshly penalizing a small 30-line helper file for a single finding.
+- **Count alone** punishes large, clean codebases merely for having more files.
+
+### The three normalization curves
+
+All sub-scores map raw measurements onto a \\([0, 100]\\) scale:
+
+1. **Smooth ratio curve** — used for Complexity Erosion ratio and Duplication line share:
+   \\[
+   \text{smooth}(r, m) = 100 \cdot \frac{(1 + m) \cdot r}{r + m}, \qquad r \in [0, 1]
+   \\]
+   Here \\(m\\) is the curve midpoint (\\(0.20\\) for Complexity Erosion, \\(0.10\\) for Duplication).
+   At \\(r = 0\\) the score is \\(0\\); at \\(r = 1\\) it is \\(100\\); and it keeps rising smoothly
+   across the entire range with **no flat plateau**. Reducing eroded mass from 60% to 30%
+   immediately drops \\(\text{smooth}(r, 0.20)\\) from \\(90.0\\) to \\(72.0\\), so refactoring
+   large hotspots shows up right away.
+2. **Linear density curve** — used for AI Hygiene and Safety Escapes density:
+   \\[
+   \text{linear}(d, s\_{\text{sat}}) = \min\left(\frac{d}{s\_{\text{sat}}}, 1\right) \cdot 100
+   \\]
+   Here \\(d = \text{count} / \max(\text{SLOC}\_{\text{prod}}, 1)\\), saturating at
+   \\(s\_{\text{sat}} = 0.08\\) (8 comment findings per 100 SLOC) for AI Hygiene and
+   \\(s\_{\text{sat}} = 0.05\\) (5 weighted events per 100 SLOC) for Safety Escapes.
+3. **Logarithmic count curve** — used in all four dimensions:
+   \\[
+   \text{countScore}(n, s) = 100 \cdot \frac{b}{1 + b}, \qquad b = \ln\left(1 + \frac{n}{s}\right)
+   \\]
+   Each extra issue raises the score, with diminishing increments as counts grow. Project audits use
+   scales \\(s = 20\\) (eroded functions), \\(15\\) (clone groups), \\(25\\) (comment findings), and
+   \\(15\\) (weighted safety escapes). Single-file audits use \\(s = 3\\) for every dimension so one
+   messy file is judged on a file-sized scale.
+
+### Dimension formulas
+
+- **Complexity Erosion (45%).** Every production function \\(f\\) has a complexity mass:
+  \\[
+  \text{mass}(f) = \text{CC}(f) \cdot \sqrt{\text{SLOC}(f)}
+  \\]
+  Using \\(\text{CC} \cdot \sqrt{\text{SLOC}}\\) gives a 200-line function with \\(\text{CC} = 20\\)
+  much more weight than a 16-line helper with \\(\text{CC} = 11\\), while the square root keeps a
+  long linear function from drowning out real branching complexity. A function is *eroded* when
+  \\(\text{CC}(f) > \text{maxCC}\\) (default \\(10\\)). Letting
+  \\(r\_{\text{erosion}} = \sum\_{\text{eroded}} \text{mass}(f) \big/ \sum\_{\text{all}} \text{mass}(f)\\):
+  \\[
+  \text{CE} = \frac{\text{smooth}(r\_{\text{erosion}}, 0.20) + \text{countScore}(n\_{\text{eroded}}, 20)}{2}
+  \\]
+- **Duplication (25%).** Letting \\(r\_{\text{dup}} = \text{duplicated lines} / \max(\text{SLOC}\_{\text{prod}}, 1)\\):
+  \\[
+  \text{DUP} = \frac{\text{smooth}(r\_{\text{dup}}, 0.10) + \text{countScore}(n\_{\text{groups}}, 15)}{2}
+  \\]
+  If clone detection exhausts its token or match-work budget, \\(\text{DUP}\\) is set to \\(100.0\\)
+  (`degraded: true`) so budget truncation can never disguise duplicated code as clean.
+- **AI Hygiene (15%).** Letting \\(d\_{\text{comments}} = n\_{\text{comments}} / \max(\text{SLOC}\_{\text{prod}}, 1)\\):
+  \\[
+  \text{AI} = \frac{\text{linear}(d\_{\text{comments}}, 0.08) + \text{countScore}(n\_{\text{comments}}, 25)}{2}
+  \\]
+- **Safety Escapes (15%).** Swallowed errors carry twice the weight of an explicit suppression or
+  escape hatch (\\(w\_{\text{esc}} = n\_{\text{escapes}} + 2 \cdot n\_{\text{swallowed}}\\)):
+  \\[
+  \text{SE} = \frac{\text{linear}\left(w\_{\text{esc}} / \max(\text{SLOC}\_{\text{prod}}, 1), 0.05\right) + \text{countScore}(w\_{\text{esc}}, 15)}{2}
+  \\]
+
+### Whole-number points (Largest Remainder apportionment)
+
+Each dimension contributes \\(p\_i = w\_i \cdot \text{dimension}\_i\\). The overall index is
+\\(\text{index} = \text{clamp}(\lfloor \sum\_i p\_i + 0.5 \rfloor, 0, 100)\\). To guarantee that
+the four integer point values displayed in the CLI and dashboards **always add up to `index`**,
+Hookah uses Hamilton (Largest Remainder) apportionment: each dimension first takes
+\\(\lfloor p\_i \rfloor\\), and the remaining points go to the dimensions with the largest fractional
+parts \\(p\_i - \lfloor p\_i \rfloor\\) (breaking exact ties alphabetically by dimension name).
+
+### Worked example
+
+Suppose a production codebase has `1,000` SLOC, total function mass `700` with `3` eroded functions
+accounting for `210` mass (`erosion = 210 / 700 = 0.30`), `60` duplicated lines across `2` clone
+groups, `4` slop comments, `2` escape hatches, and `1` swallowed error (`weighted_escapes = 2 + 2×1 = 4`):
+
+| Dimension | Ratio / density sub-score | Count sub-score | Normalized | Exact pts | Remainder | Final pts |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Complexity Erosion (45%) | `smooth(0.30, 0.20) = 72.00` | `count(3, 20) = 12.26` | `42.13%` | `18.96` | `.96` (+1) | **19** |
+| Duplication (25%) | `smooth(0.06, 0.10) = 41.25` | `count(2, 15) = 11.12` | `26.19%` | `6.55` | `.55` (+1) | **7** |
+| AI Hygiene (15%) | `linear(0.004, 0.08) = 5.00` | `count(4, 25) = 12.92` | `8.96%` | `1.34` | `.34` | **1** |
+| Safety Escapes (15%) | `linear(0.004, 0.05) = 8.00` | `count(4, 15) = 19.12` | `13.56%` | `2.03` | `.03` | **2** |
+| **Total** | | | | **`28.88`** | 2 left | **29 / 100** |
+
+The floor values sum to `18 + 6 + 1 + 2 = 27`, two short of `round_half_up(28.88) = 29`. Complexity
+Erosion (`.96`) and Duplication (`.55`) hold the two largest remainders, so they receive `+1` each
+and the displayed points sum cleanly to `19 + 7 + 1 + 2 = 29`.
+
+### How clone detection works
+
+Duplication detection finds **Type-2 clones**: structurally identical code blocks even when variable
+names or literal values differ.
+
+1. **Token normalization.** Identifiers and literals are mapped to placeholder token classes while
+   keywords, operators, and punctuation stay distinct. Comments and whitespace are ignored.
+2. **Per-language bucketing and boilerplate filtering.** Files are grouped by language family
+   (TypeScript, JavaScript, TSX, and JSX share one family; Rust, Python, and Java are separate) so
+   unrelated languages never produce cross-language matches. Static import prologues and highly
+   periodic data tables are skipped so lookup tables and import headers do not inflate duplication.
+3. **Rolling Rabin–Karp windowing.** Hookah hashes every contiguous window of `min_clone_tokens`
+   tokens (default `100`) using polynomial rolling hashes, extends matching windows greedily to their
+   maximal non-overlapping span, keeps matches spanning at least `min_clone_lines` (default `3`),
+   and merges equivalent occurrences into clone groups.
+4. **Production vs. test isolation.** Production files are matched against production files, and
+   test files are matched separately, so repeated test fixtures never affect the production score.
 
 Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, and Java.
 The optional `ui_a11y` rule family checks common accessibility issues in HTML, CSS, JSX, and TSX.
@@ -57,18 +198,20 @@ Hooks report new discrete findings and report hotspots only when a metric exceed
 and worsens relative to its snapshot. Improvements and unchanged debt stay quiet. Stop also
 compares the project index with the session's starting index.
 
+Duplication compares code within the same language and skips repetitive data tables and
+import-only prologues. TypeScript and JavaScript, including TSX and JSX, are one language group.
 Duplication has a token budget of `max_tokens_budget = 2000000` and a matching work budget of
 `max_match_work_budget = 100000000`. An exhausted budget can produce a partial report
 (`partial: true`) and a degraded duplication row. Incomplete duplication receives the maximum
-duplication points so truncation cannot hide debt. Incomplete source analysis can also make the
-score partial.
+duplication points so truncation cannot hide debt. An incomplete source file marks the
+production score partial while leaving the project duplication score based on the clone results.
 
 See [configuration](../configuration.md#the-slop-table-for-native-analysis) to customize the defaults.
 
 ## CLI reference
 
 ```sh
-hookah slop [PATHS...] [--changed] [--root DIR] [--json] [--max-score N] [--fail-on-regression] [--top N]
+hookah slop [PATHS...] [--changed] [--root DIR] [--json] [--max-score N] [--fail-on-regression] [--top N] [--include-tests]
 ```
 
 With no paths, the audit scans the selected root, which defaults to the current directory. Paths
@@ -84,7 +227,8 @@ runs with the configured rules and thresholds even when hook mode is `off`.
 | `--json` | Emit one versioned JSON report on stdout |
 | `--max-score N` | Fail if the index exceeds `N`, an integer from 0 to 100 |
 | `--fail-on-regression` | Fail if the index exceeds the latest recorded status index plus `max_index_delta`. A missing status index leaves the gate open. |
-| `--top N` | Cap the file rows, ordered by descending score, descending SLOC, then path. The default is 10 in text and unlimited in JSON. |
+| `--top N` | Cap the file rows, ordered by descending score, descending SLOC, then path. The default is 10 in text and unlimited in JSON. Text shows production files by default and falls back to test files when the selection contains only tests. |
+| `--include-tests` | Include test files in the text table alongside production files. JSON always includes both, subject to `--top`. |
 | `--report-limit N` | Global limit on finding lines, with a `+N more` line when truncated. The default is 20. |
 
 Exit 0 means the audit finished and passed all requested gates. Exit 1 means a gate failed or

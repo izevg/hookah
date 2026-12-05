@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 hookah-domain = { path = "crates/domain" }
 hookah-application = { path = "crates/application" }
+hookah-slop = { path = "crates/slop" }
 hookah-adapters = { path = "crates/adapters" }
 hookah-harness = { path = "crates/harness" }
 hookah-setup = { path = "crates/setup" }

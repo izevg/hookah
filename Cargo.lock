@@ -288,6 +288,7 @@ dependencies = [
  "flate2",
  "hookah-application",
  "hookah-domain",
+ "hookah-slop",
  "nix",
  "quick-xml",
  "serde",
@@ -329,6 +330,15 @@ dependencies = [
  "hookah-harness",
  "serde_json",
  "toml_edit",
+]
+
+[[package]]
+name = "hookah-slop"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "hookah-application",
+ "hookah-domain",
 ]
 
 [[package]]

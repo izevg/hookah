@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Hookah dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a href="#content" class="skip">Skip to dashboard</a>
+  <header class="masthead">
+    <div class="shell">
+      <div class="topline">
+        <div class="brand">
+          <svg viewBox="0 0 32 32" width="32" height="32" aria-hidden="true">
+            <rect x="1" y="1" width="30" height="30" rx="9" fill="currentColor" fill-opacity=".13"/>
+            <path d="M7 17h5l3.2-7 3.5 12 2.2-5H25" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>hookah</span>
+        </div>
+        <div class="actions">
+          <span class="live" id="live" title="Refreshes every five seconds"><i></i><span>Live</span></span>
+          <button class="icon-button" id="theme" title="Toggle color theme" aria-label="Toggle color theme">
+            <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/></svg>
+            <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 15A9 9 0 0 1 9 3.5 9 9 0 1 0 20.5 15Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="workspace">
+        <div class="identity">
+          <h1 id="name">Dashboard</h1>
+          <div class="identity-details"><span id="branch" class="branch mono" hidden></span><span id="standing" hidden></span></div>
+        </div>
+        <div class="actions">
+          <button class="button refresh" id="refresh" title="Refresh" aria-label="Refresh">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4.2.2a7.2 7.2 0 0 1 12.1-5L20 12m-16 0 3.1 4.8a7.2 7.2 0 0 0 12.1-5"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button class="button primary" id="check" disabled>
+            <svg class="play" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 11 7-11 7z"/></svg>
+            <span class="spinner" hidden></span><span id="check-label">Check now</span>
+          </button>
+        </div>
+      </div>
+      <nav class="tabs" aria-label="Dashboard views">
+        <button type="button" data-tab="overview" aria-current="page">Overview</button>
+        <button type="button" data-tab="slop">Slop</button>
+        <button type="button" data-tab="worktrees">Worktrees</button>
+        <button type="button" data-tab="setup">Setup <span>&amp; Config</span></button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell dashboard" id="content">
+    <div id="sibling" class="banner" hidden><span>Inspecting another worktree</span><button class="button small" id="back">Back to current</button></div>
+    <div class="banner danger" id="error" role="alert" hidden></div>
+    <div id="view"><p class="empty" role="status">Loading workspace…</p></div>
+  </main>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <template id="gauge">
+    <svg viewBox="0 0 128 128" role="img">
+      <circle class="gauge-grid" cx="64" cy="64" r="61" pathLength="60"/>
+      <circle class="gauge-track" cx="64" cy="64" r="52"/>
+      <circle class="gauge-value" cx="64" cy="64" r="52" pathLength="100"/>
+      <text class="gauge-number" x="64" y="69" text-anchor="middle">—</text>
+      <text class="gauge-scale" x="64" y="87" text-anchor="middle">OUT OF 100</text>
+    </svg>
+  </template>
+</body>
+</html>

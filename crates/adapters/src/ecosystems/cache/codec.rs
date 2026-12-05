@@ -186,6 +186,7 @@ mod tests {
             CheckKind::Unused,
             CheckKind::Test,
             CheckKind::Mutation,
+            CheckKind::Slop,
         ];
         let tools = kinds
             .iter()

@@ -38,6 +38,7 @@ DIAGRAMS = {"workflow", "lane", "hookah-lane", "timeline", "outcomes", "mutation
 DESCRIPTIONS = {
     "README.md": "what hookah is, install commands, and a quick start",
     "setup/agents.md": "the exact procedure an agent follows to install and configure hookah",
+    "setup/plugins/t3code.md": "run the Hookah dashboard inside the T3 Code Browser panel",
     "setup/update.md": "how hookah updates itself from the official releases, hookah update, opting out, and the security model",
     "setup/uninstall.md": "hookah uninstall, the manual removal per harness, and how to verify that nothing is left",
     "configuration.md": "per-project tool environment, budgets, and the cache",

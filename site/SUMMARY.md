@@ -23,6 +23,7 @@
 - [OpenClaw](setup/assistants/openclaw.md)
 - [Pi](setup/plugins/pi.md)
 - [Orca](setup/plugins/orca.md)
+- [T3 Code](setup/plugins/t3code.md)
 
 # Reference
 

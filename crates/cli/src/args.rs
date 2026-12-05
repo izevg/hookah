@@ -3,6 +3,7 @@
 //! - `hookah check <path>...`: run the edit phase on files directly (for humans and CI).
 //! - `hookah check --changed`: run the stop phase over everything changed in a project.
 //! - `hookah slop [PATHS...] [--json]`: audit source sloppiness without running external checks.
+//! - `hookah ui`: run the local dashboard or configure its T3 Code action.
 //! - `hookah status [--json]`: print the latest recorded outcome of each project under a directory.
 //! - `hookah hook <harness>`: read a harness hook payload from stdin and answer in that
 //!   harness's protocol.
@@ -59,6 +60,8 @@ pub enum Command {
     },
     /// Audit source sloppiness and optionally enforce score limits.
     Slop(SlopArgs),
+    /// Open a local quality dashboard or configure it as a T3 Code preview.
+    Ui(UiArgs),
     /// Print the latest check outcome recorded for the project at a directory and for the projects
     /// nested below it. Reads what the hooks recorded; runs no checks.
     Status {
@@ -144,6 +147,30 @@ pub enum Command {
         /// File or directory to inspect.
         path: PathBuf,
     },
+}
+
+/// Arguments of `hookah ui`.
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Project or worktree directory. Defaults to the current directory.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Loopback port. Defaults to the first available port in 43117–43130.
+    #[arg(long, value_name = "N")]
+    pub port: Option<u16>,
+
+    /// Launch the system browser after the dashboard starts.
+    #[arg(long)]
+    pub open: bool,
+
+    /// Print the T3 Code script entry and exit.
+    #[arg(long, conflicts_with = "open")]
+    pub print_t3_json: bool,
+
+    /// Create or update the T3 Code script entry in t3.json and exit.
+    #[arg(long, conflicts_with_all = ["open", "print_t3_json"])]
+    pub install_t3: bool,
 }
 
 /// Arguments of `hookah slop`.
@@ -354,6 +381,36 @@ pub enum PluginKind {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_ui_defaults_and_server_options() {
+        let parse = |args| match Cli::try_parse_from(args).unwrap().command {
+            Command::Ui(args) => args,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        let defaults = parse(vec!["hookah", "ui"]);
+        assert!(defaults.root.is_none() && defaults.port.is_none());
+        assert!(!defaults.open && !defaults.print_t3_json && !defaults.install_t3);
+        let options = parse(vec![
+            "hookah", "ui", "--root", "project", "--port", "0", "--open",
+        ]);
+        assert_eq!(options.root, Some("project".into()));
+        assert_eq!(options.port, Some(0));
+        assert!(options.open);
+    }
+
+    #[test]
+    fn ui_requires_a_valid_port_and_disallows_combining_action_flags() {
+        for (one, other) in [
+            ("--open", "--print-t3-json"),
+            ("--open", "--install-t3"),
+            ("--print-t3-json", "--install-t3"),
+        ] {
+            let error = Cli::try_parse_from(["hookah", "ui", one, other]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Cli::try_parse_from(["hookah", "ui", "--port", "65536"]).is_err());
+    }
 
     #[test]
     fn version_flag_prints_the_cargo_version() {

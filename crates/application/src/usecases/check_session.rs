@@ -301,7 +301,7 @@ impl<'a> CheckSession<'a> {
         log: &mut RunLog,
     ) -> Option<u8> {
         let config = self.ports.slop.config_for(project);
-        if config.mode == SlopMode::Off || touched.is_empty() {
+        if config.mode == SlopMode::Off {
             return None;
         }
         let project_slop = match self.ports.slop.analyze_project(project, &config) {
@@ -1200,9 +1200,11 @@ mod tests {
         use hookah_domain::status::Standing;
         let mut w = world();
         w.files = vec![];
+        w.slop_config.mode = SlopMode::Warn;
         let failing = Verdict::Degraded("old".into());
         record(&w.ports(), Path::new("/r"), Phase::Edit, &failing, None);
         assert_eq!(run(&w), Outcome::pass());
+        assert_eq!(w.slop_project_calls.get(), 0);
         let statuses = w.statuses.borrow();
         assert_eq!(statuses[Path::new("/r")].standing, Standing::Pass);
         assert_eq!(statuses[Path::new("/r")].phase, Phase::Stop);

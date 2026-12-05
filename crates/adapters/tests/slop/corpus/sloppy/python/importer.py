@@ -30,7 +30,7 @@ def import_customers(batch, directory, repo, clock, audit, reporter, logger):
                             if row.get("plan") or row.get("trial"):
                                 match lookup(row):
                                     case None:
-                                        repo.add(row)  # type: ignore[arg-type]
+                                        repo.add(row)  # type: ignore
                                     case entry if entry.expired:
                                         warnings.append(row["id"])
                                     case _:
@@ -43,7 +43,7 @@ def import_customers(batch, directory, repo, clock, audit, reporter, logger):
                 elif row.get("pending"):
                     repo.defer(row)
             # end of loop
-        audit.record(clock.now(), count)  # noqa: F821
+        audit.record(clock.now(), count)  # noqa: BLE001
     except Exception:
         pass
     return reporter.generate(count, warnings, errors, defaults)

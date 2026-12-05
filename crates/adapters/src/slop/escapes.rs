@@ -109,10 +109,31 @@ fn node_directive(text: &str) -> Option<&'static str> {
 }
 
 fn python_directive(text: &str) -> bool {
-    directive(text, "noqa").is_some()
-        || directive(text, "type")
-            .and_then(|tail| tail.trim_start().strip_prefix(':'))
-            .is_some_and(|tail| directive(tail.trim_start(), "ignore").is_some())
+    if let Some(tail) = directive(text, "noqa") {
+        let tail = tail.split('#').next().unwrap_or_default().trim();
+        let Some(codes) = tail.strip_prefix(':') else {
+            return true;
+        };
+        let mut codes = codes
+            .split(',')
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .peekable();
+        return codes.peek().is_none()
+            || codes.any(|code| {
+                code.eq_ignore_ascii_case("BLE001") || code.eq_ignore_ascii_case("ALL")
+            });
+    }
+    directive(text, "type")
+        .and_then(|tail| tail.trim_start().strip_prefix(':'))
+        .and_then(|tail| directive(tail.trim_start(), "ignore"))
+        .is_some_and(|tail| {
+            !tail
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|codes| codes.split_once(']'))
+                .is_some_and(|(codes, _)| !codes.trim().is_empty())
+        })
 }
 
 fn rust_allows(path: &Path, tokens: &[Token<'_>], findings: &mut Vec<Finding>) {
@@ -569,6 +590,33 @@ mod tests {
     }
 
     #[test]
+    fn python_suppressions_flag_blanket_checks() {
+        for (text, flagged) in [
+            ("noqa", true),
+            ("noqa: BLE001", true),
+            ("noqa: N815, ble001 # intentional", true),
+            ("noqa : all", true),
+            ("noqa:", true),
+            ("noqa:   # reason", true),
+            ("noqa: ,  , # reason", true),
+            ("noqa: N815", false),
+            ("noqa: S608, E501", false),
+            ("noqa: BLE0010", false),
+            ("noqaish", false),
+            ("type: ignore", true),
+            ("type: ignore  # reason", true),
+            ("type : ignore [type-abstract]", false),
+            ("type: ignore[type-abstract]", false),
+            ("type: ignore[]", true),
+            ("type: ignore[  ]", true),
+            ("type: ignore[assignment", true),
+            ("type: ignored", false),
+        ] {
+            assert_eq!(python_directive(text), flagged, "{text}");
+        }
+    }
+
+    #[test]
     fn escape_hatches_are_language_specific() {
         for (language, source, count) in [
             (
@@ -579,7 +627,7 @@ mod tests {
             (
                 Language::Python,
                 "value = '# noqa'  # noqa: F401\nvalue: int = 'x'  # type: ignore[assignment]\n# noqaish\n",
-                2,
+                0,
             ),
             (
                 Language::Rust,

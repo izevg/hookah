@@ -148,6 +148,7 @@ mod tests {
             codes: vec![1; 20],
             lines: (1..=20).map(|line| (line, line)).collect(),
             cuts: Vec::new(),
+            declaration_starts: Vec::new(),
         };
         let inputs = ["a.ts", "b.ts", "c.ts"].map(|path| Input {
             path: Path::new(path),

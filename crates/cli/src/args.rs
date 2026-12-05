@@ -203,6 +203,10 @@ pub struct SlopArgs {
     /// Maximum number of file rows. Defaults to 10 in text and unlimited in JSON.
     #[arg(long, value_name = "N")]
     pub top: Option<usize>,
+
+    /// Include test files in the text table.
+    #[arg(long)]
+    pub include_tests: bool,
 }
 
 /// Arguments of `hookah setup`.

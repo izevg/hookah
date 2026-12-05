@@ -31,8 +31,7 @@ impl BraceLexer<'_> {
             if byte.is_ascii_whitespace() {
                 self.scanner.advance(1);
             } else if let Some((end, closed, doc)) = comment(input, self.language) {
-                self.scanner.lexed.incomplete |= !closed;
-                self.scanner.comment(end, doc);
+                self.emit_comment(end, closed, doc);
             } else if self.language == Language::Node && byte == b'`' {
                 self.template(depth);
                 self.expression_start = false;
@@ -40,8 +39,7 @@ impl BraceLexer<'_> {
                 self.jsx_element(depth);
                 self.expression_start = false;
             } else if let Some((end, closed)) = literal(input, self.language) {
-                self.scanner.lexed.incomplete |= !closed;
-                self.scanner.token(end, TokenClass::LITERAL);
+                self.emit_literal(end, closed);
                 self.expression_start = false;
             } else if byte == b'/'
                 && self.language == Language::Node
@@ -76,6 +74,16 @@ impl BraceLexer<'_> {
         if interpolation {
             self.scanner.lexed.incomplete = true;
         }
+    }
+
+    fn emit_comment(&mut self, end: usize, closed: bool, doc: bool) {
+        self.scanner.lexed.incomplete |= !closed;
+        self.scanner.comment(end, doc);
+    }
+
+    fn emit_literal(&mut self, end: usize, closed: bool) {
+        self.scanner.lexed.incomplete |= !closed;
+        self.scanner.token(end, TokenClass::LITERAL);
     }
 
     fn word(&mut self, word: &str) {
@@ -172,6 +180,9 @@ impl BraceLexer<'_> {
         let name = &name[..jsx_name_len(name)];
         if !name.is_empty() {
             self.scanner.token(name.len(), TokenClass::IDENT);
+            if self.language == Language::Node && self.scanner.first() == Some(b'<') {
+                self.jsx_type_args(depth);
+            }
         }
         while let Some(byte) = self.scanner.first() {
             let input = self.scanner.rest();
@@ -204,6 +215,54 @@ impl BraceLexer<'_> {
                 }
             }
             debug_assert!(self.scanner.rest().len() < input.len());
+        }
+        self.scanner.lexed.incomplete = true;
+    }
+
+    fn jsx_type_args(&mut self, depth: usize) {
+        let mut delimiters = Vec::new();
+        while let Some(byte) = self.scanner.first() {
+            let input = self.scanner.rest();
+            if byte.is_ascii_whitespace() {
+                self.scanner.advance(1);
+            } else if let Some((end, closed, doc)) = comment(input, self.language) {
+                self.emit_comment(end, closed, doc);
+            } else if byte == b'`' {
+                self.template(depth);
+            } else if let Some((end, closed)) = literal(input, self.language) {
+                self.emit_literal(end, closed);
+            } else if byte.is_ascii_digit() {
+                self.scanner.token(number_len(input), TokenClass::LITERAL);
+            } else if let n @ 1.. = word_len(input) {
+                let word = &input[..n];
+                self.scanner.token(n, word_class(self.language, word));
+            } else {
+                let text = match byte {
+                    b'<' => {
+                        delimiters.push(b'>');
+                        "<"
+                    }
+                    b'(' | b'{' | b'[' => {
+                        delimiters.push(match byte {
+                            b'(' => b')',
+                            b'{' => b'}',
+                            _ => b']',
+                        });
+                        &input[..1]
+                    }
+                    b'>' | b')' | b'}' | b']' if delimiters.last() == Some(&byte) => {
+                        delimiters.pop();
+                        &input[..1]
+                    }
+                    // The arrow is one token, so its '>' cannot close the type arguments.
+                    _ => symbol(input),
+                };
+                self.scanner.token(text.len(), symbol_class(text));
+            }
+            debug_assert!(self.scanner.rest().len() < input.len());
+            if delimiters.is_empty() {
+                return;
+            }
         }
         self.scanner.lexed.incomplete = true;
     }
@@ -278,7 +337,9 @@ fn jsx_open(input: &str) -> bool {
         return !rest[..len].chars().next().is_some_and(char::is_uppercase)
             || !next.trim_start().starts_with('(');
     }
-    rest[len..].starts_with(char::is_whitespace) || tail.starts_with("/>")
+    rest[len..].starts_with('<')
+        || rest[len..].starts_with(char::is_whitespace)
+        || tail.starts_with("/>")
 }
 
 fn jsx_name_len(input: &str) -> usize {
@@ -438,6 +499,82 @@ mod tests {
 
     fn tokens<'a>(lexed: &Lexed<'a>) -> Vec<(&'a str, bool)> {
         lexed.tokens.iter().map(|t| (t.text, t.literal())).collect()
+    }
+
+    #[test]
+    fn jsx_generic_type_arguments_preserve_tag_boundaries() {
+        for source in [
+            "export const X = () => <B<T> x={1} />;",
+            "export const X = () => <A><B x={1} /></A>;",
+            "export const X = () => <A><B<T> x={1} /></A>;",
+            "export const X = () => <A><B<T>></B></A>;",
+            "export const X = () => <A><B<Map<string, (v: number) => boolean>> x={1} /></A>;",
+            r#"export const X = () => <B<{ key: ["<", `>`] /* > */ }> x={1} />;"#,
+            "export const X = () => <B<Pick<T, keyof T> // >
+> />;",
+        ] {
+            let result = lex(source, Language::Node, true);
+            assert!(!result.incomplete, "{source}");
+            assert!(result.tokens.last().is_some_and(|token| token.is(";")));
+        }
+        for source in [
+            "export const X = () => <A><B<T",
+            "<B<[x>> />",
+            "<B<[1> />",
+            "<B<(v: number> />",
+            "<B<{key: number> />",
+            "<B<'unclosed\n> />",
+        ] {
+            assert!(lex(source, Language::Node, true).incomplete, "{source}");
+        }
+    }
+
+    #[test]
+    fn jsx_generic_lexer_preserves_type_tokens_and_resumes_at_attributes() {
+        let source = r#"<B<Map<string, (v: [1, '>', `>`]) => { key: number }> /* > */ > x={1} />"#;
+        let result = lex(source, Language::Node, true);
+        assert!(!result.incomplete);
+        assert_eq!(
+            tokens(&result),
+            [
+                ("<", false),
+                ("B", false),
+                ("<", false),
+                ("Map", false),
+                ("<", false),
+                ("string", false),
+                (",", false),
+                ("(", false),
+                ("v", false),
+                (":", false),
+                ("[", false),
+                ("1", true),
+                (",", false),
+                ("'>'", true),
+                (",", false),
+                ("`>`", true),
+                ("]", false),
+                (")", false),
+                ("=>", false),
+                ("{", false),
+                ("key", false),
+                (":", false),
+                ("number", false),
+                ("}", false),
+                (">", false),
+                (">", false),
+                ("x", false),
+                ("=", false),
+                ("{", false),
+                ("1", true),
+                ("}", false),
+                ("/>", false),
+            ]
+        );
+        assert_eq!(result.comments.len(), 1);
+        assert_eq!(result.comments[0].text, "/* > */");
+        let java = lex("<B<T> x={1} />", Language::Java, true);
+        assert!(java.incomplete);
     }
 
     #[test]

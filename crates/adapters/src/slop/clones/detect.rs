@@ -202,6 +202,17 @@ fn extend(
     Ok(Some(length))
 }
 
+fn is_boilerplate(slice: &[u32]) -> bool {
+    (1..=8).any(|period| {
+        if slice.len() < period * 3 {
+            return false;
+        }
+        let repeated = &slice[period..];
+        let matches = repeated.iter().zip(slice).filter(|(a, b)| a == b).count();
+        matches * 10 >= repeated.len() * 9
+    })
+}
+
 fn insert_group(
     inputs: &[Input<'_>],
     candidates: &mut Vec<Group>,
@@ -223,10 +234,23 @@ fn insert_group(
             return Ok(());
         }
     }
-    candidates.push(Group {
-        length,
-        members: vec![left, right],
-    });
+    let source = inputs[right.file].source;
+    let start = right.start;
+    let end = start + length;
+    // Preserve executable declarations that happen to repeat the same token pattern.
+    let next_declaration = source
+        .declaration_starts
+        .partition_point(|&index| index < start);
+    let includes_declaration = source
+        .declaration_starts
+        .get(next_declaration)
+        .is_some_and(|&index| index < end);
+    if includes_declaration || !is_boilerplate(&source.codes[start..end]) {
+        candidates.push(Group {
+            length,
+            members: vec![left, right],
+        });
+    }
     Ok(())
 }
 
@@ -242,7 +266,52 @@ mod tests {
             codes: codes.into(),
             lines: (1..=codes.len() as u32).map(|line| (line, line)).collect(),
             cuts: Vec::new(),
+            declaration_starts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn periodicity_requires_three_repeats_and_at_least_ninety_percent_matches() {
+        assert!(!is_boilerplate(&[1, 2, 1, 2, 1]));
+        assert!(is_boilerplate(&[1, 2, 1, 2, 1, 2]));
+        assert!(!is_boilerplate(&[1, 2, 3, 4, 5, 6, 7, 8, 9].repeat(3)));
+        assert!(is_boilerplate(&[1, 2, 3, 4, 5, 6, 7, 8].repeat(3)));
+        assert!(is_boilerplate(&[1, 1, 1]));
+        let mut at_threshold = [1; 11];
+        at_threshold[0] = 2;
+        assert!(is_boilerplate(&at_threshold));
+        at_threshold[10] = 3;
+        assert!(!is_boilerplate(&at_threshold));
+    }
+
+    #[test]
+    fn declarations_outside_a_periodic_span_do_not_protect_it() {
+        let plain = source(&[8, 1, 1, 1, 1, 9]);
+        let wrapped = Source {
+            declaration_starts: vec![0, 5],
+            ..source(&[8, 1, 1, 1, 1, 9])
+        };
+        let inputs = [
+            Input {
+                path: Path::new("plain.ts"),
+                source: &plain,
+            },
+            Input {
+                path: Path::new("wrapped.ts"),
+                source: &wrapped,
+            },
+        ];
+        let mut candidates = Vec::new();
+        insert_group(
+            &inputs,
+            &mut candidates,
+            Member { file: 0, start: 1 },
+            Member { file: 1, start: 1 },
+            4,
+            &mut 100,
+        )
+        .unwrap();
+        assert!(candidates.is_empty());
     }
 
     #[test]

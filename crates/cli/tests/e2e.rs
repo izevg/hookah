@@ -274,6 +274,35 @@ fn slop_reports_a_clean_project_in_text_and_json() {
 }
 
 #[test]
+fn slop_text_top_prefers_production_files_and_can_include_tests() {
+    let f = slop_fixture("slop-top");
+    fs::create_dir(f.root.join("tests")).unwrap();
+    f.write("tests/calibration.rs", &"// ✅ Noisy banner\n".repeat(20));
+
+    let top = stdout(&audit(&f, &["--top", "1", "--report-limit", "0"]));
+    assert!(top.contains("src/calc.rs"), "{top}");
+    assert!(!top.contains("tests/calibration.rs"), "{top}");
+
+    let with_tests = stdout(&audit(
+        &f,
+        &["--top", "1", "--include-tests", "--report-limit", "0"],
+    ));
+    assert!(with_tests.contains("tests/calibration.rs"), "{with_tests}");
+    assert!(!with_tests.contains("src/calc.rs"), "{with_tests}");
+
+    let json = audit_json(&audit(&f, &["--top", "1", "--json"]), 0);
+    assert_eq!(json["files"][0]["path"], "tests/calibration.rs");
+    assert_eq!(json["files"][0]["is_test"], true);
+
+    let tests_only = stdout(&audit(&f, &["tests/", "--top", "1"]));
+    assert!(
+        tests_only
+            .lines()
+            .any(|line| line.starts_with("tests/calibration.rs "))
+    );
+}
+
+#[test]
 fn slop_reports_realistic_rust_debt_in_text_and_json() {
     let f = slop_fixture("slop-debt");
     introduce_slop(&f, "02-slop-warn-stop");

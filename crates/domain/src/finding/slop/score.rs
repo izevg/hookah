@@ -28,6 +28,14 @@ pub fn normalize_density(value: f64, saturates_at: f64) -> f64 {
     (value / saturates_at).clamp(0.0, 1.0) * 100.0
 }
 
+pub fn normalize_smooth_ratio(ratio: f64, midpoint: f64) -> f64 {
+    if midpoint <= 0.0 || ratio <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ratio.min(1.0);
+    100.0 * ((1.0 + midpoint) * ratio / (ratio + midpoint))
+}
+
 pub fn normalize_count(count: u32, scale: f64) -> f64 {
     let b = (f64::from(count) / scale).ln_1p();
     100.0 * b / (1.0 + b)
@@ -76,6 +84,7 @@ struct Debt {
     sloc: u32,
     comments: u32,
     escapes: u32,
+    swallowed_errors: u32,
     eroded_count: u32,
     eroded_mass: f64,
     total_mass: f64,
@@ -86,9 +95,9 @@ impl Debt {
     fn add(&mut self, file: &FileSlop, thresholds: &SlopThresholds) {
         self.sloc = self.sloc.saturating_add(file.sloc);
         self.comments = self.comments.saturating_add(file.slop_comment_count);
-        self.escapes = self
-            .escapes
-            .saturating_add(file.escape_count)
+        self.escapes = self.escapes.saturating_add(file.escape_count);
+        self.swallowed_errors = self
+            .swallowed_errors
             .saturating_add(file.swallowed_error_count);
         self.partial |= matches!(file.state, AnalysisState::Incomplete(_));
         for function in &file.functions {
@@ -121,7 +130,7 @@ impl Debt {
         let duplication_score = if incomplete {
             100.0
         } else {
-            (normalize_density(density(cloned_lines), 0.15) + count(groups, 15.0)) / 2.0
+            (normalize_smooth_ratio(density(cloned_lines), 0.10) + count(groups, 15.0)) / 2.0
         };
         let duplication_summary = match duplication {
             AnalysisState::Incomplete(reason) => {
@@ -129,11 +138,14 @@ impl Debt {
             }
             _ => format!("{cloned_lines} duplicated lines in {groups} clone groups"),
         };
+        let weighted_escapes = self
+            .escapes
+            .saturating_add(self.swallowed_errors.saturating_mul(2));
         let measurements = [
             (
                 "complexity-erosion",
                 0.45,
-                (normalize_density(erosion, 0.25) + count(self.eroded_count, 20.0)) / 2.0,
+                (normalize_smooth_ratio(erosion, 0.20) + count(self.eroded_count, 20.0)) / 2.0,
                 false,
                 format!("{} functions over the complexity limit", self.eroded_count),
             ),
@@ -155,9 +167,14 @@ impl Debt {
             (
                 "safety-escapes",
                 0.15,
-                (normalize_density(density(self.escapes), 0.05) + count(self.escapes, 15.0)) / 2.0,
+                (normalize_density(density(weighted_escapes), 0.05)
+                    + count(weighted_escapes, 15.0))
+                    / 2.0,
                 false,
-                format!("{} escape hatches and swallowed errors", self.escapes),
+                format!(
+                    "{} escape hatches and {} swallowed errors",
+                    self.escapes, self.swallowed_errors
+                ),
             ),
         ];
         let parts = measurements
@@ -236,6 +253,23 @@ mod tests {
     }
 
     #[test]
+    fn smooth_ratios_keep_increasing_after_the_previous_cutoff() {
+        for (midpoint, expected) in [(0.20, 72.0), (0.10, 82.5)] {
+            let points =
+                [0.0, 0.30, 0.60, 1.0].map(|ratio| normalize_smooth_ratio(ratio, midpoint));
+            assert_eq!(points[0], 0.0);
+            assert_eq!(normalize_smooth_ratio(-0.0, midpoint).to_bits(), 0);
+            assert_close(points[1], expected);
+            assert_eq!(points[3], 100.0);
+            assert!(points.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(normalize_smooth_ratio(2.0, midpoint), 100.0);
+            assert_eq!(normalize_smooth_ratio(-0.1, midpoint), 0.0);
+        }
+        assert_eq!(normalize_smooth_ratio(0.5, 0.0), 0.0);
+        assert_eq!(normalize_smooth_ratio(0.5, -1.0), 0.0);
+    }
+
+    #[test]
     fn point_allocation_preserves_matching_shares_and_rescales_other_totals() {
         let parts = [("a", 0.1), ("b", 0.3), ("c", 1.1)];
         assert_eq!(
@@ -289,7 +323,15 @@ mod tests {
         debt.add(&first, &thresholds);
         debt.add(&second, &thresholds);
 
-        assert_eq!((debt.sloc, debt.comments, debt.escapes), (200, 6, 5));
+        assert_eq!(
+            (
+                debt.sloc,
+                debt.comments,
+                debt.escapes,
+                debt.swallowed_errors
+            ),
+            (200, 6, 2, 3)
+        );
         assert_eq!(debt.eroded_count, 1);
         assert_eq!((debt.eroded_mass, debt.total_mass), (22.0, 122.0));
         assert!(debt.partial);
@@ -339,22 +381,22 @@ mod tests {
         for (score, index, expected) in [
             (
                 project_score,
-                37,
+                35,
                 [
-                    (38.391_595_020_322_57, 17.276_217_759_145_16, 17),
-                    (38.895_333_108_112_766, 9.723_833_277_028_191, 10),
+                    (30.774_297_111_899_73, 13.848_433_700_354_88, 14),
+                    (33.061_999_774_779_44, 8.265_499_943_694_86, 9),
                     (27.601_508_726_910_19, 4.140_226_309_036_528, 4),
-                    (36.170_539_631_107_33, 5.425_580_944_666_099, 6),
+                    (54.972_356_547_334_09, 8.245_853_482_100_113, 8),
                 ],
             ),
             (
                 file_score,
-                48,
+                46,
                 [
-                    (47.236_113_401_599_14, 21.256_251_030_719_614, 21),
-                    (50.238_845_648_271_14, 12.559_711_412_067_784, 13),
+                    (39.618_815_493_176_3, 17.828_466_971_929_334, 18),
+                    (44.405_512_314_937_8, 11.101_378_078_734_45, 11),
                     (44.924_732_097_974_776, 6.738_709_814_696_216, 7),
-                    (49.758_046_447_477_42, 7.463_706_967_121_612, 7),
+                    (68.254_090_364_212_71, 10.238_113_554_631_907, 10),
                 ],
             ),
         ] {
@@ -368,7 +410,7 @@ mod tests {
                 ),
                 ("duplication", "20 duplicated lines in 2 clone groups"),
                 ("ai-hygiene", "6 comment findings"),
-                ("safety-escapes", "5 escape hatches and swallowed errors"),
+                ("safety-escapes", "2 escape hatches and 3 swallowed errors"),
             ];
             for ((dimension, (normalized, exact_points, points)), (name, summary)) in
                 score.dimensions.iter().zip(expected).zip(labels)
@@ -381,6 +423,18 @@ mod tests {
                 assert_close(dimension.exact_points, exact_points);
             }
         }
+    }
+
+    #[test]
+    fn projects_without_functions_have_zero_complexity_erosion() {
+        let project = ProjectSlop {
+            duplication_state: AnalysisState::Complete,
+            ..ProjectSlop::default()
+        };
+
+        let score = score_project(&project, &SlopThresholds::default());
+
+        assert_eq!(score.dimensions[0].normalized, 0.0);
     }
 
     #[test]

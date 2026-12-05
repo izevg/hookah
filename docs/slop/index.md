@@ -9,7 +9,7 @@ compilers, linters, or language runtimes. Hook analysis fails open on internal e
 
 The sloppiness index runs from 0 to 100, with lower scores indicating less measured debt.
 Scoring version `0.1.0-provisional` combines four dimensions. Whole-project and changed-file
-scores use production files. Tests can still appear in the file breakdown and report findings.
+scores use production files. Tests can still report findings and appear in the JSON file breakdown.
 A single-file audit uses a file-specific scale and scores the selected file directly.
 
 | Dimension | Weight | Measures |
@@ -18,6 +18,11 @@ A single-file audit uses a file-specific scale and scores the selected file dire
 | Duplication | 25% | Density of duplicated source lines and the number of clone groups |
 | AI Hygiene | 15% | Number and density of comment findings |
 | Safety Escapes | 15% | Suppressions, unchecked operations, and swallowed errors |
+
+Complexity erosion and duplication each average a count score with a smooth ratio score. For a
+ratio `r` from 0 to 1, the ratio score is `100 × (1 + m) × r / (r + m)`, where `m` is 0.20
+for complexity erosion and 0.10 for duplication. A swallowed error counts twice as much as
+an escape hatch in the safety-escapes score.
 
 Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, and Java.
 The optional `ui_a11y` rule family checks common accessibility issues in HTML, CSS, JSX, and TSX.
@@ -57,18 +62,20 @@ Hooks report new discrete findings and report hotspots only when a metric exceed
 and worsens relative to its snapshot. Improvements and unchanged debt stay quiet. Stop also
 compares the project index with the session's starting index.
 
+Duplication compares code within the same language and skips repetitive data tables and
+import-only prologues. TypeScript and JavaScript, including TSX and JSX, are one language group.
 Duplication has a token budget of `max_tokens_budget = 2000000` and a matching work budget of
 `max_match_work_budget = 100000000`. An exhausted budget can produce a partial report
 (`partial: true`) and a degraded duplication row. Incomplete duplication receives the maximum
-duplication points so truncation cannot hide debt. Incomplete source analysis can also make the
-score partial.
+duplication points so truncation cannot hide debt. An incomplete source file marks the
+production score partial while leaving the project duplication score based on the clone results.
 
 See [configuration](../configuration.md#the-slop-table-for-native-analysis) to customize the defaults.
 
 ## CLI reference
 
 ```sh
-hookah slop [PATHS...] [--changed] [--root DIR] [--json] [--max-score N] [--fail-on-regression] [--top N]
+hookah slop [PATHS...] [--changed] [--root DIR] [--json] [--max-score N] [--fail-on-regression] [--top N] [--include-tests]
 ```
 
 With no paths, the audit scans the selected root, which defaults to the current directory. Paths
@@ -84,7 +91,8 @@ runs with the configured rules and thresholds even when hook mode is `off`.
 | `--json` | Emit one versioned JSON report on stdout |
 | `--max-score N` | Fail if the index exceeds `N`, an integer from 0 to 100 |
 | `--fail-on-regression` | Fail if the index exceeds the latest recorded status index plus `max_index_delta`. A missing status index leaves the gate open. |
-| `--top N` | Cap the file rows, ordered by descending score, descending SLOC, then path. The default is 10 in text and unlimited in JSON. |
+| `--top N` | Cap the file rows, ordered by descending score, descending SLOC, then path. The default is 10 in text and unlimited in JSON. Text shows production files by default and falls back to test files when the selection contains only tests. |
+| `--include-tests` | Include test files in the text table alongside production files. JSON always includes both, subject to `--top`. |
 | `--report-limit N` | Global limit on finding lines, with a `+N more` line when truncated. The default is 20. |
 
 Exit 0 means the audit finished and passed all requested gates. Exit 1 means a gate failed or

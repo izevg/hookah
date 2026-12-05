@@ -104,5 +104,5 @@ and session baselines intact.
 | `partial` | Boolean indicating incomplete analysis |
 | `changed_only` | Boolean indicating whether `--changed` scoped the audit |
 | `dimensions` | Four objects with string `dimension`, integer `points`, numeric `normalized` (percent, rounded to one decimal), boolean `degraded`, and string `summary` |
-| `files` | Objects with root-relative string `path` and integer `score`, `sloc`, `max_cc`, and `findings` |
+| `files` | Objects with root-relative string `path`, integer `score`, `sloc`, `max_cc`, and `findings`, and boolean `is_test` for test files |
 | `findings` | An array of formatted strings such as `src/calc.rs:8: [slop] warning: Decorative comment banner [slop/comment-banner]` |

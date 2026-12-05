@@ -45,6 +45,7 @@ export type SlopFileRow = {
   sloc: number
   maxCc: number
   findings: number
+  isTest: boolean
 }
 
 export type SlopSummary = {
@@ -53,6 +54,8 @@ export type SlopSummary = {
   scoringVersion: string
   dimensions: SlopDimensionRow[]
   topFiles: SlopFileRow[]
+  filesCount: number
+  findings: string[]
   findingsCount: number
 }
 
@@ -87,6 +90,12 @@ export type WorktreeList = {
   error: string | null
 }
 
+export type PluginSettings = {
+  hookahPath: string
+  setup: 'suggest' | 'auto' | 'off'
+  checkTimeoutSeconds: number
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Local worktrees in the focused project, with dashboard details on the focused row. */
@@ -95,9 +104,11 @@ declare module 'orca' {
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }
     'hookah.setup': { input: { workspaceId: string }; output: { ok: boolean; message: string } }
+    'hookah.settings.get': { output: PluginSettings }
+    'hookah.settings.set': { input: Partial<PluginSettings>; output: { settings: PluginSettings; error: string | null } }
   }
   interface PluginPanelEvents {
     /** Something changed: ask `hookah.list` again. */
-    'hookah.changed': { workspaceId: string | null }
+    'hookah.changed': { workspaceId: string | null; focusChanged?: boolean }
   }
 }

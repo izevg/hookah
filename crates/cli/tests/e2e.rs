@@ -241,12 +241,13 @@ fn assert_slop_v1(report: &serde_json::Value, root: &Path, changed: bool) {
         assert!(row["summary"].is_string());
     }
     for row in report["files"].as_array().unwrap() {
-        assert_eq!(row.as_object().unwrap().len(), 5);
+        assert_eq!(row.as_object().unwrap().len(), 6);
         assert!(row["path"].is_string());
         assert!(row["score"].as_u64().unwrap() <= 100);
         assert!(row["sloc"].is_u64());
         assert!(row["max_cc"].is_u64());
         assert!(row["findings"].is_u64());
+        assert!(row["is_test"].is_boolean());
     }
     assert!(
         report["findings"]

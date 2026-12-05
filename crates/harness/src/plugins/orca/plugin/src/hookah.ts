@@ -155,11 +155,14 @@ export function parseSlop(text: string): SlopSummary {
   const files = doc.files.map((row: unknown): SlopFileRow => {
     if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
         !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
-    return { path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings }
+    const isTest = typeof row.is_test === 'boolean' ? row.is_test : false
+    return { path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings, isTest }
   })
+  const production = files.filter((file) => !file.isTest)
   return {
     index: doc.index, partial: doc.partial, scoringVersion: doc.scoring_version, dimensions,
-    topFiles: files.sort((a, b) => b.score - a.score).slice(0, 5), findingsCount: doc.findings.length
+    topFiles: (production.length > 0 ? production : files).sort((a, b) => b.score - a.score || b.sloc - a.sloc).slice(0, 5),
+    filesCount: files.length, findings: doc.findings, findingsCount: doc.findings.length
   }
 }
 
@@ -328,21 +331,109 @@ export function label(s: { overall: Standing | null; problems: number }): Label 
   }
 }
 
-/** A plain-text report of a worktree, for the status command and the tooltip. */
-export function describe(name: string, projects: ProjectRow[]): string {
-  const recorded = projects.filter((p) => p.status !== null)
-  if (recorded.length === 0) return `${name}: hookah has not checked anything here yet`
-  const out: string[] = []
-  for (const { root, status } of recorded) {
-    if (status === null) continue
-    const head =
-      status.standing === 'fail'
-        ? `${status.problems} ${status.problems === 1 ? 'problem' : 'problems'}`
-        : status.standing === 'degraded'
-          ? `skipped${status.detail === null ? '' : ` (${status.detail})`}`
-          : 'ok'
-    out.push(`${recorded.length > 1 ? `${root}: ` : `${name}: `}${head} after the last ${status.phase} check`)
-    out.push(...status.lines.map((l) => `  ${l}`))
+export type WorktreeDiffSummary = {
+  name: string
+  branch: string | null
+  focused: boolean
+  sameProject: boolean
+  overall: Standing | null
+  problems: number
+  statusError: string | null
+  changedFilesCount: number | null
+  diffSlopIndex: number | null
+  diffFindingsCount: number | null
+  lines: string[]
+}
+
+const TOOLTIP_LIMIT = 256
+
+function tooltipLimit(maxLength: number): number {
+  return Number.isNaN(maxLength) ? TOOLTIP_LIMIT : Math.max(0, Math.min(TOOLTIP_LIMIT, Math.floor(maxLength)))
+}
+
+export function truncateTooltip(text: string, maxLength = TOOLTIP_LIMIT): string {
+  const limit = tooltipLimit(maxLength)
+  if (text.length <= limit) return text
+  if (limit <= 3) return '.'.repeat(limit)
+  return text.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/, '') + '...'
+}
+
+function attention(entry: WorktreeDiffSummary): number {
+  if (entry.overall === 'fail') return 2
+  return entry.statusError !== null || entry.overall === 'degraded' || (entry.changedFilesCount ?? 0) > 0 ? 1 : 0
+}
+
+function ordered(entries: WorktreeDiffSummary[]): WorktreeDiffSummary[] {
+  const diff = (entry: WorktreeDiffSummary) => entry.diffSlopIndex ?? entry.changedFilesCount ?? -1
+  return [...entries].sort((a, b) =>
+    Number(b.focused) - Number(a.focused) || attention(b) - attention(a) ||
+    diff(b) - diff(a) || (b.changedFilesCount ?? 0) - (a.changedFilesCount ?? 0) ||
+    Number(b.sameProject) - Number(a.sameProject) || a.name.localeCompare(b.name))
+}
+
+function singleLine(text: string): string {
+  return text.replace(/[\r\n\u2028\u2029]+/g, ' ').trim()
+}
+
+function statusText(entry: WorktreeDiffSummary, compact: boolean): string {
+  if (entry.statusError !== null) return compact ? 'status unavailable' : `Status unavailable (${singleLine(entry.statusError)})`
+  if (entry.overall === 'fail') {
+    return `${entry.problems} ${compact ? 'prob' : entry.problems === 1 ? 'problem' : 'problems'}`
   }
-  return out.join('\n')
+  if (entry.overall === 'pass') return compact ? 'ok' : 'Passed'
+  if (entry.overall === 'degraded') return compact ? 'skipped' : 'Skipped'
+  return compact ? 'unchecked' : 'Unchecked'
+}
+
+function diffText(entry: WorktreeDiffSummary, compact: boolean): string {
+  if (entry.changedFilesCount === null) return compact ? '' : 'diff unavailable'
+  if (entry.changedFilesCount === 0) return 'clean'
+  const count = `diff ${entry.changedFilesCount}f`
+  if (entry.diffSlopIndex === null) return count
+  return count + (compact ? ` slop ${entry.diffSlopIndex}` : `, slop ${entry.diffSlopIndex}/100`)
+}
+
+function statusAndDiff(entry: WorktreeDiffSummary, compact: boolean): string {
+  return [statusText(entry, compact), diffText(entry, compact)].filter(Boolean).join(', ')
+}
+
+/** The hover summary fits Orca's tooltip limit even for very long worktree names. */
+export function formatStatusTooltip(entries: WorktreeDiffSummary[], maxLength = TOOLTIP_LIMIT, unscanned = 0): string {
+  const [first, ...others] = ordered(entries)
+  if (first === undefined) return ''
+
+  const limit = tooltipLimit(maxLength)
+  const visible = others.filter((entry) => attention(entry) > 0)
+  const clean = others.filter((entry) => attention(entry) === 0 && entry.changedFilesCount === 0).length
+  const unknown = others.length - visible.length - clean + unscanned
+  const remainder = (shown: number) => {
+    const more = visible.length - shown + unknown
+    if (more > 0) return `\n+${more + clean} more`
+    if (clean === 0) return ''
+    return shown === 0
+      ? `\n${clean} other ${clean === 1 ? 'worktree' : 'worktrees'} clean`
+      : `\n+${clean} clean`
+  }
+
+  const prefix = first.focused ? '* ' : ''
+  const suffix = `: ${statusAndDiff(first, true)}`
+  const name = truncateTooltip(singleLine(first.name), limit - prefix.length - suffix.length - remainder(0).length)
+  let text = prefix + name + suffix
+  let shown = 0
+  for (const entry of visible) {
+    const line = `\n${singleLine(entry.name)}: ${statusAndDiff(entry, true)}`
+    if (text.length + line.length + remainder(shown + 1).length > limit) break
+    text += line
+    shown++
+  }
+  return truncateTooltip(text + remainder(shown), limit)
+}
+
+export function formatStatusReport(entries: WorktreeDiffSummary[]): string {
+  return ordered(entries).flatMap((entry) => {
+    const branch = entry.branch === null ? '' : ` (${singleLine(entry.branch)})`
+    const heading = `${entry.focused ? '* ' : ''}${singleLine(entry.name)}${branch}: ${statusAndDiff(entry, false)}`
+    const lines = entry.overall === 'fail' ? entry.lines.map(singleLine).filter((line) => line && !/^\+\d+ more$/.test(line)) : []
+    return [heading, ...lines.slice(0, 2).map((line) => `  ${line}`)]
+  }).join('\n')
 }

@@ -43,12 +43,12 @@ count scale.
 
 ### Why every dimension blends ratio and count (50 / 50)
 
-Every dimension averages two 0–100 sub-scores: a **ratio or density score** (concentration of debt)
-and a **count score** (total volume of debt):
+Every dimension averages two \\(0\text{–}100\\) sub-scores: a **ratio or density score**
+(concentration of debt) and a **count score** (total volume of debt):
 
-```text
-dimension_normalized = (ratio_or_density_score + count_score) / 2
-```
+\\[
+\text{dimension}\_{\text{norm}} = \frac{\text{ratio or density score} + \text{count score}}{2}
+\\]
 
 Blending both avoids two common failure modes of single-metric scores:
 
@@ -58,69 +58,71 @@ Blending both avoids two common failure modes of single-metric scores:
 
 ### The three normalization curves
 
-All sub-scores map raw measurements onto a `0..100` scale:
+All sub-scores map raw measurements onto a \\([0, 100]\\) scale:
 
 1. **Smooth ratio curve** — used for Complexity Erosion ratio and Duplication line share:
-   ```text
-   smooth(r, m) = 100 × (1 + m) × r / (r + m)     for r in [0, 1]
-   ```
-   Here `m` is the curve midpoint (`0.20` for Complexity Erosion, `0.10` for Duplication). At
-   `r = 0` the score is `0`; at `r = 1` it is `100`; and it keeps rising smoothly across the entire
-   range with **no flat plateau**. Reducing eroded mass from `60%` to `30%` immediately drops
-   `smooth(r, 0.20)` from `90.0` to `72.0`, so refactoring large hotspots shows up right away.
+   \\[
+   \text{smooth}(r, m) = 100 \cdot \frac{(1 + m) \cdot r}{r + m}, \qquad r \in [0, 1]
+   \\]
+   Here \\(m\\) is the curve midpoint (\\(0.20\\) for Complexity Erosion, \\(0.10\\) for Duplication).
+   At \\(r = 0\\) the score is \\(0\\); at \\(r = 1\\) it is \\(100\\); and it keeps rising smoothly
+   across the entire range with **no flat plateau**. Reducing eroded mass from 60% to 30%
+   immediately drops \\(\text{smooth}(r, 0.20)\\) from \\(90.0\\) to \\(72.0\\), so refactoring
+   large hotspots shows up right away.
 2. **Linear density curve** — used for AI Hygiene and Safety Escapes density:
-   ```text
-   linear(d, sat) = min(d / sat, 1) × 100
-   ```
-   Here `d = count / max(production_sloc, 1)`, saturating at `sat = 0.08` (8 comment findings per
-   100 SLOC) for AI Hygiene and `sat = 0.05` (5 weighted events per 100 SLOC) for Safety Escapes.
+   \\[
+   \text{linear}(d, s\_{\text{sat}}) = \min\left(\frac{d}{s\_{\text{sat}}}, 1\right) \cdot 100
+   \\]
+   Here \\(d = \text{count} / \max(\text{SLOC}\_{\text{prod}}, 1)\\), saturating at
+   \\(s\_{\text{sat}} = 0.08\\) (8 comment findings per 100 SLOC) for AI Hygiene and
+   \\(s\_{\text{sat}} = 0.05\\) (5 weighted events per 100 SLOC) for Safety Escapes.
 3. **Logarithmic count curve** — used in all four dimensions:
-   ```text
-   count_score(n, s) = 100 × b / (1 + b),   where b = ln(1 + n / s)
-   ```
+   \\[
+   \text{countScore}(n, s) = 100 \cdot \frac{b}{1 + b}, \qquad b = \ln\left(1 + \frac{n}{s}\right)
+   \\]
    Each extra issue raises the score, with diminishing increments as counts grow. Project audits use
-   scales `s = 20` (eroded functions), `15` (clone groups), `25` (comment findings), and `15`
-   (weighted safety escapes). Single-file audits use `s = 3` for every dimension so one messy file
-   is judged on a file-sized scale.
+   scales \\(s = 20\\) (eroded functions), \\(15\\) (clone groups), \\(25\\) (comment findings), and
+   \\(15\\) (weighted safety escapes). Single-file audits use \\(s = 3\\) for every dimension so one
+   messy file is judged on a file-sized scale.
 
 ### Dimension formulas
 
-- **Complexity Erosion (45%).** Every production function has a complexity mass:
-  ```text
-  mass(f) = cc × √sloc
-  ```
-  Using `cc × √sloc` gives a 200-line function with `cc = 20` much more weight than a 16-line helper
-  with `cc = 11`, while the square root keeps a long linear function from drowning out real branching
-  complexity. A function is *eroded* when `cc > max_cc` (default `10`). Let
-  `erosion = sum(eroded mass) / sum(all function mass)`:
-  ```text
-  complexity_erosion = (smooth(erosion, 0.20) + count_score(eroded_count, 20)) / 2
-  ```
-- **Duplication (25%).** Let `dup_ratio = duplicated_lines / max(production_sloc, 1)`:
-  ```text
-  duplication = (smooth(dup_ratio, 0.10) + count_score(clone_groups, 15)) / 2
-  ```
-  If clone detection exhausts its token or match-work budget, `duplication` is set to `100.0`
+- **Complexity Erosion (45%).** Every production function \\(f\\) has a complexity mass:
+  \\[
+  \text{mass}(f) = \text{CC}(f) \cdot \sqrt{\text{SLOC}(f)}
+  \\]
+  Using \\(\text{CC} \cdot \sqrt{\text{SLOC}}\\) gives a 200-line function with \\(\text{CC} = 20\\)
+  much more weight than a 16-line helper with \\(\text{CC} = 11\\), while the square root keeps a
+  long linear function from drowning out real branching complexity. A function is *eroded* when
+  \\(\text{CC}(f) > \text{maxCC}\\) (default \\(10\\)). Letting
+  \\(r\_{\text{erosion}} = \sum\_{\text{eroded}} \text{mass}(f) \big/ \sum\_{\text{all}} \text{mass}(f)\\):
+  \\[
+  \text{CE} = \frac{\text{smooth}(r\_{\text{erosion}}, 0.20) + \text{countScore}(n\_{\text{eroded}}, 20)}{2}
+  \\]
+- **Duplication (25%).** Letting \\(r\_{\text{dup}} = \text{duplicated lines} / \max(\text{SLOC}\_{\text{prod}}, 1)\\):
+  \\[
+  \text{DUP} = \frac{\text{smooth}(r\_{\text{dup}}, 0.10) + \text{countScore}(n\_{\text{groups}}, 15)}{2}
+  \\]
+  If clone detection exhausts its token or match-work budget, \\(\text{DUP}\\) is set to \\(100.0\\)
   (`degraded: true`) so budget truncation can never disguise duplicated code as clean.
-- **AI Hygiene (15%).** Let `comment_density = slop_comments / max(production_sloc, 1)`:
-  ```text
-  ai_hygiene = (linear(comment_density, 0.08) + count_score(slop_comments, 25)) / 2
-  ```
+- **AI Hygiene (15%).** Letting \\(d\_{\text{comments}} = n\_{\text{comments}} / \max(\text{SLOC}\_{\text{prod}}, 1)\\):
+  \\[
+  \text{AI} = \frac{\text{linear}(d\_{\text{comments}}, 0.08) + \text{countScore}(n\_{\text{comments}}, 25)}{2}
+  \\]
 - **Safety Escapes (15%).** Swallowed errors carry twice the weight of an explicit suppression or
-  escape hatch (`weighted_escapes = escape_hatches + 2 × swallowed_errors`):
-  ```text
-  safety_escapes = (linear(weighted_escapes / max(production_sloc, 1), 0.05)
-                    + count_score(weighted_escapes, 15)) / 2
-  ```
+  escape hatch (\\(w\_{\text{esc}} = n\_{\text{escapes}} + 2 \cdot n\_{\text{swallowed}}\\)):
+  \\[
+  \text{SE} = \frac{\text{linear}\left(w\_{\text{esc}} / \max(\text{SLOC}\_{\text{prod}}, 1), 0.05\right) + \text{countScore}(w\_{\text{esc}}, 15)}{2}
+  \\]
 
 ### Whole-number points (Largest Remainder apportionment)
 
-Each dimension contributes `exact_points = weight × dimension_normalized`. The overall index is
-`round_half_up(sum of exact_points)` (`floor(total + 0.5)`, clamped to `0..100`). To guarantee that
+Each dimension contributes \\(p\_i = w\_i \cdot \text{dimension}\_i\\). The overall index is
+\\(\text{index} = \text{clamp}(\lfloor \sum\_i p\_i + 0.5 \rfloor, 0, 100)\\). To guarantee that
 the four integer point values displayed in the CLI and dashboards **always add up to `index`**,
 Hookah uses Hamilton (Largest Remainder) apportionment: each dimension first takes
-`floor(exact_points)`, and the remaining points go to the dimensions with the largest fractional
-parts (breaking exact ties alphabetically by dimension name).
+\\(\lfloor p\_i \rfloor\\), and the remaining points go to the dimensions with the largest fractional
+parts \\(p\_i - \lfloor p\_i \rfloor\\) (breaking exact ties alphabetically by dimension name).
 
 ### Worked example
 

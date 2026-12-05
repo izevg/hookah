@@ -12,6 +12,7 @@ git-repository-url = "https://github.com/izevg/hookah"
 default-theme = "light"
 preferred-dark-theme = "navy"
 additional-css = ["theme/hookah.css"]
+mathjax-support = true
 
 [output.html.search]
 enable = true

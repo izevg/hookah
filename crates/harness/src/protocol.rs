@@ -278,15 +278,30 @@ fn missing_tools(outcome: &Outcome) -> Vec<&MissingTool> {
         .collect()
 }
 
-/// Model context for a non-blocking edit: re-read any files the formatter rewrote.
+/// Non-blocking advisory lines in their original order.
+pub fn advisory_warnings(outcome: &Outcome) -> Vec<String> {
+    outcome
+        .notices
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::Advisory(message) => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Model context for a non-blocking edit: rewrite notices followed by advisories.
 pub fn edit_context(outcome: &Outcome) -> Option<String> {
     let files = rewritten_files(outcome);
-    (!files.is_empty()).then(|| {
-        format!(
+    let mut lines = Vec::new();
+    if !files.is_empty() {
+        lines.push(format!(
             "hookah reformatted {}. Re-read before editing.",
             files.join(", ")
-        )
-    })
+        ));
+    }
+    lines.extend(advisory_warnings(outcome));
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// One user-facing line per missing tool: `name (kind): hint`.
@@ -315,6 +330,13 @@ pub fn degraded_warnings(outcome: &Outcome) -> Vec<String> {
     if let Verdict::Degraded(reason) = &outcome.verdict {
         warnings.push(format!("hookah: checks incomplete: {reason}"));
     }
+    warnings
+}
+
+/// User-facing warnings for a non-blocking stop, including advisories.
+pub fn stop_warnings(outcome: &Outcome) -> Vec<String> {
+    let mut warnings = degraded_warnings(outcome);
+    warnings.extend(advisory_warnings(outcome));
     warnings
 }
 
@@ -445,6 +467,112 @@ mod tests {
 
         let merged = merge_outcomes(vec![first, second], 20);
         assert_eq!(merged.notices, [missing, rewrite_a, rewrite_b]);
+    }
+
+    #[test]
+    fn advisories_join_edit_context_and_remain_separate_from_runtime_warnings() {
+        let outcome = Outcome {
+            verdict: Verdict::Pass,
+            notices: vec![
+                Notice::FileRewritten("a.rs".into()),
+                Notice::Advisory("a.rs:3: Slop".into()),
+                Notice::Advisory("+2 more".into()),
+            ],
+        };
+        assert_eq!(advisory_warnings(&outcome), ["a.rs:3: Slop", "+2 more"]);
+        assert_eq!(
+            edit_context(&outcome).as_deref(),
+            Some("hookah reformatted a.rs. Re-read before editing.\na.rs:3: Slop\n+2 more")
+        );
+        assert!(degraded_warnings(&outcome).is_empty());
+    }
+
+    #[test]
+
+    fn advisory_responses_are_non_blocking_in_each_supported_phase() {
+        use crate::{
+            antigravity, claude, codex, cursor, hermes, kimi, openclaw, opencode, pi, qoder, zcode,
+        };
+
+        let edit = Invocation::Edit(EditRequest::new("/w/a.rs", "/w"));
+        let stop = Invocation::Stop {
+            request: StopRequest::new("/w"),
+            already_continuing: false,
+        };
+        let advisory = "a.rs:3: Slop";
+        for verdict in [
+            Verdict::Pass,
+            Verdict::Degraded("other check failed".into()),
+        ] {
+            let outcome = Outcome {
+                verdict,
+                notices: vec![Notice::Advisory(advisory.into())],
+            };
+            let edit_channel = |response: Response, expected: &str| {
+                assert_eq!(response.exit_code, 0);
+                assert!(response.stdout.contains(expected), "{response:?}");
+                assert_eq!(response.stdout.matches(advisory).count(), 1, "{response:?}");
+                assert!(!response.stderr.contains(advisory), "{response:?}");
+                assert!(!response.stdout.contains(r#""block":true"#), "{response:?}");
+                assert!(
+                    !response.stdout.contains(r#""decision":"block""#),
+                    "{response:?}"
+                );
+            };
+            let stop_channel = |response: Response| {
+                assert_eq!(response.exit_code, 0);
+                assert!(
+                    response.stdout.contains(advisory) || response.stderr.contains(advisory),
+                    "{response:?}"
+                );
+                assert!(!response.stdout.contains(r#""block":true"#), "{response:?}");
+                assert!(
+                    !response.stdout.contains(r#""decision":"block""#),
+                    "{response:?}"
+                );
+                assert!(
+                    !response.stdout.contains(r#""decision":"continue""#),
+                    "{response:?}"
+                );
+                assert!(
+                    !response.stdout.contains("followup_message"),
+                    "{response:?}"
+                );
+            };
+            for harness in [
+                &claude::Claude as &dyn Harness,
+                &codex::Codex,
+                &qoder::Qoder,
+                &zcode::ZCode,
+            ] {
+                edit_channel(harness.render(&edit, &outcome), "additionalContext");
+                stop_channel(harness.render(&stop, &outcome));
+            }
+            for harness in [
+                &hermes::Hermes as &dyn Harness,
+                &openclaw::Openclaw,
+                &opencode::Opencode,
+                &pi::Pi,
+            ] {
+                edit_channel(harness.render(&edit, &outcome), "model_text");
+                let reply = harness.render(&stop, &outcome);
+                let json: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+                assert!(json["user_text"].as_str().unwrap().contains(advisory));
+                assert!(json.get("model_text").is_none());
+                stop_channel(reply);
+            }
+            edit_channel(kimi::Kimi.render(&edit, &outcome), advisory);
+            assert_eq!(kimi::Kimi.render(&stop, &outcome), Response::silent());
+            let cursor_edit = cursor::Cursor.render(&edit, &outcome);
+            assert_eq!(cursor_edit.exit_code, 0);
+            assert!(cursor_edit.stdout.is_empty());
+            assert!(cursor_edit.stderr.contains(advisory));
+            stop_channel(cursor::Cursor.render(&stop, &outcome));
+            let antigravity_edit =
+                antigravity::inject(antigravity::edit_feedback(&outcome).unwrap());
+            edit_channel(antigravity_edit, "injectSteps");
+            stop_channel(antigravity::stop_with_outcome(None, &outcome));
+        }
     }
 
     #[test]

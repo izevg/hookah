@@ -7,7 +7,7 @@ pub use payload::{EDIT_TOOLS, Event, Payload, parse};
 use hookah_application::Outcome;
 use serde_json::json;
 
-use crate::protocol::{Response, blocking_report, degraded_warnings, edit_context};
+use crate::protocol::{Response, blocking_report, degraded_warnings, edit_context, stop_warnings};
 
 /// Concise edit feedback for the next model invocation.
 pub fn edit_feedback(outcome: &Outcome) -> Option<String> {
@@ -38,9 +38,25 @@ pub fn stop(reason: Option<String>) -> Response {
     }
 }
 
+/// Renders a stop and surfaces its non-blocking warnings alongside the protocol response.
+pub fn stop_with_outcome(reason: Option<String>, outcome: &Outcome) -> Response {
+    let warnings = if reason.is_none() {
+        stop_warnings(outcome)
+    } else {
+        degraded_warnings(outcome)
+    };
+    let mut response = stop(reason);
+    append_warnings(&mut response, warnings);
+    response
+}
+
 /// Adds runtime warnings alongside the protocol response.
 pub fn warn(response: &mut Response, outcome: &Outcome) {
-    for warning in degraded_warnings(outcome) {
+    append_warnings(response, degraded_warnings(outcome));
+}
+
+fn append_warnings(response: &mut Response, warnings: Vec<String>) {
+    for warning in warnings {
         response.stderr.push_str(&warning);
         response.stderr.push('\n');
     }

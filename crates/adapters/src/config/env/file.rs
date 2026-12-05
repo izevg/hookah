@@ -1,7 +1,7 @@
 //! One config file: the TOML shape and its parser.
 //!
 //! The same shape serves all three sources. A project file (`.hookah.toml`,
-//! `.hookah.local.toml`) uses `[env]`; the user config uses `[[project]]` sections, each with a
+//! `.hookah.local.toml`) uses `[env]` and `[slop]`; the user config also uses `[[project]]` sections, each with a
 //! `path` and an `[project.env]`. A source ignores the part it does not use. Unknown keys are
 //! ignored, so a file written for a newer `hookah` still gives an older one its `[env]`.
 
@@ -27,6 +27,8 @@ pub struct ConfigFile {
     /// Self-update switches of the user config.
     #[serde(default)]
     pub update: UpdateSection,
+    #[serde(default)]
+    pub slop: SlopSection,
 }
 
 /// The `[update]` table of the user config.
@@ -49,7 +51,65 @@ pub struct ProjectSection {
     /// Variables to set.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub slop: SlopSection,
 }
+
+/// Sloppiness settings provided by a single config layer.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SlopSection {
+    pub mode: Option<String>,
+    pub profile: Option<String>,
+    pub thresholds: Option<SlopThresholdsSection>,
+    pub rules: Option<SlopRulesSection>,
+}
+
+macro_rules! slop_overrides {
+    ($section:ident => $target:ident { $($field:ident: $type:ty),+ $(,)? }) => {
+        #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+        #[serde(default)]
+        pub struct $section {
+            $(pub $field: Option<$type>),+
+        }
+
+        impl $section {
+            pub(super) fn apply(self, target: &mut hookah_domain::slop::$target) -> bool {
+                let mut applied = false;
+                $(
+                    if let Some(value) = self.$field {
+                        target.$field = value;
+                        applied = true;
+                    }
+                )+
+                applied
+            }
+        }
+    };
+}
+
+slop_overrides!(SlopThresholdsSection => SlopThresholds {
+    max_cc: u32,
+    max_nesting: u32,
+    max_function_sloc: u32,
+    max_file_sloc: u32,
+    max_params: u32,
+    min_clone_tokens: usize,
+    min_clone_lines: u32,
+    max_index_delta: u8,
+    max_tokens_budget: usize,
+    max_match_work_budget: usize,
+    max_inline_comment_block: u32,
+    max_comment_ratio_pct: u32,
+});
+
+slop_overrides!(SlopRulesSection => SlopRules {
+    comments: bool,
+    escapes: bool,
+    complexity: bool,
+    duplication: bool,
+    ui_a11y: bool,
+});
 
 /// Parses `text`; the error is a one-line reason.
 pub fn parse(text: &str) -> Result<ConfigFile, String> {

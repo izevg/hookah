@@ -27,6 +27,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
+use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
 
 pub use runner::ProjectEnvRunner;
 
@@ -42,6 +43,8 @@ pub const LOCAL_FILE: &str = ".hookah.local.toml";
 pub const CONFIG_VAR: &str = "HOOKAH_CONFIG";
 /// Environment variable that overrides the configured model filter (comma-separated patterns).
 pub const MODELS_VAR: &str = "HOOKAH_MODELS";
+/// Environment variable that overrides the configured sloppiness mode.
+pub const SLOP_MODE_VAR: &str = "HOOKAH_SLOP_MODE";
 
 /// An environment lookup.
 pub type VarFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -113,6 +116,49 @@ pub struct ModelSetting {
     pub source: Option<String>,
 }
 
+/// The effective sloppiness settings and the highest precedence source that set a value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SlopSetting {
+    pub config: SlopConfig,
+    pub source: Option<String>,
+}
+
+impl SlopSetting {
+    fn apply(&mut self, section: file::SlopSection, source: &str, warnings: &mut Vec<String>) {
+        let mut applied = false;
+        if let Some(mode) = section.mode {
+            if let Some(mode) = SlopMode::from_name(&mode) {
+                self.config.mode = mode;
+                applied = true;
+            } else {
+                warnings.push(format!("{source}: invalid slop.mode {mode:?}; ignoring it"));
+            }
+        }
+        if let Some(profile) = section.profile {
+            if let Some(profile) = SlopProfile::from_name(&profile) {
+                self.config = SlopConfig {
+                    mode: self.config.mode,
+                    ..SlopConfig::for_profile(profile)
+                };
+                applied = true;
+            } else {
+                warnings.push(format!(
+                    "{source}: invalid slop.profile {profile:?}; ignoring it"
+                ));
+            }
+        }
+        if let Some(thresholds) = section.thresholds {
+            applied |= thresholds.apply(&mut self.config.thresholds);
+        }
+        if let Some(rules) = section.rules {
+            applied |= rules.apply(&mut self.config.rules);
+        }
+        if applied {
+            self.source = Some(source.to_owned());
+        }
+    }
+}
+
 /// What config says about one project.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectEnv {
@@ -128,6 +174,8 @@ pub struct ProjectEnv {
     pub entries: Vec<EnvEntry>,
     /// The effective model filter for hook invocations.
     pub models: ModelSetting,
+    /// The effective native sloppiness analysis settings.
+    pub slop: SlopSetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
 }
@@ -161,6 +209,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         ..ProjectEnv::default()
     };
     let mut layers: Vec<(String, BTreeMap<String, String>)> = Vec::new();
+    let mut slop_layers = Vec::new();
     let mut user_models: Option<ModelSetting> = None;
     let mut models: Option<ModelSetting> = None;
     for name in [PROJECT_FILE, LOCAL_FILE] {
@@ -173,6 +222,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                     source: Some(source.clone()),
                 });
             }
+            slop_layers.push((source.clone(), parsed.slop));
             layers.push((source, parsed.env));
         }
     }
@@ -185,6 +235,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                 source: Some(text(&user)),
             });
         }
+        out.slop.apply(parsed.slop, &text(&user), &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
@@ -195,8 +246,22 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                         source: Some(source.clone()),
                     });
                 }
+                slop_layers.push((source.clone(), section.slop));
                 layers.push((source, section.env));
             }
+        }
+    }
+    for (source, section) in slop_layers {
+        out.slop.apply(section, &source, &mut out.warnings);
+    }
+    if let Some(raw) = (host.var)(SLOP_MODE_VAR) {
+        if let Some(mode) = SlopMode::from_name(raw.trim()) {
+            out.slop.config.mode = mode;
+            out.slop.source = Some(SLOP_MODE_VAR.to_owned());
+        } else {
+            out.warnings.push(format!(
+                "{SLOP_MODE_VAR}: invalid slop mode {raw:?}; ignoring it"
+            ));
         }
     }
     out.models = models.or(user_models).unwrap_or_default();
@@ -1172,6 +1237,98 @@ mod tests {
             var: Box::new(move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())),
             windows,
         }
+    }
+
+    #[test]
+    fn slop_config_layers_reset_profile_defaults_and_override_individual_fields() {
+        use hookah_domain::slop::{SlopMode, SlopProfile, SlopThresholds};
+
+        let d = Scratch::new();
+        let built_in = resolve(&d.0, &host(&[], false));
+        assert_eq!(
+            built_in.slop.config,
+            hookah_domain::slop::SlopConfig::default()
+        );
+        assert_eq!(built_in.slop.source, None);
+
+        let user = d.write(
+            "user.toml",
+            r#"
+[slop]
+mode = "block"
+profile = "strict"
+[slop.thresholds]
+max_params = 2
+[slop.rules]
+complexity = false
+[[project]]
+path = "{root}"
+[project.slop.thresholds]
+max_nesting = 7
+[[project]]
+path = "{root}"
+[project.slop.rules]
+duplication = true
+"#,
+        );
+        d.write(
+            PROJECT_FILE,
+            "[slop]\nprofile = \"minimal\"\n[slop.thresholds]\nmax_cc = 15\nmax_nesting = 4\n",
+        );
+        d.write(
+            LOCAL_FILE,
+            "[slop]\nmode = \"off\"\n[slop.thresholds]\nmax_cc = 17\n",
+        );
+        let user = user.to_str().unwrap();
+        let vars = [(CONFIG_VAR, user)];
+        let resolved = resolve(&d.0, &host(&vars, cfg!(windows)));
+        let slop = &resolved.slop.config;
+        assert_eq!(slop.mode, SlopMode::Off);
+        assert_eq!(slop.profile, SlopProfile::Minimal);
+        assert_eq!(slop.thresholds.max_cc, 17);
+        assert_eq!(slop.thresholds.max_nesting, 7);
+        assert_eq!(
+            slop.thresholds.max_params,
+            SlopThresholds::default().max_params
+        );
+        assert!(slop.rules.complexity);
+        assert!(slop.rules.duplication);
+        assert!(!slop.rules.comments);
+        assert!(resolved.slop.source.unwrap().contains("[[project]]"));
+
+        let overridden = resolve(
+            &d.0,
+            &host(
+                &[(CONFIG_VAR, user), (SLOP_MODE_VAR, "block")],
+                cfg!(windows),
+            ),
+        );
+        assert_eq!(overridden.slop.config.mode, SlopMode::Block);
+        assert_eq!(overridden.slop.config.thresholds, slop.thresholds);
+        assert_eq!(overridden.slop.source.as_deref(), Some(SLOP_MODE_VAR));
+    }
+
+    #[test]
+    fn invalid_slop_modes_and_profiles_keep_the_previous_values() {
+        use hookah_domain::slop::{SlopMode, SlopProfile};
+
+        let d = Scratch::new();
+        d.write(
+            PROJECT_FILE,
+            "[slop]\nmode = \"off\"\nprofile = \"strict\"\n",
+        );
+        d.write(
+            LOCAL_FILE,
+            "[slop]\nmode = \"oops\"\nprofile = \"oops\"\n[slop.thresholds]\nmax_cc = 9\n",
+        );
+        let found = resolve(&d.0, &host(&[(SLOP_MODE_VAR, "unknown")], false));
+        assert_eq!(found.slop.config.mode, SlopMode::Off);
+        assert_eq!(found.slop.config.profile, SlopProfile::Strict);
+        assert_eq!(found.slop.config.thresholds.max_cc, 9);
+        assert_eq!(found.warnings.len(), 3);
+        assert!(found.warnings[0].contains("slop.mode"));
+        assert!(found.warnings[1].contains("slop.profile"));
+        assert!(found.warnings[2].contains(SLOP_MODE_VAR));
     }
 
     fn value<'a>(env: &'a ProjectEnv, key: &str) -> Option<&'a str> {

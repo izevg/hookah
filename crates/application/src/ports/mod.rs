@@ -36,6 +36,8 @@ pub struct Ports<'a> {
     pub spawner: &'a dyn BaselineSpawner,
     /// Remembers the latest check status per project.
     pub statuses: &'a dyn StatusStore,
+    /// Measures source sloppiness using the project's settings.
+    pub slop: &'a dyn SlopAnalyzer,
 }
 
 #[cfg(test)]
@@ -52,6 +54,7 @@ pub(crate) mod fakes {
     use hookah_domain::finding::baseline::Baseline;
     use hookah_domain::project::{Manifest, Project};
     use hookah_domain::session::{ChangedLines, FileRole};
+    use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig, SlopMode};
     use hookah_domain::status::{RecordedStatus, Status};
     use hookah_domain::toolchain::{
         Arg, CheckKind, CommandSpec, MutationSelection, TestSelection, Tool, Toolchain,
@@ -98,6 +101,12 @@ pub(crate) mod fakes {
         /// The latest status per project root.
         pub statuses: RefCell<HashMap<PathBuf, Status>>,
         pub record_fails: bool,
+        pub slop_config: SlopConfig,
+        pub slop_files: HashMap<PathBuf, FileSlop>,
+        pub slop_project: ProjectSlop,
+        pub slop_fails: bool,
+        pub slop_file_calls: RefCell<Vec<(PathBuf, bool)>>,
+        pub slop_project_calls: Cell<usize>,
     }
 
     impl World {
@@ -131,6 +140,15 @@ pub(crate) mod fakes {
                 spawned: RefCell::new(vec![]),
                 statuses: RefCell::new(HashMap::new()),
                 record_fails: false,
+                slop_config: SlopConfig {
+                    mode: SlopMode::Off,
+                    ..Default::default()
+                },
+                slop_files: HashMap::new(),
+                slop_project: ProjectSlop::default(),
+                slop_fails: false,
+                slop_file_calls: RefCell::new(vec![]),
+                slop_project_calls: Cell::new(0),
             }
         }
 
@@ -144,6 +162,7 @@ pub(crate) mod fakes {
                 baselines: self,
                 spawner: self,
                 statuses: self,
+                slop: self,
             }
         }
 
@@ -182,6 +201,37 @@ pub(crate) mod fakes {
             name: name.into(),
             kind,
             command: CommandSpec::new(name, vec![Arg::Targets], "/r", Duration::from_secs(5)),
+        }
+    }
+
+    impl SlopAnalyzer for World {
+        fn config_for(&self, _: &Project) -> SlopConfig {
+            self.slop_config.clone()
+        }
+
+        fn analyze_file(
+            &self,
+            _: &Project,
+            file: &Path,
+            is_test: bool,
+            _: &SlopConfig,
+        ) -> Result<FileSlop, PortError> {
+            self.slop_file_calls
+                .borrow_mut()
+                .push((file.to_path_buf(), is_test));
+            if self.slop_fails {
+                return Err(PortError::new("analysis failed"));
+            }
+            Ok(self.slop_files.get(file).cloned().unwrap_or_default())
+        }
+
+        fn analyze_project(&self, _: &Project, _: &SlopConfig) -> Result<ProjectSlop, PortError> {
+            self.slop_project_calls
+                .set(self.slop_project_calls.get() + 1);
+            if self.slop_fails {
+                return Err(PortError::new("analysis failed"));
+            }
+            Ok(self.slop_project.clone())
         }
     }
 

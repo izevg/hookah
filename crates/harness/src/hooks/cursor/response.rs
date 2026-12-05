@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, report_text, start_response,
+    report_feedback, report_text, start_response, stop_warnings,
 };
 
 /// Renders `outcome` for Cursor.
@@ -56,7 +56,7 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
                 "hookah: {} still failing; not asking the agent to continue again.\n{report}",
                 problems(report)
             )]),
-            None => stderr(&degraded_warnings(outcome)),
+            None => stderr(&stop_warnings(outcome)),
         },
     }
 }

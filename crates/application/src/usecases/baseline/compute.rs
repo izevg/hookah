@@ -2,7 +2,8 @@
 //!
 //! Runs every Lint, Typecheck, Architecture, and Unused tool of the project over the whole project (the
 //! detector says which targets make a tool cover it) and stores the fingerprints of what they
-//! find. Format never runs: it rewrites files. Test and Mutation do not run: they are not
+//! find. When enabled, native sloppiness analysis contributes discrete findings and a numeric
+//! snapshot for hotspot and project index comparisons. Format never runs: it rewrites files. Test and Mutation do not run: they are not
 //! baseline-filtered. A baseline missing the findings of a tool that failed would make old
 //! problems look new, so any failure marks the whole baseline failed and the phases fall back to
 //! the changed-lines filter. A project without any such tool gets no baseline either.
@@ -11,6 +12,7 @@ use std::path::Path;
 
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::locate_project;
+use hookah_domain::slop::{SlopMode, is_hotspot_rule, snapshot_from_project};
 use hookah_domain::toolchain::CheckKind;
 
 use super::probe;
@@ -72,14 +74,38 @@ impl<'a> ComputeBaseline<'a> {
                 log.run_tool(&self.ports, &project, tool, &targets);
             }
         }
-        // Nothing to compare against would make every later finding look new.
-        if !ran {
-            return Err("the project has no static check tools".into());
+        let slop_config = self.ports.slop.config_for(&project);
+        let mut slop_snapshot = None;
+        if slop_config.mode != SlopMode::Off {
+            match self.ports.slop.analyze_project(&project, &slop_config) {
+                Ok(project_slop) => {
+                    ran = true;
+                    slop_snapshot = Some(snapshot_from_project(
+                        &project_slop,
+                        &slop_config.thresholds,
+                    ));
+                    log.findings
+                        .extend(project_slop.files.into_iter().flat_map(|file| {
+                            file.findings
+                                .into_iter()
+                                .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
+                        }));
+                }
+                Err(e) => log.fail(format!("slop: {e}")),
+            }
         }
+        // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
         }
-        Ok(Baseline::from_findings(&log.findings))
+        if !ran {
+            return Err("the project has no static check tools".into());
+        }
+        let baseline = Baseline::from_findings(&log.findings);
+        Ok(match slop_snapshot {
+            Some(snapshot) => baseline.with_slop(snapshot),
+            None => baseline,
+        })
     }
 }
 
@@ -116,6 +142,41 @@ mod tests {
         w.findings
             .insert("test".into(), vec![f(CheckKind::Test, 4)]);
         w
+    }
+
+    #[test]
+    fn slop_alone_produces_a_baseline_with_discrete_findings_and_numeric_metrics() {
+        use hookah_domain::slop::{FileSlop, SlopMode, warning};
+
+        let mut w = World::new("/r/Cargo.toml", vec![]);
+        let comment = warning(Path::new("a.rs"), 2, "slop/comment", "comment");
+        let hotspot = warning(Path::new("a.rs"), 1, "slop/file-size", "large");
+        w.slop_project.files = vec![FileSlop {
+            path: "a.rs".into(),
+            sloc: 450,
+            findings: vec![comment.clone(), hotspot.clone()],
+            ..Default::default()
+        }];
+
+        assert!(run(&w).is_err());
+        assert_eq!(w.slop_project_calls.get(), 0);
+
+        w.slop_config.mode = SlopMode::Warn;
+        run(&w).unwrap();
+        let BaselineState::Ready(base) = w.baseline_state("s") else {
+            panic!("expected a ready baseline");
+        };
+        assert_eq!(base.count(&Fingerprint::of(&comment)), 1);
+        assert_eq!(base.count(&Fingerprint::of(&hotspot)), 0);
+        assert_eq!(base.slop().unwrap().file_sloc[Path::new("a.rs")], 450);
+        assert_eq!(w.slop_project_calls.get(), 1);
+
+        w.slop_fails = true;
+        assert_eq!(run(&w).unwrap_err().message(), "slop: analysis failed");
+        assert_eq!(
+            w.baseline_state("s"),
+            BaselineState::Failed("slop: analysis failed".into())
+        );
     }
 
     fn run(w: &World) -> Result<(), PortError> {

@@ -19,6 +19,20 @@ pub fn warning(path: &Path, line: u32, rule: &'static str, message: impl Into<St
     .with_rule(rule)
 }
 
+/// Whether the rule is compared numerically against a sloppiness snapshot.
+pub fn is_hotspot_rule(rule: Option<&str>) -> bool {
+    matches!(
+        rule,
+        Some(
+            "slop/complexity"
+                | "slop/nesting"
+                | "slop/function-size"
+                | "slop/param-bloat"
+                | "slop/file-size"
+        )
+    )
+}
+
 pub fn hotspot_findings(
     file: &FileSlop,
     thresholds: &SlopThresholds,

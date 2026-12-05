@@ -18,14 +18,19 @@
 //! lacks become non-blocking `MissingTool` notices. Finding paths are rendered relative to the
 //! request's display root, so projects in a monorepo stay distinguishable.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
-use hookah_domain::finding::Severity;
+use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::light::{Admission, Budgets};
-use hookah_domain::project::locate_project;
+use hookah_domain::path::display_path;
+use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{ChangeSet, ChangedLines, FileRole, Phase, TestRun, mutation_applies};
+use hookah_domain::slop::{
+    SlopMode, clone_findings, hotspot_findings, is_hotspot_rule, regression_notice, score_project,
+};
 use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection};
-use hookah_domain::verdict::{ReportingFilter, Verdict};
+use hookah_domain::verdict::{Notice, ReportingFilter, Verdict};
 
 use super::baseline::{lookup, probe};
 use super::request::{Outcome, RunLog, StopRequest};
@@ -154,6 +159,7 @@ impl<'a> CheckSession<'a> {
                 filter = filter.with_baseline(baseline);
             }
             let mut static_targets = Vec::new();
+            let mut touched = BTreeSet::new();
             let (mut tests, mut sources) = (Vec::new(), Vec::new());
             let mut line_counts = Vec::new();
             for file in &group.files {
@@ -174,8 +180,9 @@ impl<'a> CheckSession<'a> {
                 }
                 line_counts.push((file.clone(), lines.as_ref().and_then(ChangedLines::count)));
                 if let Some(lines) = lines {
-                    filter.track(rel, lines);
+                    filter.track(&rel, lines);
                 }
+                touched.insert(rel);
             }
 
             let changed: Vec<_> = group.files.iter().cloned().collect();
@@ -267,12 +274,15 @@ impl<'a> CheckSession<'a> {
             }
 
             log.filter(&filter, &project.root, &request.display_root);
+            let slop_index =
+                self.check_slop(project, &touched, &filter, &request.display_root, &mut log);
             let project_outcome = log.clone().finish(self.report_limit);
             record(
                 &self.ports,
                 &project.root,
                 Phase::Stop,
                 &project_outcome.verdict,
+                slop_index,
             );
             total.absorb(log);
         }
@@ -280,6 +290,79 @@ impl<'a> CheckSession<'a> {
             self.record_clean(&request.root);
         }
         total.finish(self.report_limit)
+    }
+
+    fn check_slop(
+        &self,
+        project: &Project,
+        touched: &BTreeSet<PathBuf>,
+        filter: &ReportingFilter,
+        display_root: &Path,
+        log: &mut RunLog,
+    ) -> Option<u8> {
+        let config = self.ports.slop.config_for(project);
+        if config.mode == SlopMode::Off || touched.is_empty() {
+            return None;
+        }
+        let project_slop = match self.ports.slop.analyze_project(project, &config) {
+            Ok(project_slop) => project_slop,
+            Err(e) => {
+                log.fail(format!("slop: {e}"));
+                return None;
+            }
+        };
+        let score = score_project(&project_slop, &config.thresholds);
+        let snapshot = filter.slop_snapshot();
+        let mut discrete = Vec::new();
+        let mut hotspots = Vec::new();
+        for file_slop in project_slop
+            .files
+            .into_iter()
+            .filter(|file| touched.contains(&file.path))
+        {
+            if config.rules.complexity {
+                hotspots.extend(hotspot_findings(&file_slop, &config.thresholds, snapshot));
+            }
+            discrete.extend(file_slop.findings.into_iter().filter(|f| {
+                !is_hotspot_rule(f.rule.as_deref()) && f.rule.as_deref() != Some("slop/duplication")
+            }));
+        }
+        if config.rules.duplication {
+            discrete.extend(clone_findings(
+                &project_slop.production_clones,
+                Some(touched),
+            ));
+        }
+        if snapshot.is_none() {
+            hotspots.retain(|f| filter.keeps(f));
+        }
+        let mut findings = filter.apply(discrete);
+        findings.extend(hotspots);
+        log.report_slop(
+            config.mode,
+            findings,
+            &project.root,
+            display_root,
+            self.report_limit,
+        );
+        if let Some(message) =
+            snapshot.and_then(|before| regression_notice(before, &score, &config.thresholds))
+        {
+            match config.mode {
+                SlopMode::Off => {}
+                SlopMode::Warn => log.notices.push(Notice::Advisory(message)),
+                SlopMode::Block => log.findings.push(
+                    Finding::new(
+                        CheckKind::Slop,
+                        Severity::Warning,
+                        Location::file(display_path(&project.root, display_root)),
+                        message,
+                    )
+                    .with_rule("slop/regression"),
+                ),
+            }
+        }
+        Some(score.index)
     }
 
     /// The changed lines over all files; a new file counts as long as the file is.
@@ -301,7 +384,13 @@ impl<'a> CheckSession<'a> {
         if let Some(project) = locate_project(&probe, &manifests)
             && self.allows(&project.root)
         {
-            record(&self.ports, &project.root, Phase::Stop, &Verdict::Pass);
+            record(
+                &self.ports,
+                &project.root,
+                Phase::Stop,
+                &Verdict::Pass,
+                None,
+            );
         }
     }
 }
@@ -336,6 +425,181 @@ mod tests {
 
     fn run(w: &World) -> Outcome {
         CheckSession::new(w.ports(), 20).run(&StopRequest::new("/r"))
+    }
+
+    #[test]
+    fn slop_stop_modes_report_only_touched_files_and_record_the_index() {
+        use hookah_domain::slop::{FileSlop, SlopMode};
+
+        let mut w = world();
+        let file = |path| FileSlop {
+            path: Path::new(path).to_path_buf(),
+            findings: vec![finding(
+                CheckKind::Slop,
+                Severity::Warning,
+                path,
+                2,
+                "sloppy",
+            )],
+            ..Default::default()
+        };
+        w.slop_project.files = vec![file("src/a.rs"), file("src/untouched.rs")];
+
+        assert_eq!(run(&w), Outcome::pass());
+        assert_eq!(w.slop_project_calls.get(), 0);
+
+        w.slop_config.mode = SlopMode::Warn;
+        let out = run(&w);
+        assert_eq!(out.verdict, Verdict::Pass);
+        assert_eq!(
+            out.notices,
+            [Notice::Advisory(
+                "src/a.rs:2: [slop] warning: sloppy".into()
+            )]
+        );
+        assert_eq!(w.slop_project_calls.get(), 1);
+        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, Some(0));
+
+        w.slop_config.mode = SlopMode::Block;
+        assert!(
+            matches!(run(&w).verdict, Verdict::Fail(r) if r.lines() == ["src/a.rs:2: [slop] warning: sloppy"])
+        );
+
+        w.slop_fails = true;
+        assert_eq!(run(&w), Outcome::degraded("slop: analysis failed"));
+        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, None);
+    }
+
+    #[test]
+    fn slop_stop_compares_touched_hotspots_against_the_snapshot() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::session::LineRange;
+        use hookah_domain::slop::{FileSlop, FunctionMetrics, SlopMode, snapshot_from_project};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Block;
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(9, 9).unwrap()]);
+        let file = |cc, sloc| FileSlop {
+            path: "src/a.rs".into(),
+            sloc,
+            functions: vec![FunctionMetrics {
+                name: "parse".into(),
+                start_line: 4,
+                cc,
+                sloc: 20,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        w.slop_project.files = vec![file(16, 450)];
+        assert_eq!(
+            run(&w),
+            Outcome::pass(),
+            "legacy fallback uses changed lines"
+        );
+
+        let snapshot = snapshot_from_project(&w.slop_project, &w.slop_config.thresholds);
+        let baseline = Baseline::default().with_slop(snapshot);
+        assert!(!baseline.is_empty());
+        w.set_baseline("s", BaselineState::Ready(baseline));
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        w.slop_project.files = vec![file(12, 440)];
+        assert_eq!(
+            CheckSession::new(w.ports(), 20).run(&request),
+            Outcome::pass()
+        );
+
+        w.slop_project.files = vec![file(17, 440)];
+        let out = CheckSession::new(w.ports(), 20).run(&request);
+        assert!(matches!(out.verdict, Verdict::Fail(r)
+            if r.findings().len() == 1 && r.findings()[0].rule.as_deref() == Some("slop/complexity")));
+    }
+
+    #[test]
+    fn slop_stop_filters_production_clones_against_the_changed_lines_and_baseline() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::session::LineRange;
+        use hookah_domain::slop::{CloneGroup, CloneMember, FileSlop, SlopMode, warning};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        let member = |path| CloneMember {
+            path: PathBuf::from(path),
+            start_line: 4,
+            end_line: 7,
+            token_count: 120,
+            line_count: 4,
+        };
+        w.slop_project.production_clones = vec![CloneGroup {
+            id: "group".into(),
+            token_count: 120,
+            members: vec![member("src/a.rs"), member("src/untouched.rs")],
+        }];
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            findings: vec![warning(
+                Path::new("src/a.rs"),
+                4,
+                "slop/duplication",
+                "per-file clone",
+            )],
+            ..Default::default()
+        }];
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(9, 9).unwrap()]);
+        assert_eq!(run(&w), Outcome::pass());
+        w.lines = ChangedLines::All;
+        let outcome = run(&w);
+        assert_eq!(outcome.verdict, Verdict::Pass);
+        assert!(matches!(&outcome.notices[..], [Notice::Advisory(message)]
+            if message.starts_with("src/a.rs:4:") && message.contains("120 duplicated tokens")));
+
+        let known = clone_findings(&w.slop_project.production_clones, None);
+        w.set_baseline("s", BaselineState::Ready(Baseline::from_findings(&known)));
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+        assert_eq!(
+            CheckSession::new(w.ports(), 20).run(&request),
+            Outcome::pass()
+        );
+    }
+
+    #[test]
+    fn slop_stop_reports_project_index_regression_in_both_active_modes() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopMode, SlopSnapshot, score_project};
+
+        let mut w = world();
+        w.slop_config.rules.complexity = false;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            sloc: 500,
+            escape_count: 100,
+            ..Default::default()
+        }];
+        let index = score_project(&w.slop_project, &w.slop_config.thresholds).index;
+        assert!(index > w.slop_config.thresholds.max_index_delta);
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+        );
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+        let message = format!("Sloppiness index rose from 0 to {index} (allowed increase 3)");
+
+        w.slop_config.mode = SlopMode::Warn;
+        let warn = CheckSession::new(w.ports(), 20).run(&request);
+        assert_eq!(warn.verdict, Verdict::Pass);
+        assert_eq!(warn.notices, [Notice::Advisory(message.clone())]);
+        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, Some(index));
+
+        w.slop_config.mode = SlopMode::Block;
+        let block = CheckSession::new(w.ports(), 20).run(&request);
+        assert!(matches!(block.verdict, Verdict::Fail(r)
+            if r.findings().len() == 1
+                && r.findings()[0].rule.as_deref() == Some("slop/regression")
+                && r.findings()[0].message == message));
     }
 
     fn finding(kind: CheckKind, sev: Severity, path: &str, line: u32, msg: &str) -> Finding {
@@ -937,7 +1201,7 @@ mod tests {
         let mut w = world();
         w.files = vec![];
         let failing = Verdict::Degraded("old".into());
-        record(&w.ports(), Path::new("/r"), Phase::Edit, &failing);
+        record(&w.ports(), Path::new("/r"), Phase::Edit, &failing, None);
         assert_eq!(run(&w), Outcome::pass());
         let statuses = w.statuses.borrow();
         assert_eq!(statuses[Path::new("/r")].standing, Standing::Pass);
@@ -1073,6 +1337,7 @@ mod tests {
                 Path::new("/r"),
                 Phase::Edit,
                 &Verdict::Degraded("old".into()),
+                None,
             );
             let allow = |dir: &Path| dir != Path::new("/r/src");
 
@@ -1099,6 +1364,7 @@ mod tests {
                 Path::new("/r"),
                 Phase::Edit,
                 &Verdict::Degraded("old".into()),
+                None,
             );
             let allow = |dir: &Path| dir != Path::new("/r");
 
@@ -1124,6 +1390,7 @@ mod tests {
                 Path::new("/r"),
                 Phase::Edit,
                 &Verdict::Degraded("old".into()),
+                None,
             );
             let allow = |dir: &Path| dir == Path::new("/r/sub");
 

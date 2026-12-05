@@ -26,6 +26,7 @@
 
 # Reference
 
+- [Sloppiness analysis](slop/index.md)
 - [Configuration](configuration.md)
 - [Ecosystems](ecosystems.md)
 - [Architecture](architecture.md)

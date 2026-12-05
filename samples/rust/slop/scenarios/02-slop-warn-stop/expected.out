@@ -1,0 +1,6 @@
+exit: 0
+--- stdout
+{
+  "systemMessage": "src/calc.rs:8: [slop] warning: Decorative comment banner [slop/comment-banner]\nsrc/calc.rs:10: [slop] warning: Suppresses a Rust lint [slop/escape-hatch]\nsrc/calc.rs:11: [slop] warning: dispatch_priority has cyclomatic complexity 12 (limit 10) [slop/complexity]\nsrc/calc.rs:11: [slop] warning: dispatch_priority has nesting depth 6 (limit 4) [slop/nesting]\nsrc/calc.rs:12: [slop] warning: Comment narrates a sequence of code steps [slop/comment-narration]\nsrc/calc.rs:38: [slop] warning: 142 duplicated tokens also occur at src/lib.rs:5 [slop/duplication]\nsrc/lib.rs:5: [slop] warning: 142 duplicated tokens also occur at src/calc.rs:38 [slop/duplication]\nSloppiness index rose from 0 to 44 (allowed increase 3)"
+}
+--- stderr

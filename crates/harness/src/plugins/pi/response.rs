@@ -13,7 +13,7 @@
 //! - Edit, `Pass` with a `FileRewritten` notice: no `block`, `model_text` holds the re-read hint.
 //! - Stop, `Fail`, first attempt: `block`, report as `model_text`.
 //! - Stop, `Fail`, `already_continuing`: do not block again (no loop); a summary as `user_text`.
-//! - Non-blocking degradation and missing-tool notices go to `user_text`.
+//! - Non-blocking stop advisories, degradation, and missing-tool notices go to `user_text`.
 //! - Anything else: `{"v":1,"block":false}`.
 
 use hookah_application::Outcome;
@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::plugins::pi::payload::VERSION;
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback,
+    report_feedback, stop_warnings,
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -38,7 +38,12 @@ struct Reply {
 
 /// Renders `outcome` for the Pi extension.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
-    let warnings = degraded_warnings(outcome);
+    let warnings =
+        if matches!(invocation, Invocation::Stop { .. }) && blocking_report(outcome).is_none() {
+            stop_warnings(outcome)
+        } else {
+            degraded_warnings(outcome)
+        };
     let user_text = (!warnings.is_empty()).then(|| warnings.join("\n"));
     let mut reply = Reply {
         v: VERSION,

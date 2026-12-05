@@ -20,6 +20,8 @@ pub enum CheckKind {
     Test,
     /// Mutation testing of the sources covered by the changed tests.
     Mutation,
+    /// Measures source sloppiness.
+    Slop,
 }
 
 impl CheckKind {
@@ -33,6 +35,7 @@ impl CheckKind {
             Self::Unused => "unused",
             Self::Test => "test",
             Self::Mutation => "mutation",
+            Self::Slop => "slop",
         }
     }
 
@@ -46,6 +49,7 @@ impl CheckKind {
             Self::Unused => "unused code check",
             Self::Test => "test",
             Self::Mutation => "mutation testing",
+            Self::Slop => "sloppiness check",
         }
     }
 }

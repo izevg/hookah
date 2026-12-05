@@ -1,8 +1,8 @@
 # Configuration
 
-> Partly implemented. The `[env]` table, `models` filtering, and `[update]` work today; tool
-> commands, disabled checks, time budgets, report limits, and ignore globs are planned for the
-> same files.
+> Partly implemented. The `[env]`, `[slop]`, and `[update]` tables and `models` filtering
+> work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
+> are planned for the same files.
 
 ## Where configuration lives
 
@@ -248,6 +248,55 @@ scope: /path/to/project
 models: claude-sonnet-*, gpt-5*  (/path/to/.hookah.toml)
 decision: skip (does not match configured models: claude-sonnet-*, gpt-5*)
 ```
+
+## The slop table for native analysis
+
+Set `[slop]` in the user config, `.hookah.toml`, or `.hookah.local.toml`. Choose `warn` for
+non-blocking hook advisories (the default), `block` to treat new sloppiness as hook findings,
+or `off` to disable hook analysis. The explicit `hookah slop` audit runs in all three modes.
+
+```toml
+[slop]
+mode = "warn"
+profile = "strict"
+
+[slop.thresholds]
+max_cc = 12
+max_index_delta = 5
+
+[slop.rules]
+ui_a11y = true
+```
+
+`[slop.thresholds]` overrides measurement limits and duplication budgets individually.
+`[slop.rules]` takes the boolean keys `complexity`, `duplication`, `comments`, `escapes`, and
+`ui_a11y`. See [Sloppiness analysis](slop/index.md#rules-and-default-thresholds) for the full
+threshold list, rule families, and the `minimal`, `default`, and `strict` profiles.
+
+Use `[project.slop]` in a matching `[[project]]` user-config section for directory-specific
+settings. The nested `[project.slop.thresholds]` and `[project.slop.rules]` also work there.
+
+```toml
+[[project]]
+path = "~/Work/Code/service"
+
+[project.slop]
+mode = "block"
+
+[project.slop.thresholds]
+max_nesting = 5
+```
+
+From lowest to highest precedence, Hookah applies built-in defaults, the global user
+`[slop]` table, `.hookah.toml`, `.hookah.local.toml`, matching `[[project]]` sections in
+file order, and `HOOKAH_SLOP_MODE`. The environment variable changes only the mode and
+accepts `off`, `warn`, and `block`. Each layer overrides individual fields. A layer that
+sets a profile resets the rules and thresholds to that profile before applying its own
+overrides.
+
+`hookah config [PATH]` prints the effective mode and profile, for example
+`slop: warn (default)`. It also shows the highest-precedence source that supplied a slop
+setting, when present.
 
 ## The `[update]` table: self-update
 

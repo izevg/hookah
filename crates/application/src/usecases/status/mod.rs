@@ -21,8 +21,17 @@ const NESTED_DEPTH: usize = 3;
 const MAX_PROJECTS: usize = 16;
 
 /// Stores the status of a finished run of `phase` in the project at `root`. Failures are ignored.
-pub(crate) fn record(ports: &Ports<'_>, root: &Path, phase: Phase, verdict: &Verdict) {
-    let _ = ports.statuses.record(root, &Status::of(phase, verdict));
+pub(crate) fn record(
+    ports: &Ports<'_>,
+    root: &Path,
+    phase: Phase,
+    verdict: &Verdict,
+    slop_index: Option<u8>,
+) {
+    let _ = ports.statuses.record(
+        root,
+        &Status::of(phase, verdict).with_slop_index(slop_index),
+    );
 }
 
 /// The latest status of one project.
@@ -104,7 +113,13 @@ mod tests {
     #[test]
     fn the_recorded_status_comes_back() {
         let w = world();
-        record(&w.ports(), Path::new("/r"), Phase::Stop, &Verdict::Pass);
+        record(
+            &w.ports(),
+            Path::new("/r"),
+            Phase::Stop,
+            &Verdict::Pass,
+            None,
+        );
         let found = ReadStatus::new(w.ports()).run(Path::new("/r"));
         let recorded = found[0].recorded.as_ref().unwrap();
         assert_eq!(recorded.status.phase, Phase::Stop);
@@ -115,7 +130,13 @@ mod tests {
     fn a_failing_store_is_ignored() {
         let mut w = world();
         w.record_fails = true;
-        record(&w.ports(), Path::new("/r"), Phase::Edit, &Verdict::Pass);
+        record(
+            &w.ports(),
+            Path::new("/r"),
+            Phase::Edit,
+            &Verdict::Pass,
+            None,
+        );
         assert!(w.statuses.borrow().is_empty());
     }
 

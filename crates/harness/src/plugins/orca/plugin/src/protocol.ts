@@ -15,6 +15,54 @@ export type StatusEntry = {
 
 export type ProjectRow = { root: string; status: StatusEntry | null }
 
+type Tool = { kind: string; name: string }
+
+export type ToolchainInfo = {
+  project: string
+  ecosystem: string
+  cache: string
+  tools: Tool[]
+  missing: (Tool & { hint: string })[]
+}
+
+export type ToolHealthRow = Tool & {
+  state: 'ok' | 'fail' | 'missing' | 'idle' | 'skipped'
+  count: number
+  hint: string | null
+}
+
+export type SlopDimensionRow = {
+  dimension: string
+  points: number
+  normalized: number
+  degraded: boolean
+  summary: string
+}
+
+export type SlopFileRow = {
+  path: string
+  score: number
+  sloc: number
+  maxCc: number
+  findings: number
+  isTest: boolean
+}
+
+export type SlopSummary = {
+  index: number
+  partial: boolean
+  scoringVersion: string
+  dimensions: SlopDimensionRow[]
+  topFiles: SlopFileRow[]
+  filesCount: number
+  findings: string[]
+  findingsCount: number
+}
+
+export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; health: ToolHealthRow[] }
+
+export type AgentHookRow = { harness: string; scope: 'project' | 'user' | null }
+
 /** One worktree as the panel shows it. A worktree can hold several projects (a monorepo). */
 export type WorktreeRow = {
   workspaceId: string
@@ -30,24 +78,37 @@ export type WorktreeRow = {
   running: boolean
   statusError: string | null
   checkError: string | null
-  projects: ProjectRow[]
+  projects: ProjectHealth[]
+  agentHooks: AgentHookRow[]
+  slop: { overall: SlopSummary | null; changed: SlopSummary | null }
 }
 
 export type WorktreeList = {
   worktrees: WorktreeRow[]
   focusedWorkspaceId: string | null
+  projectId: string | null
   error: string | null
+}
+
+export type PluginSettings = {
+  hookahPath: string
+  setup: 'suggest' | 'auto' | 'off'
+  checkTimeoutSeconds: number
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Local worktrees, the current focus, and any error affecting status for the whole list. */
+    /** Local worktrees in the focused project, with dashboard details on the focused row. */
     'hookah.list': { output: WorktreeList }
+    'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }
+    'hookah.setup': { input: { workspaceId: string }; output: { ok: boolean; message: string } }
+    'hookah.settings.get': { output: PluginSettings }
+    'hookah.settings.set': { input: Partial<PluginSettings>; output: { settings: PluginSettings; error: string | null } }
   }
   interface PluginPanelEvents {
     /** Something changed: ask `hookah.list` again. */
-    'hookah.changed': { workspaceId: string | null }
+    'hookah.changed': { workspaceId: string | null; focusChanged?: boolean }
   }
 }

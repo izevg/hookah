@@ -16,6 +16,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::light::Skip;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
+use hookah_domain::slop::SlopMode;
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
 use hookah_domain::verdict::{Notice, Report, ReportingFilter, Verdict};
 
@@ -199,14 +200,30 @@ impl RunLog {
     /// Keeps reportable findings (by project-relative path), then renders their paths relative to
     /// `display_root`, or absolute when they lie outside it.
     pub fn filter(&mut self, filter: &ReportingFilter, project_root: &Path, display_root: &Path) {
-        let kept = filter.apply(std::mem::take(&mut self.findings));
-        self.findings = kept
-            .into_iter()
-            .map(|mut f| {
-                f.location.path = display_path(&project_root.join(&f.location.path), display_root);
-                f
-            })
-            .collect();
+        self.findings = filter.apply(std::mem::take(&mut self.findings));
+        display_findings(&mut self.findings, project_root, display_root);
+    }
+
+    /// Renders selected sloppiness findings in the requested mode.
+    pub fn report_slop(
+        &mut self,
+        mode: SlopMode,
+        mut findings: Vec<Finding>,
+        project_root: &Path,
+        display_root: &Path,
+        limit: usize,
+    ) {
+        display_findings(&mut findings, project_root, display_root);
+        match mode {
+            SlopMode::Off => {}
+            SlopMode::Warn => {
+                if let Some(report) = Report::new(findings, limit) {
+                    self.notices
+                        .extend(report.lines().into_iter().map(Notice::Advisory));
+                }
+            }
+            SlopMode::Block => self.findings.extend(findings),
+        }
     }
 
     /// Adds a `MissingTool` notice for each missing tool whose kind satisfies `wanted`, and a
@@ -251,5 +268,12 @@ impl RunLog {
             None => Verdict::Degraded(self.failures.join("; ")),
         };
         Outcome { verdict, notices }
+    }
+}
+
+fn display_findings(findings: &mut [Finding], project_root: &Path, display_root: &Path) {
+    for finding in findings {
+        finding.location.path =
+            display_path(&project_root.join(&finding.location.path), display_root);
     }
 }

@@ -110,6 +110,7 @@ impl Fixture {
             // Never the developer's own user config or model override; a test overrides explicitly.
             .env("HOOKAH_CONFIG", self.cache().join("no-user-config.toml"))
             .env_remove("HOOKAH_MODELS")
+            .env_remove("HOOKAH_SLOP_MODE")
             .envs(env.iter().copied())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -177,6 +178,329 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+const SLOP_SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/rust/slop");
+
+fn slop_fixture(name: &str) -> Fixture {
+    let sample = Path::new(SLOP_SAMPLE).join("project/src");
+    let f = Fixture::new(name, &fs::read_to_string(sample.join("lib.rs")).unwrap());
+    f.write(
+        "src/calc.rs",
+        &fs::read_to_string(sample.join("calc.rs")).unwrap(),
+    );
+    f.git(&["add", "src/calc.rs"]);
+    f.git(&["commit", "-qm", "add shipping calculations"]);
+    f
+}
+
+fn introduce_slop(f: &Fixture, scenario: &str) {
+    let patch = Path::new(SLOP_SAMPLE)
+        .join("scenarios")
+        .join(scenario)
+        .join("change.patch");
+    f.git(&["apply", patch.to_str().unwrap()]);
+}
+
+fn audit(f: &Fixture, args: &[&str]) -> Output {
+    let mut command = vec!["slop", "--root", f.root.to_str().unwrap()];
+    command.extend_from_slice(args);
+    f.hookah(&command, "")
+}
+
+fn audit_json(output: &Output, code: i32) -> serde_json::Value {
+    assert_eq!(output.status.code(), Some(code), "{}", stderr(output));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn assert_slop_v1(report: &serde_json::Value, root: &Path, changed: bool) {
+    assert_eq!(report.as_object().unwrap().len(), 10, "{report}");
+    assert_eq!(report["v"], 1);
+    assert_eq!(
+        report["root"],
+        hookah_domain::path::slashed(&hookah_harness::protocol::canonical_dir(root))
+    );
+    assert_eq!(report["scoring_version"], "0.1.0-provisional");
+    assert_eq!(report["direction"], "lower-is-better");
+    assert!(report["index"].as_u64().unwrap() <= 100);
+    assert_eq!(report["partial"], false);
+    assert_eq!(report["changed_only"], changed);
+    let dimensions = report["dimensions"].as_array().unwrap();
+    assert_eq!(dimensions.len(), 4);
+    for (row, name) in dimensions.iter().zip([
+        "complexity-erosion",
+        "duplication",
+        "ai-hygiene",
+        "safety-escapes",
+    ]) {
+        assert_eq!(row.as_object().unwrap().len(), 5);
+        assert_eq!(row["dimension"], name);
+        assert!(row["points"].is_u64());
+        assert!((0.0..=100.0).contains(&row["normalized"].as_f64().unwrap()));
+        assert_eq!(row["degraded"], false);
+        assert!(row["summary"].is_string());
+    }
+    for row in report["files"].as_array().unwrap() {
+        assert_eq!(row.as_object().unwrap().len(), 6);
+        assert!(row["path"].is_string());
+        assert!(row["score"].as_u64().unwrap() <= 100);
+        assert!(row["sloc"].is_u64());
+        assert!(row["max_cc"].is_u64());
+        assert!(row["findings"].is_u64());
+        assert!(row["is_test"].is_boolean());
+    }
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(serde_json::Value::is_string)
+    );
+}
+
+#[test]
+fn slop_reports_a_clean_project_in_text_and_json() {
+    let f = slop_fixture("slop-clean");
+
+    let output = audit(&f, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("Sloppiness index: 0/100 (lower is better)"));
+    assert!(stdout(&output).contains("src/calc.rs"));
+
+    let report = audit_json(&audit(&f, &["--json"]), 0);
+    assert_slop_v1(&report, &f.root, false);
+    assert_eq!(report["index"], 0);
+    assert_eq!(report["findings"], serde_json::json!([]));
+}
+
+#[test]
+fn slop_reports_realistic_rust_debt_in_text_and_json() {
+    let f = slop_fixture("slop-debt");
+    introduce_slop(&f, "02-slop-warn-stop");
+
+    let output = audit(&f, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = audit_json(&audit(&f, &["--json"]), 0);
+    assert_slop_v1(&report, &f.root, false);
+    let index = report["index"].as_u64().unwrap();
+    assert!(index >= 30, "{report}");
+    assert!(stdout(&output).contains(&format!("Sloppiness index: {index}/100")));
+    assert_eq!(report["files"][0]["path"], "src/calc.rs");
+    let findings = report["findings"].as_array().unwrap();
+    for rule in [
+        "comment-banner",
+        "comment-narration",
+        "escape-hatch",
+        "complexity",
+        "nesting",
+        "duplication",
+    ] {
+        let id = format!("[slop/{rule}]");
+        assert!(
+            findings.iter().any(|f| f.as_str().unwrap().ends_with(&id)),
+            "{findings:?}"
+        );
+        assert!(stdout(&output).contains(&id), "{}", stdout(&output));
+    }
+    let capped = audit_json(
+        &audit(&f, &["--json", "--top", "1", "--report-limit", "1"]),
+        0,
+    );
+    assert_eq!(capped["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        capped["findings"][1],
+        format!("+{} more", findings.len() - 1)
+    );
+}
+
+#[test]
+fn slop_changed_only_lists_changed_files_and_their_findings() {
+    let f = slop_fixture("slop-changed");
+    introduce_slop(&f, "02-slop-warn-stop");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "record dispatch implementation"]);
+    f.write("src/help.rs", "pub const PACKING_FEE: u32 = 120;\n");
+    f.git(&["add", "src/help.rs"]);
+    f.git(&["commit", "-qm", "add packing fee"]);
+    let changed = || audit_json(&audit(&f, &["--changed", "--json"]), 0);
+
+    let clean = changed();
+    assert_slop_v1(&clean, &f.root, true);
+    assert_eq!(clean["index"], 0);
+    assert_eq!(clean["files"], serde_json::json!([]));
+    assert_eq!(clean["findings"], serde_json::json!([]));
+
+    f.write("src/help.rs", "pub const PACKING_FEE: u32 = 130;\n");
+    let report = changed();
+    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+    assert_eq!(report["files"][0]["path"], "src/help.rs");
+    assert_eq!(report["index"], 0);
+    assert_eq!(report["findings"], serde_json::json!([]));
+
+    let modified = f
+        .read("src/calc.rs")
+        .replace("priority += 12", "priority += 14");
+    f.write("src/calc.rs", &modified);
+    let report = changed();
+    assert!(report["index"].as_u64().unwrap() > 0);
+    assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    assert_eq!(report["files"][0]["path"], "src/calc.rs");
+    let findings = report["findings"].as_array().unwrap();
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.as_str().unwrap().starts_with("src/calc.rs:"))
+    );
+    assert!(findings.iter().any(|f| {
+        let line = f.as_str().unwrap();
+        line.contains("src/lib.rs:") && line.ends_with("[slop/duplication]")
+    }));
+}
+
+#[test]
+fn slop_audits_one_file_and_respects_explicit_directory_boundaries() {
+    let f = slop_fixture("slop-paths");
+    introduce_slop(&f, "01-slop-warn-edit");
+    fs::create_dir(f.path("src/nested")).unwrap();
+    f.write("src/nested/clean.rs", CLEAN_LIB);
+
+    let single = audit_json(&audit(&f, &["src/./calc.rs", "--json"]), 0);
+    assert_eq!(single["files"].as_array().unwrap().len(), 1);
+    assert_eq!(single["files"][0]["path"], "src/calc.rs");
+    assert!(single["index"].as_u64().unwrap() >= 30);
+
+    let absolute = f.path("src/lib.rs");
+    let report = audit_json(
+        &audit(&f, &["src/nested", absolute.to_str().unwrap(), "--json"]),
+        0,
+    );
+    let paths: Vec<_> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["src/nested/clean.rs", "src/lib.rs"]);
+    let root = f.path("src/nested");
+    let nested = audit_json(
+        &f.hookah(&["slop", "--root", root.to_str().unwrap(), "--json"], ""),
+        0,
+    );
+    assert_slop_v1(&nested, &root, false);
+    assert_eq!(nested["files"].as_array().unwrap().len(), 1);
+    assert_eq!(nested["files"][0]["path"], "clean.rs");
+    assert_eq!(nested["index"], 0);
+
+    let missing = audit(&f, &["not-there.rs"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("Could not read"));
+    let outside = f.hookah(&["slop", "--root", "src/nested", "../calc.rs"], "");
+    assert_eq!(outside.status.code(), Some(1));
+    assert!(stderr(&outside).contains("outside the audit root"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.path("src/calc.rs"), root.join("linked.rs")).unwrap();
+        let symlink = f.hookah(&["slop", "--root", "src/nested", "linked.rs"], "");
+        assert_eq!(symlink.status.code(), Some(1));
+        assert!(stderr(&symlink).contains("outside the audit root"));
+    }
+}
+
+#[test]
+fn slop_runs_with_mode_off_and_keeps_full_json_when_a_gate_fails() {
+    let f = slop_fixture("slop-max-score");
+    introduce_slop(&f, "01-slop-warn-edit");
+    f.write(".hookah.toml", "[slop]\nmode = \"off\"\n");
+    let pass = audit(&f, &["--max-score", "100", "--json"]);
+    let report = audit_json(&pass, 0);
+    assert!(pass.stderr.is_empty(), "{}", stderr(&pass));
+    assert!(report["index"].as_u64().unwrap() >= 30);
+    assert!(!report["findings"].as_array().unwrap().is_empty());
+
+    let fail = audit(&f, &["--max-score", "0", "--json"]);
+    assert_eq!(audit_json(&fail, 1), report);
+    assert!(stderr(&fail).contains("exceeds --max-score 0"));
+}
+
+#[test]
+fn slop_regression_gate_uses_the_index_recorded_by_a_stop_hook() {
+    let f = slop_fixture("slop-regression");
+    f.write(
+        "src/lib.rs",
+        &format!("{}\n// Shipping price exports.\n", f.read("src/lib.rs")),
+    );
+    let stop = f.hookah(&["hook", "claude"], &f.stop_payload(false));
+    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    let status = audit_json(&f.hookah(&["status", "--json"], ""), 0);
+    assert_eq!(status["projects"][0]["status"]["slop_index"], 0);
+
+    introduce_slop(&f, "01-slop-warn-edit");
+    let failed = audit(&f, &["--fail-on-regression"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(stdout(&failed).contains("Sloppiness index:"));
+    assert!(stderr(&failed).contains("Sloppiness index rose from 0 to "));
+    assert!(stderr(&failed).contains("(allowed increase 3)"));
+}
+
+#[test]
+fn slop_advisories_are_nonblocking_by_default_and_persist_the_stop_index() {
+    let f = Fixture::new("slop-modes", CLEAN_LIB);
+    f.write(
+        "src/lib.rs",
+        "// ====================\npub fn answer() -> i32 {\n    42\n}\n",
+    );
+    let edit = f.edit_payload("src/lib.rs");
+    let stop = f.stop_payload(false);
+
+    let warn = f.hookah(&["hook", "claude"], &edit);
+    assert_eq!(warn.status.code(), Some(0), "{}", stderr(&warn));
+    let reply: serde_json::Value = serde_json::from_slice(&warn.stdout).unwrap();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(context.contains("slop/comment-banner"), "{reply}");
+
+    let warn = f.hookah(&["hook", "claude"], &stop);
+    assert_eq!(warn.status.code(), Some(0), "{}", stderr(&warn));
+    let reply: serde_json::Value = serde_json::from_slice(&warn.stdout).unwrap();
+    assert!(
+        reply["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("slop/comment-banner"),
+        "{reply}"
+    );
+    let status = f.hookah(&["status", "--json"], "");
+    let reply: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(reply["overall"], "pass");
+    assert!(
+        reply["projects"][0]["status"]["slop_index"]
+            .as_u64()
+            .is_some(),
+        "{reply}"
+    );
+
+    f.write(".hookah.toml", "[slop]\nmode = \"block\"\n");
+    let block = f.hookah(&["hook", "claude"], &edit);
+    assert_eq!(
+        block.status.code(),
+        Some(2),
+        "{}{}",
+        stdout(&block),
+        stderr(&block)
+    );
+    assert!(stderr(&block).contains("slop/comment-banner"));
+
+    let off = f.hookah_with(&["hook", "claude"], &stop, &[("HOOKAH_SLOP_MODE", "off")]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert!(!stdout(&off).contains("slop/comment-banner"));
+    let config = f.hookah_with(&["config"], "", &[("HOOKAH_SLOP_MODE", "off")]);
+    assert!(
+        stdout(&config).contains("slop: off (default)  (HOOKAH_SLOP_MODE)"),
+        "{}",
+        stdout(&config)
+    );
 }
 
 #[test]

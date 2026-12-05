@@ -43,6 +43,22 @@ pub const PLUGIN_FILES: &[PluginFile] = &[
         path: "src/worker.ts",
         text: include_str!("plugin/src/worker.ts"),
     },
+    PluginFile {
+        path: "src/tabs/overview.tsx",
+        text: include_str!("plugin/src/tabs/overview.tsx"),
+    },
+    PluginFile {
+        path: "src/tabs/settings.tsx",
+        text: include_str!("plugin/src/tabs/settings.tsx"),
+    },
+    PluginFile {
+        path: "src/tabs/slop.tsx",
+        text: include_str!("plugin/src/tabs/slop.tsx"),
+    },
+    PluginFile {
+        path: "src/tabs/worktrees.tsx",
+        text: include_str!("plugin/src/tabs/worktrees.tsx"),
+    },
 ];
 
 #[cfg(test)]
@@ -132,9 +148,22 @@ mod tests {
         let client = file("src/hookah.ts");
         for call in [
             "['status', '--json', '--root', dir]",
+            "['detect', dir]",
+            "['detect', '.hookah.toml']",
             "['setup', '--detect']",
             "['setup', harness, '--scope', 'project']",
             "['check', '--changed', '--root', dir]",
+        ] {
+            assert!(client.contains(call), "{call}");
+        }
+    }
+
+    #[test]
+    fn the_sources_use_the_optional_slop_json_command() {
+        let client = file("src/hookah.ts");
+        for call in [
+            "['slop', '--json', '--root', dir]",
+            "['slop', '--changed', '--json', '--root', dir]",
         ] {
             assert!(client.contains(call), "{call}");
         }

@@ -1,36 +1,55 @@
-// The sidebar shows the focused worktree first and lets the user inspect other results.
+// The dashboard follows Orca's focused project and can inspect one of its local worktrees.
 import {
-  atom,
-  Badge,
-  Button,
-  Callout,
-  Card,
-  Code,
-  EmptyState,
-  Heading,
-  plugin,
-  read,
-  RelativeTime,
-  Row,
-  set,
-  Spinner,
-  Stack,
-  Table,
-  Text,
+  atom, Badge, Button, Callout, EmptyState, Heading, IconButton, plugin, read, Row, set, Spinner, Stack, Tab, Tabs, Text,
   type PanelContext
 } from 'orca'
-import type { Standing, StatusEntry, WorktreeList, WorktreeRow } from './protocol'
+import type { WorktreeList, WorktreeRow } from './protocol'
+import Overview, { standing, standingTone } from './tabs/overview'
+import Settings, { refreshSettings } from './tabs/settings'
+import Slop from './tabs/slop'
+import Worktrees from './tabs/worktrees'
 
+type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
+type ActionReport = { workspaceId: string; message: string }
+type TabId = 'overview' | 'slop' | 'worktrees' | 'settings'
+
+const activeTab = atom<TabId>('hookah.activeTab', 'overview', { persist: 'workspace' })
 const snapshot = atom<WorktreeList | null>(null)
 const requestError = atom<string | null>(null)
-const selected = atom<string | null>(null)
-const showUnchecked = atom(false)
+const selected = atom<Selection | null>(null)
 const startingCheck = atom<string | null>(null)
-const checkRequestError = atom<{ workspaceId: string; message: string } | null>(null)
+const checkRequestError = atom<ActionReport | null>(null)
 let latestRefresh = 0
+let latestInspection = 0
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function clearSelection(): void {
+  latestInspection++
+  set(selected, null)
+}
+
+function tabId(value: string): TabId {
+  return value === 'slop' || value === 'worktrees' || value === 'settings' ? value : 'overview'
+}
+
+function openTab(value: string): void {
+  const tab = tabId(value)
+  set(activeTab, tab)
+  if (tab === 'settings') void refreshSettings()
+}
+
+async function inspect(workspaceId: string): Promise<void> {
+  const id = ++latestInspection
+  if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
+  try {
+    const answer = await plugin.request('hookah.inspect', { workspaceId })
+    if (id === latestInspection) set(selected, { workspaceId, ...answer })
+  } catch (e) {
+    if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
+  }
 }
 
 async function refresh(): Promise<void> {
@@ -38,9 +57,15 @@ async function refresh(): Promise<void> {
   try {
     const answer = await plugin.request('hookah.list')
     if (id !== latestRefresh) return
-    if (read(snapshot)?.focusedWorkspaceId !== answer.focusedWorkspaceId) set(selected, null)
+    const previous = read(snapshot)
+    const pick = read(selected)
+    if (pick !== null && (previous?.focusedWorkspaceId !== answer.focusedWorkspaceId || previous?.projectId !== answer.projectId ||
+        !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId))) {
+      clearSelection()
+    }
     set(snapshot, answer)
     set(requestError, null)
+    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -61,170 +86,115 @@ async function check(workspaceId: string): Promise<void> {
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('hookah.changed', () => void refresh()))
+  ctx.subscriptions.push(plugin.on('hookah.changed', ({ workspaceId, focusChanged }) => {
+    if (focusChanged) {
+      clearSelection()
+      set(snapshot, null)
+      set(requestError, null)
+    }
+    if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
+    void refresh()
+  }))
+  if (read(activeTab) === 'settings') void refreshSettings()
   void refresh()
 }
 
-const RESULT: Record<Standing, string> = { pass: 'Passed', degraded: 'Skipped', fail: 'Failed' }
-
-function result(row: WorktreeRow): string {
-  if (row.running) return 'Checking'
-  if (row.statusError !== null) return 'Status unavailable'
-  if (row.overall !== null) return RESULT[row.overall]
-  return row.checkError === null ? 'No result' : 'Check failed to run'
-}
-
-function tone(row: WorktreeRow): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (row.running) return 'neutral'
-  if (row.statusError !== null || row.overall === 'degraded') return 'warning'
-  if (row.overall === 'fail') return 'danger'
-  if (row.overall === 'pass') return 'success'
-  return row.checkError === null ? 'neutral' : 'warning'
-}
-
-function problems(count: number): string {
-  return `${count} ${count === 1 ? 'problem' : 'problems'}`
-}
-
-function scope(phase: StatusEntry['phase']): string {
-  if (phase === 'edit') return 'Edit check'
-  if (phase === 'stop') return 'Changed files check'
-  return `${phase} check`
-}
-
-function projectName(worktreePath: string, root: string): string {
-  const path = worktreePath.replaceAll('\\', '/')
-  const project = root.replaceAll('\\', '/')
-  if (project === path) return 'Worktree root'
-  const prefix = path.endsWith('/') ? path : `${path}/`
-  return project.startsWith(prefix) ? project.slice(prefix.length) : root
-}
-
-function WorktreeDetails({ worktree, focusId, unavailable }: {
+function DashboardBar({ worktree, focusId, unavailable }: {
   worktree: WorktreeRow
   focusId: string | null
   unavailable: boolean
 }) {
   const pending = read(startingCheck)
-  const checkFailure = read(checkRequestError)
-  const error = checkFailure?.workspaceId === worktree.workspaceId ? checkFailure.message : worktree.checkError
+  const ecosystems = [...new Set(worktree.projects.flatMap(({ toolchain }) => toolchain === null ? [] : [toolchain.ecosystem]))]
   return (
-    <Card title={worktree.name} description={worktree.branch === worktree.name ? undefined : worktree.branch ?? undefined}>
-      <Stack gap="sm">
-        <Row align="center" justify="between" wrap>
-          <Badge tone={unavailable ? 'warning' : tone(worktree)}>{unavailable ? 'Status unavailable' : result(worktree)}</Badge>
-          <Button
-            size="sm"
-            variant="solid"
-            icon="play"
-            disabled={unavailable || worktree.running || pending !== null}
-            onPress={() => check(worktree.workspaceId)}
-          >
-            {worktree.running || pending === worktree.workspaceId ? 'Checking\u2026' : 'Check now'}
-          </Button>
+    <Stack gap="xs">
+      <Row justify="between" align="center">
+        <Row gap="xs" align="center">
+          <Heading level={2}>{worktree.name}</Heading>
+          <Badge tone={unavailable ? 'warning' : standingTone(worktree)}>{unavailable ? 'Status unavailable' : standing(worktree)}</Badge>
         </Row>
-        {worktree.workspaceId !== focusId && focusId !== null && (
-          <Button variant="ghost" size="sm" onPress={() => set(selected, null)}>Back to focused worktree</Button>
-        )}
-        <Text muted size="xs">{worktree.path}</Text>
-        {error !== null && <Callout tone="warning" title="Manual check could not run">{error}</Callout>}
-        {worktree.statusError !== null && (
-          <Callout tone="warning" title="Could not read check status">{worktree.statusError}</Callout>
-        )}
-        {!unavailable && worktree.statusError === null && error === null && worktree.overall === null && !worktree.running && (
-          <Text muted>
-            {worktree.projects.length === 0
-              ? 'No supported projects found in this worktree.'
-              : 'No checks recorded yet. Run Check now to check changed files.'}
-          </Text>
-        )}
-        {worktree.overall !== null && (
-          <Text size="xs" muted>
-            Latest results {'\u00b7'} {problems(worktree.problems)}
-            {worktree.atMs !== null && worktree.atMs > 0 && <> {'\u00b7'} <RelativeTime at={worktree.atMs} format="short" /></>}
-          </Text>
-        )}
-        {worktree.overall !== null && worktree.projects.map(({ root, status }) => (
-          <Stack key={root} gap="xs">
-            <Text weight="semibold">{projectName(worktree.path, root)}</Text>
-            {status === null ? (
-              <Text muted size="xs">No check recorded</Text>
-            ) : (
-              <>
-                <Text muted size="xs">
-                  {scope(status.phase)} {'\u00b7'} {status.standing === 'fail' ? problems(status.problems) : RESULT[status.standing]}
-                  {status.atMs > 0 && <> {'\u00b7'} <RelativeTime at={status.atMs} format="short" /></>}
-                </Text>
-                {status.detail !== null && <Text size="xs">{status.detail}</Text>}
-                {status.lines.length > 0 && <Code block>{status.lines.join('\n')}</Code>}
-              </>
-            )}
-          </Stack>
-        ))}
-      </Stack>
-    </Card>
+        <Row gap="xs" align="center">
+          {worktree.workspaceId !== focusId && (
+            <Button variant="ghost" size="sm" onPress={clearSelection}>Back to focused</Button>
+          )}
+          <Button size="sm" variant="solid" icon="play" disabled={unavailable || worktree.running || pending !== null}
+            onPress={() => check(worktree.workspaceId)}>
+            {worktree.running || pending === worktree.workspaceId ? 'Checking\u2026' : 'Check'}
+          </Button>
+          <RefreshButton />
+        </Row>
+      </Row>
+      {((worktree.branch !== null && worktree.branch !== worktree.name) || ecosystems.length > 0) && (
+        <Row gap="xs" align="center" wrap>
+          {worktree.branch !== null && worktree.branch !== worktree.name && <Text muted size="xs">{worktree.branch}</Text>}
+          {ecosystems.map((ecosystem) => <Badge key={ecosystem}>{ecosystem}</Badge>)}
+        </Row>
+      )}
+    </Stack>
   )
+}
+
+function RefreshButton() {
+  return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
+    if (read(activeTab) === 'settings') void refreshSettings()
+    return refresh()
+  }} />
 }
 
 export default function Panel() {
   const data = read(snapshot)
+  const pick = read(selected)
+  const tab = tabId(read(activeTab))
   const unavailable = read(requestError) ?? data?.error ?? null
   const focusId = data?.focusedWorkspaceId ?? null
-  const pick = read(selected)
-  const expanded = read(showUnchecked)
   const worktrees = data?.worktrees ?? []
-  const current = worktrees.find((w) => w.workspaceId === pick)
-    ?? worktrees.find((w) => w.workspaceId === focusId)
-    ?? null
-  const others = worktrees.filter((w) => w.workspaceId !== focusId)
-  const withResults = others.filter((w) => w.overall !== null || w.running || w.checkError !== null)
-  const unchecked = others.length - withResults.length
-  const visible = expanded ? others : withResults
+  const focus = worktrees.find((w) => w.workspaceId === focusId) ?? null
+  const current = pick === null ? focus : pick.worktree
+  const header = current ?? worktrees.find((w) => w.workspaceId === pick?.workspaceId) ?? null
+  const requestFailure = read(checkRequestError)
+  const checkError = current !== null && requestFailure?.workspaceId === current.workspaceId
+    ? requestFailure.message : current?.checkError ?? null
+
+  if (data === null && unavailable === null) return <Spinner label="Reading Hookah status" />
+
+  function selectWorktree(id: string): void {
+    openTab('overview')
+    if (id === focusId) clearSelection()
+    else void inspect(id)
+  }
+
   return (
-    <Stack gap="md">
-      <Row align="center" justify="between">
-        <Heading>hookah</Heading>
-        <Button variant="ghost" icon="refresh" onPress={refresh}>Refresh</Button>
-      </Row>
+    <Stack gap="sm">
+      {header !== null ? <DashboardBar worktree={header} focusId={focusId} unavailable={unavailable !== null || current === null} /> : (
+        <Row gap="xs">
+          {pick !== null && <Button variant="ghost" size="sm" onPress={clearSelection}>Back to focused</Button>}
+          <RefreshButton />
+        </Row>
+      )}
       {unavailable !== null && <Callout tone="warning" title="Hookah status unavailable">{unavailable}</Callout>}
-      {data === null && unavailable === null && <Spinner label="Reading Hookah status" />}
-      {data !== null && unavailable === null && current === null && (
-        <EmptyState
-          title="No local worktree focused"
-          description="Focus a local Git worktree to see its status and run checks."
-          icon="branch"
-        />
-      )}
-      {current !== null && <WorktreeDetails worktree={current} focusId={focusId} unavailable={unavailable !== null} />}
-      {visible.length > 0 && (
-        <Table
-          label="Other worktrees"
-          selectionMode="single"
-          selected={pick === null ? [] : [pick]}
-          onSelectionChange={({ keys }) => set(selected, keys[0] ?? null)}
-          columns={[
-            { key: 'name', label: 'Worktree' },
-            { key: 'result', label: 'Result', width: 'sm' },
-            { key: 'when', label: 'Checked', width: 'sm', hideBelow: 'md' }
-          ]}
-          rows={visible.map((w) => ({
-            key: w.workspaceId,
-            cells: {
-              name: w.name,
-              result: unavailable === null ? result(w) : 'Status unavailable',
-              when: w.atMs === null || w.atMs <= 0 ? '\u2014' : { type: 'relative', at: w.atMs, format: 'short' }
-            }
-          }))}
-        />
-      )}
-      {unchecked > 0 && unavailable === null && (
-        <Button variant="ghost" onPress={() => {
-          if (expanded && current !== null && !withResults.includes(current) && current.workspaceId !== focusId) set(selected, null)
-          set(showUnchecked, !expanded)
-        }}>
-          {expanded ? 'Hide worktrees without results' : `Show ${unchecked} without results`}
-        </Button>
-      )}
+      {pick?.error && <Callout tone="warning" title="Could not inspect worktree">{pick.error}</Callout>}
+      <Tabs label="Sections" value={tab} onChange={openTab}>
+        <Tab label="Overview" value="overview" icon="gauge">
+          {tab === 'overview' && (current !== null ? (
+            <Overview worktree={current} unavailable={unavailable !== null} checkError={checkError}
+              onDetails={() => openTab('slop')} onConfigure={() => openTab('settings')} />
+          ) : pick !== null ? (
+            !pick.error && unavailable === null && <Spinner label="Inspecting worktree" />
+          ) : unavailable === null && <EmptyState title="No local worktree focused" icon="branch" />)}
+        </Tab>
+        <Tab label="Slop" value="slop" icon="bar-chart-3">
+          {tab === 'slop' && <Slop slop={current?.slop ?? { overall: null, changed: null }} />}
+        </Tab>
+        <Tab label="Worktrees" value="worktrees" icon="branch">
+          {tab === 'worktrees' && (worktrees.length > 0 ? (
+            <Worktrees worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
+              unavailable={unavailable !== null} onSelect={selectWorktree} />
+          ) : <EmptyState title="No local worktree focused" icon="branch" />)}
+        </Tab>
+        <Tab label="Settings" value="settings" icon="settings">
+          {tab === 'settings' && <Settings worktree={current} unavailable={unavailable !== null} refresh={refresh} />}
+        </Tab>
+      </Tabs>
     </Stack>
   )
 }

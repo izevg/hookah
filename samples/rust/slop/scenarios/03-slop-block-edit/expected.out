@@ -1,0 +1,11 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 7 problems. Fix before continuing.
+src/calc.rs:8: [slop] warning: Decorative comment banner [slop/comment-banner]
+src/calc.rs:10: [slop] warning: Suppresses a Rust lint [slop/escape-hatch]
+src/calc.rs:11: [slop] warning: dispatch_priority has cyclomatic complexity 12 (limit 10) [slop/complexity]
+src/calc.rs:11: [slop] warning: dispatch_priority has nesting depth 6 (limit 4) [slop/nesting]
+src/calc.rs:12: [slop] warning: Comment narrates a sequence of code steps [slop/comment-narration]
+src/calc.rs:36: [slop] warning: 142 duplicated tokens also occur at src/calc.rs:49 [slop/duplication]
+src/calc.rs:49: [slop] warning: 142 duplicated tokens also occur at src/calc.rs:36 [slop/duplication]

@@ -1,12 +1,24 @@
 // Mounts src/panel.tsx over a mock worker.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from '../src/panel'
-import type { WorktreeList, WorktreeRow } from '../src/protocol'
+import type { PluginSettings, SlopSummary, WorktreeList, WorktreeRow } from '../src/protocol'
+
+const scores: SlopSummary = {
+  index: 68, partial: true, scoringVersion: '1', findingsCount: 1, filesCount: 4,
+  findings: ['src/hot.rs:10: repeated block'],
+  dimensions: [
+    { dimension: 'complexity_erosion', points: 18, normalized: 80, degraded: false, summary: '' },
+    { dimension: 'duplication', points: 22, normalized: 85, degraded: false, summary: 'Repeated lines' },
+    { dimension: 'ai_hygiene', points: 17, normalized: 70, degraded: true, summary: '' },
+    { dimension: 'safety_escapes', points: 11, normalized: 60, degraded: false, summary: '' }
+  ],
+  topFiles: [{ path: 'src/hot.rs', score: 24, sloc: 200, maxCc: 13, findings: 3, isTest: false }]
+}
 
 const row = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({
   workspaceId: 'w1',
   name: 'feat',
-  branch: 'feat',
+  branch: 'feature/feat',
   path: '/repo/feat',
   overall: 'fail',
   problems: 2,
@@ -14,23 +26,167 @@ const row = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({
   running: false,
   statusError: null,
   checkError: null,
-  projects: [
-    { root: '/repo/feat/src', status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, atMs: 1000, lines: ['a.rs:1: x'] } }
-  ],
+  projects: [{
+    root: '/repo/feat/src',
+    status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, atMs: 1000, lines: ['a.rs:1: x'] },
+    toolchain: {
+      project: '/repo/feat/src', ecosystem: 'rust', cache: 'hit',
+      tools: [{ kind: 'lint', name: 'clippy' }],
+      missing: [{ kind: 'mutation', name: 'cargo-mutants', hint: 'cargo install cargo-mutants' }]
+    },
+    health: [
+      { kind: 'lint', name: 'clippy', state: 'fail', count: 2, hint: null },
+      { kind: 'mutation', name: 'cargo-mutants', state: 'missing', count: 0, hint: 'cargo install cargo-mutants' }
+    ]
+  }],
+  agentHooks: [{ harness: 'claude', scope: null }, { harness: 'codex', scope: 'project' }],
+  slop: { overall: scores, changed: { ...scores, index: 12, partial: false } },
   ...over
 })
 
 const unchecked = (workspaceId: string, name: string): WorktreeRow => row({
   workspaceId, name, branch: name, path: `/repo/${name}`,
-  overall: null, problems: 0, atMs: null, projects: [{ root: `/repo/${name}`, status: null }]
+  overall: null, problems: 0, atMs: null, projects: [],
+  agentHooks: [], slop: { overall: null, changed: null }
 })
 
-test('offers a check for the focused worktree even before its first result', async () => {
-  const worktrees = [unchecked('w1', 'feat'), unchecked('w2', 'fix')]
+function listing(worktrees: WorktreeRow[], focusedWorkspaceId = 'w1'): WorktreeList {
+  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null }
+}
+
+type View = Awaited<ReturnType<typeof mount>>
+
+async function verifyRender(view: View) {
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+}
+
+const tabs = { type: 'Tabs', label: 'Sections' }
+
+test('Overview shows four KPIs, tool health and bounded check findings', async () => {
+  const view = await mount(panel, { host: mockHost({ requests: { 'hookah.list': () => listing([row()]) } }) })
+  assert.equal(view.valueOf(tabs), 'overview')
+  assert.ok(view.find({ type: 'Grid', text: /Checks.*Sloppiness.*Tools.*Hooks/ }))
+  assert.ok(view.find({ type: 'Badge', text: '2 problems' }))
+  assert.ok(view.find({ type: 'Badge', text: 'rust' }))
+  assert.ok(view.find({ text: 'feature/feat' }))
+  assert.ok(view.find({ type: 'RelativeTime' }))
+  assert.ok(view.find({ text: '1 active' }))
+  assert.ok(view.find({ text: '1 missing' }))
+  assert.ok(view.find({ text: '1/2 ready' }))
+  assert.ok(view.find({ text: 'Changed: 12/100' }))
+  assert.match(view.find({ type: 'Table', label: 'Tool health' })?.text ?? '', /clippy.*2 issues.*cargo-mutants/)
+  assert.equal(view.find({ type: 'Box', text: /a\.rs:1: x/ })?.props.maxHeight, 160)
+  assert.equal(view.find({ text: 'cargo install cargo-mutants' }), null)
+  await verifyRender(view)
+})
+
+test('Settings can set up project hooks, show instructions and save validated settings', async () => {
+  let worktree = row()
+  const setups: string[] = []
+  let settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300 }
+  const host = mockHost({
+    requests: {
+      'hookah.list': () => listing([worktree]),
+      'hookah.setup': ({ workspaceId }) => {
+        setups.push(workspaceId)
+        worktree = row({
+          agentHooks: [{ harness: 'claude', scope: null }, { harness: 'codex', scope: null }, { harness: 'kimi', scope: 'user' }]
+        })
+        return { ok: true, message: 'Restart the agent so it reads the new hooks.' }
+      },
+      'hookah.settings.get': () => settings,
+      'hookah.settings.set': (patch) => {
+        settings = { ...settings, ...patch }
+        return { settings, error: null }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Configure' })
+  assert.equal(view.valueOf(tabs), 'settings')
+  assert.ok(view.find({ type: 'Code', text: /cargo install cargo-mutants/ }))
+  assert.ok(view.find({ type: 'Badge', text: 'Project hooks missing' }))
+  await view.press({ text: 'Setup project hooks' })
+  assert.deepEqual(setups, ['w1'])
+  assert.equal(view.findAll({ type: 'Badge', text: 'Configured' }).length, 2)
+  assert.ok(view.find({ type: 'Badge', text: 'User hooks required' }))
+  assert.ok(view.find({ type: 'Code', text: 'hookah setup kimi --scope user' }))
+  assert.ok(view.find({ type: 'Callout', text: /Restart the agent/ }))
+  assert.equal(view.find({ text: 'Setup project hooks' }), null)
+
+  await view.select({ label: 'Hooks for hosted agents' }, 'auto')
+  assert.equal(settings.setup, 'auto')
+  const command = { label: 'hookah command' }
+  await view.type(command, '/opt/hookah', { replace: true, submit: true })
+  assert.equal(settings.hookahPath, '/opt/hookah')
+  const timeout = { label: 'Check timeout (seconds)' }
+  await view.type(timeout, '2', { replace: true, submit: true })
+  assert.equal(settings.checkTimeoutSeconds, 300)
+  assert.ok(view.find({ type: 'Callout', text: /10.*1800/ }))
+  await view.type(timeout, '60', { replace: true, submit: true })
+  assert.equal(settings.checkTimeoutSeconds, 60)
+  assert.ok(view.find({ type: 'Callout', text: 'Settings saved.' }))
+  settings = { ...settings, setup: 'off' }
+  await view.post('hookah.changed', { workspaceId: null })
+  assert.equal(view.valueOf({ label: 'Hooks for hosted agents' }), 'off')
+  await verifyRender(view)
+})
+
+test('Slop switches between project and changed reports and expands findings', async () => {
+  const host = mockHost({ requests: { 'hookah.list': () => listing([row()]) } })
+  const view = await mount(panel, { host })
+  await view.press({ text: 'Details' })
+  assert.equal(view.valueOf(tabs), 'slop')
+  assert.equal(view.find({ type: 'Progress', label: 'Sloppiness index' })?.props.value, 68)
+  assert.ok(view.find({ type: 'Badge', text: 'partial' }))
+  assert.ok(view.find({ text: 'Complexity & Erosion' }))
+  assert.ok(view.find({ text: 'AI Hygiene' }))
+  assert.ok(view.find({ text: 'Safety Escapes' }))
+  assert.ok(view.find({ text: 'Repeated lines' }))
+  assert.equal(view.find({ type: 'Progress', label: 'Duplication' })?.props.value, 85)
+  const hotspots = { type: 'Table', label: 'Hotspot files' }
+  assert.deepEqual(view.rowsOf(hotspots), ['src/hot.rs'])
+  assert.deepEqual(view.columnsOf(hotspots, { width: 300 }), ['file', 'score', 'issues'])
+  const findings = { type: 'Collapsible', label: 'Findings (1)' }
+  assert.equal(view.find(findings)?.props.defaultOpen, false)
+  await view.toggle(findings)
+  assert.ok(view.find({ type: 'Code', text: 'src/hot.rs:10: repeated block' }))
+  await view.press({ text: 'Changed (12)' })
+  assert.equal(view.find({ type: 'Progress', label: 'Sloppiness index' })?.props.value, 12)
+  assert.equal(view.find({ type: 'Badge', text: 'partial' }), null)
+  await verifyRender(view)
+})
+
+test('a changed-files score remains visible when the overall score is unavailable', async () => {
+  const worktree = row({ slop: { overall: null, changed: { ...scores, index: 0, partial: false, filesCount: 0, findings: [], topFiles: [] } } })
+  const host = mockHost({ requests: { 'hookah.list': () => listing([worktree]) } })
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Text', text: 'Changed: clean' }))
+  await view.select(tabs, 'slop')
+  assert.equal(view.find({ type: 'Progress', label: 'Sloppiness index' })?.props.value, 0)
+  assert.ok(view.find({ type: 'Badge', text: 'Working tree clean (0/100)' }))
+  assert.equal(view.find({ type: 'Badge', text: 'partial' }), null)
+  await verifyRender(view)
+})
+
+test('restores the active tab from the workspace', async () => {
+  const host = mockHost({ requests: { 'hookah.list': () => listing([row()]) } })
+  const view = await mount(panel, {
+    host, persisted: { workspace: { 'hookah.activeTab': 'slop' } }
+  })
+  assert.equal(view.valueOf(tabs), 'slop')
+  assert.equal(view.find({ type: 'Progress', label: 'Sloppiness index' })?.props.value, 68)
+  await verifyRender(view)
+})
+
+test('an unchecked worktree can be checked when sloppiness data is unavailable', async () => {
   const started: string[] = []
   const host = mockHost({
     requests: {
-      'hookah.list': () => ({ worktrees, focusedWorkspaceId: 'w1', error: null }),
+      'hookah.list': () => listing([unchecked('w1', 'feat')]),
       'hookah.check': ({ workspaceId }) => {
         started.push(workspaceId)
         return { started: true, error: null }
@@ -38,93 +194,93 @@ test('offers a check for the focused worktree even before its first result', asy
     }
   })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: /No checks recorded yet/ }))
-  assert.equal(view.find({ type: 'Table' }), null)
-  await view.press({ text: 'Check now' })
+  assert.ok(view.find({ type: 'Badge', text: 'Unchecked' }))
+  assert.ok(view.find({ type: 'Grid', text: /Sloppiness.*\u2014/ }))
+  assert.equal(view.find({ type: 'Card', label: 'Sloppiness' }), null)
+  assert.equal(view.find({ type: 'Card', label: 'Active findings' }), null)
+  assert.equal(view.find({ type: 'Table', label: 'Project worktrees' }), null)
+  await view.press({ type: 'Button', text: 'Check' })
   assert.deepEqual(started, ['w1'])
-
-  await view.press({ text: 'Show 1 without results' })
-  assert.deepEqual(view.rowsOf({ type: 'Table' }), ['w2'])
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
+  await view.select(tabs, 'slop')
+  assert.ok(view.find({ type: 'EmptyState', text: /Sloppiness data unavailable/ }))
+  await view.select(tabs, 'worktrees')
+  assert.ok(view.find({ type: 'ListItem', label: 'feat' }))
+  assert.ok(view.find({ text: /Sibling worktrees/ }))
+  await verifyRender(view)
 })
 
-test('shows project scope, age and findings for a selected result', async () => {
-  const worktrees = [unchecked('w2', 'fix'), row()]
-  let focusedWorkspaceId = 'w2'
+test('inspects a same-project sibling and returns to the focused worktree', async () => {
+  const sibling = { ...unchecked('w2', 'fix'), slop: { overall: null, changed: { ...scores, index: 18, filesCount: 3 } } }
+  let data = listing([row(), sibling])
+  const inspected: string[] = []
   const host = mockHost({
-    requests: { 'hookah.list': () => ({ worktrees, focusedWorkspaceId, error: null }) }
+    requests: {
+      'hookah.list': () => data,
+      'hookah.inspect': ({ workspaceId }) => {
+        inspected.push(workspaceId)
+        return { worktree: sibling, error: null }
+      }
+    }
   })
   const view = await mount(panel, { host })
-  assert.deepEqual(view.rowsOf({ type: 'Table' }), ['w1'])
-  await view.selectRows({ type: 'Table' }, ['w1'])
-  assert.ok(view.find({ text: /Changed files check/ }))
-  assert.ok(view.find({ text: 'src' }))
-  assert.ok(view.find({ type: 'RelativeTime' }))
-  assert.ok(view.find({ text: /a\.rs:1: x/ }))
-  await view.press({ text: 'Back to focused worktree' })
-  assert.ok(view.find({ text: /No checks recorded yet/ }))
+  const siblings = { type: 'List', label: 'Project worktrees' }
+  await view.select(tabs, 'worktrees')
+  assert.ok(view.find({ type: 'Grid', text: /Total.*2.*Passing.*0.*Issues.*1/ }))
+  assert.deepEqual(view.findAll({ type: 'ListItem' }).map((item) => item.props.title), ['feat', 'fix'])
+  assert.equal(view.find({ type: 'ListItem', label: 'feat' })?.props.current, true)
+  assert.match(String(view.find({ type: 'ListItem', label: 'fix' })?.props.description), /Unchecked.*diff 3f.*slop 18/)
+  await view.press({ type: 'ListItem', label: 'fix' })
+  assert.deepEqual(inspected, ['w2'])
+  assert.equal(view.valueOf(tabs), 'overview')
+  assert.ok(view.find({ type: 'Heading', text: 'fix' }))
+  assert.equal(view.find({ text: /a\.rs:1: x/ }), null)
+  await view.press({ text: 'Back to focused' })
+  assert.ok(view.find({ type: 'Heading', text: 'feat' }))
 
-  // A focus change moves the details to the newly focused worktree.
-  focusedWorkspaceId = 'w1'
-  await view.post('hookah.changed', { workspaceId: null })
-  assert.ok(view.find({ text: /a\.rs:1: x/ }))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: 'fix' })
+  data = { ...listing([unchecked('w3', 'main')], 'w3'), projectId: 'new-project' }
+  await view.post('hookah.changed', { workspaceId: null, focusChanged: true })
+  assert.ok(view.find({ type: 'Heading', text: 'main' }))
+  assert.equal(view.find(siblings), null)
+  assert.equal(view.find({ text: 'Back to focused' }), null)
+  await verifyRender(view)
 })
 
 test('manual refresh and worker events replace the visible results', async () => {
   let worktree = row()
-  const host = mockHost({
-    requests: { 'hookah.list': () => ({ worktrees: [worktree], focusedWorkspaceId: 'w1', error: null }) }
-  })
+  const host = mockHost({ requests: { 'hookah.list': () => listing([worktree]) } })
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: /a\.rs:1: x/ }))
   worktree = row({ overall: 'degraded', problems: 0, projects: [{
-    root: '/repo/feat', status: { phase: 'edit', standing: 'degraded', problems: 0, atMs: 2000, detail: 'tool timed out', lines: [] }
+    root: '/repo/feat', toolchain: null, health: [],
+    status: { phase: 'edit', standing: 'degraded', problems: 0, atMs: 2000, detail: 'tool timed out', lines: [] }
   }] })
-  await view.press({ text: 'Refresh' })
-  assert.ok(view.find({ text: /Edit check/ }))
+  await view.press({ label: 'Refresh' })
   assert.ok(view.find({ text: 'tool timed out' }))
   assert.equal(view.find({ text: /a\.rs:1: x/ }), null)
-  worktree = row({ overall: 'pass', problems: 0, projects: [{
-    root: '/repo/feat', status: { phase: 'stop', standing: 'pass', problems: 0, atMs: 3000, detail: null, lines: [] }
-  }] })
+
+  worktree = row({ overall: 'pass', problems: 0, projects: [] })
   await view.post('hookah.changed', { workspaceId: 'w1' })
-  assert.ok(view.find({ text: 'Passed' }))
-  assert.equal(view.find({ text: 'tool timed out' }), null)
-  assert.deepEqual(view.errors, [])
-  await view.unmount()
+  assert.ok(view.find({ type: 'Badge', text: 'Passed' }))
+  assert.equal(view.find({ type: 'Card', label: 'Active findings' }), null)
+  await verifyRender(view)
 })
 
-test('distinguishes a missing executable, a failed status read and a failed check', async () => {
-  let data: WorktreeList = {
-    worktrees: [unchecked('w1', 'feat')], focusedWorkspaceId: 'w1', error: 'cannot run `hookah`'
-  }
+test('distinguishes an unavailable executable, a failed status read and a failed check', async () => {
+  let data: WorktreeList = { ...listing([unchecked('w1', 'feat')]), error: 'cannot run hookah' }
   const host = mockHost({ requests: { 'hookah.list': () => data } })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ text: /cannot run `hookah`/ }))
-  assert.equal(view.find({ text: /No checks recorded yet/ }), null)
+  assert.ok(view.find({ type: 'Callout', text: /cannot run hookah/ }))
 
-  data = {
-    worktrees: [row({ overall: null, projects: [], statusError: 'could not read status' })],
-    focusedWorkspaceId: 'w1', error: null
-  }
+  data = listing([row({ overall: null, projects: [], statusError: 'could not read status' })])
   await view.post('hookah.changed', { workspaceId: 'w1' })
-  assert.ok(view.find({ text: /could not read status/ }))
-  assert.equal(view.find({ text: /cannot run `hookah`/ }), null)
-  assert.equal(view.find({ text: /No checks recorded yet/ }), null)
+  assert.ok(view.find({ type: 'Callout', text: /could not read status/ }))
+  assert.equal(view.find({ text: /cannot run hookah/ }), null)
 
-  data = {
-    worktrees: [row({ checkError: 'check timed out' })],
-    focusedWorkspaceId: 'w1', error: null
-  }
+  data = listing([row({ checkError: 'check timed out' })])
   await view.post('hookah.changed', { workspaceId: 'w1' })
-  assert.ok(view.find({ text: /check timed out/ }))
-  assert.ok(view.find({ text: /a\.rs:1: x/ }))
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
+  assert.ok(view.find({ type: 'Callout', text: /check timed out/ }))
+  assert.ok(view.find({ type: 'Code', text: /a\.rs:1: x/ }))
+  await verifyRender(view)
 })

@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_response,
+    report_feedback, start_response, stop_warnings,
 };
 
 /// Renders `outcome` for Qoder CLI.
@@ -31,7 +31,7 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
             Some(report) => context(report_feedback(Phase::Edit, report, outcome)),
             None => match edit_context(outcome) {
                 Some(text) => context(text).with_warnings(outcome),
-                None => warnings(outcome),
+                None => warnings(degraded_warnings(outcome)),
             },
         },
         Invocation::Stop {
@@ -50,7 +50,7 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
                     problems(report)
                 ),
             },
-            None => warnings(outcome),
+            None => warnings(stop_warnings(outcome)),
         },
     }
 }
@@ -66,8 +66,7 @@ fn context(text: String) -> Response {
     }
 }
 
-fn warnings(outcome: &Outcome) -> Response {
-    let lines = degraded_warnings(outcome);
+fn warnings(lines: Vec<String>) -> Response {
     Response {
         exit_code: 0,
         stdout: String::new(),
@@ -81,7 +80,7 @@ fn warnings(outcome: &Outcome) -> Response {
 
 impl Response {
     fn with_warnings(mut self, outcome: &Outcome) -> Self {
-        self.stderr = warnings(outcome).stderr;
+        self.stderr = warnings(degraded_warnings(outcome)).stderr;
         self
     }
 }

@@ -1,7 +1,7 @@
 //! `Baseline` and the "only new findings" rule.
 //!
 //! A baseline is a multiset of fingerprints: the static findings (format, lint, typecheck,
-//! architecture, unused) that existed when the agent session started. Comparing a fresh run with it
+//! architecture, unused, discrete sloppiness findings) that existed when the agent session started. Comparing a fresh run with it
 //! gives the findings the agent introduced. Counts matter: with two occurrences in the baseline
 //! and three now, exactly one is new, and it is the last one by position.
 //!
@@ -11,12 +11,14 @@ use std::collections::BTreeMap;
 
 use super::Finding;
 use super::fingerprint::Fingerprint;
+use super::slop::SlopSnapshot;
 use crate::toolchain::CheckKind;
 
 /// Fingerprint counts of the findings that existed before the agent's change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Baseline {
     counts: BTreeMap<Fingerprint, u32>,
+    slop: Option<SlopSnapshot>,
 }
 
 impl Baseline {
@@ -29,6 +31,7 @@ impl Baseline {
                 | CheckKind::Typecheck
                 | CheckKind::Architecture
                 | CheckKind::Unused
+                | CheckKind::Slop
         )
     }
 
@@ -38,7 +41,7 @@ impl Baseline {
         for finding in findings.into_iter().filter(|f| Self::covers(f.kind)) {
             *counts.entry(Fingerprint::of(finding)).or_insert(0) += 1;
         }
-        Self { counts }
+        Self { counts, slop: None }
     }
 
     /// Rebuilds a baseline from stored `(fingerprint, count)` pairs; zero counts are dropped.
@@ -47,7 +50,21 @@ impl Baseline {
         for (fingerprint, count) in counts.into_iter().filter(|(_, c)| *c > 0) {
             *map.entry(fingerprint).or_insert(0) += count;
         }
-        Self { counts: map }
+        Self {
+            counts: map,
+            slop: None,
+        }
+    }
+
+    /// Attaches the numeric sloppiness measurements taken before the change.
+    pub fn with_slop(mut self, snapshot: SlopSnapshot) -> Self {
+        self.slop = Some(snapshot);
+        self
+    }
+
+    /// The numeric sloppiness measurements, when the baseline ran native analysis.
+    pub fn slop(&self) -> Option<&SlopSnapshot> {
+        self.slop.as_ref()
     }
 
     /// The stored form: every fingerprint with its count.
@@ -60,9 +77,9 @@ impl Baseline {
         self.counts.get(fingerprint).copied().unwrap_or(0)
     }
 
-    /// Whether the baseline holds no findings.
+    /// Whether the baseline holds neither findings nor sloppiness measurements.
     pub fn is_empty(&self) -> bool {
-        self.counts.is_empty()
+        self.counts.is_empty() && self.slop.is_none()
     }
 
     /// The findings this change introduced, in their original order: findings that the baseline

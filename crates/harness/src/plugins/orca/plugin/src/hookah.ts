@@ -1,6 +1,8 @@
 // Everything that talks to the `hookah` binary, and the pure functions that read its output.
 // The worker injects the process runner, so tests run without hookah installed.
-import type { ProjectRow, Standing, StatusEntry } from './protocol'
+import type {
+  ProjectRow, SlopDimensionRow, SlopFileRow, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
+} from './protocol'
 
 export type ExecResult = { code: number | null; stdout: string; stderr: string; failed: string | null }
 export type Exec = (
@@ -73,6 +75,95 @@ export function setupScope(d: Detection): 'project' | 'user' | null {
   // Orca starts ZCode's standalone CLI, which loads hooks from the user config.
   if (d.harness === 'zcode' || d.project === 'none') return 'user'
   return d.project === 'missing' ? 'project' : null
+}
+
+/** Reads the project and tool names from `hookah detect <dir>`. */
+export function parseToolchain(text: string): ToolchainInfo | null {
+  const lines = text.split(/\r?\n/)
+  const project = lines.find((line) => line.startsWith('project: '))?.slice(9)
+  const ecosystem = lines.find((line) => line.startsWith('ecosystem: '))?.slice(11)
+  const cache = lines.find((line) => line.startsWith('cache: '))?.slice(7)
+  if (!project || !ecosystem || !cache) return null
+
+  const tools: ToolchainInfo['tools'] = []
+  const missing: ToolchainInfo['missing'] = []
+  for (const line of lines) {
+    const entry = /^(missing: |\s+)(\S+) ([^:]+):\s*(.*)$/.exec(line)
+    if (entry === null) continue
+    const [, prefix, kind, name, hint] = entry
+    if (prefix === 'missing: ') missing.push({ kind, name, hint })
+    else tools.push({ kind, name })
+  }
+  return { project, ecosystem, cache, tools, missing }
+}
+
+/** The status report omits lint and test tags. Use test diagnostics when recognizable. */
+function findingKind(line: string, fallback: string): string | null {
+  const text = line.trim()
+  if (text === '' || /^\+\d+ more$/.test(text)) return null
+  const tagPattern = /^\[(typecheck|architecture|mutation|slop|lint|test|format)\]/
+  const [, path, message] = /^(.*?):(?:\d+:){0,2}\s+(.+)$/.exec(text) ?? ['', '', text]
+  const tag = tagPattern.exec(text) ?? tagPattern.exec(message)
+  if (tag !== null) return tag[1]
+  const testDiagnostic = /^(?:test .+ failed|test suite failed to run)|\bAssertionError:|\bfailed: (?:assert|expected:)/i
+  const story = /\.stories\.[^.]+$/.test(path)
+  return story || testDiagnostic.test(message) ? 'test' : fallback
+}
+
+/** Associates the visible findings in the latest project record with configured tools by kind. */
+export function toolHealth(toolchain: ToolchainInfo | null, status: StatusEntry | null): ToolHealthRow[] {
+  if (toolchain === null) return []
+  const counts = new Map<string, number>()
+  if (status?.standing === 'fail') {
+    const fallback = toolchain.tools.some((tool) => tool.kind === 'lint') ? 'lint' : 'test'
+    for (const line of status.lines) {
+      const kind = findingKind(line, fallback)
+      if (kind !== null) counts.set(kind, (counts.get(kind) ?? 0) + 1)
+    }
+  }
+  return [
+    ...toolchain.tools.map(({ kind, name }): ToolHealthRow => {
+      const count = counts.get(kind) ?? 0
+      const state = status === null ? 'idle' : status.standing === 'degraded' ? 'skipped' : count > 0 ? 'fail' : 'ok'
+      return { kind, name, state, count, hint: null }
+    }),
+    ...toolchain.missing.map((tool): ToolHealthRow => ({ ...tool, state: 'missing', count: 0 }))
+  ]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+/** Reads one versioned `hookah slop --json` report. */
+export function parseSlop(text: string): SlopSummary {
+  const doc: unknown = JSON.parse(text)
+  const invalid = () => new Error('unexpected `hookah slop` output')
+  if (!isRecord(doc) || doc.v !== 1 || !isNumber(doc.index) ||
+      typeof doc.partial !== 'boolean' || typeof doc.scoring_version !== 'string' ||
+      !Array.isArray(doc.dimensions) || !Array.isArray(doc.files) ||
+      !Array.isArray(doc.findings) || !doc.findings.every((line) => typeof line === 'string')) throw invalid()
+  const dimensions = doc.dimensions.map((row: unknown): SlopDimensionRow => {
+    if (!isRecord(row) || typeof row.dimension !== 'string' || !isNumber(row.points) || !isNumber(row.normalized) ||
+        typeof row.degraded !== 'boolean' || typeof row.summary !== 'string') throw invalid()
+    return { dimension: row.dimension, points: row.points, normalized: row.normalized, degraded: row.degraded, summary: row.summary }
+  })
+  const files = doc.files.map((row: unknown): SlopFileRow => {
+    if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
+        !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
+    const isTest = typeof row.is_test === 'boolean' ? row.is_test : false
+    return { path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings, isTest }
+  })
+  const production = files.filter((file) => !file.isTest)
+  return {
+    index: doc.index, partial: doc.partial, scoringVersion: doc.scoring_version, dimensions,
+    topFiles: (production.length > 0 ? production : files).sort((a, b) => b.score - a.score || b.sloc - a.sloc).slice(0, 5),
+    filesCount: files.length, findings: doc.findings, findingsCount: doc.findings.length
+  }
 }
 
 const STANDINGS: readonly string[] = ['pass', 'degraded', 'fail']
@@ -159,6 +250,28 @@ export function hookahClient(run: Exec, bin: string) {
       if (r.code !== 0) throw new Error(reason(r))
       return parseStatus(r.stdout)
     },
+    async toolchain(dir: string): Promise<ToolchainInfo | null> {
+      const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '')
+      const root = normalize(dir)
+      const detectAtRoot = async (args: string[]) => {
+        const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
+        if (r.code !== 0) throw new Error(reason(r))
+        const found = parseToolchain(r.stdout)
+        return found !== null && normalize(found.project) === root ? found : null
+      }
+      // Some hookah versions start at the input's parent. A path inside the root
+      // makes those versions look for manifests in the root, even if the file is absent.
+      return (await detectAtRoot(['detect', dir])) ?? detectAtRoot(['detect', '.hookah.toml'])
+    },
+    async slop(dir: string, changed: boolean): Promise<SlopSummary | null> {
+      const args = changed ? ['slop', '--changed', '--json', '--root', dir] : ['slop', '--json', '--root', dir]
+      try {
+        const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
+        return r.code === 0 ? parseSlop(r.stdout) : null
+      } catch {
+        return null
+      }
+    },
     /** Which harnesses are installed and configured, seen from `dir`. */
     async detect(dir: string): Promise<Detection[]> {
       const r = await run(bin, ['setup', '--detect'], { cwd: dir, timeoutMs: QUICK_MS })
@@ -218,21 +331,109 @@ export function label(s: { overall: Standing | null; problems: number }): Label 
   }
 }
 
-/** A plain-text report of a worktree, for the status command and the tooltip. */
-export function describe(name: string, projects: ProjectRow[]): string {
-  const recorded = projects.filter((p) => p.status !== null)
-  if (recorded.length === 0) return `${name}: hookah has not checked anything here yet`
-  const out: string[] = []
-  for (const { root, status } of recorded) {
-    if (status === null) continue
-    const head =
-      status.standing === 'fail'
-        ? `${status.problems} ${status.problems === 1 ? 'problem' : 'problems'}`
-        : status.standing === 'degraded'
-          ? `skipped${status.detail === null ? '' : ` (${status.detail})`}`
-          : 'ok'
-    out.push(`${recorded.length > 1 ? `${root}: ` : `${name}: `}${head} after the last ${status.phase} check`)
-    out.push(...status.lines.map((l) => `  ${l}`))
+export type WorktreeDiffSummary = {
+  name: string
+  branch: string | null
+  focused: boolean
+  sameProject: boolean
+  overall: Standing | null
+  problems: number
+  statusError: string | null
+  changedFilesCount: number | null
+  diffSlopIndex: number | null
+  diffFindingsCount: number | null
+  lines: string[]
+}
+
+const TOOLTIP_LIMIT = 256
+
+function tooltipLimit(maxLength: number): number {
+  return Number.isNaN(maxLength) ? TOOLTIP_LIMIT : Math.max(0, Math.min(TOOLTIP_LIMIT, Math.floor(maxLength)))
+}
+
+export function truncateTooltip(text: string, maxLength = TOOLTIP_LIMIT): string {
+  const limit = tooltipLimit(maxLength)
+  if (text.length <= limit) return text
+  if (limit <= 3) return '.'.repeat(limit)
+  return text.slice(0, limit - 3).replace(/[\uD800-\uDBFF]$/, '') + '...'
+}
+
+function attention(entry: WorktreeDiffSummary): number {
+  if (entry.overall === 'fail') return 2
+  return entry.statusError !== null || entry.overall === 'degraded' || (entry.changedFilesCount ?? 0) > 0 ? 1 : 0
+}
+
+function ordered(entries: WorktreeDiffSummary[]): WorktreeDiffSummary[] {
+  const diff = (entry: WorktreeDiffSummary) => entry.diffSlopIndex ?? entry.changedFilesCount ?? -1
+  return [...entries].sort((a, b) =>
+    Number(b.focused) - Number(a.focused) || attention(b) - attention(a) ||
+    diff(b) - diff(a) || (b.changedFilesCount ?? 0) - (a.changedFilesCount ?? 0) ||
+    Number(b.sameProject) - Number(a.sameProject) || a.name.localeCompare(b.name))
+}
+
+function singleLine(text: string): string {
+  return text.replace(/[\r\n\u2028\u2029]+/g, ' ').trim()
+}
+
+function statusText(entry: WorktreeDiffSummary, compact: boolean): string {
+  if (entry.statusError !== null) return compact ? 'status unavailable' : `Status unavailable (${singleLine(entry.statusError)})`
+  if (entry.overall === 'fail') {
+    return `${entry.problems} ${compact ? 'prob' : entry.problems === 1 ? 'problem' : 'problems'}`
   }
-  return out.join('\n')
+  if (entry.overall === 'pass') return compact ? 'ok' : 'Passed'
+  if (entry.overall === 'degraded') return compact ? 'skipped' : 'Skipped'
+  return compact ? 'unchecked' : 'Unchecked'
+}
+
+function diffText(entry: WorktreeDiffSummary, compact: boolean): string {
+  if (entry.changedFilesCount === null) return compact ? '' : 'diff unavailable'
+  if (entry.changedFilesCount === 0) return 'clean'
+  const count = `diff ${entry.changedFilesCount}f`
+  if (entry.diffSlopIndex === null) return count
+  return count + (compact ? ` slop ${entry.diffSlopIndex}` : `, slop ${entry.diffSlopIndex}/100`)
+}
+
+function statusAndDiff(entry: WorktreeDiffSummary, compact: boolean): string {
+  return [statusText(entry, compact), diffText(entry, compact)].filter(Boolean).join(', ')
+}
+
+/** The hover summary fits Orca's tooltip limit even for very long worktree names. */
+export function formatStatusTooltip(entries: WorktreeDiffSummary[], maxLength = TOOLTIP_LIMIT, unscanned = 0): string {
+  const [first, ...others] = ordered(entries)
+  if (first === undefined) return ''
+
+  const limit = tooltipLimit(maxLength)
+  const visible = others.filter((entry) => attention(entry) > 0)
+  const clean = others.filter((entry) => attention(entry) === 0 && entry.changedFilesCount === 0).length
+  const unknown = others.length - visible.length - clean + unscanned
+  const remainder = (shown: number) => {
+    const more = visible.length - shown + unknown
+    if (more > 0) return `\n+${more + clean} more`
+    if (clean === 0) return ''
+    return shown === 0
+      ? `\n${clean} other ${clean === 1 ? 'worktree' : 'worktrees'} clean`
+      : `\n+${clean} clean`
+  }
+
+  const prefix = first.focused ? '* ' : ''
+  const suffix = `: ${statusAndDiff(first, true)}`
+  const name = truncateTooltip(singleLine(first.name), limit - prefix.length - suffix.length - remainder(0).length)
+  let text = prefix + name + suffix
+  let shown = 0
+  for (const entry of visible) {
+    const line = `\n${singleLine(entry.name)}: ${statusAndDiff(entry, true)}`
+    if (text.length + line.length + remainder(shown + 1).length > limit) break
+    text += line
+    shown++
+  }
+  return truncateTooltip(text + remainder(shown), limit)
+}
+
+export function formatStatusReport(entries: WorktreeDiffSummary[]): string {
+  return ordered(entries).flatMap((entry) => {
+    const branch = entry.branch === null ? '' : ` (${singleLine(entry.branch)})`
+    const heading = `${entry.focused ? '* ' : ''}${singleLine(entry.name)}${branch}: ${statusAndDiff(entry, false)}`
+    const lines = entry.overall === 'fail' ? entry.lines.map(singleLine).filter((line) => line && !/^\+\d+ more$/.test(line)) : []
+    return [heading, ...lines.slice(0, 2).map((line) => `  ${line}`)]
+  }).join('\n')
 }

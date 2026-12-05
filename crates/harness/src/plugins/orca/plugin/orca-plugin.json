@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "hookah",
   "name": "hookah",
-  "version": "0.2.1",
-  "description": "Shows the latest hookah verdict of each worktree, checks a worktree on demand, and sets up hookah hooks for the agents Orca hosts.",
+  "version": "0.4.0",
+  "description": "Shows check results, tool health, agent hooks, and sloppiness for the focused project, with checks and hook setup on demand.",
   "license": "MIT",
   "repository": "https://github.com/izevg/hookah",
   "engines": {
@@ -35,7 +35,7 @@
         "title": "hookah: set up hooks for this worktree",
         "when": "workspace"
       },
-      { "id": "hookah.status", "title": "hookah: show status of this worktree", "when": "workspace" }
+      { "id": "hookah.status", "title": "hookah: show local worktree status", "when": "workspace" }
     ],
     "events": [
       { "on": "agent.status.changed" },
@@ -49,7 +49,7 @@
         "id": "status",
         "text": "hookah",
         "icon": "check",
-        "tooltip": "hookah: latest check of the focused worktree",
+        "tooltip": "hookah: checks and diffs across local worktrees",
         "command": "hookah.status"
       }
     ],

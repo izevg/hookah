@@ -124,13 +124,13 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             }
             let claim = feedback()
                 .and_then(|store| store.claim_continuation(&payload.prompt, report.is_some()));
-            let mut response = match (&claim, report) {
-                (Ok(true), Some(report)) => antigravity::stop(Some(format!(
-                    "Fix these findings before finishing:\n{report}"
-                ))),
-                _ => antigravity::stop(None),
+            let reason = match (&claim, report) {
+                (Ok(true), Some(report)) => {
+                    Some(format!("Fix these findings before finishing:\n{report}"))
+                }
+                _ => None,
             };
-            antigravity::warn(&mut response, &outcome);
+            let mut response = antigravity::stop_with_outcome(reason, &outcome);
             match (claim, report) {
                 (Err(error), _) => response.stderr.push_str(&feedback_warning(error)),
                 (Ok(false), Some(report)) => response.stderr.push_str(&format!("{report}\n")),

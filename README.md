@@ -206,12 +206,12 @@ The changed condition survives until a test also checks `age = 18`.
 ### Native sloppiness analysis and local dashboard
 
 Alongside external linters and tests, Hookah includes a pure-Rust [sloppiness analyzer](docs/slop/index.md)
-that scores production code from `0` to `100` (lower is better) across four dimensions—Complexity
-Erosion, Duplication, AI Hygiene, and Safety Escapes—without starting a compiler or runtime. Hooks
-surface new hotspots and findings in non-blocking `warn` mode by default, and `hookah slop` audits
-a project or `--changed` diff on demand. Run `hookah ui --open` (or `hookah ui --install-t3` for
-[T3 Code](docs/setup/plugins/t3code.md)) to inspect tool health, sloppiness scores, hotspots, and
-worktrees in a local loopback dashboard.
+that scores production code from `0` to `100` (lower is better) across four weighted dimensions
+without starting a compiler or runtime. Run `hookah slop` to audit a project or `--changed` diff,
+or launch `hookah ui --open` (`hookah ui --install-t3` for [T3 Code](docs/setup/plugins/t3code.md))
+for a local dashboard alongside [Orca](docs/setup/plugins/orca.md).
+
+<!-- hookah:include slop -->
 
 ### Filter hooks by model
 

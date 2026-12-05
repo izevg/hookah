@@ -86,6 +86,7 @@ import.
 crates/
   domain/        core model, pure, no I/O, no async, no external crates beyond std (+ thiserror)
   application/   use cases; depends on domain only; defines ports as traits
+  slop/          native multi-language sloppiness analyzer; implements SlopAnalyzer with no heavy I/O deps
   adapters/      driven adapters: filesystem, process runner, cache, toolchain detectors
   harness/       driving adapters: one module per agent harness (hook payload in, verdict out),
                  grouped by mechanism: hooks/ (command hooks), plugins/ (code plugins, extensions)
@@ -97,7 +98,8 @@ Allowed dependency directions:
 
 ```
 cli ──► harness ──► application ──► domain
- ├────► adapters ──► application
+ ├────► adapters ──► slop ──► application
+ │          └──────► application
  └────► setup ────► harness (reads the opencode plugin text only)
 ```
 

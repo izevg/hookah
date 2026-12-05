@@ -30,9 +30,10 @@ edits a file or tries to finish a turn. It returns a compact report through the 
 > **Status:** works for Rust, Node (TypeScript/JavaScript), Python, and Java (Maven and Gradle)
 > projects, with the Claude
 > Code, Codex, Cursor, Qoder, ZCode, Kimi, Antigravity CLI, opencode, Pi, OpenClaw, and Hermes Agent
-> (`hookah check`, `hookah detect`, `hookah hook <harness>`, `hookah plugin <harness>`, `hookah
-> setup`), including mutation testing at stop, and with [Orca](docs/setup/plugins/orca.md)
-> (`hookah plugin orca`, `hookah status`).
+> (`hookah check`, `hookah detect`, `hookah slop`, `hookah ui`, `hookah hook <harness>`, `hookah plugin <harness>`, `hookah
+> setup`), including native [sloppiness analysis](docs/slop/index.md), mutation testing at stop,
+> [Orca](docs/setup/plugins/orca.md) (`hookah plugin orca`, `hookah status`), and
+> [T3 Code](docs/setup/plugins/t3code.md) (`hookah ui --install-t3`).
 > End-to-end [samples](samples/README.md) cover the behavior. Prebuilt binaries and the install
 > scripts ship with each [release](https://github.com/izevg/hookah/releases). This repository runs `hookah` on itself; see
 > [Claude Code setup](docs/setup/hooks/cli/claude-code.md#dogfooding).
@@ -117,6 +118,7 @@ Per-harness details and the manual snippets:
 | Pi          | [docs/setup/plugins/pi.md](docs/setup/plugins/pi.md) |
 | OpenClaw    | [docs/setup/assistants/openclaw.md](docs/setup/assistants/openclaw.md) |
 | Orca        | [docs/setup/plugins/orca.md](docs/setup/plugins/orca.md) |
+| T3 Code     | [docs/setup/plugins/t3code.md](docs/setup/plugins/t3code.md) |
 
 An agent doing this for you follows [docs/setup/agents.md](docs/setup/agents.md).
 
@@ -153,6 +155,7 @@ reports results in the format that harness expects. The table shows the integrat
 | ZCode       | `SessionStart`, `PostToolUse` (`Write\|Edit\|ApplyPatch`), `Stop` in `.zcode/config.json` | `additionalContext` (edit), JSON `decision: block` + `reason` (stop) |
 | Cursor      | `afterFileEdit`, `stop`, `sessionStart` in `.cursor/hooks.json` (IDE and `cursor-agent`) | `followup_message` (stop); the edit hook cannot reach the model |
 | Orca        | the hooks of the agent it runs, plus a bundled Orca plugin (`hookah plugin orca --out <dir>`): status bar, sidebar panel, palette commands | per hosted agent; plugin shows the verdict per worktree |
+| T3 Code     | the hooks of the agent it runs, plus a local web dashboard (`hookah ui --install-t3`) opened inside T3 Code's Browser panel | per hosted agent; dashboard shows checks, sloppiness, worktrees, and setup |
 
 Each harness is configured by `hookah setup <harness>`, and the manual steps are written down per
 harness.
@@ -200,6 +203,16 @@ The changed condition survives until a test also checks `age = 18`.
 
 <!-- hookah:include mutation -->
 
+### Native sloppiness analysis and local dashboard
+
+Alongside external linters and tests, Hookah includes a pure-Rust [sloppiness analyzer](docs/slop/index.md)
+that scores production code from `0` to `100` (lower is better) across four weighted dimensions
+without starting a compiler or runtime. Run `hookah slop` to audit a project or `--changed` diff,
+or launch `hookah ui --open` (`hookah ui --install-t3` for [T3 Code](docs/setup/plugins/t3code.md))
+for a local dashboard alongside [Orca](docs/setup/plugins/orca.md).
+
+<!-- hookah:include slop -->
+
 ### Filter hooks by model
 
 Set `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` to run hooks for selected
@@ -230,6 +243,7 @@ models. Manual `hookah check` remains available. See
 
 | Page | Covers |
 |------|--------|
+| [Sloppiness analysis](docs/slop/index.md) | native source quality analyzer, scoring math, clone detection, rules, and `hookah slop` |
 | [Architecture](docs/architecture.md) | layers, request flow, baseline, failure handling |
 | [Ecosystems](docs/ecosystems.md) | detection, commands, output parsing, test selection per ecosystem |
 | [Configuration](docs/configuration.md) | per-project tool environment (`.hookah.local.toml`, user config), budgets, and the cache |

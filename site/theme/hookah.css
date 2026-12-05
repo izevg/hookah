@@ -32,7 +32,8 @@
 
 .hookah-diagram--workflow,
 .hookah-diagram--outcomes,
-.hookah-diagram--mutation > ul {
+.hookah-diagram--mutation > ul,
+.hookah-diagram--slop > ul {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--diagram-gap);
@@ -61,7 +62,8 @@
 
 .hookah-diagram--workflow li,
 .hookah-diagram--mutation li,
-.hookah-diagram--architecture li {
+.hookah-diagram--architecture li,
+.hookah-diagram--slop li {
     border: 1px solid var(--diagram-border);
     border-radius: 0.75rem;
     background: var(--diagram-card);
@@ -236,10 +238,76 @@
     background: var(--diagram-highlight);
 }
 
+.hookah-diagram--slop {
+    --slop-complexity: #d45d6a;
+    --slop-hygiene: #8d72db;
+}
+
+.hookah-diagram--slop li {
+    position: relative;
+    border-inline-start: 3px solid var(--diagram-accent);
+    padding-inline-start: 1.15rem;
+}
+
+.hookah-diagram--slop li:nth-child(1) {
+    border-inline-start-color: var(--slop-complexity);
+}
+
+.hookah-diagram--slop li:nth-child(2) {
+    border-inline-start-color: var(--diagram-accent);
+}
+
+.hookah-diagram--slop li:nth-child(3) {
+    border-inline-start-color: var(--slop-hygiene);
+}
+
+.hookah-diagram--slop li:nth-child(4) {
+    border-inline-start-color: var(--diagram-warning);
+}
+
+.hookah-diagram--slop li > strong:first-child {
+    display: inline-block;
+    margin-inline-end: 0.45rem;
+    margin-block-end: 0.25rem;
+}
+
+.hookah-diagram--slop li:not(:last-child) > code:first-of-type {
+    display: inline-block;
+    padding: 0.08rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid var(--diagram-border);
+    background: var(--diagram-surface);
+    font-size: 0.82em;
+    font-weight: 700;
+    vertical-align: 0.05em;
+}
+
+.hookah-diagram--slop li > code:nth-of-type(2) {
+    display: block;
+    margin-block: 0.35rem 0.45rem;
+    font-size: 0.86em;
+    opacity: 0.85;
+}
+
+.hookah-diagram--slop li:last-child {
+    grid-column: 1 / -1;
+    border-inline-start: 3px solid var(--diagram-good);
+    border-color: color-mix(in srgb, var(--diagram-good) 45%, var(--diagram-border));
+    background: color-mix(in srgb, var(--diagram-good) 10%, var(--diagram-card));
+}
+
+.hookah-diagram--slop li:last-child > code:first-of-type {
+    display: block;
+    margin-block: 0.3rem 0.45rem;
+    font-size: 0.86em;
+    opacity: 0.88;
+}
+
 @media (max-width: 620px) {
     .hookah-diagram--workflow,
     .hookah-diagram--outcomes,
     .hookah-diagram--mutation > ul,
+    .hookah-diagram--slop > ul,
     .hookah-diagram--architecture > ul > li:nth-child(3) > ul {
         grid-template-columns: minmax(0, 1fr);
     }

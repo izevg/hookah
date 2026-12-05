@@ -38,6 +38,8 @@ local worktrees with their branches and up to two active findings per failing wo
 The **hookah** sidebar follows the focused Orca project and remembers the selected tab for
 each workspace. **Check** and **Refresh** act on the worktree shown in the header.
 
+![Hookah sidebar panel inside Orca showing check status, Sloppiness Index, tool health, and navigation tabs](../../assets/panels/orca-overview.png)
+
 | Tab | What it shows |
 | --- | --- |
 | **Overview** | Latest check and age, sloppiness scores, tool counts, and agent hook readiness. Tool health is shown by project root. **Active findings** appears when a check recorded findings or a skip reason, or when reading status or starting a check failed. |

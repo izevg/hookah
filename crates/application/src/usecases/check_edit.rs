@@ -277,6 +277,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn slop_edit_filters_analyzer_hotspots_and_requires_a_change_for_file_size() {
+        use hookah_domain::slop::{SlopMode, warning};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        let mut file = slop_file(14, 440);
+        file.findings
+            .push(warning(&file.path, 4, "slop/complexity", "Raw hotspot"));
+        w.slop_files.insert("/r/src/a.rs".into(), file);
+
+        w.lines = ChangedLines::Ranges(vec![]);
+        assert_eq!(run(&w), Outcome::pass());
+
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(4, 4).unwrap()]);
+        let warn = run(&w);
+        assert_eq!(warn.notices.len(), 2);
+        assert!(
+            warn.notices
+                .iter()
+                .all(|notice| !notice.to_string().contains("Raw hotspot"))
+        );
+
+        w.slop_config.rules.complexity = false;
+        assert_eq!(run(&w), Outcome::pass());
+    }
+
     fn lint(sev: Severity, path: &str, line: u32) -> Finding {
         Finding::new(CheckKind::Lint, sev, Location::line(path, line), "msg")
     }

@@ -1309,6 +1309,28 @@ duplication = true
     }
 
     #[test]
+    fn individual_slop_settings_keep_the_mode_and_report_their_source() {
+        let d = Scratch::new();
+        d.write(PROJECT_FILE, "[slop]\nmode = 'block'\n");
+        let local = d.write(LOCAL_FILE, "[slop]\nprofile = 'strict'\n");
+        let host = host(&[], false);
+
+        let with_profile = resolve(&d.0, &host);
+        assert_eq!(with_profile.slop.config.mode, SlopMode::Block);
+        assert_eq!(with_profile.slop.config.profile, SlopProfile::Strict);
+
+        d.write(LOCAL_FILE, "[slop.thresholds]\nmax_cc = 17\n");
+        let with_threshold = resolve(&d.0, &host);
+        assert_eq!(with_threshold.slop.config.thresholds.max_cc, 17);
+        assert_eq!(with_threshold.slop.source, Some(text(&local)));
+
+        d.write(LOCAL_FILE, "[slop.rules]\ncomments = false\n");
+        let with_rule = resolve(&d.0, &host);
+        assert!(!with_rule.slop.config.rules.comments);
+        assert_eq!(with_rule.slop.source, Some(text(&local)));
+    }
+
+    #[test]
     fn invalid_slop_modes_and_profiles_keep_the_previous_values() {
         use hookah_domain::slop::{SlopMode, SlopProfile};
 

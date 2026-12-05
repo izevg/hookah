@@ -30,14 +30,15 @@ SRC_ATTR = re.compile(r"""(\b(?:src|href)=")([^"]+)(")""")
 EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//|#)", re.I)
 
 OVERVIEW_SECTION = re.compile(
-    r"^<!-- hookah:include (workflow|timeline|mutation|pipeline) -->$", re.MULTILINE
+    r"^<!-- hookah:include (workflow|timeline|mutation|pipeline|slop) -->$", re.MULTILINE
 )
 DIAGRAM_MARKER = re.compile(r"<!-- hookah:(start|end) ([a-z-]+) -->")
-DIAGRAMS = {"workflow", "lane", "hookah-lane", "timeline", "outcomes", "mutation", "pipeline", "architecture"}
+DIAGRAMS = {"workflow", "lane", "hookah-lane", "timeline", "outcomes", "mutation", "pipeline", "architecture", "slop"}
 
 DESCRIPTIONS = {
     "README.md": "what hookah is, install commands, and a quick start",
     "setup/agents.md": "the exact procedure an agent follows to install and configure hookah",
+    "setup/plugins/t3code.md": "run the Hookah dashboard inside the T3 Code Browser panel",
     "setup/update.md": "how hookah updates itself from the official releases, hookah update, opting out, and the security model",
     "setup/uninstall.md": "hookah uninstall, the manual removal per harness, and how to verify that nothing is left",
     "configuration.md": "per-project tool environment, budgets, and the cache",
@@ -158,10 +159,11 @@ def assemble():
         else:
             shutil.copy2(source, dest)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    readme = OVERVIEW_SECTION.sub(
-        lambda match: (ROOT / "site" / "overview" / f"{match.group(1)}.md").read_text(encoding="utf-8"),
-        readme,
-    )
+    def include_section(match):
+        name = match.group(1)
+        folder = "diagrams" if name == "slop" else "overview"
+        return (ROOT / "site" / folder / f"{name}.md").read_text(encoding="utf-8")
+    readme = OVERVIEW_SECTION.sub(include_section, readme)
     (SRC / "README.md").write_text(rewrite_links(readme, to_book_link("README.md")), encoding="utf-8")
     (SRC / "changelog.md").write_text(changelog(), encoding="utf-8")
     shutil.copy2(ROOT / "site" / "SUMMARY.md", SRC / "SUMMARY.md")

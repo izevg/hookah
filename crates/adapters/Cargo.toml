@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 hookah-domain.workspace = true
 hookah-application.workspace = true
+hookah-slop.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 dunce = "1"

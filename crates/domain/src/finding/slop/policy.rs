@@ -192,6 +192,49 @@ mod tests {
     use crate::slop::FunctionMetrics;
 
     #[test]
+    fn hotspots_exclude_values_at_the_limit_and_include_each_metric_above_it() {
+        let thresholds = SlopThresholds::default();
+        let file = |over| FileSlop {
+            path: "parse.rs".into(),
+            sloc: thresholds.max_file_sloc + over,
+            functions: vec![FunctionMetrics {
+                name: "parse".into(),
+                start_line: 9,
+                cc: thresholds.max_cc + over,
+                max_nesting: thresholds.max_nesting + over,
+                sloc: thresholds.max_function_sloc + over,
+                param_count: thresholds.max_params + over,
+                ..FunctionMetrics::default()
+            }],
+            ..FileSlop::default()
+        };
+        assert!(hotspot_findings(&file(0), &thresholds, None).is_empty());
+
+        let findings = hotspot_findings(&file(1), &thresholds, None);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| (finding.rule.as_deref(), finding.location.line))
+                .collect::<Vec<_>>(),
+            [
+                (Some("slop/complexity"), Some(9)),
+                (Some("slop/nesting"), Some(9)),
+                (Some("slop/function-size"), Some(9)),
+                (Some("slop/param-bloat"), Some(9)),
+                (Some("slop/file-size"), Some(1)),
+            ]
+        );
+        assert!(findings.iter().all(|finding| {
+            is_hotspot_rule(finding.rule.as_deref())
+                && finding.kind == CheckKind::Slop
+                && finding.severity == Severity::Warning
+                && finding.location.path == Path::new("parse.rs")
+        }));
+        assert!(!is_hotspot_rule(Some("slop/duplication")));
+        assert!(!is_hotspot_rule(None));
+    }
+
+    #[test]
     fn reports_size_and_parameter_growth_only_above_snapshot() {
         let path = PathBuf::from("large.rs");
         let make = |sloc, param_count| FileSlop {
@@ -249,7 +292,14 @@ mod tests {
         };
         let thresholds = SlopThresholds::default();
         let before = snapshot_from_project(&project, &thresholds);
-        assert_eq!(before.functions.len(), 2);
+        assert_eq!(
+            before
+                .functions
+                .iter()
+                .map(|((_, name), metrics)| (name.as_str(), metrics.cc))
+                .collect::<Vec<_>>(),
+            [("handle", 12), ("handle#2", 16)]
+        );
         project.files[0].functions = vec![function(14), function(15)];
         let findings = hotspot_findings(&project.files[0], &thresholds, Some(&before));
         assert_eq!(findings.len(), 1);

@@ -149,3 +149,63 @@ impl SlopConfig {
         config
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_and_profile_names_are_stable_and_reject_unknown_values() {
+        for (name, mode) in [
+            ("off", SlopMode::Off),
+            ("warn", SlopMode::Warn),
+            ("block", SlopMode::Block),
+        ] {
+            assert_eq!(mode.name(), name);
+            assert_eq!(SlopMode::from_name(name), Some(mode));
+        }
+        for (name, profile) in [
+            ("minimal", SlopProfile::Minimal),
+            ("default", SlopProfile::Default),
+            ("strict", SlopProfile::Strict),
+        ] {
+            assert_eq!(profile.name(), name);
+            assert_eq!(SlopProfile::from_name(name), Some(profile));
+        }
+        assert_eq!(SlopMode::from_name("unknown"), None);
+        assert_eq!(SlopProfile::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn profiles_change_only_their_documented_thresholds_and_rules() {
+        let defaults = SlopConfig::default();
+        assert_eq!(SlopConfig::for_profile(SlopProfile::Default), defaults);
+        assert_eq!(
+            SlopConfig::for_profile(SlopProfile::Minimal),
+            SlopConfig {
+                profile: SlopProfile::Minimal,
+                rules: SlopRules {
+                    comments: false,
+                    duplication: false,
+                    ..defaults.rules.clone()
+                },
+                ..defaults.clone()
+            }
+        );
+        assert_eq!(
+            SlopConfig::for_profile(SlopProfile::Strict),
+            SlopConfig {
+                profile: SlopProfile::Strict,
+                thresholds: SlopThresholds {
+                    max_cc: 8,
+                    max_nesting: 3,
+                    max_function_sloc: 60,
+                    max_file_sloc: 300,
+                    max_params: 5,
+                    ..defaults.thresholds.clone()
+                },
+                ..defaults
+            }
+        );
+    }
+}

@@ -34,7 +34,7 @@ use hookah_domain::verdict::{Notice, ReportingFilter, Verdict};
 
 use super::baseline::{lookup, probe};
 use super::request::{Outcome, RunLog, StopRequest};
-use super::status::record;
+use super::status::{project_roots, record};
 use crate::ports::Ports;
 
 struct LocatedChanges {
@@ -130,18 +130,13 @@ impl<'a> CheckSession<'a> {
             total.fail(err);
         }
         let mut set = ChangeSet::new();
-        let mut filtered_out = false;
         for (p, file) in &found.located {
             if self.allows(file.parent().unwrap_or(&p.root)) {
                 set.add(p, file);
-            } else {
-                filtered_out = true;
             }
         }
 
-        let mut checked = false;
         for group in set.groups() {
-            checked = true;
             let project = &group.project;
             let toolchain = match self.ports.detector.detect(project) {
                 Ok(t) => t,
@@ -286,9 +281,7 @@ impl<'a> CheckSession<'a> {
             );
             total.absorb(log);
         }
-        if !checked && !filtered_out && self.allows(&request.root) {
-            self.record_clean(&request.root);
-        }
+        self.record_clean(&request.root, &found.located);
         total.finish(self.report_limit)
     }
 
@@ -301,7 +294,7 @@ impl<'a> CheckSession<'a> {
         log: &mut RunLog,
     ) -> Option<u8> {
         let config = self.ports.slop.config_for(project);
-        if config.mode == SlopMode::Off || touched.is_empty() {
+        if config.mode == SlopMode::Off {
             return None;
         }
         let project_slop = match self.ports.slop.analyze_project(project, &config) {
@@ -375,22 +368,41 @@ impl<'a> CheckSession<'a> {
             .sum()
     }
 
-    /// Nothing changed: the project at `root` is clean, which replaces an older failure.
-    fn record_clean(&self, root: &std::path::Path) {
-        let probe = probe(root);
-        let Ok(manifests) = self.ports.locator.manifests_above(&probe) else {
-            return;
+    /// Records a clean stop pass for the root project when nothing changed, and clears stale
+    /// non-passing statuses on untouched nested projects whose changes are already gone.
+    fn record_clean(&self, root: &Path, located: &[(Project, PathBuf)]) {
+        let touched: BTreeSet<&Path> = located.iter().map(|(p, _)| p.root.as_path()).collect();
+        let direct = if located.is_empty() && self.allows(root) {
+            let probe = probe(root);
+            self.ports
+                .locator
+                .manifests_above(&probe)
+                .ok()
+                .and_then(|manifests| locate_project(&probe, &manifests))
+                .map(|project| project.root)
+        } else {
+            None
         };
-        if let Some(project) = locate_project(&probe, &manifests)
-            && self.allows(&project.root)
-        {
-            record(
-                &self.ports,
-                &project.root,
-                Phase::Stop,
-                &Verdict::Pass,
-                None,
-            );
+        for project_root in project_roots(&self.ports, root) {
+            if touched.contains(project_root.as_path()) || !self.allows(&project_root) {
+                continue;
+            }
+            let stale = self
+                .ports
+                .statuses
+                .latest(&project_root)
+                .is_some_and(|recorded| {
+                    recorded.status.standing != hookah_domain::status::Standing::Pass
+                });
+            if stale || direct.as_deref() == Some(project_root.as_path()) {
+                record(
+                    &self.ports,
+                    &project_root,
+                    Phase::Stop,
+                    &Verdict::Pass,
+                    None,
+                );
+            }
         }
     }
 }
@@ -1200,9 +1212,11 @@ mod tests {
         use hookah_domain::status::Standing;
         let mut w = world();
         w.files = vec![];
+        w.slop_config.mode = SlopMode::Warn;
         let failing = Verdict::Degraded("old".into());
         record(&w.ports(), Path::new("/r"), Phase::Edit, &failing, None);
         assert_eq!(run(&w), Outcome::pass());
+        assert_eq!(w.slop_project_calls.get(), 0);
         let statuses = w.statuses.borrow();
         assert_eq!(statuses[Path::new("/r")].standing, Standing::Pass);
         assert_eq!(statuses[Path::new("/r")].phase, Phase::Stop);
@@ -1404,6 +1418,75 @@ mod tests {
             let status = &w.statuses.borrow()[Path::new("/r")];
             assert_eq!(status.phase, Phase::Edit);
             assert_eq!(status.standing, Standing::Degraded);
+        }
+
+        #[test]
+        fn stop_clears_stale_nested_failures_without_touching_clean_or_unchecked_siblings() {
+            // Arrange: workspace with sibling crates /r/a (changed), /r/b (stale fail),
+            // /r/c (already passing edit), /r/d (never checked), /r/e (denied stale fail).
+            let mut w = World::new("/r/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+            for sub in ["a", "b", "c", "d", "e"] {
+                let dir = PathBuf::from(format!("/r/{sub}"));
+                w.manifests
+                    .push(Manifest::from_path(&dir.join("Cargo.toml")).unwrap());
+                w.nested.push(dir);
+            }
+            w.files = vec!["/r/a/src/lib.rs".into()];
+            record(
+                &w.ports(),
+                Path::new("/r/b"),
+                Phase::Edit,
+                &Verdict::Degraded("stale".into()),
+                None,
+            );
+            record(
+                &w.ports(),
+                Path::new("/r/c"),
+                Phase::Edit,
+                &Verdict::Pass,
+                None,
+            );
+            record(
+                &w.ports(),
+                Path::new("/r/e"),
+                Phase::Edit,
+                &Verdict::Degraded("denied".into()),
+                None,
+            );
+            let allow = |dir: &Path| dir != Path::new("/r/e");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            let statuses = w.statuses.borrow();
+            assert_eq!(statuses[Path::new("/r/a")].standing, Standing::Pass);
+            assert_eq!(statuses[Path::new("/r/b")].phase, Phase::Stop);
+            assert_eq!(statuses[Path::new("/r/b")].standing, Standing::Pass);
+            assert_eq!(statuses[Path::new("/r/c")].phase, Phase::Edit);
+            assert!(!statuses.contains_key(Path::new("/r/d")));
+            assert_eq!(statuses[Path::new("/r/e")].standing, Standing::Degraded);
+            assert!(!statuses.contains_key(Path::new("/r")));
+        }
+
+        #[test]
+        fn clean_subdir_denied_by_filter_does_not_record_pass_on_allowed_parent() {
+            // Arrange
+            let mut w = world();
+            w.files = vec![];
+            let allow = |dir: &Path| dir != Path::new("/r/sub");
+
+            // Act
+            let outcome = CheckSession::new(w.ports(), 20)
+                .with_dir_filter(&allow)
+                .run(&StopRequest::new("/r/sub"));
+
+            // Assert
+            assert_eq!(outcome, Outcome::pass());
+            assert!(w.statuses.borrow().is_empty());
         }
     }
 }

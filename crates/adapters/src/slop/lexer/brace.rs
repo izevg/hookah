@@ -11,7 +11,7 @@ pub(super) fn lex(source: &str, language: Language, jsx: bool) -> Lexed<'_> {
         expression_start: true,
         parens: Vec::new(),
     };
-    lexer.code(None, 0);
+    lexer.code(false, 0);
     lexer.scanner.finish()
 }
 
@@ -24,25 +24,15 @@ struct BraceLexer<'a> {
 }
 
 impl BraceLexer<'_> {
-    fn code(&mut self, interpolation: Option<()>, depth: usize) {
+    fn code(&mut self, interpolation: bool, depth: usize) {
         let mut braces = 0;
         while let Some(byte) = self.scanner.first() {
             let input = self.scanner.rest();
             if byte.is_ascii_whitespace() {
                 self.scanner.advance(1);
-            } else if input.starts_with("//") {
-                let end = input.find('\n').unwrap_or(input.len());
-                let doc = input.starts_with("//!")
-                    || (input.starts_with("///") && !input.starts_with("////"));
-                self.scanner.comment(end, doc);
-            } else if input.starts_with("/*") {
-                let (end, closed) = block_comment(input, self.language == Language::Rust);
+            } else if let Some((end, closed, doc)) = comment(input, self.language) {
                 self.scanner.lexed.incomplete |= !closed;
-                self.scanner.comment(
-                    end,
-                    (input.starts_with("/**") && !input.starts_with("/***"))
-                        || input.starts_with("/*!"),
-                );
+                self.scanner.comment(end, doc);
             } else if self.language == Language::Node && byte == b'`' {
                 self.template(depth);
                 self.expression_start = false;
@@ -67,44 +57,46 @@ impl BraceLexer<'_> {
                 self.scanner.token(end, TokenClass::IDENT);
                 self.expression_start = false;
             } else if let n @ 1.. = word_len(input) {
-                let word = &input[..n];
-                self.scanner.token(n, word_class(self.language, word));
-                self.expression_start = matches!(
-                    word,
-                    "return"
-                        | "throw"
-                        | "yield"
-                        | "await"
-                        | "case"
-                        | "typeof"
-                        | "void"
-                        | "delete"
-                        | "in"
-                        | "of"
-                        | "else"
-                        | "do"
-                        | "instanceof"
-                );
+                self.word(&input[..n]);
             } else {
                 let text = symbol(input);
-                if interpolation.is_some() {
-                    match text {
-                        "{" => braces += 1,
-                        "}" if braces == 0 => {
-                            self.scanner.token(1, symbol_class("}"));
-                            return;
-                        }
-                        "}" => braces -= 1,
-                        _ => {}
+                match (interpolation, text) {
+                    (true, "{") => braces += 1,
+                    (true, "}") if braces == 0 => {
+                        self.scanner.token(1, symbol_class("}"));
+                        return;
                     }
+                    (true, "}") => braces -= 1,
+                    _ => {}
                 }
                 self.punctuation(text);
             }
             debug_assert!(self.scanner.rest().len() < input.len());
         }
-        if interpolation.is_some() {
+        if interpolation {
             self.scanner.lexed.incomplete = true;
         }
+    }
+
+    fn word(&mut self, word: &str) {
+        self.scanner
+            .token(word.len(), word_class(self.language, word));
+        self.expression_start = matches!(
+            word,
+            "return"
+                | "throw"
+                | "yield"
+                | "await"
+                | "case"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "in"
+                | "of"
+                | "else"
+                | "do"
+                | "instanceof"
+        );
     }
 
     fn punctuation(&mut self, text: &str) {
@@ -142,16 +134,16 @@ impl BraceLexer<'_> {
                     return;
                 }
                 Some(b'$') => {
-                    if let 1.. = end {
+                    if end > 0 {
                         self.scanner.token(end, TokenClass::LITERAL);
                     }
                     self.scanner.token(2, symbol_class("${"));
                     self.expression_start = true;
-                    self.code(Some(()), depth + 1);
+                    self.code(true, depth + 1);
                     prefix = 0;
                 }
                 _ => {
-                    if let 1.. = end {
+                    if end > 0 {
                         self.scanner.token(end, TokenClass::LITERAL);
                     }
                     self.scanner.lexed.incomplete = true;
@@ -203,7 +195,7 @@ impl BraceLexer<'_> {
                 _ if byte.is_ascii_whitespace() => self.scanner.advance(1),
                 _ => {
                     let len = jsx_name_len(input);
-                    if let 1.. = len {
+                    if len > 0 {
                         self.scanner.token(len, TokenClass::IDENT);
                     } else {
                         let text = symbol(input);
@@ -223,7 +215,7 @@ impl BraceLexer<'_> {
                 let len = jsx_name_len(closing);
                 self.scanner.lexed.incomplete |= &closing[..len] != name;
                 self.scanner.token(2, symbol_class("</"));
-                if let 1.. = len {
+                if len > 0 {
                     self.scanner.token(len, TokenClass::IDENT);
                 }
                 let end = self.scanner.rest();
@@ -260,7 +252,7 @@ impl BraceLexer<'_> {
         if !self.depth_limit(depth) {
             self.scanner.token(1, symbol_class("{"));
             self.expression_start = true;
-            self.code(Some(()), depth + 1);
+            self.code(true, depth + 1);
         }
     }
 }
@@ -310,6 +302,22 @@ fn template_chunk(input: &str) -> (usize, Option<u8>) {
         }
     }
     (input.len(), None)
+}
+
+fn comment(input: &str, language: Language) -> Option<(usize, bool, bool)> {
+    if input.starts_with("//") {
+        let end = input.find('\n').unwrap_or(input.len());
+        let doc =
+            input.starts_with("//!") || (input.starts_with("///") && !input.starts_with("////"));
+        Some((end, true, doc))
+    } else if input.starts_with("/*") {
+        let (end, closed) = block_comment(input, language == Language::Rust);
+        let doc =
+            (input.starts_with("/**") && !input.starts_with("/***")) || input.starts_with("/*!");
+        Some((end, closed, doc))
+    } else {
+        None
+    }
 }
 
 fn block_comment(input: &str, nested: bool) -> (usize, bool) {
@@ -393,10 +401,7 @@ fn rust_identifier(input: &str, language: Language) -> Option<usize> {
         .strip_prefix("r#")
         .or_else(|| input.strip_prefix('\''))?;
     let n = word_len(rest);
-    match n {
-        0 => None,
-        _ => Some(input.len() - rest.len() + n),
-    }
+    (n > 0).then_some(input.len() - rest.len() + n)
 }
 
 fn regex_len(input: &str) -> Option<usize> {

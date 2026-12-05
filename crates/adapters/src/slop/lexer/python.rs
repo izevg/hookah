@@ -1,4 +1,4 @@
-use super::types::Comment;
+use super::types::{Comment, Token};
 use super::{
     Language, Lexed, Scanner, TokenClass, number_len, quoted, symbol, symbol_class, word_class,
     word_len,
@@ -139,33 +139,22 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
         let line_start = previous_line < token.line;
         if let Some((line, indent)) = suite.take()
             && (line == 0 || token.line == line || token.indent > indent)
-            && docstring(token.text)
+            && let Some(len) = docstring_len(&lexed.tokens[index..])
         {
-            let adjacent_strings = lexed.tokens[index..]
-                .windows(2)
-                .take_while(|pair| pair[0].end_line == pair[1].line && docstring(pair[1].text))
-                .count();
-            let end = index + adjacent_strings + 1;
-            let last = lexed.tokens[end - 1];
-            if lexed
-                .tokens
-                .get(end)
-                .is_none_or(|next| next.line > last.end_line || next.is(";"))
-            {
-                lexed
-                    .comments
-                    .extend(lexed.tokens[index..end].iter().map(|string| Comment {
-                        text: string.text,
-                        line: string.line,
-                        end_line: string.end_line,
-                        doc: true,
-                        trailing: false,
-                    }));
-                previous_line = last.end_line;
-                index = end;
-                debug_assert!(index > start);
-                continue;
-            }
+            let end = index + len;
+            lexed
+                .comments
+                .extend(lexed.tokens[index..end].iter().map(|string| Comment {
+                    text: string.text,
+                    line: string.line,
+                    end_line: string.end_line,
+                    doc: true,
+                    trailing: false,
+                }));
+            previous_line = lexed.tokens[end - 1].end_line;
+            index = end;
+            debug_assert!(index > start);
+            continue;
         }
         if line_start
             && brackets == 0
@@ -192,6 +181,21 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
     }
     lexed.tokens.truncate(retained);
     lexed.comments.sort_by_key(|comment| comment.line);
+}
+
+fn docstring_len(tokens: &[Token<'_>]) -> Option<usize> {
+    if !docstring(tokens.first()?.text) {
+        return None;
+    }
+    let len = 1 + tokens
+        .windows(2)
+        .take_while(|pair| pair[0].end_line == pair[1].line && docstring(pair[1].text))
+        .count();
+    let last = tokens[len - 1];
+    tokens
+        .get(len)
+        .is_none_or(|next| next.line > last.end_line || next.is(";"))
+        .then_some(len)
 }
 
 fn docstring(text: &str) -> bool {

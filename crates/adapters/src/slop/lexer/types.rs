@@ -101,21 +101,169 @@ impl Language {
     }
 }
 
+// Each language occupies a distinct bit, so sums form composite masks.
+const NODE: u8 = 1;
+const PYTHON: u8 = 2;
+const RUST: u8 = 4;
+const JAVA: u8 = 8;
+const NODE_RUST_JAVA: u8 = NODE + RUST + JAVA;
+const NODE_PYTHON_RUST: u8 = NODE + PYTHON + RUST;
+const NODE_PYTHON_JAVA: u8 = NODE + PYTHON + JAVA;
+const NODE_JAVA: u8 = NODE + JAVA;
+const ALL_CODE_LANGUAGES: u8 = NODE + PYTHON + RUST + JAVA;
+const RUST_JAVA: u8 = RUST + JAVA;
+const NODE_PYTHON: u8 = NODE + PYTHON;
+const NODE_RUST: u8 = NODE + RUST;
+const PYTHON_RUST: u8 = PYTHON + RUST;
+
+const KEYWORDS: &[(&str, u8)] = &[
+    ("Self", RUST),
+    ("abstract", NODE_RUST_JAVA),
+    ("and", PYTHON),
+    ("any", NODE),
+    ("as", NODE_PYTHON_RUST),
+    ("assert", NODE_PYTHON_JAVA),
+    ("asserts", NODE),
+    ("async", NODE_PYTHON_RUST),
+    ("await", NODE_PYTHON_RUST),
+    ("become", RUST),
+    ("bigint", NODE),
+    ("boolean", NODE_JAVA),
+    ("box", RUST),
+    ("break", ALL_CODE_LANGUAGES),
+    ("byte", JAVA),
+    ("case", NODE_PYTHON_JAVA),
+    ("catch", NODE_JAVA),
+    ("char", JAVA),
+    ("class", NODE_PYTHON_JAVA),
+    ("const", NODE_RUST_JAVA),
+    ("constructor", NODE),
+    ("continue", ALL_CODE_LANGUAGES),
+    ("crate", RUST),
+    ("debugger", NODE),
+    ("declare", NODE),
+    ("def", PYTHON),
+    ("default", NODE_JAVA),
+    ("del", PYTHON),
+    ("delete", NODE),
+    ("do", NODE_RUST_JAVA),
+    ("double", JAVA),
+    ("dyn", RUST),
+    ("elif", PYTHON),
+    ("else", ALL_CODE_LANGUAGES),
+    ("enum", NODE_RUST_JAVA),
+    ("except", PYTHON),
+    ("export", NODE),
+    ("exports", JAVA),
+    ("extends", NODE_JAVA),
+    ("extern", RUST),
+    ("final", RUST_JAVA),
+    ("finally", NODE_PYTHON_JAVA),
+    ("float", JAVA),
+    ("fn", RUST),
+    ("for", ALL_CODE_LANGUAGES),
+    ("from", NODE_PYTHON),
+    ("function", NODE),
+    ("gen", RUST),
+    ("get", NODE),
+    ("global", NODE_PYTHON),
+    ("goto", JAVA),
+    ("if", ALL_CODE_LANGUAGES),
+    ("impl", RUST),
+    ("implements", NODE_JAVA),
+    ("import", NODE_PYTHON_JAVA),
+    ("in", NODE_PYTHON_RUST),
+    ("infer", NODE),
+    ("instanceof", NODE_JAVA),
+    ("int", JAVA),
+    ("interface", NODE_JAVA),
+    ("is", NODE_PYTHON),
+    ("keyof", NODE),
+    ("lambda", PYTHON),
+    ("let", NODE_RUST),
+    ("long", JAVA),
+    ("loop", RUST),
+    ("macro", RUST),
+    ("match", PYTHON_RUST),
+    ("mod", RUST),
+    ("module", NODE_JAVA),
+    ("move", RUST),
+    ("mut", RUST),
+    ("namespace", NODE),
+    ("native", JAVA),
+    ("never", NODE),
+    ("new", NODE_JAVA),
+    ("non", JAVA),
+    ("nonlocal", PYTHON),
+    ("not", PYTHON),
+    ("number", NODE),
+    ("object", NODE),
+    ("of", NODE),
+    ("open", JAVA),
+    ("opens", JAVA),
+    ("or", PYTHON),
+    ("out", NODE),
+    ("override", NODE_RUST),
+    ("package", NODE_JAVA),
+    ("pass", PYTHON),
+    ("permits", JAVA),
+    ("priv", RUST),
+    ("private", NODE_JAVA),
+    ("protected", NODE_JAVA),
+    ("provides", JAVA),
+    ("pub", RUST),
+    ("public", NODE_JAVA),
+    ("raise", PYTHON),
+    ("readonly", NODE),
+    ("record", JAVA),
+    ("ref", RUST),
+    ("require", NODE),
+    ("requires", JAVA),
+    ("return", ALL_CODE_LANGUAGES),
+    ("satisfies", NODE),
+    ("sealed", JAVA),
+    ("self", RUST),
+    ("set", NODE),
+    ("short", JAVA),
+    ("static", NODE_RUST_JAVA),
+    ("strictfp", JAVA),
+    ("string", NODE),
+    ("struct", RUST),
+    ("super", NODE_RUST_JAVA),
+    ("switch", NODE_JAVA),
+    ("symbol", NODE),
+    ("synchronized", JAVA),
+    ("this", NODE_JAVA),
+    ("throw", NODE_JAVA),
+    ("throws", JAVA),
+    ("to", JAVA),
+    ("trait", RUST),
+    ("transient", JAVA),
+    ("transitive", JAVA),
+    ("try", ALL_CODE_LANGUAGES),
+    ("type", NODE_PYTHON_RUST),
+    ("typeof", NODE_RUST),
+    ("undefined", NODE),
+    ("union", RUST),
+    ("unique", NODE),
+    ("unknown", NODE),
+    ("unsafe", RUST),
+    ("unsized", RUST),
+    ("use", RUST),
+    ("uses", JAVA),
+    ("using", NODE),
+    ("var", NODE_JAVA),
+    ("virtual", RUST),
+    ("void", NODE_JAVA),
+    ("volatile", JAVA),
+    ("when", JAVA),
+    ("where", RUST),
+    ("while", ALL_CODE_LANGUAGES),
+    ("with", NODE_PYTHON_JAVA),
+    ("yield", ALL_CODE_LANGUAGES),
+];
+
 pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
-    // Each language occupies a distinct bit, so sums form composite masks.
-    const NODE: u8 = 1;
-    const PYTHON: u8 = 2;
-    const RUST: u8 = 4;
-    const JAVA: u8 = 8;
-    const NODE_RUST_JAVA: u8 = NODE + RUST + JAVA;
-    const NODE_PYTHON_RUST: u8 = NODE + PYTHON + RUST;
-    const NODE_PYTHON_JAVA: u8 = NODE + PYTHON + JAVA;
-    const NODE_JAVA: u8 = NODE + JAVA;
-    const ALL_CODE_LANGUAGES: u8 = NODE + PYTHON + RUST + JAVA;
-    const RUST_JAVA: u8 = RUST + JAVA;
-    const NODE_PYTHON: u8 = NODE + PYTHON;
-    const NODE_RUST: u8 = NODE + RUST;
-    const PYTHON_RUST: u8 = PYTHON + RUST;
     let language_mask = match language {
         Language::Node => NODE,
         Language::Python => PYTHON,
@@ -129,155 +277,11 @@ pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
         | (Language::Python, "True" | "False" | "None") => return TokenClass::LITERAL,
         _ => {}
     }
-    let (code, languages) = match word {
-        "Self" => (16, RUST),
-        "abstract" => (17, NODE_RUST_JAVA),
-        "and" => (18, PYTHON),
-        "any" => (19, NODE),
-        "as" => (20, NODE_PYTHON_RUST),
-        "assert" => (21, NODE_PYTHON_JAVA),
-        "asserts" => (22, NODE),
-        "async" => (23, NODE_PYTHON_RUST),
-        "await" => (24, NODE_PYTHON_RUST),
-        "become" => (25, RUST),
-        "bigint" => (26, NODE),
-        "boolean" => (27, NODE_JAVA),
-        "box" => (28, RUST),
-        "break" => (29, ALL_CODE_LANGUAGES),
-        "byte" => (30, JAVA),
-        "case" => (31, NODE_PYTHON_JAVA),
-        "catch" => (32, NODE_JAVA),
-        "char" => (33, JAVA),
-        "class" => (34, NODE_PYTHON_JAVA),
-        "const" => (35, NODE_RUST_JAVA),
-        "constructor" => (36, NODE),
-        "continue" => (37, ALL_CODE_LANGUAGES),
-        "crate" => (38, RUST),
-        "debugger" => (39, NODE),
-        "declare" => (40, NODE),
-        "def" => (41, PYTHON),
-        "default" => (42, NODE_JAVA),
-        "del" => (43, PYTHON),
-        "delete" => (44, NODE),
-        "do" => (45, NODE_RUST_JAVA),
-        "double" => (46, JAVA),
-        "dyn" => (47, RUST),
-        "elif" => (48, PYTHON),
-        "else" => (49, ALL_CODE_LANGUAGES),
-        "enum" => (50, NODE_RUST_JAVA),
-        "except" => (51, PYTHON),
-        "export" => (52, NODE),
-        "exports" => (53, JAVA),
-        "extends" => (54, NODE_JAVA),
-        "extern" => (55, RUST),
-        "final" => (56, RUST_JAVA),
-        "finally" => (57, NODE_PYTHON_JAVA),
-        "float" => (58, JAVA),
-        "fn" => (59, RUST),
-        "for" => (60, ALL_CODE_LANGUAGES),
-        "from" => (61, NODE_PYTHON),
-        "function" => (62, NODE),
-        "gen" => (63, RUST),
-        "get" => (64, NODE),
-        "global" => (65, NODE_PYTHON),
-        "goto" => (66, JAVA),
-        "if" => (67, ALL_CODE_LANGUAGES),
-        "impl" => (68, RUST),
-        "implements" => (69, NODE_JAVA),
-        "import" => (70, NODE_PYTHON_JAVA),
-        "in" => (71, NODE_PYTHON_RUST),
-        "infer" => (72, NODE),
-        "instanceof" => (73, NODE_JAVA),
-        "int" => (74, JAVA),
-        "interface" => (75, NODE_JAVA),
-        "is" => (76, NODE_PYTHON),
-        "keyof" => (77, NODE),
-        "lambda" => (78, PYTHON),
-        "let" => (79, NODE_RUST),
-        "long" => (80, JAVA),
-        "loop" => (81, RUST),
-        "macro" => (82, RUST),
-        "match" => (83, PYTHON_RUST),
-        "mod" => (84, RUST),
-        "module" => (85, NODE_JAVA),
-        "move" => (86, RUST),
-        "mut" => (87, RUST),
-        "namespace" => (88, NODE),
-        "native" => (89, JAVA),
-        "never" => (90, NODE),
-        "new" => (91, NODE_JAVA),
-        "non" => (92, JAVA),
-        "nonlocal" => (93, PYTHON),
-        "not" => (94, PYTHON),
-        "number" => (95, NODE),
-        "object" => (96, NODE),
-        "of" => (97, NODE),
-        "open" => (98, JAVA),
-        "opens" => (99, JAVA),
-        "or" => (100, PYTHON),
-        "out" => (101, NODE),
-        "override" => (102, NODE_RUST),
-        "package" => (103, NODE_JAVA),
-        "pass" => (104, PYTHON),
-        "permits" => (105, JAVA),
-        "priv" => (106, RUST),
-        "private" => (107, NODE_JAVA),
-        "protected" => (108, NODE_JAVA),
-        "provides" => (109, JAVA),
-        "pub" => (110, RUST),
-        "public" => (111, NODE_JAVA),
-        "raise" => (112, PYTHON),
-        "readonly" => (113, NODE),
-        "record" => (114, JAVA),
-        "ref" => (115, RUST),
-        "require" => (116, NODE),
-        "requires" => (117, JAVA),
-        "return" => (118, ALL_CODE_LANGUAGES),
-        "satisfies" => (119, NODE),
-        "sealed" => (120, JAVA),
-        "self" => (121, RUST),
-        "set" => (122, NODE),
-        "short" => (123, JAVA),
-        "static" => (124, NODE_RUST_JAVA),
-        "strictfp" => (125, JAVA),
-        "string" => (126, NODE),
-        "struct" => (127, RUST),
-        "super" => (128, NODE_RUST_JAVA),
-        "switch" => (129, NODE_JAVA),
-        "symbol" => (130, NODE),
-        "synchronized" => (131, JAVA),
-        "this" => (132, NODE_JAVA),
-        "throw" => (133, NODE_JAVA),
-        "throws" => (134, JAVA),
-        "to" => (135, JAVA),
-        "trait" => (136, RUST),
-        "transient" => (137, JAVA),
-        "transitive" => (138, JAVA),
-        "try" => (139, ALL_CODE_LANGUAGES),
-        "type" => (140, NODE_PYTHON_RUST),
-        "typeof" => (141, NODE_RUST),
-        "undefined" => (142, NODE),
-        "union" => (143, RUST),
-        "unique" => (144, NODE),
-        "unknown" => (145, NODE),
-        "unsafe" => (146, RUST),
-        "unsized" => (147, RUST),
-        "use" => (148, RUST),
-        "uses" => (149, JAVA),
-        "using" => (150, NODE),
-        "var" => (151, NODE_JAVA),
-        "virtual" => (152, RUST),
-        "void" => (153, NODE_JAVA),
-        "volatile" => (154, JAVA),
-        "when" => (155, JAVA),
-        "where" => (156, RUST),
-        "while" => (157, ALL_CODE_LANGUAGES),
-        "with" => (158, NODE_PYTHON_JAVA),
-        "yield" => (159, ALL_CODE_LANGUAGES),
-        _ => return TokenClass::IDENT,
+    let Ok(index) = KEYWORDS.binary_search_by_key(&word, |&(keyword, _)| keyword) else {
+        return TokenClass::IDENT;
     };
-    if languages & language_mask != 0 {
-        TokenClass(code)
+    if KEYWORDS[index].1 & language_mask != 0 {
+        TokenClass(16 + index as u32)
     } else {
         TokenClass::IDENT
     }
@@ -287,7 +291,8 @@ pub(super) fn symbol_class(text: &str) -> TokenClass {
     const ASCII_SYMBOL_BASE: u32 = 1 << 28;
     const UNICODE_SYMBOL_BASE: u32 = 2 << 28;
     // ASCII operators have at most four characters. Unicode punctuation
-    // is a single scalar and uses its own range.
+    // is a single scalar and uses its own range. The packed bits do not
+    // overlap, so addition combines the fields without a carry.
     if text.is_ascii() {
         let code = text
             .bytes()
@@ -389,6 +394,13 @@ mod tests {
     }
 
     #[test]
+    fn keyword_table_is_strictly_sorted() {
+        for pair in KEYWORDS.windows(2) {
+            assert!(pair[0].0 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
     fn reserved_words_depend_on_the_language() {
         let keywords = [
             (
@@ -475,6 +487,8 @@ mod tests {
         }
         assert_ne!(tokens[0].clone_code(), tokens[2].clone_code());
         assert_ne!(tokens[6].clone_code(), tokens[7].clone_code());
+        assert_eq!(word_class(Language::Rust, "Self"), TokenClass(16));
+        assert_eq!(word_class(Language::Java, "yield"), TokenClass(159));
         assert!(!tokens[6].ident());
         assert!(tokens[6].is("if"));
         let codes = tokens[8..]
@@ -483,7 +497,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             codes,
-            [268435518, 268443453, 269459261, 399482685, 536879506]
+            [
+                0x1000_003e,
+                0x1000_1f3d,
+                0x100f_9f3d,
+                0x17cf_9f3d,
+                0x2000_2192
+            ]
         );
         assert_eq!(word_class(Language::Python, "None"), TokenClass::LITERAL);
         assert_eq!(word_class(Language::Python, "true"), TokenClass::IDENT);

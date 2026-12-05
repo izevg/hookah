@@ -153,11 +153,12 @@ mod tests {
             },
             FunctionMetrics {
                 cc: 8,
-                sloc: 9,
+                sloc: 16,
                 ..Default::default()
             },
         ];
-        assert_eq!(eroded_share(&functions, 10), Some(0.5));
+        assert_eq!(functions[0].mass(), 24.0);
+        assert_eq!(eroded_share(&functions, 10), Some(24.0 / 56.0));
     }
 
     #[test]

@@ -374,6 +374,10 @@ mod tests {
             ]
         );
         assert!(audit.findings[2].message.contains("src/peer.rs:9"));
+        assert_eq!(
+            world.slop_analyzed_projects.borrow()[0].manifests,
+            world.manifests
+        );
     }
 
     #[test]
@@ -494,6 +498,71 @@ mod tests {
                 .iter()
                 .all(|f| f.rule.as_deref() != Some("slop/duplication"))
         );
+    }
+
+    #[test]
+    fn scoped_audit_uses_the_requested_root_with_the_ancestor_ecosystem() {
+        let mut world = World::new("/r/package.json", vec![]);
+        world.slop_config.mode = SlopMode::Block;
+        let request = SlopRequest {
+            root: "/r/packages/lib".into(),
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(audit.root, request.root);
+        let projects = world.slop_analyzed_projects.borrow();
+        assert_eq!(projects[0].ecosystem, Ecosystem::Node);
+        assert!(projects[0].manifests.is_empty());
+        assert_eq!(world.slop_configs_used.borrow()[0].mode, SlopMode::Block);
+    }
+
+    #[test]
+    fn multiple_targets_select_a_file_and_directory_without_counting_test_clones() {
+        let mut world = world();
+        let mut test = file("tests/dispatch.rs", 20);
+        test.is_test = true;
+        test.duplicated_lines = 20;
+        world.slop_project.files.push(test);
+        world.slop_targets.extend([
+            (
+                "src/new.rs".into(),
+                SlopTarget::File {
+                    path: "src/new.rs".into(),
+                    is_test: false,
+                },
+            ),
+            ("tests".into(), SlopTarget::Directory("tests".into())),
+        ]);
+        world.slop_config.rules.complexity = false;
+        let request = SlopRequest {
+            paths: vec!["src/new.rs".into(), "tests".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(
+            audit
+                .files
+                .iter()
+                .map(|file| file.path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("src/new.rs"), Path::new("tests/dispatch.rs")]
+        );
+        assert_eq!(
+            audit.score.dimensions[1].summary,
+            "8 duplicated lines in 1 clone groups"
+        );
+        assert!(
+            audit
+                .findings
+                .iter()
+                .all(|finding| !is_hotspot_rule(finding.rule.as_deref()))
+        );
+        assert_eq!(world.slop_project_calls.get(), 1);
+        assert!(world.slop_file_calls.borrow().is_empty());
     }
 
     #[test]

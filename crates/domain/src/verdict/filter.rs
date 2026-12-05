@@ -116,6 +116,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_numeric_baseline_supplies_a_slop_snapshot() {
+        let filter = filter();
+        assert_eq!(filter.slop_snapshot(), None);
+        let filter = filter.with_baseline(Baseline::default());
+        assert_eq!(filter.slop_snapshot(), None);
+
+        let snapshot = SlopSnapshot {
+            index: 37,
+            ..SlopSnapshot::default()
+        };
+        let baseline = Baseline::default().with_slop(snapshot.clone());
+        assert!(!baseline.is_empty());
+        assert_eq!(
+            filter.with_baseline(baseline).slop_snapshot(),
+            Some(&snapshot)
+        );
+    }
+
+    #[test]
     fn errors_always_pass_even_in_unchanged_files() {
         let f = filter();
         assert!(f.keeps(&finding(Severity::Error, Location::line("src/other.rs", 1))));

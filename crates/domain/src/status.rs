@@ -145,6 +145,15 @@ mod tests {
     }
 
     #[test]
+    fn recording_a_slop_index_preserves_the_rest_of_the_status() {
+        let status = Status::of(Phase::Stop, &Verdict::Degraded("lint timed out".into()));
+        assert_eq!(status.slop_index, None);
+        let measured = status.clone().with_slop_index(Some(0));
+        assert_eq!(measured.slop_index, Some(0));
+        assert_eq!(measured.with_slop_index(None), status);
+    }
+
+    #[test]
     fn the_worst_standing_wins() {
         use Standing::*;
         assert_eq!(overall([]), None);

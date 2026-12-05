@@ -212,12 +212,19 @@ pub fn score_file(file: &FileSlop, thresholds: &SlopThresholds) -> SlopScore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slop::{CloneGroup, FunctionMetrics};
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
+    }
 
     #[test]
     fn normalization_and_point_allocation() {
         assert_eq!(normalize_density(2.0, 4.0), 50.0);
         assert_eq!(normalize_density(20.0, 4.0), 100.0);
         assert_eq!(normalize_density(20.0, 0.0), 0.0);
+        assert_eq!(normalize_count(0, 3.0), 0.0);
+        assert_close(normalize_count(9, 3.0), 58.094_021_580_359_474);
         assert!(normalize_count(10, 3.0) < normalize_count(100, 3.0));
         assert!(normalize_count(u32::MAX, 3.0) < 100.0);
         let points = apportion_points(8.5, &[("z", 4.25), ("a", 4.25)]);
@@ -226,6 +233,154 @@ mod tests {
             points.iter().map(|(_, p)| p).sum::<u8>(),
             round_half_up(8.5)
         );
+    }
+
+    #[test]
+    fn point_allocation_preserves_matching_shares_and_rescales_other_totals() {
+        let parts = [("a", 0.1), ("b", 0.3), ("c", 1.1)];
+        assert_eq!(
+            apportion_points(1.5, &parts),
+            [("a", 0), ("b", 1), ("c", 1)]
+        );
+        assert_eq!(
+            apportion_points(7.0, &parts),
+            [("a", 1), ("b", 1), ("c", 5)]
+        );
+        assert_eq!(
+            apportion_points(128.0, &[("a", 64.0), ("b", 64.0)]),
+            [("a", 50), ("b", 50)]
+        );
+        assert_eq!(
+            apportion_points(5.0, &[("z", -1.0), ("a", 0.0)]),
+            [("z", 2), ("a", 3)]
+        );
+    }
+
+    #[test]
+    fn debt_accumulates_metrics_and_keeps_an_incomplete_file_state() {
+        let first = FileSlop {
+            sloc: 80,
+            slop_comment_count: 2,
+            escape_count: 1,
+            swallowed_error_count: 1,
+            functions: vec![FunctionMetrics {
+                cc: 11,
+                sloc: 4,
+                ..Default::default()
+            }],
+            state: AnalysisState::Incomplete("file budget".into()),
+            ..FileSlop::default()
+        };
+        let second = FileSlop {
+            sloc: 120,
+            slop_comment_count: 4,
+            escape_count: 1,
+            swallowed_error_count: 2,
+            functions: vec![FunctionMetrics {
+                cc: 10,
+                sloc: 100,
+                ..Default::default()
+            }],
+            state: AnalysisState::Complete,
+            ..FileSlop::default()
+        };
+        let thresholds = SlopThresholds::default();
+        let mut debt = Debt::default();
+        debt.add(&first, &thresholds);
+        debt.add(&second, &thresholds);
+
+        assert_eq!((debt.sloc, debt.comments, debt.escapes), (200, 6, 5));
+        assert_eq!(debt.eroded_count, 1);
+        assert_eq!((debt.eroded_mass, debt.total_mass), (22.0, 122.0));
+        assert!(debt.partial);
+        let score = debt.score(0, 0, &AnalysisState::Complete, false);
+        assert!(score.partial);
+        assert!(!score.dimensions[1].degraded);
+    }
+
+    #[test]
+    fn project_and_file_scores_report_each_dimensions_points_and_scale() {
+        let file = FileSlop {
+            sloc: 200,
+            slop_comment_count: 6,
+            escape_count: 2,
+            swallowed_error_count: 3,
+            duplicated_lines: 20,
+            clones: ["one", "two"]
+                .map(|id| CloneGroup {
+                    id: id.into(),
+                    token_count: 100,
+                    members: Vec::new(),
+                })
+                .to_vec(),
+            functions: [(11, 4), (10, 100)]
+                .map(|(cc, sloc)| FunctionMetrics {
+                    cc,
+                    sloc,
+                    ..FunctionMetrics::default()
+                })
+                .to_vec(),
+            state: AnalysisState::Complete,
+            ..FileSlop::default()
+        };
+        let thresholds = SlopThresholds::default();
+        let file_score = score_file(&file, &thresholds);
+        let project_score = score_project(
+            &ProjectSlop {
+                production_duplicated_lines: file.duplicated_lines,
+                production_clones: file.clones.clone(),
+                duplication_state: AnalysisState::Complete,
+                files: vec![file],
+                ..ProjectSlop::default()
+            },
+            &thresholds,
+        );
+
+        for (score, index, expected) in [
+            (
+                project_score,
+                37,
+                [
+                    (38.391_595_020_322_57, 17.276_217_759_145_16, 17),
+                    (38.895_333_108_112_766, 9.723_833_277_028_191, 10),
+                    (27.601_508_726_910_19, 4.140_226_309_036_528, 4),
+                    (36.170_539_631_107_33, 5.425_580_944_666_099, 6),
+                ],
+            ),
+            (
+                file_score,
+                48,
+                [
+                    (47.236_113_401_599_14, 21.256_251_030_719_614, 21),
+                    (50.238_845_648_271_14, 12.559_711_412_067_784, 13),
+                    (44.924_732_097_974_776, 6.738_709_814_696_216, 7),
+                    (49.758_046_447_477_42, 7.463_706_967_121_612, 7),
+                ],
+            ),
+        ] {
+            assert_eq!(score.index, index);
+            assert!(!score.partial);
+            assert_eq!(score.dimensions.len(), expected.len());
+            let labels = [
+                (
+                    "complexity-erosion",
+                    "1 functions over the complexity limit",
+                ),
+                ("duplication", "20 duplicated lines in 2 clone groups"),
+                ("ai-hygiene", "6 comment findings"),
+                ("safety-escapes", "5 escape hatches and swallowed errors"),
+            ];
+            for ((dimension, (normalized, exact_points, points)), (name, summary)) in
+                score.dimensions.iter().zip(expected).zip(labels)
+            {
+                assert_eq!(dimension.dimension, name);
+                assert_eq!(dimension.summary, summary);
+                assert_eq!(dimension.points, points);
+                assert!(!dimension.degraded);
+                assert_close(dimension.normalized, normalized);
+                assert_close(dimension.exact_points, exact_points);
+            }
+        }
     }
 
     #[test]
@@ -260,6 +415,10 @@ mod tests {
         assert!(after.partial);
         assert_eq!(after.dimensions[1].normalized, 100.0);
         assert!(after.dimensions[1].degraded);
+        assert_eq!(
+            after.dimensions[1].summary,
+            "Duplication analysis incomplete: budget"
+        );
         assert_eq!(
             after.dimensions.iter().map(|d| d.points).sum::<u8>(),
             after.index

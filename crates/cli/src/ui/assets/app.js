@@ -163,7 +163,7 @@ function overview(data) {
   const ready = agents.filter(agent => agent.status === 'ok').length;
   const kpis = el('div', 'kpis',
     stat('Checks', label, age(status.at_ms), tone),
-    stat('Diff Slop', asScore(slop.changed.index), count(changed, 'changed file'), scoreTone(slop.changed.index ?? 0)),
+    stat('Diff Slop', asScore(slop.changed.index), count(changed, 'changed file'), slop.changed.index == null ? '' : scoreTone(slop.changed.index)),
     stat('Tools', count(tools, 'active tool'), count(missing, 'missing tool'), missing ? 'warn' : ''),
     stat('Agent Hooks', ready + ' / ' + agents.length, count(agents.length - ready, 'hook') + ' to configure', '', () => selectTab('setup')),
   );

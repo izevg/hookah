@@ -93,7 +93,7 @@
   }
   .topline, .workspace, .section-head, .panel-head { justify-content: space-between; gap: 12px; }
   .topline { padding-block: 14px 11px; }
-  .workspace { padding-block: 8px 17px; align-items: end; }
+  .workspace { padding-block: 8px 17px; align-items: end; flex-wrap: wrap; }
   .identity { min-width: 0; }
   .identity-details { gap: 6px; flex-wrap: wrap; margin-top: 7px; }
   .brand { gap: 8px; color: var(--mint); font-weight: 730; font-size: 1.1rem; letter-spacing: -.04em; }
@@ -124,7 +124,7 @@
   .small { min-height: 29px; padding: 3px 8px; font-size: .77rem; }
   .spinner { width: 13px; height: 13px; border: 2px solid color-mix(in srgb, currentColor 35%, transparent); border-top-color: currentColor; border-radius: 50%; animation: spin .7s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  .tabs { display: flex; align-items: center; gap: clamp(1px, 2vw, 20px); }
+  .tabs { display: flex; align-items: center; gap: clamp(1px, 2vw, 20px); overflow-x: auto; }
   .tabs button { background: transparent; color: var(--muted); border: 0; border-bottom: 2px solid transparent; padding: 9px clamp(7px, 2vw, 13px) 10px; font-weight: 620; font-size: .88rem; white-space: nowrap; }
   .tabs button:hover, .tabs button[aria-current] { color: var(--text); }
   .tabs button[aria-current] { border-bottom-color: var(--mint); }

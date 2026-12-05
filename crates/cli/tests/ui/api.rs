@@ -123,3 +123,9 @@ fn configured_user_hooks_win_and_zcode_uses_the_standalone_cli_scope() {
     d.project = None;
     assert_eq!(agent(&d)["status"], "user");
 }
+
+#[test]
+fn setup_env_overrides_cwd_for_the_requested_worktree() {
+    let target = Path::new("/hookah-worktree-override");
+    assert_eq!(setup_env(target).cwd, target);
+}

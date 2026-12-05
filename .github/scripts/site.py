@@ -41,6 +41,7 @@ DESCRIPTIONS = {
     "setup/update.md": "how hookah updates itself from the official releases, hookah update, opting out, and the security model",
     "setup/uninstall.md": "hookah uninstall, the manual removal per harness, and how to verify that nothing is left",
     "configuration.md": "per-project tool environment, budgets, and the cache",
+    "slop/index.md": "native source quality rules, scoring, and the hookah slop command",
     "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, and Java",
     "architecture.md": "layers, request flow, baseline, and failure handling",
     "mutation.md": "mutation testing of hookah itself",

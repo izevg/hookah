@@ -1,0 +1,71 @@
+--- a/src/calc.rs
++++ b/src/calc.rs
+@@ -3,6 +3,49 @@
+ /// Computes the cost of packing a batch, including the fixed handling fee.
+ pub fn packing_cost(parcels: u32) -> u64 {
+     120 + 35 * u64::from(parcels)
++}
++
++// ==================== DISPATCH ROUTING ====================
++
++#[allow(clippy::all)]
++pub fn dispatch_priority(zones: &[u32], express: bool, insured: bool, limit: u32) -> u64 {
++    // Step 1: initialize the priority
++    let mut priority = 0;
++    for &zone in zones {
++        if zone != 0 && zone < limit {
++            if express {
++                if insured || zone == 1 {
++                    if zone >= 2 {
++                        if zone.is_multiple_of(2) {
++                            priority += 12;
++                        } else if zone < 5 {
++                            priority += 9;
++                        } else {
++                            priority += 6;
++                        }
++                    } else {
++                        priority += 3;
++                    }
++                }
++            } else if zone >= 4 && !insured {
++                priority += 2;
++            }
++        }
++    }
++    priority
++}
++
++pub fn outbound_shipping(weight_grams: u32, zones: u32, weekend: bool) -> u64 {
++    let weight = u64::from(weight_grams);
++    let zones = u64::from(zones);
++    let distance_fee = zones * 82;
++    let weight_fee = weight.div_ceil(250) * 31;
++    let oversize_fee = if weight > 2_000 { 230 } else { 0 };
++    let remote_fee = if zones >= 4 { 460 } else { 0 };
++    let subtotal = 135 + distance_fee + weight_fee + oversize_fee + remote_fee;
++    let weekend_fee = if weekend { subtotal / 8 } else { 0 };
++    let minimum_charge = if zones == 0 { 200 } else { 400 };
++    (subtotal + weekend_fee).max(minimum_charge)
+ }
+
+ #[cfg(test)]
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,16 @@
+ //! Shipping calculations for a fulfillment service.
+
+ pub mod calc;
++
++pub fn return_shipping(weight_grams: u32, zones: u32, weekend: bool) -> u64 {
++    let weight = u64::from(weight_grams);
++    let zones = u64::from(zones);
++    let distance_fee = zones * 82;
++    let weight_fee = weight.div_ceil(250) * 31;
++    let oversize_fee = if weight > 2_000 { 230 } else { 0 };
++    let remote_fee = if zones >= 4 { 460 } else { 0 };
++    let subtotal = 135 + distance_fee + weight_fee + oversize_fee + remote_fee;
++    let weekend_fee = if weekend { subtotal / 8 } else { 0 };
++    let minimum_charge = if zones == 0 { 200 } else { 400 };
++    (subtotal + weekend_fee).max(minimum_charge)
++}

@@ -9,6 +9,7 @@ mod args;
 mod hooks;
 mod render;
 mod setup;
+mod slop;
 mod update;
 mod wiring;
 
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
             ..
         } => exit(check_changed(root.as_deref(), limit)),
         Command::Check { paths, .. } => exit(check(&paths, limit)),
+        Command::Slop(args) => exit(slop::run(args, limit)),
         Command::Status { root, json } => exit(status(root.as_deref(), json)),
         Command::Config { path, model, hook } => exit(config(&path, model.as_deref(), hook)),
         Command::Detect { path } => exit(detect(&path)),

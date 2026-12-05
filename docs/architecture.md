@@ -44,6 +44,7 @@ nothing and loses time. So the default is light: cheap checks on what changed, a
 |       | Unused | configured project paths (Knip, Unref, Vulture), reported when new; never at edit |
 |       | Test | the **light** tests related to the changes, only up to the test budget |
 |       | Mutation | only when a test changed **and** the change is small (mutation budget) |
+| Edit and Stop | Slop | the edited file at edit, and a project scan with findings scoped to changed files at stop |
 
 **What is never run.**
 
@@ -127,6 +128,21 @@ shell `sed`. Format never runs at stop.
   skip (see "Light by default"). The `Budgets` value comes from the composition root. A failing verdict blocks the stop once; with `stop_hook_active`
   the harness only warns.
 
+### Native sloppiness analysis
+
+`CheckKind::Slop` identifies findings from the application layer's `SlopAnalyzer` port.
+The configured adapter resolves per-project settings and delegates to a pure-Rust analyzer
+that reads and tokenizes source directly. The domain computes scores and compares numeric
+hotspots. `CheckEdit` analyzes the edited file, and `CheckSession` analyzes across files for
+production clone groups and scopes findings to the changed files. The default `warn` mode
+emits `Notice::Advisory`. In `block` mode, new sloppiness can contribute to a failing verdict.
+Analysis errors follow the hooks' normal fail-open path.
+
+`AuditSlop` runs the same port independently of hooks. It resolves explicit paths inside the
+audit root, selects the requested scope, and evaluates CLI gates. Its regression gate reads the
+latest recorded `slop_index` through `StatusStore`. The CLI handles text and versioned JSON
+rendering. See the [sloppiness reference](slop/index.md) for scoring and output details.
+
 ### File roles and mutation testing
 
 `ToolchainDetector::classify` labels each changed file `FileRole::Source` or `FileRole::Test`. It
@@ -161,7 +177,7 @@ real paths in the stop phase. Kinds `Typecheck`, `Architecture`, and `Mutation` 
 in reports (`[typecheck]`).
 
 The `cli` crate is the composition root: `wiring.rs` builds the real adapters
-(`FsLocator`, `Ecosystems`, `ProcessRunner`, `GitChanges`, `FileHasher`, `FileBaselineStore`, `FileStatusStore`,
+(`FsLocator`, `Ecosystems`, `ProcessRunner`, `GitChanges`, `FileHasher`, `FileBaselineStore`, `FileStatusStore`, `ConfiguredSlopAnalyzer`,
 `BackgroundSpawner`) and hands them to the
 use cases as `Ports`.
 
@@ -173,7 +189,8 @@ a `Status` (phase, `Standing` of `Pass`/`Degraded`/`Fail`, problem count, the fi
 the `StatusStore` port, keyed by project root; the `FileStatusStore` adapter keeps one
 `status.json` per project in the cache directory and stamps it with the time. The domain owns the
 rules: a status is derived from a `Verdict`, and the worst of several standings is their maximum.
-A failing store never changes a verdict.
+A failing store never changes a verdict. A stop run that measures sloppiness also records
+the project index in `slop_index`.
 
 - **Latest run wins.** The record is replaced on every run, so it is not a history. A stop-phase
   run in a project with no changed files records a `Pass`: a fixed problem stops showing once the
@@ -241,6 +258,12 @@ files), and Test and Mutation are never baseline-filtered. The detector chooses 
 make a tool cover the whole project (`ToolchainDetector::baseline_targets`): the root `.` for file
 tools such as eslint, biome, and ruff; none for tools whose command is already project-wide
 (clippy, `tsc`, mypy, import-linter); `src` for dependency-cruiser when the package has one.
+
+When sloppiness analysis is enabled, `ComputeBaseline` stores discrete sloppiness fingerprints
+and a `SlopSnapshot` with the project index, file SLOC, and per-function complexity, nesting,
+size, and parameter count. Hooks compare measurements to that snapshot so existing hotspots
+surface only when they worsen. The stop hook also compares the project index to the snapshot's
+index.
 
 Spawning: on Unix the child leads its own process group and its three standard streams are the null
 device, so a harness waiting for the hook's pipes never waits for it. On Windows the same code

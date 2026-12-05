@@ -2,6 +2,7 @@
 //!
 //! - `hookah check <path>...`: run the edit phase on files directly (for humans and CI).
 //! - `hookah check --changed`: run the stop phase over everything changed in a project.
+//! - `hookah slop [PATHS...] [--json]`: audit source sloppiness without running external checks.
 //! - `hookah status [--json]`: print the latest recorded outcome of each project under a directory.
 //! - `hookah hook <harness>`: read a harness hook payload from stdin and answer in that
 //!   harness's protocol.
@@ -56,6 +57,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
     },
+    /// Audit source sloppiness and optionally enforce score limits.
+    Slop(SlopArgs),
     /// Print the latest check outcome recorded for the project at a directory and for the projects
     /// nested below it. Reads what the hooks recorded; runs no checks.
     Status {
@@ -141,6 +144,38 @@ pub enum Command {
         /// File or directory to inspect.
         path: PathBuf,
     },
+}
+
+/// Arguments of `hookah slop`.
+#[derive(Debug, Args)]
+pub struct SlopArgs {
+    /// Files or directories relative to the audit root, or absolute paths.
+    #[arg(value_name = "PATHS", conflicts_with = "changed")]
+    pub paths: Vec<PathBuf>,
+
+    /// Score only Git-changed files under the audit root.
+    #[arg(long)]
+    pub changed: bool,
+
+    /// The directory to audit. Defaults to the current directory.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Print one versioned JSON report.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Exit 1 if the index exceeds this limit (0–100).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub max_score: Option<u8>,
+
+    /// Exit 1 if the index rose beyond the allowed increase over the latest recorded status.
+    #[arg(long)]
+    pub fail_on_regression: bool,
+
+    /// Maximum number of file rows. Defaults to 10 in text and unlimited in JSON.
+    #[arg(long, value_name = "N")]
+    pub top: Option<usize>,
 }
 
 /// Arguments of `hookah setup`.
@@ -336,6 +371,47 @@ mod tests {
             .unwrap();
         assert_eq!(cli.report_limit, 3);
         assert!(matches!(cli.command, Command::Check { paths, .. } if paths.len() == 2));
+    }
+
+    #[test]
+    fn parses_slop_paths_and_output_options() {
+        let cli = Cli::try_parse_from([
+            "hookah",
+            "slop",
+            "src/a.rs",
+            "lib",
+            "--root",
+            "workspace",
+            "--json",
+            "--max-score",
+            "100",
+            "--fail-on-regression",
+            "--top",
+            "0",
+        ])
+        .unwrap();
+        let Command::Slop(args) = cli.command else {
+            panic!("expected slop arguments");
+        };
+        assert_eq!(args.paths, ["src/a.rs", "lib"].map(PathBuf::from));
+        assert_eq!(args.root, Some(PathBuf::from("workspace")));
+        assert!(args.json && args.fail_on_regression && !args.changed);
+        assert_eq!(args.max_score, Some(100));
+        assert_eq!(args.top, Some(0));
+    }
+
+    #[test]
+    fn slop_accepts_an_empty_scope_and_rejects_conflicting_paths_and_invalid_scores() {
+        let cli = Cli::try_parse_from(["hookah", "slop", "--changed"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Slop(args) if args.changed && args.paths.is_empty() && args.top.is_none())
+        );
+        for args in [
+            ["hookah", "slop", "--changed", "file.rs"],
+            ["hookah", "slop", "--max-score", "101"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

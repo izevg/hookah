@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::SlopAnalyzer;
+use hookah_application::ports::{SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, SlopMode};
 
@@ -32,6 +32,10 @@ impl ConfiguredSlopAnalyzer {
 impl SlopAnalyzer for ConfiguredSlopAnalyzer {
     fn config_for(&self, project: &Project) -> SlopConfig {
         env::resolve(&project.root, &self.host).slop.config
+    }
+
+    fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
+        NativeSlopAnalyzer.resolve_target(root, path)
     }
 
     fn analyze_file(
@@ -58,6 +62,37 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
 pub struct NativeSlopAnalyzer;
 
 impl SlopAnalyzer for NativeSlopAnalyzer {
+    fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
+        let absolute = root.join(path);
+        let resolved =
+            dunce::canonicalize(&absolute).map_err(|error| io_error(&absolute, &error))?;
+        let relative = resolved.strip_prefix(root).map_err(|_| {
+            PortError::new(format!(
+                "Path is outside the audit root: {}",
+                absolute.display()
+            ))
+        })?;
+        let metadata = fs::metadata(&resolved).map_err(|error| io_error(&resolved, &error))?;
+        if metadata.is_dir() {
+            return Ok(SlopTarget::Directory(relative.into()));
+        }
+        if metadata.is_file() {
+            let test = relative
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .and_then(Language::from_extension)
+                .is_some_and(|language| is_test(relative, language));
+            return Ok(SlopTarget::File {
+                path: relative.into(),
+                is_test: test,
+            });
+        }
+        Err(PortError::new(format!(
+            "Path is neither a file nor a directory: {}",
+            absolute.display()
+        )))
+    }
+
     fn analyze_file(
         &self,
         project: &Project,

@@ -10,7 +10,7 @@ pub mod update;
 
 pub use discovery::{ChangeSource, ProjectLocator, ToolchainDetector};
 pub use execution::{CheckRunner, ContentHasher, ProcessOutput};
-pub use slop::SlopAnalyzer;
+pub use slop::{SlopAnalyzer, SlopTarget};
 pub use storage::{BaselineSpawner, BaselineState, BaselineStore, StatusStore};
 pub use update::{
     Clock, Installer, LockGuard, Package, Release, ReleaseSource, UpdateError, UpdatePorts,
@@ -102,6 +102,8 @@ pub(crate) mod fakes {
         pub statuses: RefCell<HashMap<PathBuf, Status>>,
         pub record_fails: bool,
         pub slop_config: SlopConfig,
+        pub slop_targets: HashMap<PathBuf, SlopTarget>,
+        pub slop_configs_used: RefCell<Vec<SlopConfig>>,
         pub slop_files: HashMap<PathBuf, FileSlop>,
         pub slop_project: ProjectSlop,
         pub slop_fails: bool,
@@ -144,6 +146,8 @@ pub(crate) mod fakes {
                     mode: SlopMode::Off,
                     ..Default::default()
                 },
+                slop_targets: HashMap::new(),
+                slop_configs_used: RefCell::new(vec![]),
                 slop_files: HashMap::new(),
                 slop_project: ProjectSlop::default(),
                 slop_fails: false,
@@ -209,13 +213,21 @@ pub(crate) mod fakes {
             self.slop_config.clone()
         }
 
+        fn resolve_target(&self, _: &Path, path: &Path) -> Result<SlopTarget, PortError> {
+            self.slop_targets
+                .get(path)
+                .cloned()
+                .ok_or_else(|| PortError::new("target unavailable"))
+        }
+
         fn analyze_file(
             &self,
             _: &Project,
             file: &Path,
             is_test: bool,
-            _: &SlopConfig,
+            config: &SlopConfig,
         ) -> Result<FileSlop, PortError> {
+            self.slop_configs_used.borrow_mut().push(config.clone());
             self.slop_file_calls
                 .borrow_mut()
                 .push((file.to_path_buf(), is_test));
@@ -225,7 +237,12 @@ pub(crate) mod fakes {
             Ok(self.slop_files.get(file).cloned().unwrap_or_default())
         }
 
-        fn analyze_project(&self, _: &Project, _: &SlopConfig) -> Result<ProjectSlop, PortError> {
+        fn analyze_project(
+            &self,
+            _: &Project,
+            config: &SlopConfig,
+        ) -> Result<ProjectSlop, PortError> {
+            self.slop_configs_used.borrow_mut().push(config.clone());
             self.slop_project_calls
                 .set(self.slop_project_calls.get() + 1);
             if self.slop_fails {

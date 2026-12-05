@@ -103,6 +103,10 @@ is installed on the machine.
 | | `06-broken-test-stop` | stop | a broken assertion fails the stop and names the test |
 | | `07-test-edit-mutation` | stop | a weakened test without `cargo-mutants` installed: silent; skipped when it is installed (see below) |
 | | `08-test-edit-mutation-survivor` | stop | the same weakened test with `cargo-mutants`: surviving mutants of `clamp` fail the stop; skipped without the tool |
+| `rust/slop` | `01-slop-warn-edit` | start, edit | new comment, complexity, escape, and within-file duplication advisories with exit 0 |
+| | `02-slop-warn-stop` | start, stop | cross-file clones and index regression reported with exit 0 |
+| | `03-slop-block-edit` | start, edit | new sloppiness blocks the edit with exit 2 when block mode is enabled |
+| | `04-slop-clean-edit` | start, edit | idiomatic shipping code and test stay silent |
 | `rust/workspace` | `01-core-api-break` | edit | a `core` API rename that breaks `app`: the edit phase also lints dependents, so the error in `app` is reported |
 | | `02-stop-core-change` | stop | a `core` change: stop runs the tests of `core` and of `app` |
 | | `03-core-api-break-stop` | stop | the same API break, caught at stop in `app`; clippy and `cargo test` both report E0599 there, counted once |

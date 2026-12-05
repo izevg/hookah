@@ -1,0 +1,3 @@
+start
+edit src/calc.rs
+clean

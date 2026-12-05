@@ -1,0 +1,7 @@
+diff --git a/.hookah.toml b/.hookah.toml
+new file mode 100644
+--- /dev/null
++++ b/.hookah.toml
+@@ -0,0 +1,2 @@
++[slop]
++mode = "block"

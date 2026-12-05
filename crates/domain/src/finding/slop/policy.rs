@@ -171,11 +171,18 @@ pub fn regression_notice(
     after: &SlopScore,
     thresholds: &SlopThresholds,
 ) -> Option<String> {
-    (after.index > before.index.saturating_add(thresholds.max_index_delta)).then(|| {
-        format!(
-            "Sloppiness index rose from {} to {} (allowed increase {})",
-            before.index, after.index, thresholds.max_index_delta
-        )
+    index_regression_notice(before.index, after.index, thresholds)
+}
+
+/// Reports a score increase beyond the configured allowance.
+pub fn index_regression_notice(
+    previous: u8,
+    index: u8,
+    thresholds: &SlopThresholds,
+) -> Option<String> {
+    let delta = thresholds.max_index_delta;
+    (index > previous.saturating_add(delta)).then(|| {
+        format!("Sloppiness index rose from {previous} to {index} (allowed increase {delta})")
     })
 }
 

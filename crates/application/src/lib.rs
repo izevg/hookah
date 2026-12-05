@@ -13,7 +13,7 @@ pub mod usecases;
 pub use error::PortError;
 pub use ports::Ports;
 pub use usecases::{
-    CheckEdit, CheckSession, ComputeBaseline, EditRequest, Outcome, ProjectStatus, ReadStatus,
-    RunUpdate, ScheduleUpdate, StartRequest, StartSession, StopRequest, UpdateEnv, UpdateMode,
-    UpdateReport,
+    AuditSlop, CheckEdit, CheckSession, ComputeBaseline, EditRequest, FileAudit, Outcome,
+    ProjectStatus, ReadStatus, RunUpdate, ScheduleUpdate, SlopAudit, SlopRequest, StartRequest,
+    StartSession, StopRequest, UpdateEnv, UpdateMode, UpdateReport,
 };

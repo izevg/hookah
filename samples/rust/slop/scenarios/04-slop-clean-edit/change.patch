@@ -1,0 +1,26 @@
+--- a/src/calc.rs
++++ b/src/calc.rs
+@@ -5,12 +5,22 @@
+     120 + 35 * u64::from(parcels)
+ }
+
++/// Computes the packing cost after applying a credit, with a minimum of zero cents.
++pub fn packing_cost_after_credit(parcels: u32, credit: u64) -> u64 {
++    packing_cost(parcels).saturating_sub(credit)
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::packing_cost;
++    use super::{packing_cost, packing_cost_after_credit};
+
+     #[test]
+     fn adds_the_handling_fee_once() {
+         assert_eq!(packing_cost(4), 260);
+     }
++
++    #[test]
++    fn credit_can_cover_the_entire_cost() {
++        assert_eq!(packing_cost_after_credit(2, 500), 0);
++    }
+ }

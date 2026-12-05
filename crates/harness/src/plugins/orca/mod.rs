@@ -132,9 +132,22 @@ mod tests {
         let client = file("src/hookah.ts");
         for call in [
             "['status', '--json', '--root', dir]",
+            "['detect', dir]",
+            "['detect', '.hookah.toml']",
             "['setup', '--detect']",
             "['setup', harness, '--scope', 'project']",
             "['check', '--changed', '--root', dir]",
+        ] {
+            assert!(client.contains(call), "{call}");
+        }
+    }
+
+    #[test]
+    fn the_sources_use_the_optional_slop_json_command() {
+        let client = file("src/hookah.ts");
+        for call in [
+            "['slop', '--json', '--root', dir]",
+            "['slop', '--changed', '--json', '--root', dir]",
         ] {
             assert!(client.contains(call), "{call}");
         }

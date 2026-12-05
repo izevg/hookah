@@ -9,9 +9,12 @@ import {
   hookahClient,
   label,
   parseDetect,
+  parseSlop,
   parseStatus,
+  parseToolchain,
   setupScope,
   summarize,
+  toolHealth,
   type Exec
 } from '../src/hookah'
 
@@ -36,6 +39,130 @@ const STATUS = JSON.stringify({
     { root: '/w/b', status: { phase: 'edit', standing: 'pass', problems: 0, detail: null, at_ms: 30, lines: [] } },
     { root: '/w/c', status: null }
   ]
+})
+
+const TOOLCHAIN = [
+  'project: /w/a b',
+  'ecosystem: rust',
+  'cache: hit',
+  'missing: mutation cargo-mutants: cargo install cargo-mutants',
+  'tools:',
+  '  format rustfmt: rustfmt --edition 2024 <targets>',
+  '  lint clippy: cargo clippy <targets>',
+  '  test cargo-test: cargo test <targets>',
+  '  typecheck checker: check'
+].join('\r\n')
+
+test('reads detected and missing tools from the detect report', () => {
+  assert.deepEqual(parseToolchain(TOOLCHAIN), {
+    project: '/w/a b', ecosystem: 'rust', cache: 'hit',
+    tools: [
+      { kind: 'format', name: 'rustfmt' },
+      { kind: 'lint', name: 'clippy' },
+      { kind: 'test', name: 'cargo-test' },
+      { kind: 'typecheck', name: 'checker' }
+    ],
+    missing: [{ kind: 'mutation', name: 'cargo-mutants', hint: 'cargo install cargo-mutants' }]
+  })
+  assert.deepEqual(parseToolchain('project: /w\necosystem: rust\ncache: off\ntools: none detected\n')?.tools, [])
+  assert.equal(parseToolchain('no project found\n'), null)
+})
+
+test('tool health follows the recorded standing and counts only matching visible findings', () => {
+  const chain = parseToolchain(TOOLCHAIN)
+  const status = parseStatus(STATUS)[0].status!
+  const states = (rows: ReturnType<typeof toolHealth>) => rows.map(({ state, count }) => [state, count])
+  assert.deepEqual(states(toolHealth(chain, null)), [['idle', 0], ['idle', 0], ['idle', 0], ['idle', 0], ['missing', 0]])
+  assert.deepEqual(states(toolHealth(chain, { ...status, standing: 'pass' })), [['ok', 0], ['ok', 0], ['ok', 0], ['ok', 0], ['missing', 0]])
+  assert.deepEqual(states(toolHealth(chain, { ...status, standing: 'degraded' })), [['skipped', 0], ['skipped', 0], ['skipped', 0], ['skipped', 0], ['missing', 0]])
+  assert.deepEqual(states(toolHealth(chain, {
+    ...status, lines: [
+      'src/a.rs:2: [typecheck] bad type',
+      'src/a.rs:3:12: [typecheck] another bad type',
+      'src/a.rs:4: [architecture] forbidden dependency',
+      'src/a.rs:5: [mutation] survived',
+      'src/a.rs:6: [slop] complexity',
+      'src/a.rs:7: lint error [some-rule]',
+      'tests/test_a.py:8: test_example failed: assert False',
+      '+5 more'
+    ]
+  })), [['ok', 0], ['fail', 1], ['fail', 1], ['fail', 2], ['missing', 0]])
+  assert.equal(toolHealth(chain, null).at(-1)?.hint, 'cargo install cargo-mutants')
+  assert.deepEqual(toolHealth(null, status), [])
+})
+
+test('tool health recognizes explicitly tagged findings and falls back to test without a linter', () => {
+  const toolchain = {
+    project: '/w', ecosystem: 'rust', cache: 'off',
+    tools: [
+      { kind: 'architecture', name: 'layers' }, { kind: 'mutation', name: 'cargo-mutants' },
+      { kind: 'slop', name: 'scoring' }, { kind: 'test', name: 'cargo-test' }
+    ],
+    missing: []
+  }
+  const rows = toolHealth(toolchain, {
+    phase: 'stop', standing: 'fail', problems: 5, detail: null, atMs: 0, lines: [
+      'project.toml: [architecture] forbidden dependency',
+      'C:/repo/a.rs:6:5: [mutation] survived',
+      '[slop] complexity',
+      'Cargo.toml: compile error',
+      '+1 more'
+    ]
+  })
+  assert.deepEqual(rows.map(({ state, count }) => [state, count]), [['fail', 1], ['fail', 1], ['fail', 1], ['fail', 1]])
+})
+
+const SLOP = {
+  v: 1, index: 42, partial: true, scoring_version: '1',
+  dimensions: [{ dimension: 'duplication', points: 4, normalized: 0.2, degraded: true, summary: 'sample' }],
+  files: [2, 9, 13, 3, 4, 29].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, max_cc: 8, findings: 1 })),
+  findings: ['src/a.rs:3: example']
+}
+
+test('reads the v1 sloppiness score and keeps the five highest scoring files', () => {
+  const result = parseSlop(JSON.stringify(SLOP))
+  assert.deepEqual(result, {
+    index: 42, partial: true, scoringVersion: '1', dimensions: SLOP.dimensions, findingsCount: 1,
+    topFiles: [29, 13, 9, 4, 3].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, maxCc: 8, findings: 1 }))
+  })
+})
+
+test('rejects malformed or unsupported sloppiness documents', () => {
+  for (const doc of [null, { ...SLOP, v: 2 }, { ...SLOP, index: '42' }, { ...SLOP, files: [null] }, { ...SLOP, findings: [1] }]) {
+    assert.throws(() => parseSlop(JSON.stringify(doc)))
+  }
+  assert.throws(() => parseSlop('not json'))
+})
+
+test('uses the documented health commands and accepts an older binary without slop', async () => {
+  const calls: string[] = []
+  const run: Exec = async (_file, args, { cwd }) => {
+    calls.push([...args, cwd].join(' '))
+    if (args[0] === 'detect') return { code: 0, stdout: TOOLCHAIN, stderr: '', failed: null }
+    if (args.includes('--changed')) return { code: 0, stdout: JSON.stringify(SLOP), stderr: '', failed: null }
+    return { code: 2, stdout: '', stderr: "error: unrecognized subcommand 'slop'", failed: null }
+  }
+  const client = hookahClient(run, 'hookah')
+  assert.equal((await client.toolchain('/w/a b'))?.ecosystem, 'rust')
+  assert.equal(await client.slop('/w', false), null)
+  assert.equal((await client.slop('/w', true))?.index, 42)
+  assert.deepEqual(calls, ['detect /w/a b /w/a b', 'slop --json --root /w /w', 'slop --changed --json --root /w /w'])
+})
+
+test('detect resolves tools inside the requested root on binaries that expect a file path', async () => {
+  const calls: string[] = []
+  const run: Exec = async (_file, args, { cwd }) => {
+    calls.push([...args, cwd].join(' '))
+    const project = args[1] === '.hookah.toml' ? cwd : '/parent'
+    return { code: 0, stdout: `project: ${project}\necosystem: rust\ncache: hit\ntools: none detected\n`, stderr: '', failed: null }
+  }
+  assert.equal((await hookahClient(run, 'hookah').toolchain('/parent/child'))?.project, '/parent/child')
+  assert.deepEqual(calls, ['detect /parent/child /parent/child', 'detect .hookah.toml /parent/child'])
+
+  const ancestor: Exec = async () => ({
+    code: 0, stdout: 'project: /parent\necosystem: rust\ncache: hit\ntools: none detected\n', stderr: '', failed: null
+  })
+  assert.equal(await hookahClient(ancestor, 'hookah').toolchain('/parent/child'), null)
 })
 
 test('parses the survey lines and skips the hint', () => {

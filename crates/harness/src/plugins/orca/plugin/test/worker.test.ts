@@ -5,9 +5,12 @@ import * as main from '../src/worker'
 
 const WORKTREES = {
   workspaces: [
-    { id: 'w1', kind: 'worktree', name: 'feat', projectId: 'p', path: '/repo/feat', branch: 'feat', hostId: 'local' },
+    { id: 'outside', kind: 'worktree', name: 'other', projectId: 'q', path: '/other/main', branch: 'main', hostId: null },
     { id: 'w2', kind: 'worktree', name: 'fix', projectId: 'p', path: '/repo/fix', branch: 'fix', hostId: 'local' },
+    { id: 'w1', kind: 'worktree', name: 'feat', projectId: 'p', path: '/repo/feat', branch: 'feat', hostId: 'local' },
     { id: 'w3', kind: 'worktree', name: 'far', projectId: 'p', path: '/srv/far', branch: 'far', hostId: 'ssh:box' },
+    { id: 'orphan', kind: 'worktree', name: 'orphan', projectId: null, path: '/orphan/one', branch: 'orphan', hostId: null },
+    { id: 'orphan2', kind: 'worktree', name: 'orphan2', projectId: null, path: '/orphan/two', branch: 'orphan2', hostId: null },
     { id: 'f1', kind: 'folder', name: 'notes', projectId: 'p', path: '/repo/notes', branch: null, hostId: 'local' }
   ],
   truncated: false
@@ -18,7 +21,8 @@ const FAILING = {
   root: '/repo/feat',
   overall: 'fail',
   projects: [
-    { root: '/repo/feat', status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, at_ms: 5, lines: ['a.rs:1: x'] } }
+    { root: '/repo/feat', status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, at_ms: 5, lines: ['a.rs:1: x'] } },
+    { root: '/repo/feat/lib', status: null }
   ]
 }
 const NEVER = { v: 1, root: '/repo/fix', overall: null, projects: [{ root: '/repo/fix', status: null }] }
@@ -37,7 +41,16 @@ function fakeHookah(detection: string): { calls: string[]; exec: Exec } {
     calls.push([...args, options.cwd].join(' '))
     const ok = (stdout: string) => ({ code: 0, stdout, stderr: '', failed: null })
     if (args[0] === '--version') return ok('hookah 0.2.0\n')
-    if (args[0] === 'status') return ok(JSON.stringify(options.cwd === '/repo/feat' ? FAILING : NEVER))
+    if (args[0] === 'status') {
+      return ok(JSON.stringify(options.cwd.startsWith('/orphan') ? { v: 1, projects: [] } : options.cwd === '/repo/feat' ? FAILING : NEVER))
+    }
+    if (args[0] === 'detect') {
+      return ok(`project: ${options.cwd}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`)
+    }
+    if (args[0] === 'slop') {
+      return ok(JSON.stringify({ v: 1, index: args.includes('--changed') ? 18 : 36,
+        partial: false, scoring_version: '1', dimensions: [], files: [], findings: [] }))
+    }
     if (args[0] === 'setup' && args[1] === '--detect') return ok(detection)
     if (args[0] === 'setup') return ok('created settings\n')
     if (args[0] === 'check') return { code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null }
@@ -91,11 +104,13 @@ test('without a focused worktree the status bar stays neutral', async () => {
   await worker.deactivate()
 })
 
-test('the panel lists local worktrees only, with their status', async () => {
-  const { worker } = await setupWorker()
+test('the panel queries only local worktrees of the focused project, with focus first', async () => {
+  const { worker, fake } = await setupWorker()
+  fake.calls.length = 0
   const answer = await worker.request('hookah.list')
   assert.equal(answer.error, null)
   assert.equal(answer.focusedWorkspaceId, 'w1')
+  assert.equal(answer.projectId, 'p')
   assert.deepEqual(
     answer.worktrees.map((w) => [w.workspaceId, w.overall, w.problems, w.running]),
     [
@@ -103,6 +118,92 @@ test('the panel lists local worktrees only, with their status', async () => {
       ['w2', null, 0, false]
     ]
   )
+  assert.deepEqual(fake.calls.filter((call) => call.startsWith('status')).sort(), [
+    'status --json --root /repo/feat /repo/feat', 'status --json --root /repo/fix /repo/fix'
+  ])
+  assert.equal(fake.calls.some((call) => /\/(other|orphan|srv)\//.test(call)), false)
+  assert.equal(fake.calls.some((call) => /^(detect|slop|setup) .*\/repo\/fix/.test(call)), false)
+  await worker.deactivate()
+})
+
+test('without a valid focus the list is empty and runs no commands', async () => {
+  const { worker, fake } = await setupWorker({}, null)
+  assert.deepEqual(await worker.request('hookah.list'), {
+    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null
+  })
+  assert.deepEqual(fake.calls, [])
+  await worker.deactivate()
+})
+
+test('a focus without a project ID stays isolated and detects tools at the worktree root', async () => {
+  const { worker, fake } = await setupWorker({}, 'orphan')
+  const answer = await worker.request('hookah.list')
+  assert.equal(answer.projectId, null)
+  assert.deepEqual(answer.worktrees.map((w) => w.workspaceId), ['orphan'])
+  assert.equal(answer.worktrees[0].projects[0].toolchain?.project, '/orphan/one')
+  assert.equal(fake.calls.some((call) => call.endsWith('/orphan/two')), false)
+  await worker.deactivate()
+})
+
+test('tool health, agent hooks and both slop scores follow the inspected worktree', async () => {
+  const { worker, fake } = await setupWorker()
+  const answer = await worker.request('hookah.list')
+  const focus = answer.worktrees[0]
+  assert.deepEqual(focus.projects.map((p) => [p.toolchain?.project, p.health[0].state]), [
+    ['/repo/feat', 'fail'], ['/repo/feat/lib', 'idle']
+  ])
+  assert.deepEqual(focus.agentHooks.map((h) => [h.harness, h.scope]), [
+    ['claude', 'project'], ['antigravity', 'project'], ['zcode', 'user'], ['kimi', 'user'], ['codex', null]
+  ])
+  assert.deepEqual([focus.slop.overall?.index, focus.slop.changed?.index], [36, 18])
+
+  fake.calls.length = 0
+  const { worktree: sibling, error } = await worker.request('hookah.inspect', { workspaceId: 'w2' })
+  assert.equal(error, null)
+  assert.equal(sibling?.projects[0].health[0].state, 'idle')
+  assert.equal(sibling?.slop.changed?.index, 18)
+  assert.ok(fake.calls.includes('setup --detect /repo/fix'))
+  assert.ok(fake.calls.includes('slop --changed --json --root /repo/fix /repo/fix'))
+  assert.equal(fake.calls.some((call) => call.endsWith('/repo/feat')), false)
+  await worker.deactivate()
+})
+
+test('panel requests cannot query or modify a worktree outside the current project', async () => {
+  const { worker, fake } = await setupWorker()
+  fake.calls.length = 0
+  const input = { workspaceId: 'outside' }
+  assert.equal((await worker.request('hookah.inspect', input)).worktree, null)
+  assert.equal((await worker.request('hookah.check', input)).started, false)
+  assert.equal((await worker.request('hookah.setup', input)).ok, false)
+  assert.deepEqual(fake.calls, [])
+  await worker.deactivate()
+})
+
+test('a binary without slop still supplies the focused worktree health', async () => {
+  const { worker, fake } = await setupWorker()
+  main.runner.exec = async (file, args, options) => args[0] === 'slop'
+    ? { code: 2, stdout: '', stderr: "error: unrecognized subcommand 'slop'", failed: null }
+    : fake.exec(file, args, options)
+  const answer = await worker.request('hookah.list')
+  assert.equal(answer.error, null)
+  assert.deepEqual(answer.worktrees[0].slop, { overall: null, changed: null })
+  assert.equal(answer.worktrees[0].projects[0].health[0].state, 'fail')
+  assert.ok(answer.worktrees[0].agentHooks.length > 0)
+  await worker.deactivate()
+})
+
+test('panel setup writes missing project hooks in the selected sibling and posts a refresh', async () => {
+  const { worker, fake } = await setupWorker()
+  const before = worker.posts.length
+  const answer = await worker.request('hookah.setup', { workspaceId: 'w2' })
+  assert.equal(answer.ok, true)
+  assert.match(answer.message, /claude: wrote its project config in fix/)
+  assert.deepEqual(fake.calls.filter((call) => call.startsWith('setup ') && !call.startsWith('setup --detect')), [
+    'setup claude --scope project /repo/fix', 'setup antigravity --scope project /repo/fix'
+  ])
+  assert.deepEqual(worker.posts.slice(before).filter((post) => post.event === 'hookah.changed').map((post) => post.payload), [
+    { workspaceId: 'w2' }
+  ])
   await worker.deactivate()
 })
 

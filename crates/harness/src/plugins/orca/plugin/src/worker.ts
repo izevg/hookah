@@ -12,6 +12,7 @@ import {
   label,
   setupScope,
   summarize,
+  toolHealth,
   type Exec,
   type Hookah
 } from './hookah'
@@ -25,8 +26,8 @@ type Settings = { hookahPath: string; setup: 'suggest' | 'auto' | 'off'; checkTi
 /** Tests replace the process runner. */
 export const runner: { exec: Exec } = { exec }
 
-const MAX_WORKTREES = 40
 const PARALLEL = 4
+const OUTSIDE_PROJECT = 'That worktree is outside the focused project or is no longer available.'
 
 function userSetupCommand(harness: string): string {
   return `\`hookah setup ${harness} --scope user\``
@@ -39,6 +40,7 @@ function errorMessage(error: unknown): string {
 export default function activate(orca: OrcaWorkerApi): void {
   const running = new Set<string>()
   const checkErrors = new Map<string, string>()
+  const settingUp = new Map<string, Promise<string>>()
   const told = new Set<string>()
 
   async function settings(): Promise<Settings> {
@@ -91,6 +93,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     return ctx.workspaceId ? find(local, ctx.workspaceId) : find(local, null, ctx.branch, ctx.displayName)
   }
 
+  async function projectWorktrees() {
+    const local = await worktrees()
+    const focus = await focused(local)
+    if (focus === null) return { focus, list: [] }
+    const siblings = focus.projectId === null ? [] : local.filter((w) => w.id !== focus.id && w.projectId === focus.projectId)
+    return { focus, list: [focus, ...siblings] }
+  }
+
+  async function projectWorktree(id: string): Promise<Worktree | undefined> {
+    return (await projectWorktrees()).list.find((w) => w.id === id)
+  }
+
   async function projects(path: string): Promise<ProjectRow[]> {
     return (await hookah()).status(path)
   }
@@ -98,7 +112,42 @@ export default function activate(orca: OrcaWorkerApi): void {
   function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
     return {
       workspaceId: w.id, name: w.name, branch: w.branch, path: w.path, running: running.has(w.id),
-      statusError, checkError: checkErrors.get(w.id) ?? null, projects: rows, ...summarize(rows)
+      statusError, checkError: checkErrors.get(w.id) ?? null, ...summarize(rows),
+      projects: rows.map((project) => ({ ...project, toolchain: null, health: [] })),
+      agentHooks: [], slop: { overall: null, changed: null }
+    }
+  }
+
+  async function readRow(client: Hookah, w: Worktree): Promise<WorktreeRow> {
+    try {
+      return row(w, await client.status(w.path))
+    } catch (e) {
+      return row(w, [], errorMessage(e))
+    }
+  }
+
+  async function inspect(client: Hookah, w: Worktree): Promise<WorktreeRow> {
+    const [result, agents, overall, changedFiles] = await Promise.all([
+      readRow(client, w),
+      client.detect(w.path).catch((e) => {
+        orca.log(`agent hooks: ${errorMessage(e)}`)
+        return []
+      }),
+      client.slop(w.path, false),
+      client.slop(w.path, true)
+    ])
+    const roots = result.projects.length === 0 ? [{ root: w.path, status: null }] : result.projects
+    const projects = await Promise.all(roots.map(async ({ root, status }) => {
+      const toolchain = await client.toolchain(root).catch((e) => {
+        orca.log(`toolchain: ${errorMessage(e)}`)
+        return null
+      })
+      return { root, status, toolchain, health: toolHealth(toolchain, status) }
+    }))
+    return {
+      ...result, projects,
+      agentHooks: agents.filter((agent) => agent.installed).map((agent) => ({ harness: agent.harness, scope: setupScope(agent) })),
+      slop: { overall, changed: changedFiles }
     }
   }
 
@@ -149,45 +198,90 @@ export default function activate(orca: OrcaWorkerApi): void {
     return true
   }
 
+  async function installHooks(w: Worktree): Promise<string> {
+    const client = await hookah()
+    const out: string[] = []
+    let wrote = false
+    try {
+      for (const d of await client.detect(w.path)) {
+        const scope = setupScope(d)
+        if (scope === null) continue
+        if (scope === 'user') {
+          const reason = d.harness === 'zcode' ? 'the standalone CLI uses user hooks' : 'has no project config'
+          out.push(`${d.harness}: ${reason}. Run ${userSetupCommand(d.harness)} in a terminal.`)
+          continue
+        }
+        await client.setup(w.path, d.harness)
+        wrote = true
+        out.push(`${d.harness}: wrote its project config in ${w.name}`)
+      }
+      if (out.length === 0) return 'hookah: nothing to set up, every installed agent has hookah hooks already'
+      if (wrote) out.push('Restart the agent so it reads the new hooks.')
+      return out.join('\n')
+    } finally {
+      if (wrote) changed(w.id)
+    }
+  }
+
+  function setupHooks(w: Worktree): Promise<string> {
+    const pending = settingUp.get(w.id)
+    if (pending !== undefined) return pending
+    const setup = installHooks(w).finally(() => settingUp.delete(w.id))
+    settingUp.set(w.id, setup)
+    return setup
+  }
+
   // ---- panel -------------------------------------------------------------------------------
 
   orca.panels.handle('hookah.list', async () => {
     try {
-      const local = await worktrees()
-      const focus = await focused(local)
-      const focusedWorkspaceId = focus?.id ?? null
-      const list = (focus === null ? local : [focus, ...local.filter((w) => w.id !== focus.id)])
-        .slice(0, MAX_WORKTREES)
-      if (list.length === 0) return { worktrees: [], focusedWorkspaceId, error: null }
+      const { focus, list } = await projectWorktrees()
+      if (focus === null) return { worktrees: [], focusedWorkspaceId: null, projectId: null, error: null }
+      const scope = { focusedWorkspaceId: focus.id, projectId: focus.projectId }
       let client: Hookah
       try {
         client = await hookah()
       } catch (e) {
-        return { worktrees: list.map((w) => row(w, [])), focusedWorkspaceId, error: errorMessage(e) }
+        return { worktrees: list.map((w) => row(w, [])), ...scope, error: errorMessage(e) }
       }
       const rows: WorktreeRow[] = new Array(list.length)
       let next = 0
       const worker = async (): Promise<void> => {
         for (let i = next++; i < list.length; i = next++) {
-          const worktree = list[i]
-          try {
-            rows[i] = row(worktree, await client.status(worktree.path))
-          } catch (e) {
-            rows[i] = row(worktree, [], errorMessage(e))
-          }
+          rows[i] = i === 0 ? await inspect(client, list[i]) : await readRow(client, list[i])
         }
       }
       await Promise.all(Array.from({ length: Math.min(PARALLEL, list.length) }, worker))
-      return { worktrees: rows, focusedWorkspaceId, error: null }
+      return { worktrees: rows, ...scope, error: null }
     } catch (e) {
-      return { worktrees: [], focusedWorkspaceId: null, error: errorMessage(e) }
+      return { worktrees: [], focusedWorkspaceId: null, projectId: null, error: errorMessage(e) }
+    }
+  })
+
+  orca.panels.handle('hookah.inspect', async ({ workspaceId }) => {
+    try {
+      const w = await projectWorktree(workspaceId)
+      if (w === undefined) return { worktree: null, error: OUTSIDE_PROJECT }
+      return { worktree: await inspect(await hookah(), w), error: null }
+    } catch (e) {
+      return { worktree: null, error: errorMessage(e) }
     }
   })
 
   orca.panels.handle('hookah.check', async ({ workspaceId }) => {
-    const w = (await worktrees()).find((x) => x.id === workspaceId)
-    if (w === undefined) return { started: false, error: 'that worktree is gone' }
+    const w = await projectWorktree(workspaceId)
+    if (w === undefined) return { started: false, error: OUTSIDE_PROJECT }
     return { started: startCheck(w), error: null }
+  })
+
+  orca.panels.handle('hookah.setup', async ({ workspaceId }) => {
+    try {
+      const w = await projectWorktree(workspaceId)
+      if (w === undefined) return { ok: false, message: OUTSIDE_PROJECT }
+      return { ok: true, message: await setupHooks(w) }
+    } catch (e) {
+      return { ok: false, message: errorMessage(e) }
+    }
   })
 
   // ---- palette commands --------------------------------------------------------------------
@@ -209,23 +303,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('hookah.setup', async () => {
     const w = await focused()
     if (w === null) return 'hookah: no worktree is focused'
-    const client = await hookah()
-    const out: string[] = []
-    for (const d of await client.detect(w.path)) {
-      const scope = setupScope(d)
-      if (scope === null) continue
-      if (scope === 'user') {
-        const reason = d.harness === 'zcode' ? 'the standalone CLI uses user hooks' : 'has no project config'
-        out.push(`${d.harness}: ${reason}. Run ${userSetupCommand(d.harness)} in a terminal.`)
-        continue
-      }
-      await client.setup(w.path, d.harness)
-      out.push(`${d.harness}: wrote its project config in ${w.name}`)
-    }
-    if (out.length === 0) return 'hookah: nothing to set up, every installed agent has hookah hooks already'
-    out.push('Restart the agent so it reads the new hooks.')
-    changed(w.id)
-    return out.join('\n')
+    return setupHooks(w)
   })
 
   // ---- events ------------------------------------------------------------------------------

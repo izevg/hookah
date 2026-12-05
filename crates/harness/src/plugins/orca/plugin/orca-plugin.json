@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "hookah",
   "name": "hookah",
-  "version": "0.2.1",
-  "description": "Shows the latest hookah verdict of each worktree, checks a worktree on demand, and sets up hookah hooks for the agents Orca hosts.",
+  "version": "0.3.0",
+  "description": "Shows check results, tool health, agent hooks, and sloppiness for the focused project, with checks and hook setup on demand.",
   "license": "MIT",
   "repository": "https://github.com/izevg/hookah",
   "engines": {

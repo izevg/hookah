@@ -1,6 +1,8 @@
 // Everything that talks to the `hookah` binary, and the pure functions that read its output.
 // The worker injects the process runner, so tests run without hookah installed.
-import type { ProjectRow, Standing, StatusEntry } from './protocol'
+import type {
+  ProjectRow, SlopDimensionRow, SlopFileRow, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
+} from './protocol'
 
 export type ExecResult = { code: number | null; stdout: string; stderr: string; failed: string | null }
 export type Exec = (
@@ -73,6 +75,92 @@ export function setupScope(d: Detection): 'project' | 'user' | null {
   // Orca starts ZCode's standalone CLI, which loads hooks from the user config.
   if (d.harness === 'zcode' || d.project === 'none') return 'user'
   return d.project === 'missing' ? 'project' : null
+}
+
+/** Reads the project and tool names from `hookah detect <dir>`. */
+export function parseToolchain(text: string): ToolchainInfo | null {
+  const lines = text.split(/\r?\n/)
+  const project = lines.find((line) => line.startsWith('project: '))?.slice(9)
+  const ecosystem = lines.find((line) => line.startsWith('ecosystem: '))?.slice(11)
+  const cache = lines.find((line) => line.startsWith('cache: '))?.slice(7)
+  if (!project || !ecosystem || !cache) return null
+
+  const tools: ToolchainInfo['tools'] = []
+  const missing: ToolchainInfo['missing'] = []
+  for (const line of lines) {
+    const entry = /^(missing: |\s+)(\S+) ([^:]+):\s*(.*)$/.exec(line)
+    if (entry === null) continue
+    const [, prefix, kind, name, hint] = entry
+    if (prefix === 'missing: ') missing.push({ kind, name, hint })
+    else tools.push({ kind, name })
+  }
+  return { project, ecosystem, cache, tools, missing }
+}
+
+/** The status report omits lint and test tags. Use test diagnostics when recognizable. */
+function findingKind(line: string, fallback: string): string | null {
+  const text = line.trim()
+  if (text === '' || /^\+\d+ more$/.test(text)) return null
+  const tagPattern = /^\[(typecheck|architecture|mutation|slop|lint|test|format)\]/
+  const [, path, message] = /^(.*?):(?:\d+:){0,2}\s+(.+)$/.exec(text) ?? ['', '', text]
+  const tag = tagPattern.exec(text) ?? tagPattern.exec(message)
+  if (tag !== null) return tag[1]
+  const testDiagnostic = /^(?:test .+ failed|test suite failed to run)|\bAssertionError:|\bfailed: (?:assert|expected:)/i
+  const story = /\.stories\.[^.]+$/.test(path)
+  return story || testDiagnostic.test(message) ? 'test' : fallback
+}
+
+/** Associates the visible findings in the latest project record with configured tools by kind. */
+export function toolHealth(toolchain: ToolchainInfo | null, status: StatusEntry | null): ToolHealthRow[] {
+  if (toolchain === null) return []
+  const counts = new Map<string, number>()
+  if (status?.standing === 'fail') {
+    const fallback = toolchain.tools.some((tool) => tool.kind === 'lint') ? 'lint' : 'test'
+    for (const line of status.lines) {
+      const kind = findingKind(line, fallback)
+      if (kind !== null) counts.set(kind, (counts.get(kind) ?? 0) + 1)
+    }
+  }
+  return [
+    ...toolchain.tools.map(({ kind, name }): ToolHealthRow => {
+      const count = counts.get(kind) ?? 0
+      const state = status === null ? 'idle' : status.standing === 'degraded' ? 'skipped' : count > 0 ? 'fail' : 'ok'
+      return { kind, name, state, count, hint: null }
+    }),
+    ...toolchain.missing.map((tool): ToolHealthRow => ({ ...tool, state: 'missing', count: 0 }))
+  ]
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
+}
+
+/** Reads one versioned `hookah slop --json` report. */
+export function parseSlop(text: string): SlopSummary {
+  const doc: unknown = JSON.parse(text)
+  const invalid = () => new Error('unexpected `hookah slop` output')
+  if (!isRecord(doc) || doc.v !== 1 || !isNumber(doc.index) ||
+      typeof doc.partial !== 'boolean' || typeof doc.scoring_version !== 'string' ||
+      !Array.isArray(doc.dimensions) || !Array.isArray(doc.files) ||
+      !Array.isArray(doc.findings) || !doc.findings.every((line) => typeof line === 'string')) throw invalid()
+  const dimensions = doc.dimensions.map((row: unknown): SlopDimensionRow => {
+    if (!isRecord(row) || typeof row.dimension !== 'string' || !isNumber(row.points) || !isNumber(row.normalized) ||
+        typeof row.degraded !== 'boolean' || typeof row.summary !== 'string') throw invalid()
+    return { dimension: row.dimension, points: row.points, normalized: row.normalized, degraded: row.degraded, summary: row.summary }
+  })
+  const files = doc.files.map((row: unknown): SlopFileRow => {
+    if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
+        !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
+    return { path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings }
+  })
+  return {
+    index: doc.index, partial: doc.partial, scoringVersion: doc.scoring_version, dimensions,
+    topFiles: files.sort((a, b) => b.score - a.score).slice(0, 5), findingsCount: doc.findings.length
+  }
 }
 
 const STANDINGS: readonly string[] = ['pass', 'degraded', 'fail']
@@ -158,6 +246,28 @@ export function hookahClient(run: Exec, bin: string) {
       const r = await run(bin, ['status', '--json', '--root', dir], { cwd: dir, timeoutMs: QUICK_MS })
       if (r.code !== 0) throw new Error(reason(r))
       return parseStatus(r.stdout)
+    },
+    async toolchain(dir: string): Promise<ToolchainInfo | null> {
+      const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '')
+      const root = normalize(dir)
+      const detectAtRoot = async (args: string[]) => {
+        const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
+        if (r.code !== 0) throw new Error(reason(r))
+        const found = parseToolchain(r.stdout)
+        return found !== null && normalize(found.project) === root ? found : null
+      }
+      // Some hookah versions start at the input's parent. A path inside the root
+      // makes those versions look for manifests in the root, even if the file is absent.
+      return (await detectAtRoot(['detect', dir])) ?? detectAtRoot(['detect', '.hookah.toml'])
+    },
+    async slop(dir: string, changed: boolean): Promise<SlopSummary | null> {
+      const args = changed ? ['slop', '--changed', '--json', '--root', dir] : ['slop', '--json', '--root', dir]
+      try {
+        const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
+        return r.code === 0 ? parseSlop(r.stdout) : null
+      } catch {
+        return null
+      }
     },
     /** Which harnesses are installed and configured, seen from `dir`. */
     async detect(dir: string): Promise<Detection[]> {

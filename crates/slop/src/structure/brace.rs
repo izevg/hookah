@@ -705,8 +705,8 @@ fn word(token: &Token<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::lex;
-    use crate::slop::structure::tests::assert_functions;
+    use crate::lexer::lex;
+    use crate::structure::tests::assert_functions;
 
     #[test]
     fn typescript_arrow_ends_at_the_next_statement_after_type_assertions() {

@@ -6,7 +6,7 @@ use super::{Delimiters, Lexed, Token, is};
 
 /// Leaves source coordinates intact and returns the token offsets where a removed
 /// item separates two retained runs.
-pub(in crate::slop) fn exclude_test_code(lexed: &mut Lexed<'_>) -> Vec<usize> {
+pub(crate) fn exclude_test_code(lexed: &mut Lexed<'_>) -> Vec<usize> {
     if !lexed.tokens.iter().any(|token| token.is("test")) {
         return Vec::new();
     }
@@ -395,7 +395,7 @@ fn after_item(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::{Language, lex};
+    use crate::lexer::{Language, lex};
 
     #[test]
     fn cfg_predicates_prove_test_only_using_three_valued_logic() {

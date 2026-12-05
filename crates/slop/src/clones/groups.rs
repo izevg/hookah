@@ -120,7 +120,7 @@ fn unique_lines(ranges: &mut [(u32, u32)]) -> u32 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::slop::clones::Source;
+    use crate::clones::Source;
     use std::path::Path;
 
     #[test]

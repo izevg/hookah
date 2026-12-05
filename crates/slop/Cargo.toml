@@ -1,0 +1,16 @@
+[package]
+name = "hookah-slop"
+description = "Native multi-language source analyzer for hookah's sloppiness port."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hookah-domain.workspace = true
+hookah-application.workspace = true
+dunce = "1"
+
+[lints]
+workspace = true

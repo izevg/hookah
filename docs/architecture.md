@@ -2,8 +2,9 @@
 
 ## Layers
 
-How `domain`, `application`, `adapters`, `harness`, and `cli` fit together, and which way
-dependencies may point. A sixth crate, `setup`, is an install-time adapter: it owns the file formats
+How `domain`, `application`, `slop`, `adapters`, `harness`, and `cli` fit together, and which way
+dependencies may point. `slop` holds the pure-Rust multi-language sloppiness analyzer behind the
+`SlopAnalyzer` port so it stays free of process, archive, and HTTP dependencies. A seventh crate, `setup`, is an install-time adapter: it owns the file formats
 of the harness configs (JSON, TOML, YAML, the opencode, Hermes, and OpenClaw plugin files) for `hookah setup` and writes the
 files of a multi-file plugin (`hookah plugin orca --out`), which keeps
 config-file editing out of the crates that run on every hook call. The rules themselves are in [AGENTS.md](../AGENTS.md#architecture-ddd--clean--hexagonal).

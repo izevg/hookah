@@ -164,7 +164,7 @@ struct Group {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::{Language, lex};
+    use crate::lexer::{Language, lex};
 
     fn source(code: &str) -> Source {
         Source::from_tokens(&lex(code, Language::Node).tokens, Vec::new())

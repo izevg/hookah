@@ -357,7 +357,7 @@ fn icon_only(input: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::lex;
+    use crate::lexer::lex;
 
     fn locations(findings: &[Finding]) -> Vec<(Option<u32>, Option<&str>)> {
         findings

@@ -258,7 +258,7 @@ fn insert_group(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::slop::clones::Source;
+    use crate::clones::Source;
     use std::path::Path;
 
     fn source(codes: &[u32]) -> Source {

@@ -511,7 +511,7 @@ fn identifier_has(identifier: &str, word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::{
+    use crate::{
         lexer::{Language, lex},
         structure::extract,
     };

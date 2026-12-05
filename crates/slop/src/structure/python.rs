@@ -326,8 +326,8 @@ fn lambda(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::lex;
-    use crate::slop::structure::tests::assert_functions;
+    use crate::lexer::lex;
+    use crate::structure::tests::assert_functions;
 
     #[test]
     fn async_generic_def_spans_continued_and_nested_suites() {

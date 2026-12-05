@@ -173,7 +173,7 @@ fn is_receiver(parameter: &[Token<'_>], language: Language) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slop::lexer::lex;
+    use crate::lexer::lex;
 
     pub(super) fn assert_functions(
         result: &Structure,
@@ -347,7 +347,7 @@ mod tests {
 const evaluate = <T,>(a: T, b: T): T => { return a ? a : b; };
 type Factory = (a: string) => string;
 "#;
-        let lexed = crate::slop::lexer::lex_jsx(source, Language::Node, true);
+        let lexed = crate::lexer::lex_jsx(source, Language::Node, true);
         let result = extract(&lexed, Language::Node);
         assert!(!result.incomplete);
         assert!(lexed.comments.is_empty());

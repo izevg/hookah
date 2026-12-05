@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use hookah_adapters::slop::NativeSlopAnalyzer;
 use hookah_application::ports::SlopAnalyzer;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, score_project};
+use hookah_slop::NativeSlopAnalyzer;
 
 fn project(name: &str) -> Project {
     Project {

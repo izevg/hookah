@@ -3,8 +3,9 @@
 import { assert, test } from 'orca/testing'
 import {
   candidates,
-  describe,
   exec,
+  formatStatusReport,
+  formatStatusTooltip,
   harnessFor,
   hookahClient,
   label,
@@ -15,7 +16,9 @@ import {
   setupScope,
   summarize,
   toolHealth,
-  type Exec
+  truncateTooltip,
+  type Exec,
+  type WorktreeDiffSummary
 } from '../src/hookah'
 
 const DETECT = [
@@ -119,12 +122,89 @@ const SLOP = {
   findings: ['src/a.rs:3: example']
 }
 
-test('reads the v1 sloppiness score and keeps the five highest scoring files', () => {
+test('reads legacy v1 sloppiness with no test marker and keeps the five highest scoring files', () => {
   const result = parseSlop(JSON.stringify(SLOP))
   assert.deepEqual(result, {
     index: 42, partial: true, scoringVersion: '1', dimensions: SLOP.dimensions, findingsCount: 1,
-    topFiles: [29, 13, 9, 4, 3].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, maxCc: 8, findings: 1 }))
+    filesCount: 6, findings: ['src/a.rs:3: example'],
+    topFiles: [29, 13, 9, 4, 3].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, maxCc: 8, findings: 1, isTest: false }))
   })
+})
+
+test('sloppiness hotspots prefer production and break score ties by source lines', () => {
+  const base = SLOP.files[0]
+  const files = [
+    { ...base, path: 'short.rs', is_test: false },
+    { ...base, path: 'long.rs', sloc: 100, is_test: false },
+    { ...base, path: 'test.rs', score: 99, is_test: true }
+  ]
+  const report = parseSlop(JSON.stringify({ ...SLOP, files }))
+  assert.equal(report.filesCount, 3)
+  assert.deepEqual(report.topFiles.map((file) => file.path), ['long.rs', 'short.rs'])
+  const testsOnly = parseSlop(JSON.stringify({ ...SLOP, files: [files[2]] }))
+  assert.equal(testsOnly.topFiles[0].isTest, true)
+})
+
+function worktree(name: string, overrides: Partial<WorktreeDiffSummary> = {}): WorktreeDiffSummary {
+  return {
+    name, branch: 'main', focused: false, sameProject: false, overall: 'pass', problems: 0, statusError: null,
+    changedFilesCount: 0, diffSlopIndex: 0, diffFindingsCount: 0, lines: [], ...overrides
+  }
+}
+
+test('tooltip orders focused, failing and dirty worktrees and summarizes clean worktrees', () => {
+  const focus = worktree('hookah', { focused: true, changedFilesCount: 3, diffSlopIndex: 18 })
+  const fail = worktree('feat-auth', { overall: 'fail', problems: 2, changedFilesCount: 4, diffSlopIndex: 35 })
+  const dirty = worktree('feat-ui', { changedFilesCount: 2, diffSlopIndex: 8 })
+  const clean = worktree('main')
+  assert.equal(formatStatusTooltip([dirty, clean, fail, focus]),
+    '* hookah: ok, diff 3f slop 18\nfeat-auth: 2 prob, diff 4f slop 35\nfeat-ui: ok, diff 2f slop 8\n+1 clean')
+  assert.equal(formatStatusTooltip([clean, worktree('other'), focus]),
+    '* hookah: ok, diff 3f slop 18\n2 other worktrees clean')
+})
+
+test('tooltip ranks failures ahead of higher scores and uses project and name to break ties', () => {
+  const focus = worktree('hookah', { focused: true })
+  const fail = worktree('fail', { overall: 'fail', problems: 1 })
+  const dirty = { changedFilesCount: 3, diffSlopIndex: 90 }
+  const tooltip = formatStatusTooltip([
+    worktree('b-local', { ...dirty, sameProject: true }),
+    worktree('a-other', dirty),
+    worktree('a-local', { ...dirty, sameProject: true }),
+    worktree('legacy', { changedFilesCount: 2, diffSlopIndex: null }),
+    fail, focus
+  ])
+  assert.deepEqual(tooltip.split('\n').map((line) => line.split(':')[0]),
+    ['* hookah', 'fail', 'a-local', 'b-local', 'a-other', 'legacy'])
+  assert.match(tooltip, /legacy: ok, diff 2f$/)
+})
+
+test('tooltip fits long worktree names and error messages in the host limit', () => {
+  const long = 'feature-'.repeat(45)
+  const many = Array.from({ length: 20 }, (_, i) => worktree(i + long, { changedFilesCount: 1, diffSlopIndex: i }))
+  const tooltip = formatStatusTooltip([...many, worktree('focused', { focused: true })], 1000)
+  assert.ok(tooltip.length <= 256)
+  assert.match(tooltip, /^\* focused: ok, clean/)
+  assert.match(tooltip, /\+20 more$/)
+  assert.ok(formatStatusTooltip([worktree(long, { focused: true })]).length <= 256)
+  assert.equal(truncateTooltip('some error text', 10), 'some er...')
+  assert.equal(truncateTooltip('ok', 10), 'ok')
+  assert.equal(truncateTooltip('large', 2), '..')
+  assert.equal(truncateTooltip('x'.repeat(300), 500).length, 256)
+})
+
+test('status report includes branches, scores and two active findings for each failure', () => {
+  const report = formatStatusReport([
+    worktree('main'),
+    worktree('feat-auth', { branch: 'feature/auth', overall: 'fail', problems: 2, changedFilesCount: 4,
+      diffSlopIndex: 35, lines: ['auth.rs:2: first', 'auth.rs:8: second', 'auth.rs:9: third'] }),
+    worktree('hookah', { focused: true, changedFilesCount: 3, diffSlopIndex: 18 })
+  ])
+  assert.equal(report, [
+    '* hookah (main): Passed, diff 3f, slop 18/100',
+    'feat-auth (feature/auth): 2 problems, diff 4f, slop 35/100',
+    '  auth.rs:2: first', '  auth.rs:8: second', 'main (main): Passed, clean'
+  ].join('\n'))
 })
 
 test('rejects malformed or unsupported sloppiness documents', () => {
@@ -215,13 +295,6 @@ test('labels the status bar', () => {
   assert.equal(label({ overall: 'degraded', problems: 0 }).text, 'hookah: skipped')
   assert.equal(label({ overall: 'pass', problems: 0 }).tone, 'success')
   assert.equal(label({ overall: null, problems: 0 }).text, 'hookah')
-})
-
-test('describes a worktree in plain text', () => {
-  assert.equal(describe('feat', parseStatus(STATUS)).split('\n')[0], '/w/a: 2 problems after the last stop check')
-  assert.equal(describe('feat', []), 'feat: hookah has not checked anything here yet')
-  const one = parseStatus(STATUS).slice(0, 1)
-  assert.equal(describe('feat', one).split('\n')[2], '  src/a.rs:2: bang')
 })
 
 test('maps Orca agent names to hookah harnesses', () => {

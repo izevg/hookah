@@ -13,13 +13,14 @@ protocol of its own for `hookah` to speak, so there are two layers, and they do 
    [opencode](opencode.md), and [ZCode](../hooks/zcode.md).
 2. **The Orca plugin adds what only Orca knows.** It is a small Orca plugin that ships inside the
    `hookah` binary. It never touches your code. It does three things:
-   - shows the health of the focused project in a sidebar panel and the latest check in the status bar;
+   - shows the health of the focused project in a sidebar panel and summarizes checks and diffs
+     across local worktrees in the status bar;
    - adds palette commands to check a worktree and to set up hooks for it;
    - suggests hook setup by default and can set up `hookah` right before Orca starts an agent.
 
 The plugin runs the `hookah` binary. It reads saved checks with `hookah status --json`,
 detects tools with `hookah detect` and hooks with `hookah setup --detect`, and reads sloppiness
-scores with `hookah slop --json`. **Check now** runs `hookah check --changed` and **Setup hooks**
+scores with `hookah slop --json`. **Check** runs `hookah check --changed` and **Setup project hooks**
 runs `hookah setup` for the installed agents that need project hooks.
 
 ### What it shows
@@ -28,24 +29,24 @@ runs `hookah setup` for the installed agents that need project hooks.
 directory, and `hookah status` reads it back. The plugin asks for it again whenever an agent
 finishes a turn, a workspace is created or removed, or the focus moves.
 
-- **Status bar item.** `hookah: 3 problems` (red), `hookah: ok` (green), `hookah: skipped` (a run
-  was degraded, which never blocks the agent), or `hookah` (nothing recorded yet) for the focused
-  worktree. Hover for the first report lines; press it for the same text as a message.
-- **Sidebar panel "hookah".** The dashboard follows the focused local worktree. It shows the
-  latest check result and age, detected tool health per project root, and installed agents'
-  hook status. Missing tools have install hints. **Setup hooks** writes missing project hooks
-  for the worktree shown in the panel. **Active findings** appears when a check recorded
-  findings or a skip reason, or when reading status or starting a check failed.
-- **Sloppiness.** When the binary supports it, the panel reports the worktree-wide score and a
-  separate score for changed files. Lower scores are better. The card shows dimension scores
-  and up to five hotspot files. A partial score indicates incomplete analysis. Older binaries
-  still show check results, tools, and agent hook status.
-- **Project worktrees.** When the focused Orca project has other local worktrees, select a row
-  to inspect one without changing Orca's focus. **Back to focused** returns to the focused
-  worktree. **Refresh** reruns detection and rereads the selected worktree's results.
+The **status bar** shows the focused worktree's latest check result. Hover for a summary of
+check standing, changed file counts, and changed-file sloppiness across local worktrees. The
+focused worktree comes first, followed by worktrees with failures or diffs. The tooltip scans
+up to 12 local worktrees and fits in 256 characters. Click the status item for a report of all
+local worktrees with their branches and up to two active findings per failing worktree.
+
+The **hookah** sidebar follows the focused Orca project and remembers the selected tab for
+each workspace. **Check** and **Refresh** act on the worktree shown in the header.
+
+| Tab | What it shows |
+| --- | --- |
+| **Overview** | Latest check and age, sloppiness scores, tool counts, and agent hook readiness. Tool health is shown by project root. **Active findings** appears when a check recorded findings or a skip reason, or when reading status or starting a check failed. |
+| **Slop** | Switch between project and changed-file scores. Lower scores are better. Each report shows four dimensions, up to five hotspots, and expandable findings. Hotspots prefer production files and show test files when the report contains only tests. A partial score indicates incomplete analysis. |
+| **Worktrees** | Check status and diff metrics for each local worktree in the focused project. Select a sibling to open its **Overview** and use **Back to focused** to return. |
+| **Settings** | Installed agents and their hook status, project hook setup, user hook commands, missing tool install hints, and live plugin settings. |
 
 Tool health uses the latest recorded result and its visible findings. An edit-hook run covers
-the edited file. A stop run or **Check now** covers changed files. A stop run on a clean tree
+the edited file. A stop run or **Check** covers changed files. A stop run on a clean tree
 records a pass, so a fixed problem disappears once the worktree is checked again.
 
 ### Palette commands
@@ -54,7 +55,7 @@ records a pass, so a fixed problem disappears once the worktree is checked again
 | --- | --- |
 | `hookah: check this worktree` | Runs `hookah check --changed` in the focused worktree in the background, then shows the result as a notification. This is the stop phase: static checks over every changed file, then related tests and mutation testing. |
 | `hookah: set up hooks for this worktree` | Writes missing **project** hooks for installed agents that can use them. For Kimi Code and ZCode, it prints the user-scope setup command. |
-| `hookah: show status of this worktree` | Shows the latest status as a message. The status bar item runs it. |
+| `hookah: show local worktree status` | Shows the check and diff report for all local worktrees. The status bar item runs it. |
 
 ### Setting hookah up for hosted agents
 
@@ -102,7 +103,7 @@ for:
 | `workspace:read` | List worktrees and their paths, and know which one is focused. |
 | `agent:read` | Learn when an agent finishes a turn, to refresh the status. |
 | `notifications:show` | Show the result of a check and the setup notices. |
-| `settings:own` | Read its three settings. |
+| `settings:own` | Read and save its three settings. |
 
 It does **not** ask to type into terminals, launch agents, create or change workspaces, or read
 terminal output. It needs Orca `>= 1.4.248`.
@@ -114,13 +115,15 @@ folder stay.
 
 ### Settings
 
-Under the plugin in Orca's Settings:
+Edit these in the panel's **Settings** tab or in Orca's native plugin Settings. Changes refresh
+the panel and status bar immediately. The hook mode saves on selection. Use **Save command**,
+**Save timeout**, or Enter from either field to save the command or timeout.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | hookah command | `hookah` | The executable. Use an absolute path if Orca cannot find it. |
 | Hooks for hosted agents | `suggest` | `suggest`, `auto`, or `off`; see above. |
-| Check timeout (seconds) | `300` | How long **hookah: check this worktree** may run, tests included. |
+| Check timeout (seconds) | `300` | How long **hookah: check this worktree** may run, tests included. Accepts whole seconds from 10 to 1800. |
 
 ### Verify
 
@@ -162,7 +165,7 @@ The sources are in `crates/harness/src/plugins/orca/plugin/` (`orca-plugin.json`
 ```sh
 cd crates/harness/src/plugins/orca/plugin
 orca plugin types .   # writes the typings into .orca/ (git-ignored)
-npx tsc -p .          # type-check
+npx tsc -p . --noEmit # type-check
 orca plugin test .    # worker, panel, and client tests
 orca plugin check .   # renders the panel once
 ```

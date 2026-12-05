@@ -40,6 +40,7 @@ fn render_json(audit: &SlopAudit, files: &[FileAudit], findings: Vec<String>) ->
                 "sloc": f.sloc,
                 "max_cc": f.max_cc,
                 "findings": f.findings,
+                "is_test": f.is_test,
             })
         })
         .collect();
@@ -132,7 +133,7 @@ mod tests {
                     sloc: 4,
                     max_cc: 1,
                     findings: 0,
-                    is_test: false,
+                    is_test: n == 1,
                 })
                 .collect(),
             findings: (1..=3)
@@ -175,6 +176,7 @@ mod tests {
 
         assert_eq!(doc["dimensions"][0]["normalized"], 26.7);
         assert_eq!(doc["files"].as_array().unwrap().len(), 12);
+        assert_eq!(doc["files"][1]["is_test"], true);
         assert_eq!(doc["findings"].as_array().unwrap().len(), 2);
         assert_eq!(doc["findings"][1], "+2 more");
 
@@ -183,7 +185,7 @@ mod tests {
         assert_eq!(
             capped["files"],
             json!([{
-                "path": "src/file00.rs", "score": 0, "sloc": 4, "max_cc": 1, "findings": 0
+                "path": "src/file00.rs", "score": 0, "sloc": 4, "max_cc": 1, "findings": 0, "is_test": false
             }])
         );
         assert_eq!(capped["findings"], doc["findings"]);

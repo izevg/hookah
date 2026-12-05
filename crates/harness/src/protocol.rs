@@ -259,7 +259,10 @@ pub fn rewritten_files(outcome: &Outcome) -> Vec<String> {
         .iter()
         .filter_map(|n| match n {
             Notice::FileRewritten(p) => Some(p.display().to_string()),
-            Notice::Degraded(_) | Notice::MissingTool(_) | Notice::Update(_) => None,
+            Notice::Degraded(_)
+            | Notice::MissingTool(_)
+            | Notice::Update(_)
+            | Notice::Advisory(_) => None,
         })
         .collect()
 }

@@ -4,11 +4,13 @@
 
 pub mod discovery;
 pub mod execution;
+pub mod slop;
 pub mod storage;
 pub mod update;
 
 pub use discovery::{ChangeSource, ProjectLocator, ToolchainDetector};
 pub use execution::{CheckRunner, ContentHasher, ProcessOutput};
+pub use slop::SlopAnalyzer;
 pub use storage::{BaselineSpawner, BaselineState, BaselineStore, StatusStore};
 pub use update::{
     Clock, Installer, LockGuard, Package, Release, ReleaseSource, UpdateError, UpdatePorts,

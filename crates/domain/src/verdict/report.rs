@@ -81,7 +81,7 @@ fn sort_key(f: &Finding) -> impl Ord + '_ {
 
 fn render(f: &Finding) -> String {
     let kind = match f.kind {
-        CheckKind::Typecheck | CheckKind::Architecture | CheckKind::Mutation => {
+        CheckKind::Typecheck | CheckKind::Architecture | CheckKind::Mutation | CheckKind::Slop => {
             format!("[{}] ", f.kind.name())
         }
         _ => String::new(),

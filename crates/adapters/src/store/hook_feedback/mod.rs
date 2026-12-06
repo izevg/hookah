@@ -402,4 +402,36 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    #[test]
+    fn push_advisory_delivers_independently_of_scope_filters_and_peeking() {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-advisory-feedback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("workspace");
+        let scope = root.join("pkg");
+        let feedback = HookFeedback {
+            path: dir.join("messages.json"),
+        };
+
+        feedback.push_advisory("use rg instead".into()).unwrap();
+        feedback.push_advisory("use rg instead".into()).unwrap();
+        feedback
+            .push_scoped("scoped finding".into(), scope.clone())
+            .unwrap();
+
+        assert_eq!(
+            feedback.pending_scopes(&root).unwrap(),
+            std::slice::from_ref(&scope)
+        );
+        assert_eq!(feedback.take_where(|_| false).unwrap(), ["use rg instead"]);
+        assert_eq!(
+            feedback.take_where(|s| s == Some(scope.as_path())).unwrap(),
+            ["scoped finding"]
+        );
+        assert!(feedback.take().unwrap().is_empty());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 
 #[derive(Default)]
 pub(super) struct Segment<'a> {
@@ -68,24 +69,24 @@ impl<'a> Line<'a> {
     fn drain(&mut self, rest: &mut &'a str, visit: &mut impl FnMut(Segment<'a>)) {
         for (document, (index, delimiter, strip_tabs)) in self.documents.drain(..).enumerate() {
             let source = *rest;
-            let mut length = 0;
+            let mut end = source.len();
             while !rest.is_empty() {
-                let line = rest.split_once('\n').map_or(*rest, |(line, _)| line);
-                let consumed = line.len() + usize::from(line.len() < rest.len());
-                *rest = &rest[consumed..];
+                let line_start = source.len() - rest.len();
+                let (line, tail) = rest.split_once('\n').unwrap_or((*rest, ""));
+                *rest = tail;
                 let line = if strip_tabs {
                     line.trim_start_matches('\t')
                 } else {
                     line
                 };
                 if line.trim_end_matches('\r') == delimiter {
+                    end = line_start;
                     break;
                 }
-                length += consumed;
             }
             let segment = &mut self.segments[index];
             if matches!(segment.input, Input::Document(id) if id == document) {
-                segment.input = Input::Text(Cow::Borrowed(&source[..length]));
+                segment.input = Input::Text(Cow::Borrowed(&source[..end]));
             }
         }
         for segment in self.segments.drain(..) {
@@ -102,23 +103,21 @@ pub(super) fn scan(mut rest: &str, mut visit: impl FnMut(Segment<'_>)) {
         let mut segment = Segment::default();
         loop {
             rest = rest.trim_start_matches([' ', '\t', '\r']);
-            match rest.as_bytes().first() {
-                None | Some(b'\n' | b';' | b'|') => break,
-                Some(b'&') if !rest.starts_with("&>") => break,
-                Some(b'(' | b')') if !powershell => break,
-                Some(b'#') => {
-                    rest = rest.find('\n').map_or("", |end| &rest[end..]);
-                    break;
-                }
-                _ => {}
+            if rest.starts_with('#') {
+                rest = rest.find('\n').map_or("", |end| &rest[end..]);
+                break;
             }
             if let Some((kind, stdin, tail)) = redirect(rest) {
                 rest = tail.trim_start_matches([' ', '\t']);
-                if let Some((target, tail)) = word(rest, powershell) {
+                if let Some((target, len)) = word(rest, powershell)
+                    && let Some(tail) = rest.get(len.get()..)
+                {
                     line.redirect(&mut segment, kind, stdin, target);
                     rest = tail;
                 }
-            } else if let Some((arg, tail)) = word(rest, powershell) {
+            } else if let Some((arg, len)) = word(rest, powershell)
+                && let Some(tail) = rest.get(len.get()..)
+            {
                 segment.words.push(arg);
                 rest = tail;
             } else {
@@ -133,14 +132,13 @@ pub(super) fn scan(mut rest: &str, mut visit: impl FnMut(Segment<'_>)) {
         } else {
             line.segments.push(segment);
         }
-        if !rest.is_empty() {
-            let size = if rest.starts_with("&&") || rest.starts_with("||") || rest.starts_with("|&")
-            {
-                2
-            } else {
-                1
-            };
-            rest = &rest[size..];
+        if let Some(tail) = rest
+            .strip_prefix("&&")
+            .or_else(|| rest.strip_prefix("||"))
+            .or_else(|| rest.strip_prefix("|&"))
+            .or_else(|| rest.get(1..))
+        {
+            rest = tail;
         }
         if end_of_line {
             line.drain(&mut rest, &mut visit);
@@ -208,70 +206,77 @@ fn powershell_word_syntax(command: &str) -> bool {
         .any(|name| head.eq_ignore_ascii_case(name))
 }
 
-fn word(text: &str, powershell: bool) -> Option<(Cow<'_, str>, &str)> {
+fn word(text: &str, powershell: bool) -> Option<(Cow<'_, str>, NonZeroUsize)> {
     let bytes = text.as_bytes();
+    let escape = if powershell { b'`' } else { b'\\' };
     let mut first = bytes
         .iter()
-        .position(|&b| {
-            boundary(b, powershell)
-                || matches!(b, b'\'' | b'"')
-                || b == if powershell { 96 } else { b'\\' }
-        })
+        .position(|&b| boundary(b, powershell) || matches!(b, b'\'' | b'"') || b == escape)
         .unwrap_or(bytes.len());
     if first == bytes.len() || boundary(bytes[first], powershell) {
-        return (first != 0).then(|| (Cow::Borrowed(&text[..first]), &text[first..]));
+        return NonZeroUsize::new(first).map(|len| (Cow::Borrowed(&text[..first]), len));
     }
     if bytes[first] == b'\'' && first > 0 && bytes[first - 1] == b'$' {
         first -= 1;
     }
     let mut out = text[..first].to_owned();
-    let mut offset = first;
+    let mut rest = &text[first..];
     let mut quote = 0;
     let mut ansi = false;
     let literal_backslash = powershell || windows_path(bytes);
-    while let Some(&byte) = bytes.get(offset) {
+    while let Some(&byte) = rest.as_bytes().first() {
         if quote == 0 && boundary(byte, powershell) {
             break;
         }
-        if quote == 0 && bytes.get(offset..offset + 2) == Some(b"$'") {
+        if quote == 0
+            && let Some(after) = rest.strip_prefix("$'")
+        {
             quote = b'\'';
             ansi = true;
-            offset += 2;
+            rest = after;
             continue;
         }
         if ansi
-            && byte == b'\\'
-            && let Some(value) = ansi_escape(bytes.get(offset + 1).copied())
+            && let Some(after) = rest.strip_prefix('\\')
+            && let Some(value) = ansi_escape(after.as_bytes().first().copied())
         {
             out.push(value);
-            offset += 2;
+            rest = &after[1..];
             continue;
         }
         if matches!(byte, b'\'' | b'"') && (quote == 0 || byte == quote) {
             quote = if quote == 0 { byte } else { 0 };
             ansi = false;
-            offset += 1;
+            rest = &rest[1..];
             continue;
         }
-        if powershell && byte == 96 && quote != b'\'' && offset + 1 < bytes.len() {
-            offset += 1;
-        } else if byte == b'\\' && quote != b'\'' && !literal_backslash {
-            match bytes.get(offset + 1) {
+        if powershell
+            && quote != b'\''
+            && let Some(after) = rest.strip_prefix('`')
+            && !after.is_empty()
+        {
+            rest = after;
+        } else if quote != b'\''
+            && !literal_backslash
+            && let Some(after) = rest.strip_prefix('\\')
+        {
+            match after.as_bytes().first() {
                 Some(b'\n') => {
-                    offset += 2;
+                    rest = &after[1..];
                     continue;
                 }
-                Some(next) if quote == 0 || matches!(next, b'$' | 96 | b'"' | b'\\') => {
-                    offset += 1;
+                Some(next) if quote == 0 || matches!(next, b'$' | b'`' | b'"' | b'\\') => {
+                    rest = after;
                 }
                 _ => {}
             }
         }
-        let ch = text[offset..].chars().next()?;
+        let ch = rest.chars().next()?;
         out.push(ch);
-        offset += ch.len_utf8();
+        rest = &rest[ch.len_utf8()..];
     }
-    Some((Cow::Owned(out), &text[offset..]))
+    let consumed = text.len() - rest.len();
+    NonZeroUsize::new(consumed).map(|len| (Cow::Owned(out), len))
 }
 
 fn ansi_escape(byte: Option<u8>) -> Option<char> {
@@ -293,4 +298,111 @@ fn windows_path(bytes: &[u8]) -> bool {
     };
     matches!(bytes, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
         || bytes.starts_with(b"\\\\")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    struct Scanned {
+        words: Vec<String>,
+        outputs: Vec<(usize, String)>,
+        stdin: Option<String>,
+        pipe: bool,
+    }
+
+    fn segments(command: &str) -> Vec<Scanned> {
+        let mut out = Vec::new();
+        scan(command, |segment| {
+            out.push(Scanned {
+                words: segment.words.iter().map(|w| w.to_string()).collect(),
+                outputs: segment
+                    .outputs
+                    .iter()
+                    .map(|(i, o)| (*i, o.to_string()))
+                    .collect(),
+                stdin: segment.stdin(Some("piped")).map(str::to_owned),
+                pipe: segment.pipe,
+            });
+        });
+        out
+    }
+
+    #[test]
+    fn non_stdin_redirects_leave_inherited_stdin_intact() {
+        let segs = segments("bash 3<<< 'ignored'");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].stdin.as_deref(), Some("piped"));
+
+        let segs = segments("bash 3< other.txt");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].stdin.as_deref(), Some("piped"));
+
+        let segs = segments("bash < other.txt");
+        assert_eq!(segs[0].stdin, None);
+    }
+
+    #[test]
+    fn splits_two_char_operators_and_tracks_pipes() {
+        let segs = segments("a && b || c |& d; e");
+        let words: Vec<Vec<&str>> = segs
+            .iter()
+            .map(|s| s.words.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            words,
+            vec![vec!["a"], vec!["b"], vec!["c"], vec!["d"], vec!["e"]]
+        );
+        let pipes: Vec<bool> = segs.iter().map(|s| s.pipe).collect();
+        assert_eq!(pipes, vec![false, false, true, false, false]);
+
+        let segs = segments("echo hi &>a.rs");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].words, ["echo", "hi"]);
+        assert_eq!(segs[0].outputs, [(2, "a.rs".to_owned())]);
+    }
+
+    #[test]
+    fn parses_escapes_ansi_quotes_powershell_and_windows_paths() {
+        let (value, len) = word(r"\ a.rs rest", false).unwrap();
+        assert_eq!(value, " a.rs");
+        assert_eq!(len.get(), 6);
+
+        let (value, _) = word(r"a\nb", false).unwrap();
+        assert_eq!(value, "anb");
+
+        let (value, _) = word("a\\\nb.rs", false).unwrap();
+        assert_eq!(value, "ab.rs");
+
+        let (value, _) = word(r#""a\"b\\c\$d\`e\xf""#, false).unwrap();
+        assert_eq!(value, "a\"b\\c$d`e\\xf");
+
+        let (value, _) = word(r"$'a\nb\rc\td\\e\'f\z'", false).unwrap();
+        assert_eq!(value, "a\nb\rc\td\\e'f\\z");
+
+        let (value, _) = word("a` b.rs rest", true).unwrap();
+        assert_eq!(value, "a b.rs");
+
+        let (value, _) = word(r#""a`"b.rs""#, true).unwrap();
+        assert_eq!(value, "a\"b.rs");
+
+        let (value, _) = word("'a`b.rs'", true).unwrap();
+        assert_eq!(value, "a`b.rs");
+
+        let (value, _) = word("a`", true).unwrap();
+        assert_eq!(value, "a`");
+
+        let (value, _) = word(r#""a`b.rs""#, false).unwrap();
+        assert_eq!(value, "a`b.rs");
+
+        let (value, _) = word(r"C:\repo\a.rs", false).unwrap();
+        assert_eq!(value, r"C:\repo\a.rs");
+
+        let (value, _) = word(r#""C:\repo\a.rs""#, false).unwrap();
+        assert_eq!(value, r"C:\repo\a.rs");
+
+        let (value, _) = word(r"\\server\share\a.rs", false).unwrap();
+        assert_eq!(value, r"\\server\share\a.rs");
+    }
 }

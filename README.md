@@ -150,7 +150,7 @@ installs anything.
 | Ecosystem | Format | Lint | Typecheck | Architecture | Test | Mutation |
 |-----------|--------|------|-----------|--------------|------|----------|
 | TypeScript / JavaScript | Biome, Prettier | Biome, ESLint | `tsc` | dependency-cruiser; Knip for unused code (stop only) | Vitest (with Storybook stories), Jest | Stryker |
-| Python | Ruff, Black | Ruff | mypy | import-linter, Unref or Vulture (unused code, stop only) | pytest | mutmut |
+| Python | Ruff, Black | Ruff | ty, mypy | import-linter, Unref or Vulture (unused code, stop only) | pytest | mutmut |
 | Rust | rustfmt | Clippy | (compiler errors via Clippy) | n/a | `cargo test` | cargo-mutants |
 | Java (Maven, Gradle) | Spotless | Checkstyle, PMD, SpotBugs | `javac` (through the build) | ArchUnit (runs with the tests) | JUnit (light unit tests only) | PIT |
 | PHP (Composer, Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCBF | Mago, PHPCS | PHPStan, Psalm, Mago | Mago Guard, Deptrac | Pest, PHPUnit | Infection |

@@ -12,6 +12,7 @@ use std::path::Path;
 
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::locate_project;
+use hookah_domain::session::Phase;
 use hookah_domain::slop::{SlopMode, is_hotspot_rule, snapshot_from_project};
 use hookah_domain::toolchain::CheckKind;
 
@@ -71,7 +72,7 @@ impl<'a> ComputeBaseline<'a> {
             for tool in toolchain.of_kind(kind) {
                 ran = true;
                 let targets = self.ports.detector.baseline_targets(&project, tool);
-                log.run_tool(&self.ports, &project, tool, &targets);
+                log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
             }
         }
         let slop_config = self.ports.slop.config_for(&project);
@@ -246,5 +247,28 @@ mod tests {
         assert!(err.message().contains("no static check tools"));
         assert!(matches!(w.baseline_state("s"), BaselineState::Failed(_)));
         assert!(w.calls().is_empty());
+    }
+
+    #[test]
+    fn baseline_omits_edit_only_targets_even_when_baseline_targets_are_present() {
+        use hookah_domain::toolchain::{Arg, CommandSpec, Tool};
+        use std::time::Duration;
+
+        let ty = Tool {
+            name: "ty".into(),
+            kind: CheckKind::Typecheck,
+            command: CommandSpec::new(
+                "ty",
+                vec![Arg::Literal("check".into()), Arg::EditTargets],
+                "/r",
+                Duration::from_secs(60),
+            ),
+        };
+        let w = World::new("/r/pyproject.toml", vec![ty]);
+        run(&w).unwrap();
+        assert_eq!(
+            w.expanded_calls.borrow().as_slice(),
+            [("ty".into(), vec!["check".into()])]
+        );
     }
 }

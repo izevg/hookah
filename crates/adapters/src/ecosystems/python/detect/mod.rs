@@ -10,6 +10,7 @@
 //! | format       | `ruff`        | `ruff format --force-exclude {files}`                           | 30 s    |
 //! | format       | `black`       | `black {files}` (only without ruff; needs `[tool.black]` or a declared dependency) | 30 s |
 //! | lint         | `ruff`        | `ruff check --output-format json --force-exclude --no-fix {files}` | 30 s |
+//! | typecheck    | `ty`          | `ty check --output-format concise --no-progress --color never --force-exclude {edit-files}` (preferred over `mypy`) | 60 s |
 //! | typecheck    | `mypy`        | `mypy [-O json] --show-column-numbers --show-error-codes --no-error-summary --no-color-output {files}` (see below) | 120 s |
 //! | architecture | `lint-imports`| `lint-imports` (project-wide; `PYTHONPATH=src` in the src layout) | 60 s  |
 //! | unused       | `unref`       | `unref --config pyproject.toml --output-format concise` (preferred) | 60 s |
@@ -52,6 +53,8 @@ pub const RUFF_FORMAT: &str = "ruff-format";
 pub const BLACK: &str = "black";
 /// Name of the `ruff check` tool.
 pub const RUFF: &str = "ruff";
+/// Name of the Astral `ty` tool.
+pub const TY: &str = "ty";
 /// Name of the mypy tool.
 pub const MYPY: &str = "mypy";
 /// Name of the import-linter tool.
@@ -72,6 +75,10 @@ const RUFF_REF: ToolRef = ToolRef {
 const BLACK_REF: ToolRef = ToolRef {
     exe: "black",
     package: "black",
+};
+const TY_REF: ToolRef = ToolRef {
+    exe: TY,
+    package: TY,
 };
 const MYPY_REF: ToolRef = ToolRef {
     exe: "mypy",
@@ -100,6 +107,7 @@ const MUTMUT_REF: ToolRef = ToolRef {
 
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(30);
 const LINT_TIMEOUT: Duration = Duration::from_secs(30);
+const TY_TIMEOUT: Duration = Duration::from_secs(60);
 const MYPY_TIMEOUT: Duration = Duration::from_secs(120);
 const IMPORT_LINTER_TIMEOUT: Duration = Duration::from_secs(60);
 const UNUSED_TIMEOUT: Duration = Duration::from_secs(60);
@@ -236,45 +244,7 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
         }
     }
 
-    // Type checking.
-    match (env.tool(MYPY_REF), config.mypy()) {
-        (Some(inv), configured) if configured.is_some() || config.declares("mypy") => {
-            let json = env.version("mypy").is_some_and(|v| v >= MYPY_JSON);
-            let mut args = Vec::new();
-            if json {
-                args.extend(["-O", "json"]);
-            }
-            args.extend([
-                "--show-column-numbers",
-                "--show-error-codes",
-                "--no-error-summary",
-                "--no-color-output",
-            ]);
-            if configured == Some(MypyConfig::ToxIni) {
-                args.extend(["--config-file", "tox.ini"]);
-            }
-            // The whole project, not just the changed files: an edit breaks its importers, which
-            // mypy only reports when it checks them. Its incremental cache keeps that fast.
-            // Configured `files`/`packages`/`modules` win: no arguments make mypy use them.
-            let mut tail = Vec::new();
-            if !config.mypy_names_targets() {
-                let packages: Vec<String> = layout::top_level_packages(root)
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
-                tail.extend(packages.iter().cloned().map(Arg::Literal));
-                // A file inside a package is checked with it; mypy rejects it given twice.
-                tail.push(Arg::TargetsOutside(packages));
-            }
-            tools.push(tool(
-                MYPY,
-                CheckKind::Typecheck,
-                spec(inv, &args, tail, root, MYPY_TIMEOUT),
-            ));
-        }
-        (None, Some(_)) => missing.push(missing_tool("mypy", CheckKind::Typecheck, manager)),
-        _ => {}
-    }
+    detect_typechecker(env, config, root, manager, &mut tools, &mut missing);
 
     // Architecture.
     if config.importlinter_configured() {
@@ -376,6 +346,96 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
     }
 
     Toolchain::new(tools).with_missing(missing)
+}
+
+fn detect_typechecker(
+    env: &Env,
+    config: &Config,
+    root: &Path,
+    manager: Manager,
+    tools: &mut Vec<Tool>,
+    missing: &mut Vec<MissingTool>,
+) {
+    // Prefer ty over mypy when both are configured. Configured mypy can cover a missing ty.
+    if config.ty_configured() {
+        match env.tool(TY_REF) {
+            Some(inv) => {
+                tools.push(ty_tool(inv, root));
+                return;
+            }
+            None => missing.push(missing_tool(TY, CheckKind::Typecheck, manager)),
+        }
+    }
+    match (env.tool(MYPY_REF), config.mypy()) {
+        (Some(inv), configured) if configured.is_some() || config.declares("mypy") => {
+            tools.push(mypy_tool(env, config, inv, configured, root));
+        }
+        (None, Some(_)) => missing.push(missing_tool("mypy", CheckKind::Typecheck, manager)),
+        _ => {}
+    }
+}
+
+fn ty_tool(inv: Invocation, root: &Path) -> Tool {
+    tool(
+        TY,
+        CheckKind::Typecheck,
+        spec(
+            inv,
+            &[
+                "check",
+                "--output-format",
+                "concise",
+                "--no-progress",
+                "--color",
+                "never",
+                "--force-exclude",
+            ],
+            vec![Arg::EditTargets],
+            root,
+            TY_TIMEOUT,
+        ),
+    )
+}
+
+fn mypy_tool(
+    env: &Env,
+    config: &Config,
+    inv: Invocation,
+    configured: Option<MypyConfig>,
+    root: &Path,
+) -> Tool {
+    let json = env.version("mypy").is_some_and(|v| v >= MYPY_JSON);
+    let mut args = Vec::new();
+    if json {
+        args.extend(["-O", "json"]);
+    }
+    args.extend([
+        "--show-column-numbers",
+        "--show-error-codes",
+        "--no-error-summary",
+        "--no-color-output",
+    ]);
+    if configured == Some(MypyConfig::ToxIni) {
+        args.extend(["--config-file", "tox.ini"]);
+    }
+    // The whole project, not just the changed files: an edit breaks its importers, which
+    // mypy only reports when it checks them. Its incremental cache keeps that fast.
+    // Configured `files`/`packages`/`modules` win: no arguments make mypy use them.
+    let mut tail = Vec::new();
+    if !config.mypy_names_targets() {
+        let packages: Vec<String> = layout::top_level_packages(root)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        tail.extend(packages.iter().cloned().map(Arg::Literal));
+        // A file inside a package is checked with it; mypy rejects it given twice.
+        tail.push(Arg::TargetsOutside(packages));
+    }
+    tool(
+        MYPY,
+        CheckKind::Typecheck,
+        spec(inv, &args, tail, root, MYPY_TIMEOUT),
+    )
 }
 
 fn missing_tool(package: &str, kind: CheckKind, manager: Manager) -> MissingTool {
@@ -934,6 +994,94 @@ mod tests {
         assert_eq!(program, "poetry");
         assert_eq!(&args[..2], ["run", "ruff"]);
         assert_eq!(tc.missing()[0].hint, "poetry add --group dev mutmut");
+    }
+
+    #[test]
+    fn ty_is_preferred_over_mypy_and_scopes_targets_to_edit_only() {
+        use hookah_domain::session::Phase;
+
+        let (_, tc) = project(
+            "ty-prefers-over-mypy",
+            &["ty", "mypy"],
+            &[],
+            &[
+                ("pyproject.toml", "[tool.ty]\n[tool.mypy]\nstrict = true\n"),
+                ("uv.lock", ""),
+            ],
+        );
+        let typecheckers: Vec<_> = tc.of_kind(CheckKind::Typecheck).collect();
+        assert_eq!(typecheckers.len(), 1);
+        let ty = typecheckers[0];
+        assert_eq!(ty.name, TY);
+        assert_eq!(ty.command.timeout, Duration::from_secs(60));
+        assert!(tc.missing().is_empty());
+
+        let targets = ["src/a.py".to_string()];
+        assert_eq!(
+            ty.for_phase(Phase::Edit).command.expand_args(&targets),
+            [
+                "check",
+                "--output-format",
+                "concise",
+                "--no-progress",
+                "--color",
+                "never",
+                "--force-exclude",
+                "src/a.py"
+            ]
+        );
+        assert_eq!(
+            ty.for_phase(Phase::Stop).command.expand_args(&targets),
+            [
+                "check",
+                "--output-format",
+                "concise",
+                "--no-progress",
+                "--color",
+                "never",
+                "--force-exclude"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_ty_falls_back_to_configured_mypy_and_reports_the_missing_tool() {
+        let (_, tc) = project(
+            "ty-missing-fallback",
+            &["mypy"],
+            &[],
+            &[
+                ("ty.toml", ""),
+                ("pyproject.toml", "[tool.mypy]\nstrict = true\n"),
+                ("uv.lock", ""),
+            ],
+        );
+        assert_eq!(
+            tc.of_kind(CheckKind::Typecheck)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            [MYPY]
+        );
+        assert_eq!(
+            tc.missing(),
+            [MissingTool::new(
+                TY,
+                CheckKind::Typecheck,
+                "uv add --dev ty"
+            )]
+        );
+    }
+
+    #[test]
+    fn ty_without_project_opt_in_is_ignored() {
+        let (_, tc) = project(
+            "ty-unconfigured",
+            &["ty"],
+            &[],
+            &[("pyproject.toml", "[project]\nname = \"demo\"\n")],
+        );
+        assert!(tc.of_kind(CheckKind::Typecheck).next().is_none());
+        assert!(tc.missing().is_empty());
     }
 
     #[test]

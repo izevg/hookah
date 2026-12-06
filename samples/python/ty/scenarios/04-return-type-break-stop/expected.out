@@ -1,0 +1,6 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 2 problems. Fix before finishing.
+src/shop/store.py:14:28: [typecheck] Argument to bound method `list.append` is incorrect: Expected `int`, found `str` [invalid-argument-type]
+src/shop/store.py:15:16: [typecheck] Return type does not match returned value: expected `int`, found `str` [invalid-explicit-return]

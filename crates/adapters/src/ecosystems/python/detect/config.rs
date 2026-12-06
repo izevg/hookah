@@ -1,7 +1,7 @@
 //! Tool configuration of a Python project.
 //!
 //! Reads `pyproject.toml`, `setup.cfg`, and `tox.ini` as text, and notes which dedicated config
-//! files exist (`ruff.toml`, `.ruff.toml`, `mypy.ini`, `.mypy.ini`, `.importlinter`). No TOML or
+//! files exist (`ruff.toml`, `.ruff.toml`, `ty.toml`, `mypy.ini`, `.mypy.ini`, `.importlinter`). No TOML or
 //! INI parser is needed: only table headers and the names of declared dependencies matter, and
 //! both are recognized line by line. A file that cannot be read counts as empty.
 
@@ -28,6 +28,7 @@ pub struct Config {
     pytest_ini: Option<String>,
     mypy_ini: String,
     mypy_ini_exists: bool,
+    ty_toml: bool,
     ruff_toml: bool,
     importlinter: bool,
 }
@@ -47,6 +48,7 @@ impl Config {
                 .then(|| read("pytest.ini")),
             mypy_ini: format!("{}{}", read("mypy.ini"), read(".mypy.ini")),
             mypy_ini_exists: exists(&["mypy.ini", ".mypy.ini"]),
+            ty_toml: exists(&["ty.toml"]),
             ruff_toml: exists(&["ruff.toml", ".ruff.toml"]),
             importlinter: exists(&[".importlinter"]),
         }
@@ -60,6 +62,11 @@ impl Config {
     /// `[tool.black]` exists.
     pub fn black_configured(&self) -> bool {
         has_table(&self.pyproject, "tool.black")
+    }
+
+    /// The project opts into Astral `ty` through `ty.toml`, `[tool.ty]`, or a declared dependency.
+    pub fn ty_configured(&self) -> bool {
+        self.ty_toml || has_table(&self.pyproject, "tool.ty") || self.declares("ty")
     }
 
     /// How mypy is configured, or `None` when it is not.
@@ -386,6 +393,42 @@ black = { version = "24" }
         assert!(names_in("[tool.poetry.dependencies]").is_empty());
         assert!(names_in("[\"ruff\"]").is_empty());
         assert_eq!(names_in("  ruff = \"^0.4\""), ["ruff"]);
+    }
+
+    #[test]
+    fn ty_opt_in_sources() {
+        assert!(load(&[("ty.toml", "")]).ty_configured());
+        assert!(load(&[("pyproject.toml", "[tool.ty]\n")]).ty_configured());
+        assert!(
+            load(&[(
+                "pyproject.toml",
+                "[tool.ty.rules]\ninvalid-assignment = \"error\"\n"
+            )])
+            .ty_configured()
+        );
+        assert!(
+            load(&[(
+                "pyproject.toml",
+                "[dependency-groups]\ndev = [\"ty>=1.0\"]\n"
+            )])
+            .ty_configured()
+        );
+        assert!(
+            load(&[(
+                "pyproject.toml",
+                "[tool.poetry.group.dev.dependencies]\nty = \"^1.0\"\n"
+            )])
+            .ty_configured()
+        );
+        // `.ty.toml` is not discovered by ty, and unrelated packages must not trigger it.
+        assert!(!load(&[(".ty.toml", "")]).ty_configured());
+        assert!(
+            !load(&[(
+                "pyproject.toml",
+                "[dependency-groups]\ndev = [\"typing-extensions\", \"pytest\"]\n"
+            )])
+            .ty_configured()
+        );
     }
 
     #[test]

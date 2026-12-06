@@ -13,20 +13,23 @@
 //!   config does not exclude them.
 //! - Java: the lint and typecheck commands name the module and take no file targets, so the
 //!   targets are ignored.
-//! - Python: mypy already lists the top-level packages in its command; import-linter reads its
-//!   contracts from the config file. Both get no targets.
+//! - Python: mypy already lists the top-level packages in its command; ty checks the whole
+//!   project when invoked without file targets; import-linter reads its contracts from the config
+//!   file. All three get no targets.
 
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::Tool;
 
 use super::node::detect::DEPCRUISE;
-use super::python::detect::{IMPORT_LINTER, MYPY};
+use super::python::detect::{IMPORT_LINTER, MYPY, TY};
 
 /// The targets that make `tool` cover all of `project`.
 pub fn targets(project: &Project, tool: &Tool) -> Vec<String> {
     let whole = vec![".".to_string()];
     match project.ecosystem {
-        Ecosystem::Python if tool.name == MYPY || tool.name == IMPORT_LINTER => vec![],
+        Ecosystem::Python if tool.name == MYPY || tool.name == TY || tool.name == IMPORT_LINTER => {
+            vec![]
+        }
         Ecosystem::Node if tool.name == DEPCRUISE && project.root.join("src").is_dir() => {
             vec!["src".to_string()]
         }
@@ -76,10 +79,12 @@ mod tests {
     fn python_project_wide_tools_get_no_targets() {
         let p = project("/r".as_ref(), Ecosystem::Python);
         assert!(targets(&p, &tool("mypy", CheckKind::Typecheck)).is_empty());
+        assert!(targets(&p, &tool("ty", CheckKind::Typecheck)).is_empty());
         assert!(targets(&p, &tool("import-linter", CheckKind::Architecture)).is_empty());
         // Another ecosystem's project with a tool of the same name is not special.
         let p = project("/r".as_ref(), Ecosystem::Node);
         assert_eq!(targets(&p, &tool("mypy", CheckKind::Typecheck)), ["."]);
+        assert_eq!(targets(&p, &tool("ty", CheckKind::Typecheck)), ["."]);
     }
 
     #[test]

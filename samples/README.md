@@ -129,6 +129,10 @@ is installed on the machine.
 | | `05-test-edit-failing-mutmut-missing` | stop | a failing test edit without mutmut: the failure plus the `pip install mutmut` hint |
 | | `06-old-type-error-hidden` | start, edit | `base.patch` leaves a mypy error in the untouched `tally/report.py`; after `start`, a docstring edit in `stats.py` is silent |
 | | `07-old-type-error-without-start` | edit | the same without `start`: mypy checks the whole project, so the old error is reported |
+| `python/ty` | `01-clean-edit` | edit | a clean helper addition stays silent (exit 0) |
+| | `02-type-error-edit` | edit | a wrong return type in `cart.py`: `[typecheck]` finding from `ty` on edit |
+| | `03-return-type-break-edit` | edit | `payable` now returns `str`: `cart.py` is self-consistent, so incremental edit stays silent |
+| | `04-return-type-break-stop` | stop | the same change at `stop`: whole-project `ty check` catches the broken caller in `store.py` |
 | `node/biome-vitest` | `01-clean-edit` | edit | a harmless edit stays silent |
 | | `02-lint-error` | edit | a Biome lint error on a changed line is reported |
 | | `03-type-error` | edit | a wrong argument type: `[typecheck]` error from `tsc` |
@@ -206,9 +210,13 @@ and Gradle come from the pinned `.mise.toml`.
 
 ## Python samples
 
-Both Python samples need network access on the first `setup.sh` (PyPI through `uv`); later runs
+The Python samples need network access on the first `setup.sh` (PyPI through `uv`); later runs
 reuse uv's cache. Python 3.13 and uv are pinned in the repository's `.mise.toml`. The tools live
 in each sample's `.venv`, which hookah finds first (see `docs/ecosystems.md`).
+
+- `python/ty` is a lightweight uv project configured with `[tool.ty]` and `ty` in its `dev`
+  dependency group; `setup.sh` runs `uv sync --frozen`. It verifies incremental file-scoped
+  `ty check` on edit and whole-project `ty check` on stop.
 
 - `python/uv-src-layout` is a uv project with a src layout and a committed `uv.lock`; `setup.sh`
   runs `uv sync --frozen`. It uses ruff, strict mypy, import-linter, pytest with pytest-testmon,

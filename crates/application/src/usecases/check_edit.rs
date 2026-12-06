@@ -69,7 +69,7 @@ impl<'a> CheckEdit<'a> {
         for &kind in Phase::Edit.check_kinds() {
             for tool in toolchain.of_kind(kind) {
                 let before = self.ports.hasher.content_hash(file).ok();
-                log.run_tool(&self.ports, &project, tool, &targets);
+                log.run_tool(&self.ports, &project, Phase::Edit, tool, &targets);
                 if kind == CheckKind::Format {
                     let after = self.ports.hasher.content_hash(file).ok();
                     let rewritten = matches!((before, after), (Some(b), Some(a)) if a != b);
@@ -735,5 +735,28 @@ mod tests {
         let w = world();
         run_with(&w, "/r/README.md", "/r");
         assert!(w.statuses.borrow().is_empty());
+    }
+
+    #[test]
+    fn edit_phase_expands_edit_only_targets() {
+        use hookah_domain::toolchain::{Arg, CommandSpec, Tool};
+        use std::time::Duration;
+
+        let ty = Tool {
+            name: "ty".into(),
+            kind: CheckKind::Typecheck,
+            command: CommandSpec::new(
+                "ty",
+                vec![Arg::Literal("check".into()), Arg::EditTargets],
+                "/r",
+                Duration::from_secs(60),
+            ),
+        };
+        let w = World::new("/r/pyproject.toml", vec![ty]);
+        run_with(&w, "/r/src/a.py", "/r");
+        assert_eq!(
+            w.expanded_calls.borrow().as_slice(),
+            [("ty".into(), vec!["check".into(), "src/a.py".into()])]
+        );
     }
 }

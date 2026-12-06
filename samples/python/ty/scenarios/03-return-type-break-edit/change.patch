@@ -1,0 +1,12 @@
+diff --git a/src/shop/cart.py b/src/shop/cart.py
+--- a/src/shop/cart.py
++++ b/src/shop/cart.py
+@@ -8,6 +8,6 @@ def discount(total: int) -> int:
+     return 0
+ 
+ 
+-def payable(total: int) -> int:
++def payable(total: int) -> str:
+     """Return what the customer pays, in cents."""
+-    return total - discount(total)
++    return str(total - discount(total))

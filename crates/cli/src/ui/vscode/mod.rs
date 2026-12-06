@@ -239,4 +239,17 @@ mod tests {
         );
         assert!(outside.0.is_dir());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_fails_before_staging_when_target_parent_is_a_file() {
+        let fixture = Fixture::new();
+        let lock = fixture.0.join(STAGING);
+        fs::create_dir(&lock).unwrap();
+        let parent_file = fixture.0.join("not-a-dir");
+        fs::write(&parent_file, "x").unwrap();
+
+        assert!(publish(&lock, &parent_file.join("child")).is_err());
+        assert!(!lock.join("package").exists());
+    }
 }

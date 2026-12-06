@@ -3,7 +3,6 @@ use std::path::Path;
 use hookah_domain::finding::Finding;
 use hookah_domain::slop::warning;
 
-use super::comments::content;
 use super::lexer::{Language, Lexed, Token};
 
 pub(super) fn findings(
@@ -18,18 +17,9 @@ pub(super) fn findings(
         .iter()
         .filter(|comment| !comment.doc || language == Language::Php)
     {
-        let body = if language == Language::Php {
-            comment.text.trim_start_matches(['/', '#'])
-        } else {
-            content(comment.text)
-        };
+        let body = comment.text.trim_start_matches(['/', '#']);
         for (line, text) in body.lines().enumerate() {
             let text = text.trim().trim_start_matches('*').trim_start();
-            let text = if language == Language::Php {
-                text.trim_end_matches("*/").trim_end()
-            } else {
-                text
-            };
             let reason = match language {
                 Language::Node => node_directive(text),
                 Language::Php => php_directive(text),
@@ -740,6 +730,9 @@ $x = '@phpstan-ignore identifier'; // @phpstan-ignore variable.undefined (legacy
 $x = "@ops@example.test";
 /** @mago-expect analysis:mixed-argument */
 $x = @$input->read();
+/**
+ * @psalm-suppress MixedReturnStatement
+ */
 "#;
         let lexed = lex(code, Language::Php);
         let findings = findings(Path::new("src/Mailbox.php"), &lexed, Language::Php, false);
@@ -755,7 +748,8 @@ $x = @$input->read();
                 Some(6),
                 Some(7),
                 Some(9),
-                Some(10)
+                Some(12),
+                Some(10),
             ],
         );
     }

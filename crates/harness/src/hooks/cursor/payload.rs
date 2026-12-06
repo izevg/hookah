@@ -380,4 +380,20 @@ mod tests {
         );
         assert_eq!(parse_event(&empty_session).unwrap().model.session, None);
     }
+
+    #[test]
+    fn post_tool_use_only_handles_shell_tool() {
+        let shell = r#"{"hook_event_name":"postToolUse","tool_name":"Shell","tool_input":{"command":"echo x > a.rs"},"workspace_roots":["/work/app"],"session_id":"s"}"#;
+        assert_eq!(
+            parse(shell).unwrap(),
+            Invocation::ShellCommand {
+                command: "echo x > a.rs".into(),
+                cwd: Some(abs("/work/app")),
+                session: Some("s".into()),
+            }
+        );
+
+        let other = r#"{"hook_event_name":"postToolUse","tool_name":"Write","tool_input":{"command":"echo x > a.rs"},"workspace_roots":["/work/app"],"session_id":"s"}"#;
+        assert_eq!(parse(other).unwrap(), Invocation::Ignore);
+    }
 }

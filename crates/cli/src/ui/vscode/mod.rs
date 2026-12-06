@@ -1,5 +1,7 @@
 //! Export and install the VS Code and Cursor dashboard package.
 
+mod registry;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -66,7 +68,9 @@ fn install(dir: &Path) -> Result<PathBuf, Error> {
     // destination so the editor discovers only the published package.
     let lock = dir.join(STAGING);
     fs::create_dir(&lock).map_err(|err| format!("cannot stage at {}: {err}", lock.display()))?;
-    let result = publish(&lock, &target).and_then(|()| prune(dir, current));
+    let result = publish(&lock, &target)
+        .and_then(|()| prune(dir, current))
+        .and_then(|()| registry::register(&lock, dir, &target, &name, version));
     // If restoring an existing package failed, leave its backup available for recovery.
     if !lock.join("previous").exists() || result.is_ok() {
         let cleanup = fs::remove_dir_all(&lock);

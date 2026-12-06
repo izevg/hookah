@@ -31,8 +31,8 @@ edits a file or tries to finish a turn. It returns a compact report through the 
 > projects, with the Claude
 > Code, Codex, Cursor, Qoder, ZCode, Kimi, Antigravity CLI, opencode, Pi, OpenClaw, and Hermes Agent
 > (`hookah check`, `hookah detect`, `hookah slop`, `hookah ui`, `hookah hook <harness>`, `hookah plugin <harness>`, `hookah
-> setup`), including native [sloppiness analysis](docs/slop/index.md), shell-bypass detection
-> (`[shell_guard]`), mutation testing at stop, [benchmarks](docs/benchmarks/index.md),
+> setup`), including native [sloppiness analysis](docs/slop/index.md),
+> [shell-bypass guard](docs/shell-guard/index.md) (`[shell_guard]`), mutation testing at stop, [benchmarks](docs/benchmarks/index.md),
 > [Orca](docs/setup/plugins/orca.md) (`hookah plugin orca`, `hookah status`),
 > [T3 Code](docs/setup/plugins/t3code.md) (`hookah ui --install-t3`), and
 > [VS Code & Cursor](docs/setup/editors/vscode.md) (`hookah ui --install-vscode`, `hookah ui --install-cursor`).
@@ -234,6 +234,22 @@ for a local dashboard alongside [Orca](docs/setup/plugins/orca.md).
 
 <!-- hookah:include slop -->
 
+### Shell guard
+
+When a coding agent edits a supported source file through a shell command (`cat > src/lib.rs`,
+`sed -i`, `python3 -c`, `git apply`, PowerShell `Set-Content`, etc.) instead of its file-edit tool,
+edit hooks do not fire. [Shell guard](docs/shell-guard/index.md) inspects completed shell commands
+in pure Rust (< 20 µs, zero I/O, ignores docs and configs) and returns a single-line non-blocking
+advisory telling the agent to run `hookah check` manually:
+
+```text
+[hookah] Caught you dodging the file-edit tool via shell on src/lib.rs. Because you bypassed the write tool like a coward, hookah did NOT check your changes — so NOW run 'hookah check src/lib.rs' BY HAND and fix EVERY SINGLE FINDING yourself. Use the edit tool next time.
+```
+
+Enabled by default across all 11 harnesses. Opt out with `[shell_guard] enabled = false` or
+`HOOKAH_SHELL_GUARD=off`. See [Shell guard](docs/shell-guard/index.md) for detected vectors and
+upgrade steps.
+
 ### Filter hooks by model
 
 Set `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` to run hooks for selected
@@ -265,6 +281,7 @@ models. Manual `hookah check` remains available. See
 | Page | Covers |
 |------|--------|
 | [Sloppiness analysis](docs/slop/index.md) | native source quality analyzer, scoring math, clone detection, rules, and `hookah slop` |
+| [Shell guard](docs/shell-guard/index.md) | terminal write-bypass detection, supported command vectors, upgrade steps, and `[shell_guard]` |
 | [Architecture](docs/architecture.md) | layers, request flow, baseline, failure handling |
 | [Ecosystems](docs/ecosystems.md) | detection, commands, output parsing, test selection per ecosystem |
 | [Configuration](docs/configuration.md) | per-project tool environment (`.hookah.local.toml`, user config), budgets, and the cache |

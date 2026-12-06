@@ -4,6 +4,7 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
     let mut scanner = Scanner::new(source);
     let mut php = false;
     while let Some(first) = scanner.first() {
+        let start = scanner.at;
         let text = scanner.rest();
         if !php {
             let Some(open) = text.find("<?") else { break };
@@ -48,10 +49,13 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
         } else if first.is_ascii_digit() {
             scanner.token(number_len(text), TokenClass::LITERAL);
         } else if first == b'$' || label_byte(first) {
-            let end = 1 + text.as_bytes()[1..]
+            let end = text
+                .as_bytes()
                 .iter()
-                .take_while(|&&b| label_byte(b))
-                .count();
+                .enumerate()
+                .skip(1)
+                .find(|&(_, &b)| !label_byte(b))
+                .map_or(text.len(), |(at, _)| at);
             scanner.token(end, word_class(&text[..end]));
         } else {
             let op = ["?->", "<=>"]
@@ -60,6 +64,7 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
                 .unwrap_or_else(|| symbol(text));
             scanner.token(op.len(), symbol_class(op));
         }
+        debug_assert!(scanner.at > start);
     }
     scanner.finish()
 }
@@ -260,5 +265,56 @@ function address(string $email = "a\"b@example.org") {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn non_php_tags_are_not_lexed_as_php() {
+        for source in ["<?xml version=\"1.0\"?>\n<root />", "<?phpfoo echo 1; ?>"] {
+            let result = lex(source);
+            assert!(result.tokens.is_empty(), "{source}: {:?}", result.tokens);
+            assert!(!result.incomplete, "{source}");
+        }
+    }
+
+    #[test]
+    fn unclosed_comments_strings_and_heredocs_mark_lexed_incomplete() {
+        for source in [
+            "<?php /* unclosed comment",
+            "<?php $s = \"unclosed string",
+            "<?php $s = <<<EOF\nunclosed body",
+        ] {
+            assert!(lex(source).incomplete, "{source}");
+        }
+    }
+
+    #[test]
+    fn quoted_handles_dollar_brace_nested_braces_and_inner_quotes() {
+        for (input, expected) in [
+            ("\"prefix { suffix\" + 1", "\"prefix { suffix\""),
+            ("\" $a\" + 1", "\" $a\""),
+            ("\"a{b\" + 1", "\"a{b\""),
+            ("\"a$b\" + 1", "\"a$b\""),
+            ("\"${arr[\"if\"]}\" + 1", "\"${arr[\"if\"]}\""),
+            ("\"{$a[{1}][\"if\"]}\" + 1", "\"{$a[{1}][\"if\"]}\""),
+            ("\"{$record[\"}\"]}\" + 1", "\"{$record[\"}\"]}\""),
+            ("\"{$record['}']}\";", "\"{$record['}']}\""),
+            ("`{$record[`}`]}`;", "`{$record[`}`]}`"),
+        ] {
+            let delimiter = input.as_bytes()[0];
+            assert_eq!(quoted(input, delimiter), (expected.len(), true), "{input}");
+        }
+    }
+
+    #[test]
+    fn heredoc_validates_labels_and_returns_exact_closing_offset() {
+        assert_eq!(heredoc("<<<123\n123\n"), None);
+        assert_eq!(heredoc("<<<A-B\nA-B\n"), None);
+
+        let closed = "<<<\"BODY\"\n    hello\n    BODY;\n$after = 1;";
+        let expected_len = "<<<\"BODY\"\n    hello\n    BODY".len();
+        assert_eq!(heredoc(closed), Some((expected_len, true)));
+
+        let unclosed = "<<<EOF\nhello";
+        assert_eq!(heredoc(unclosed), Some((unclosed.len(), false)));
     }
 }

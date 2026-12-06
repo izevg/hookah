@@ -1160,10 +1160,15 @@ mod tests {
     fn control_keywords_respect_the_brace_language() {
         for (language, keyword, expected) in [
             (Language::Node, "else", Some(Control::Else)),
+            (Language::Node, "elseif", None),
+            (Language::Node, "foreach", None),
             (Language::Node, "try", Some(Control::Try)),
             (Language::Node, "finally", Some(Control::Catch)),
             (Language::Node, "switch", Some(Control::Match)),
             (Language::Node, "match", None),
+            (Language::Php, "elseif", Some(Control::Conditional)),
+            (Language::Php, "foreach", Some(Control::Loop)),
+            (Language::Php, "finally", Some(Control::Try)),
             (Language::Rust, "do", None),
             (Language::Rust, "switch", None),
             (Language::Rust, "catch", None),
@@ -1399,5 +1404,30 @@ mod tests {
         let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
 
         assert_functions(&result, &[("run", 1, 4, 4, 3, 2, 1)], &[(1, 4)]);
+    }
+
+    #[test]
+    fn php_keywords_are_case_insensitive_unlike_other_brace_languages() {
+        assert_eq!(keyword("IF", Language::Php), "if");
+        assert_eq!(keyword("IF", Language::Node), "IF");
+
+        let php = lex("<?php WHILE other", Language::Php);
+        assert!(keyword_eq(&php.tokens[0], "while", Language::Php));
+        assert!(!keyword_eq(&php.tokens[1], "while", Language::Php));
+
+        let node = lex("WHILE", Language::Node);
+        assert!(!keyword_eq(&node.tokens[0], "while", Language::Node));
+
+        let source = concat!(
+            "<?php\n",
+            "FUNCTION walk($items) {\n",
+            "    DO { $items = next($items); } WHILE ($items);\n",
+            "    IF ($items) { FOREACH ($items as $x) { return $x; } } ELSEIF ($items) { return 0; }\n",
+            "    TRY { run(); } FINALLY { IF ($items) { done(); } }\n",
+            "}\n",
+        );
+        let lexed = lex(source, Language::Php);
+        let result = extract(&lexed, Language::Php, &Delimiters::new(&lexed.tokens));
+        assert_functions(&result, &[("walk", 2, 6, 5, 6, 2, 1)], &[(2, 6)]);
     }
 }

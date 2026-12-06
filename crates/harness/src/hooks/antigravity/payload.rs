@@ -357,4 +357,70 @@ mod tests {
         assert!(relative.model.roots.is_empty());
         assert_eq!(relative.model.transcript, None);
     }
+
+    #[test]
+    fn run_command_parses_non_blank_commands_and_ignores_blank_ones() {
+        let shell = decode(
+            r#""stepIdx":1,"toolCall":{"name":"run_command","args":{"CommandLine":"echo x > a.rs","Cwd":"sub"}}"#,
+        );
+        assert_eq!(
+            shell.event,
+            Event::ShellCommand {
+                command: "echo x > a.rs".into(),
+                root: abs("/w/sub"),
+            }
+        );
+
+        let blank =
+            decode(r#""stepIdx":1,"toolCall":{"name":"run_command","args":{"CommandLine":"   "}}"#);
+        assert_eq!(blank.event, Event::Ignore);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_keeps_symlinked_root_while_edits_canonicalize_it() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "hookah-ag-payload-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        symlink(&real, &link).unwrap();
+
+        let shell_input = format!(
+            r#"{{"conversationId":"s","workspacePaths":[{root}],"stepIdx":1,"toolCall":{{"name":"run_command","args":{{"CommandLine":"echo x > a.rs"}}}}}}"#,
+            root = serde_json::to_string(&link).unwrap(),
+        );
+        let shell = parse(&shell_input).unwrap();
+        assert_eq!(shell.roots, vec![normalize(&link)]);
+        assert_eq!(
+            shell.event,
+            Event::ShellCommand {
+                command: "echo x > a.rs".into(),
+                root: normalize(&link),
+            }
+        );
+
+        let edit_input = format!(
+            r#"{{"conversationId":"s","workspacePaths":[{root}],"stepIdx":1,"toolCall":{{"name":"edit_file","args":{{"Path":"a.rs"}}}}}}"#,
+            root = serde_json::to_string(&link).unwrap(),
+        );
+        let edit = parse(&edit_input).unwrap();
+        let canonical = canonical_dir(&real);
+        assert_eq!(edit.roots, vec![canonical.clone()]);
+        assert_eq!(
+            edit.event,
+            Event::Edit(
+                EditRequest::new(canonical.join("a.rs"), canonical).with_session(Some("s".into()))
+            )
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -297,6 +297,25 @@ timeout = 120
     }
 
     #[test]
+    fn a_shared_group_with_wildcard_or_matching_matcher_stays_in_place() {
+        for matcher in ["", "*", "^(apply_patch|Bash|shell|exec_command)$"] {
+            let existing = format!(
+                "[[hooks.PostToolUse]]\nmatcher = \"{matcher}\"\n[[hooks.PostToolUse.hooks]]\ncommand = \"a.sh\"\n[[hooks.PostToolUse.hooks]]\ncommand = \"hookah hook codex\"\n"
+            );
+            let text = run(Some(&existing)).unwrap();
+            let doc: DocumentMut = text.parse().unwrap();
+            let post = doc["hooks"]["PostToolUse"].as_array_of_tables().unwrap();
+            assert_eq!(post.len(), 1, "matcher={matcher:?}");
+            let group = post.get(0).unwrap();
+            assert_eq!(group["matcher"].as_str(), Some(matcher));
+            let hooks = group["hooks"].as_array_of_tables().unwrap();
+            assert_eq!(hooks.len(), 2);
+            assert_eq!(hooks.get(0).unwrap()["command"].as_str(), Some("a.sh"));
+            assert_eq!(hooks.get(1).unwrap()["command"].as_str(), Some(CMD));
+        }
+    }
+
+    #[test]
     fn merging_twice_is_byte_identical() {
         let once = run(Some("model = \"x\"\n")).unwrap();
         assert_eq!(run(Some(&once)).unwrap(), once);

@@ -301,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_group_with_wildcard_or_matching_matcher_stays_in_place() {
+        for matcher in ["", "*", "Edit|Write|MultiEdit|NotebookEdit|Bash"] {
+            let existing = json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "matcher": matcher,
+                        "hooks": [
+                            {"type": "command", "command": "a.sh"},
+                            {"type": "command", "command": "hookah hook claude"}
+                        ]
+                    }]
+                }
+            })
+            .to_string();
+            let got = run(Some(&existing)).unwrap();
+            let groups = got["hooks"]["PostToolUse"].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "matcher={matcher:?}");
+            assert_eq!(groups[0]["matcher"], matcher);
+            assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 2);
+            assert_eq!(groups[0]["hooks"][0]["command"], "a.sh");
+            assert_eq!(groups[0]["hooks"][1]["command"], CMD);
+        }
+    }
+
+    #[test]
     fn another_harness_entry_is_not_ours() {
         let existing = r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "hookah hook codex"}]}]}}"#;
         let got = run(Some(existing)).unwrap();

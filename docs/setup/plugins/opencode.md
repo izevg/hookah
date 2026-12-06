@@ -3,29 +3,29 @@
 ## Mechanism
 
 opencode has no command hooks. It loads JavaScript/TypeScript plugins, so `hookah` ships one:
-a small, dependency-free TypeScript plugin that runs inside opencode and calls the `hookah`
-binary. The plugin source is embedded in the binary and printed by `hookah plugin opencode`.
+a small, dependency-free TypeScript plugin that runs inside both opencode v2 (default `{ id, setup }`
+definition) and opencode v1 (`HookahPlugin` export) and calls the `hookah` binary. The plugin source
+is embedded in the binary and printed by `hookah plugin opencode`.
 
-- **Session start.** The plugin's `event` hook reacts to `session.created` (top-level sessions
-  only; subagent sessions get theirs lazily) and runs `hookah hook opencode` with
-  `event: "start"` and the session id. `hookah` records the problems the project already has in
-  the background, so later reports show only what the agent introduced (the baseline; see
-  [architecture](../../architecture.md#baseline)), and answers at once with an empty reply.
-- **Edit phase.** The plugin's `tool.execute.after` hook fires after the built-in tools that
-  write files: `write` and `edit` (argument `filePath`) and `apply_patch` (argument
-  `patchText`; the plugin reads the `*** Add File:`, `*** Update File:`, and `*** Move to:`
-  headers, and skips deleted files). The `multiedit` and `patch` tool names of older opencode
-  releases are handled too. For each call, the plugin runs `hookah hook opencode`, with a 30 s
-  timeout, and appends hookah's report to the tool output (`output.output`). That is the tool
-  result the model reads next. If `tool.execute.after` carries no `args`, the plugin falls back
-  to the ones it saw in `tool.execute.before` for the same `callID`.
-- **Stop phase.** opencode has no stop hook. The plugin listens to the `event` hook and reacts
-  to `session.idle`, which fires when a turn ends. If the session edited files since the last
-  check (or the last turn was started by a hookah message), it runs the stop phase (checks
-  over everything changed in the session, including related tests; 120 s timeout). When that
-  fails, the plugin injects the report once as a new user message with
-  `client.session.promptAsync`, and the agent keeps working. `promptAsync` returns at once, so
-  the event handler never waits for the agent's reply.
+- **Session start.** The plugin reacts to `session.created` (via `ctx.event.subscribe` in v2 or
+  the `event` hook in v1; top-level sessions only, while subagent sessions get theirs lazily) and
+  runs `hookah hook opencode` with `event: "start"` and the session id. `hookah` records the
+  problems the project already has in the background, so later reports show only what the agent
+  introduced (the baseline; see [architecture](../../architecture.md#baseline)), and answers at
+  once with an empty reply.
+- **Edit phase.** The plugin hooks completed file writes (`ctx.tool.hook("execute.after", ...)` in
+  v2, `tool.execute.after` in v1) for `write`, `edit`, `multiedit` (`path` or `filePath`), and
+  `apply_patch` / `patch` (`patchText` or freeform patch string; skips deleted files), as well as
+  shell tools (`shell`, `bash`, `terminal`, `exec`, `exec_command`) for `[shell_guard]`. For each
+  call, the plugin runs `hookah hook opencode` with a 30 s timeout and appends hookah's report to
+  the tool result (`result.content`/`result.output` in v2, `output.output` in v1) that the model
+  reads next.
+- **Stop phase.** opencode has no stop hook. The plugin reacts to turn completion
+  (`session.execution.succeeded` in v2, `session.idle` in v1). If the session edited files since
+  the last check (or the last turn was started by a hookah message), it runs the stop phase (checks
+  over everything changed in the session, including related tests; 120 s timeout). When that fails,
+  the plugin injects the report once as a new user message (`ctx.session.prompt` in v2,
+  `client.session.promptAsync` in v1), and the agent keeps working without waiting for the reply.
 - **User-only warnings.** Missing tools, degraded checks, and "still failing" summaries never
   reach the model. The plugin shows them as a toast (`client.tui.showToast`, variant `warning`)
   and writes the same text to opencode's log (`client.app.log`, service `hookah`, level `warn`).

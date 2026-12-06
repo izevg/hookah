@@ -230,3 +230,111 @@ fn related(source: &PhpFile, test: &PhpFile, roots: &[PathBuf]) -> bool {
             .any(|tier| test_path == &Path::new(tier).join(format!("{stem}Test.php")));
     mirror || test.symbols.references(&source.symbols, stem)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "hookah-php-select-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn is_test_recognizes_root_test_files_and_pest_bootstrap() {
+        assert!(is_test(Path::new("OrderTest.php")));
+        assert!(is_test(Path::new("Pest.php")));
+        assert!(!is_test(Path::new("src/Order.php")));
+    }
+
+    #[test]
+    fn test_files_includes_flat_test_files_and_excludes_sources_and_dirs() {
+        let dir = Dir::new();
+        dir.write("OrderTest.php", "<?php class OrderTest {}");
+        dir.write("Order.php", "<?php class Order {}");
+        fs::create_dir_all(dir.0.join("DirTest.php")).unwrap();
+        let config = Config::load(&dir.0);
+        assert_eq!(
+            test_files(&config),
+            BTreeSet::from([PathBuf::from("OrderTest.php")])
+        );
+    }
+
+    #[test]
+    fn php_files_skips_hidden_custom_vendor_and_custom_bin_dirs() {
+        let dir = Dir::new();
+        dir.write(
+            "composer.json",
+            r#"{"config":{"vendor-dir":"deps","bin-dir":"tools/bin"}}"#,
+        );
+        dir.write("src/App.php", "<?php class App {}");
+        dir.write(".hidden/Secret.php", "<?php class Secret {}");
+        dir.write("deps/Pkg.php", "<?php class Pkg {}");
+        dir.write("tools/bin/cli.php", "<?php echo 1;");
+        let config = Config::load(&dir.0);
+        assert_eq!(
+            php_files(&config, &[PathBuf::new()]),
+            BTreeSet::from([PathBuf::from("src/App.php")])
+        );
+    }
+
+    #[test]
+    fn related_matches_nested_test_roots_without_stripping_non_matching_dirs() {
+        let roots = vec![PathBuf::from("src")];
+        let source = PhpFile {
+            path: PathBuf::from("src/Billing/Invoice.php"),
+            symbols: Symbols::read("<?php namespace Shop\\Billing; class Invoice {}"),
+        };
+        let make_test = |path: &str| PhpFile {
+            path: PathBuf::from(path),
+            symbols: Symbols::read(""),
+        };
+
+        assert!(related(
+            &source,
+            &make_test("packages/billing/tests/Billing/InvoiceTest.php"),
+            &roots
+        ));
+        assert!(related(
+            &source,
+            &make_test("packages/billing/test/Billing/InvoiceTest.php"),
+            &roots
+        ));
+        assert!(!related(
+            &source,
+            &make_test("tests/Orders/InvoiceTest.php"),
+            &roots
+        ));
+        assert!(!related(
+            &source,
+            &make_test("test/Orders/InvoiceTest.php"),
+            &roots
+        ));
+    }
+}

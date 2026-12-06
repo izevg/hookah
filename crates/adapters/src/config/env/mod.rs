@@ -3382,4 +3382,55 @@ duplication = true
             },
         );
     }
+
+    #[test]
+    fn shell_guard_enabled_respects_env_overrides_and_config_precedence() {
+        let d = Scratch::new();
+        let empty = host(&[], false);
+        assert!(shell_guard_enabled(None, &empty));
+        assert!(shell_guard_enabled(Some(&d.0), &empty));
+
+        let user = d.write("user.toml", "[shell_guard]\nenabled = false\n");
+        let user_str = user.to_string_lossy().into_owned();
+        let with_user = host(&[(CONFIG_VAR, &user_str)], false);
+        assert!(!shell_guard_enabled(None, &with_user));
+        assert!(!shell_guard_enabled(Some(&d.0), &with_user));
+
+        // Project config overrides user config; local config overrides project config.
+        let repo = d.0.join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        d.write("repo/.hookah.toml", "[shell_guard]\nenabled = true\n");
+        assert!(shell_guard_enabled(Some(&repo.join("sub")), &with_user));
+        d.write(
+            "repo/.hookah.local.toml",
+            "[shell_guard]\nenabled = false\n",
+        );
+        assert!(!shell_guard_enabled(Some(&repo.join("sub")), &with_user));
+
+        // HOOKAH_SHELL_GUARD overrides config files for both truthy and falsy values.
+        for truthy in ["on", "1", "true", " TRUE "] {
+            let env_on = host(
+                &[(CONFIG_VAR, &user_str), ("HOOKAH_SHELL_GUARD", truthy)],
+                false,
+            );
+            assert!(
+                shell_guard_enabled(Some(&repo), &env_on),
+                "expected {truthy:?} to enable shell guard"
+            );
+        }
+        for falsy in ["off", "0", "false", " OFF "] {
+            let env_off = host(&[("HOOKAH_SHELL_GUARD", falsy)], false);
+            assert!(
+                !shell_guard_enabled(None, &env_off),
+                "expected {falsy:?} to disable shell guard"
+            );
+        }
+
+        // Unrecognized values fall through to file config.
+        let invalid = host(
+            &[(CONFIG_VAR, &user_str), ("HOOKAH_SHELL_GUARD", "maybe")],
+            false,
+        );
+        assert!(!shell_guard_enabled(None, &invalid));
+    }
 }

@@ -249,3 +249,38 @@ fn mago(context: &Context<'_>, report: &Value) -> Option<Vec<Finding>> {
             .collect(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_picks_first_non_empty_detail_line() {
+        let output = ProcessOutput {
+            exit_code: Some(2),
+            stderr: "\n   \nFatal error: boom\nsecond line".into(),
+            stdout: "ignored".into(),
+            timed_out: false,
+        };
+        assert_eq!(
+            failed(&output).to_string(),
+            "check failed (exit 2): Fatal error: boom"
+        );
+    }
+
+    #[test]
+    fn severity_distinguishes_warnings_from_errors() {
+        for level in ["note", "info", "help", "warning", "WARNING"] {
+            assert_eq!(severity(Some(level)), Severity::Warning, "{level}");
+        }
+        assert_eq!(severity(Some("error")), Severity::Error);
+        assert_eq!(severity(None), Severity::Error);
+    }
+
+    #[test]
+    fn number_ignores_zero_and_accepts_positive_values() {
+        assert_eq!(number(&serde_json::json!(0)), None);
+        assert_eq!(number(&serde_json::json!(1)), Some(1));
+        assert_eq!(number(&serde_json::json!("4")), None);
+    }
+}

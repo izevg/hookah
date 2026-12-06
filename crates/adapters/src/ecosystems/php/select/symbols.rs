@@ -14,7 +14,7 @@ pub(super) struct Symbols {
 impl Symbols {
     pub fn read(text: &str) -> Self {
         let mut result = Self::default();
-        let mut tokens = Words { text, php: false }.peekable();
+        let mut tokens = Words { text, php: false }.take(text.len()).peekable();
         let mut previous = "";
         while let Some(word) = tokens.next() {
             let normalized = word.trim_start_matches('\\').to_ascii_lowercase();
@@ -94,9 +94,6 @@ impl Symbols {
                 break;
             }
         }
-        if !prefix.is_empty() {
-            let _ = tokens.next_if_eq(&"}");
-        }
     }
 }
 
@@ -140,23 +137,22 @@ impl<'a> Iterator for Words<'a> {
                 self.text = rest;
             } else if text.starts_with("//") || (b == b'#' && !text.starts_with("#[")) {
                 let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
-                let end = text[..line_end].find("?>").unwrap_or(line_end);
+                let end = text[..line_end]
+                    .find("?>")
+                    .unwrap_or(line_end)
+                    .max(text.chars().next()?.len_utf8());
                 self.text = &text[end..];
             } else if let Some(rest) = text.strip_prefix("/*") {
                 self.text = rest.find("*/").map_or("", |at| &rest[at + 2..]);
             } else if matches!(b, b'\'' | b'"' | b'\x60') {
+                let rest = &text[1..];
                 let mut escaped = false;
-                let end = text
-                    .as_bytes()
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find_map(|(at, &ch)| {
-                        let end = !escaped && ch == b;
-                        escaped = !escaped && ch == b'\\';
-                        end.then_some(at + 1)
-                    });
-                self.text = end.map_or("", |at| &text[at..]);
+                let end = rest.as_bytes().iter().enumerate().find_map(|(at, &ch)| {
+                    let end = !escaped && ch == b;
+                    escaped = !escaped && ch == b'\\';
+                    end.then_some(at + 1)
+                });
+                self.text = end.map_or("", |at| &rest[at..]);
             } else if let Some(rest) = text.strip_prefix("<<<") {
                 self.text = after_heredoc(rest);
             } else {
@@ -169,6 +165,7 @@ impl<'a> Iterator for Words<'a> {
                                 || ch >= 0x80
                         })
                         .count()
+                        .max(text.chars().next()?.len_utf8())
                 } else if text.starts_with("::") {
                     2
                 } else {
@@ -205,4 +202,85 @@ fn after_heredoc(text: &str) -> &str {
         }
     }
     ""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(text: &str) -> Vec<&str> {
+        Words { text, php: false }.take(text.len()).collect()
+    }
+
+    #[test]
+    fn name_word_accepts_ascii_underscore_and_unicode_only() {
+        assert!(name_word("Invoice"));
+        assert!(name_word("_Helper"));
+        assert!(name_word("Übung"));
+        assert!(name_word("\\App\\Invoice"));
+        assert!(!name_word("123"));
+        assert!(!name_word("{"));
+        assert!(!name_word(""));
+    }
+
+    #[test]
+    fn symbols_read_handles_use_guards_class_const_anonymous_classes_and_trailing_slash() {
+        let code = r"<?php
+            use function Shop\Billing\format as fmt;
+            $f = function () use ($x) {};
+            $c = Foo::class instanceof Bar;
+            class Invoice {}
+            $a = new class extends Base {};
+            $b = new class {};
+            $d = Trailing\ Reference();
+        ";
+        let symbols = Symbols::read(code);
+        assert_eq!(symbols.declarations, BTreeSet::from(["invoice".into()]));
+        assert!(symbols.names.contains("shop\\billing\\format"));
+        assert!(symbols.names.contains("use"));
+        assert!(symbols.names.contains("reference"));
+        assert!(!symbols.names.contains("trailing\\"));
+        assert!(!symbols.names.contains("("));
+        assert!(!symbols.names.contains(";"));
+        assert!(symbols.imports.is_empty());
+    }
+
+    #[test]
+    fn words_respect_php_tags_comments_attributes_strings_and_tokens() {
+        assert_eq!(
+            words(
+                "class HtmlFake {} <?xml version='1.0'?> <?phpFake No; <?php class Real {} ?> TrailingFake"
+            ),
+            vec!["class", "Real", "{", "}"]
+        );
+        assert_eq!(
+            words("<?php #[Route] # ignored\n /* comment */ $var_1 = Foo\\Übung::class;"),
+            vec![
+                "#",
+                "[",
+                "Route",
+                "]",
+                "$var_1",
+                "=",
+                "Foo\\Übung",
+                "::",
+                "class",
+                ";"
+            ]
+        );
+        assert_eq!(
+            words(r"<?php $a = 'it\'s Fake'; $b = 'end\\'; $c = 'x'; Real;"),
+            vec!["$a", "=", ";", "$b", "=", ";", "$c", "=", ";", "Real", ";"]
+        );
+    }
+
+    #[test]
+    fn after_heredoc_requires_a_non_identifier_terminator_boundary() {
+        let heredoc = "'EOF'\nEOF2\nEOF_MORE\nEOFü\nFakeClass\n  EOF;\nRealClass;";
+        assert_eq!(after_heredoc(heredoc), ";\nRealClass;");
+        assert_eq!(
+            words(&format!("<?php $x = <<<{heredoc}")),
+            vec!["$x", "=", ";", "RealClass", ";"]
+        );
+    }
 }

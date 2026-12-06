@@ -131,3 +131,95 @@ fn changed_lines(diff: &str) -> Option<(&str, &str)> {
     let after = lines.find_map(|line| line.strip_prefix('+'))?.trim();
     Some((before, after))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::Path;
+
+    use hookah_domain::toolchain::CheckKind;
+
+    use super::*;
+
+    #[test]
+    fn location_accepts_phtml_and_rejects_non_php_lines() {
+        assert_eq!(
+            location("at views/page.phtml:12"),
+            Some(("views/page.phtml", 12))
+        );
+        assert_eq!(location("Time: 00:01"), None);
+    }
+
+    #[test]
+    fn tests_skip_vendor_frames_for_failure_locations() {
+        let context = Context {
+            root: Path::new("/repo"),
+            kind: CheckKind::Test,
+        };
+        let text = "\
+1) OrderTest::testTotal
+Failed asserting that 1 matches 2.
+vendor/phpunit/phpunit/src/Framework/Assert.php:10
+tests/OrderTest.php:42
+";
+        let findings = tests(&context, text);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.path, Path::new("tests/OrderTest.php"));
+        assert_eq!(findings[0].location.line, Some(42));
+        assert!(is_vendor(r"pkg\vendor\Assert.php"));
+        assert!(!is_vendor("src/Vendor.php"));
+    }
+
+    #[test]
+    fn infection_uses_diff_lines_and_falls_back_for_multiline_sources() {
+        let context = Context {
+            root: Path::new("/repo"),
+            kind: CheckKind::Mutation,
+        };
+        let report = serde_json::json!({
+            "escaped": [
+                {
+                    "diff": "--- Original\n+++ New\n@@ @@\n- return $a + $b;\n+ return $a - $b;\n",
+                    "mutator": {
+                        "mutatorName": "Plus",
+                        "originalFilePath": "src/Order.php",
+                        "originalStartLine": 4
+                    }
+                },
+                {
+                    "mutator": {
+                        "mutatorName": "MultilineBefore",
+                        "originalFilePath": "src/Order.php",
+                        "originalStartLine": 8,
+                        "originalSourceCode": "$a\n+ $b",
+                        "mutatedSourceCode": "$a - $b"
+                    }
+                },
+                {
+                    "mutator": {
+                        "mutatorName": "MultilineAfter",
+                        "originalFilePath": "src/Order.php",
+                        "originalStartLine": 12,
+                        "originalSourceCode": "$a + $b",
+                        "mutatedSourceCode": "$a\n- $b"
+                    }
+                }
+            ]
+        });
+        let findings = infection(&context, &report).unwrap();
+        assert_eq!(findings.len(), 3);
+        assert_eq!(
+            findings[0].message,
+            "Escaped mutant (Plus): return $a + $b; → return $a - $b;"
+        );
+        assert_eq!(
+            findings[1].message,
+            "Escaped mutant (MultilineBefore): covering tests still passed"
+        );
+        assert_eq!(
+            findings[2].message,
+            "Escaped mutant (MultilineAfter): covering tests still passed"
+        );
+        assert_eq!(changed_lines("--- Original\n+++ New\n"), None);
+    }
+}

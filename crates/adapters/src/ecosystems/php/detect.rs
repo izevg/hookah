@@ -260,3 +260,97 @@ impl Candidate {
         self
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "hookah-php-detect-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, rel: &str, content: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            path
+        }
+
+        fn bin(&self, name: &str) {
+            let name = if cfg!(windows) {
+                format!("{name}.bat")
+            } else {
+                name.to_owned()
+            };
+            let path = self.write(&format!("vendor/bin/{name}"), "");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(not(unix))]
+            drop(path);
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn mago_guard_requires_guard_section_and_pest_requires_both_bootstrap_and_binary() {
+        let dir = Dir::new();
+        dir.write("mago.toml", "");
+        dir.bin("mago");
+        dir.write("tests/Pest.php", "<?php");
+        let chain = toolchain(&Config::without_path(&dir.0));
+        assert!(chain.of_kind(CheckKind::Architecture).next().is_none());
+        assert!(chain.of_kind(CheckKind::Test).next().is_none());
+        assert!(chain.missing().is_empty());
+
+        let bin_only = Dir::new();
+        bin_only.bin("pest");
+        let chain = toolchain(&Config::without_path(&bin_only.0));
+        assert!(chain.of_kind(CheckKind::Test).next().is_none());
+    }
+
+    #[test]
+    fn missing_tool_hints_distinguish_mago_from_composer_packages() {
+        let dir = Dir::new();
+        dir.write("mago.toml", "");
+        dir.write(
+            "composer.json",
+            r#"{"require-dev":{"phpstan/phpstan":"*"}}"#,
+        );
+        let chain = toolchain(&Config::without_path(&dir.0));
+        let mago = chain
+            .missing()
+            .iter()
+            .find(|item| item.name == "mago")
+            .unwrap();
+        let phpstan = chain
+            .missing()
+            .iter()
+            .find(|item| item.name == "phpstan")
+            .unwrap();
+        assert!(mago.hint.contains("native mago binary"));
+        assert_eq!(phpstan.hint, "run composer install");
+    }
+}

@@ -28,6 +28,7 @@
 
 # Reference
 
+- [Benchmarks](benchmarks/index.md)
 - [Sloppiness analysis](slop/index.md)
 - [Configuration](configuration.md)
 - [Ecosystems](ecosystems.md)

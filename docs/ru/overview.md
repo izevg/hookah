@@ -130,6 +130,12 @@ Hookah подключается через нативные хуки или пл
 | OpenClaw | встроенный плагин (`hookah plugin openclaw`) | [OpenClaw](../setup/assistants/openclaw.md) |
 | Orca | боковая панель и статус-бар (`hookah plugin orca`) + хуки агентов | [Orca](../setup/plugins/orca.md) |
 | T3 Code | локальный веб-дашборд в Browser-панели (`hookah ui --install-t3`) + хуки агентов | [T3 Code](../setup/plugins/t3code.md) |
+| VS Code / Cursor | встроенная боковая панель 1-в-1 (`hookah ui --install-vscode` / `--install-cursor`) + статус-бар | [VS Code и Cursor](../setup/editors/vscode.md) |
+
+Во всех хуках с поддержкой shell-команд также работает сверхбыстрый неблокирующий детектор обхода
+write-tool через терминал (`[shell_guard]`, < 20 мкс): он не трогает документацию и прозу, а при
+изменении файлов кода через редиректы, `sed -i`, `python -c` и т.п. требует прогнать `hookah check`
+вручную.
 
 ## Поддерживаемые проекты
 
@@ -141,8 +147,25 @@ Hookah определяет инструменты по манифестам и 
 | Python | Ruff, Black, mypy, import-linter, Unref или Vulture | pytest | mutmut |
 | Rust | rustfmt, Clippy | `cargo test` | cargo-mutants |
 | Java (Maven и Gradle) | Spotless, Checkstyle, PMD, SpotBugs, `javac`, ArchUnit | JUnit | PIT |
+| PHP (Composer и Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCS/PHPCBF, PHPStan, Psalm, Mago Guard, Deptrac | Pest, PHPUnit | Infection |
 
 [Описание инструментов и условий их запуска](../ecosystems.md).
+
+## Бенчмарки
+
+Последовательные замеры на **Apple M1 Pro** (10 ядер, 16 ГБ RAM, macOS 26.5.2, остановленный
+Docker, без искусственного троттлинга) на **1,06 млн SLOC** в четырёх реальных кодовых базах
+(три обезличенных промышленных репозитория и сам `hookah`):
+
+| Кодовая база | Объём (SLOC / файлов) | Edit (`hookah` vs полный lint+fmt) | Stop (`hookah --changed` vs полный прогон) | `hookah slop` (1 файл / вся база) |
+|---|---|---|---|---|
+| **Monorepo A** (Python 3.14 12 пакетов + TS/React 19) | 458.7k / 1 858 | Py `90 мс` vs `91 мс` (кеш Ruff); TS `1.02 с` | Py **`0.38 с`** vs **`149.2 с`** (**394×**) | `6.6 мс` / **`439 мс`** (1 044 kLOC/s) |
+| **Service Pair B** (Python 3.12 + TS/React 19, все 7 видов проверок) | 221.2k / 2 810 | FE TS **`3.64 с`** vs **`11.83 с`** (**3.2×**) | BE Py **`4.95 с`** vs **`264.6 с`** (**53.5×**); FE `23.0 с` vs `35.5 с` (**1.5×**) | `6.0 мс` / BE `241 мс`, FE `54 мс` |
+| **Polyglot Monorepo C** (Java 17 9 модулей Maven + Py 3.11 + TS 18) | 303.4k / 1 885 | Java `1.60 с`; TS **`1.70 с`** vs **`10.26 с`** (**6.0×**) | Java **`2.87 с`** vs **`71.4 с`** (**24.9×**); Py **`0.39 с`** vs **`139.2 с`** (**356×**) | `6.5–8.0 мс` / **`630 мс`** (482 kLOC/s) |
+| **`hookah`** (Rust, 7 крейтов, 6 222 мутанта) | 77.7k / 351 | **`187 мс`** vs **`674 мс`** (**3.6×**) | Без тестов **`4.61 с`** vs **`14.55 с`** (**3.2×**); Scoped-мутанты **`3.67 с`** vs **`360 с`** за 1 крейт (**98×**) | `6.6 мс` / **`78 мс`** (991 kLOC/s) |
+
+Компактный формат вывода дополнительно сокращает объём контекста для модели в **5.4×–148×**.
+Полная методология, стенд, распределения и оговорки: [Benchmarks](../benchmarks/index.md).
 
 ## Ограничения и фильтр по модели
 
@@ -207,7 +230,7 @@ hookah setup claude
 hookah detect src/main.rs
 hookah check src/main.rs
 hookah slop --changed
-hookah ui --open          # или hookah ui --install-t3 для T3 Code
+hookah ui --open          # или --install-t3 / --install-vscode / --install-cursor
 ```
 
 Полезные разделы: [настройка для агентов](../setup/agents.md),

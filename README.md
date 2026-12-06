@@ -31,9 +31,11 @@ edits a file or tries to finish a turn. It returns a compact report through the 
 > projects, with the Claude
 > Code, Codex, Cursor, Qoder, ZCode, Kimi, Antigravity CLI, opencode, Pi, OpenClaw, and Hermes Agent
 > (`hookah check`, `hookah detect`, `hookah slop`, `hookah ui`, `hookah hook <harness>`, `hookah plugin <harness>`, `hookah
-> setup`), including native [sloppiness analysis](docs/slop/index.md), mutation testing at stop,
-> [Orca](docs/setup/plugins/orca.md) (`hookah plugin orca`, `hookah status`), and
-> [T3 Code](docs/setup/plugins/t3code.md) (`hookah ui --install-t3`).
+> setup`), including native [sloppiness analysis](docs/slop/index.md), shell-bypass detection
+> (`[shell_guard]`), mutation testing at stop, [benchmarks](docs/benchmarks/index.md),
+> [Orca](docs/setup/plugins/orca.md) (`hookah plugin orca`, `hookah status`),
+> [T3 Code](docs/setup/plugins/t3code.md) (`hookah ui --install-t3`), and
+> [VS Code & Cursor](docs/setup/editors/vscode.md) (`hookah ui --install-vscode`, `hookah ui --install-cursor`).
 > End-to-end [samples](samples/README.md) cover the behavior. Prebuilt binaries and the install
 > scripts ship with each [release](https://github.com/izevg/hookah/releases). This repository runs `hookah` on itself; see
 > [Claude Code setup](docs/setup/hooks/cli/claude-code.md#dogfooding).
@@ -64,6 +66,23 @@ src/lib.rs:19: [mutation] mutant survived: replace > with < in clamp
 ```
 
 The harness sends a compact report. The agent can use it to make another edit.
+
+## Benchmarks
+
+Measured sequentially on an **Apple M1 Pro** (10 cores, 16 GB RAM, macOS 26.5.2, zero Docker
+containers running, default tool concurrency) across **1.06 million SLOC** in four real
+codebases (three anonymized enterprise codebases + `hookah` itself):
+
+| Codebase | Scale (SLOC / Files) | Edit (`hookah` vs Naive Lint+Fmt) | Stop (`hookah --changed` vs Full Suite) | `hookah slop` (1 File / Full Repo) |
+| --- | --- | --- | --- | --- |
+| **Monorepo A** (Python 3.14 12-pkg + TS/React 19) | 458.7k / 1,858 | Py `90 ms` vs `91 ms` (cached Ruff); TS `1.02 s` | Py **`0.38 s`** vs **`149.2 s`** (**394×**) | `6.6 ms` / **`439 ms`** (1,044 kLOC/s) |
+| **Service Pair B** (Python 3.12 + TS/React 19, 7-kind gate) | 221.2k / 2,810 | FE TS **`3.64 s`** vs **`11.83 s`** (**3.2×**) | BE Py **`4.95 s`** vs **`264.6 s`** (**53.5×**); FE `23.0 s` vs `35.5 s` (**1.5×**) | `6.0 ms` / BE `241 ms`, FE `54 ms` |
+| **Polyglot Monorepo C** (Java 17 9-mod Maven + Py 3.11 + TS 18) | 303.4k / 1,885 | Java `1.60 s`; TS **`1.70 s`** vs **`10.26 s`** (**6.0×**) | Java **`2.87 s`** vs **`71.4 s`** (**24.9×**); Py **`0.39 s`** vs **`139.2 s`** (**356×**) | `6.5–8.0 ms` / **`630 ms`** (482 kLOC/s) |
+| **`hookah`** (Rust 7 crates, 6,222 workspace mutants) | 77.7k / 351 | **`187 ms`** vs **`674 ms`** (**3.6×**) | Src-only **`4.61 s`** vs **`14.55 s`** (**3.2×**); Scoped mutants **`3.67 s`** vs **`360 s`** 1-crate (**98×**) | `6.6 ms` / **`78 ms`** (991 kLOC/s) |
+
+Compact reporting also cuts model-facing output by **5.4× to 148×** (e.g., `4.6 KB` vs `678 KB`
+raw output on Service Pair B frontend). Full methodology, hardware specs, distributions, and
+threats to validity: [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
 ## Install
 

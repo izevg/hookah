@@ -1,5 +1,6 @@
 'use strict';
 
+const vscodeApi = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
 const byId = id => document.getElementById(id);
 const view = byId('view');
 const tabs = [...document.querySelectorAll('[data-tab]')];
@@ -12,6 +13,10 @@ const state = {
 
 function saved(key, value) {
   try {
+    if (vscodeApi) {
+      const settings = vscodeApi.getState() ?? {};
+      return value === undefined ? settings[key] : vscodeApi.setState({ ...settings, [key]: value });
+    }
     return value === undefined ? localStorage.getItem(key) : localStorage.setItem(key, value);
   } catch {
     return null;
@@ -72,7 +77,8 @@ function notify(text) {
 
 async function copy(text) {
   try {
-    await navigator.clipboard.writeText(text);
+    if (vscodeApi) vscodeApi.postMessage({ type: 'hookah:copy', text });
+    else await navigator.clipboard.writeText(text);
     notify('Copied');
   } catch {
     const field = el('textarea', 'toast', text);
@@ -411,7 +417,29 @@ function clearFilters() {
   Object.assign(state, { file: null, category: 'All', search: '' });
 }
 
+const pending = new Map();
+let nextRequestId = 0;
+
+function webviewRequest(path, { method = 'GET', body } = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++nextRequestId;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error('The Hookah request timed out.'));
+    }, 25000);
+    pending.set(id, { resolve, reject, timer });
+    try {
+      vscodeApi.postMessage({ type: 'hookah:api', id, method, path, body });
+    } catch (error) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(error);
+    }
+  });
+}
+
 async function request(route, options) {
+  if (vscodeApi) return webviewRequest(route, options);
   const response = await fetch(route, options);
   const body = await response.json();
   if (!response.ok) throw new Error(body.error ?? 'Request failed');
@@ -489,9 +517,38 @@ function theme() {
 }
 
 const storedTheme = saved('hookah.theme');
-if (storedTheme === 'dark' || storedTheme === 'light') document.documentElement.dataset.theme = storedTheme;
+let explicitTheme = storedTheme === 'dark' || storedTheme === 'light';
+if (explicitTheme) document.documentElement.dataset.theme = storedTheme;
+if (vscodeApi) {
+  const syncTheme = () => {
+    if (explicitTheme) return;
+    const classes = document.body.classList;
+    if (classes.contains('vscode-light') || classes.contains('vscode-high-contrast-light')) {
+      document.documentElement.dataset.theme = 'light';
+    } else if (classes.contains('vscode-dark') || classes.contains('vscode-high-contrast')) {
+      document.documentElement.dataset.theme = 'dark';
+    }
+  };
+  syncTheme();
+  new MutationObserver(syncTheme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+  window.addEventListener('message', ({ data }) => {
+    if (data?.type === 'hookah:refresh') {
+      refresh(true);
+      return;
+    }
+    if (data?.type !== 'hookah:api:response') return;
+    const request = pending.get(data.id);
+    if (!request) return;
+    clearTimeout(request.timer);
+    pending.delete(data.id);
+    if (data.ok) request.resolve(data.data);
+    else request.reject(new Error(data.error ?? 'Request failed'));
+  });
+}
 byId('theme').addEventListener('click', () => {
   const next = theme() === 'dark' ? 'light' : 'dark';
+  explicitTheme = true;
   document.documentElement.dataset.theme = next;
   saved('hookah.theme', next);
 });

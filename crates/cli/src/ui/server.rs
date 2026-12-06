@@ -261,6 +261,7 @@ impl Response {
 enum Route {
     Asset(&'static str, &'static str),
     Overview,
+    Snapshot,
     Worktrees,
     Check,
     Setup,
@@ -281,6 +282,7 @@ impl Route {
                 include_str!("assets/app.js"),
             ),
             "/api/overview" => Self::Overview,
+            "/api/snapshot" => Self::Snapshot,
             "/api/worktrees" => Self::Worktrees,
             "/api/check" => Self::Check,
             "/api/setup" => Self::Setup,
@@ -316,6 +318,10 @@ fn dispatch(request: Request, dashboard: &Arc<Dashboard>) -> Result<Response, Er
         Route::Overview => Response::json(
             "200 OK",
             dashboard.overview(query_worktree(query)?.as_deref())?,
+        ),
+        Route::Snapshot => Response::json(
+            "200 OK",
+            dashboard.snapshot(query_worktree(query)?.as_deref())?,
         ),
         Route::Worktrees => Response::json("200 OK", dashboard.worktrees()),
         Route::Check => {

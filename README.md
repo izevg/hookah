@@ -119,6 +119,7 @@ Per-harness details and the manual snippets:
 | OpenClaw    | [docs/setup/assistants/openclaw.md](docs/setup/assistants/openclaw.md) |
 | Orca        | [docs/setup/plugins/orca.md](docs/setup/plugins/orca.md) |
 | T3 Code     | [docs/setup/plugins/t3code.md](docs/setup/plugins/t3code.md) |
+| VS Code and Cursor dashboard | [docs/setup/editors/vscode.md](docs/setup/editors/vscode.md) |
 
 An agent doing this for you follows [docs/setup/agents.md](docs/setup/agents.md).
 

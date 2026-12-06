@@ -47,6 +47,27 @@ impl Dashboard {
         }
     }
 
+    pub(super) fn snapshot(&self, worktree: Option<&str>) -> Result<Value, Error> {
+        let selected = worktree.map(|path| self.select(Some(path))).transpose()?;
+        let root = selected
+            .as_ref()
+            .map_or(self.root.as_path(), |tree| tree.path.as_path());
+        let adapters = wiring::build();
+        let statuses = ReadStatus::new(adapters.ports()).run(root);
+        let score = statuses
+            .iter()
+            .filter_map(|project| project.recorded.as_ref())
+            .filter_map(|record| record.status.slop_index.map(|index| (record.at_ms, index)))
+            .max()
+            .map(|(_, index)| index);
+        let check = self.check_state(root);
+        Ok(json!({
+            "status": standings(&statuses),
+            "slop_index": score,
+            "check": { "running": check.running, "last_error": check.last_error },
+        }))
+    }
+
     pub(super) fn overview(&self, worktree: Option<&str>) -> Result<Value, Error> {
         let tree = self.select(worktree)?;
         let adapters = wiring::build();

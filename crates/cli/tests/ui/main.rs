@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod vscode;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -662,6 +664,14 @@ fn ui_reports_saved_checks_and_detected_project_tools() {
             assert!(status["at_ms"].is_u64());
             assert_eq!(status["projects"][0]["status"]["standing"], "pass");
             assert_eq!(status["projects"][0]["status"]["phase"], "stop");
+            let snapshot = server.json("GET", "/api/snapshot", "", "", "200 OK");
+            assert_eq!(snapshot["status"]["overall"], "pass");
+            assert_eq!(snapshot["status"]["at_ms"], status["at_ms"]);
+            assert_eq!(
+                snapshot["slop_index"],
+                status["projects"][0]["status"]["slop_index"]
+            );
+            assert_eq!(snapshot["check"]["running"], false);
             assert_eq!(report["check"]["last_error"], Value::Null);
             assert!(
                 report["check"]["last_output"]

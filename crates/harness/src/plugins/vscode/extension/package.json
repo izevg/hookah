@@ -1,0 +1,40 @@
+{
+  "name": "hookah-dashboard",
+  "publisher": "hookah",
+  "displayName": "Hookah Dashboard",
+  "description": "Inspect Hookah checks and sloppiness from the editor sidebar.",
+  "version": "0.7.0",
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./extension.js",
+  "type": "commonjs",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": false
+  },
+  "activationEvents": ["onStartupFinished", "onView:hookah.dashboard"],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "hookah", "title": "Hookah", "icon": "icon.svg" }]
+    },
+    "views": {
+      "hookah": [{ "type": "webview", "id": "hookah.dashboard", "name": "Dashboard" }]
+    },
+    "commands": [
+      { "command": "hookah.openDashboard", "title": "Open Dashboard", "category": "Hookah" },
+      { "command": "hookah.checkChanged", "title": "Check Changed Files", "category": "Hookah" },
+      { "command": "hookah.refresh", "title": "Refresh Dashboard", "category": "Hookah" }
+    ],
+    "configuration": {
+      "title": "Hookah",
+      "properties": {
+        "hookah.binary": {
+          "type": "string",
+          "default": "hookah",
+          "scope": "machine",
+          "description": "Path to the Hookah binary. Defaults to resolving hookah from the extension host's PATH."
+        }
+      }
+    }
+  }
+}

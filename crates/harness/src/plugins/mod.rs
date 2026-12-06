@@ -7,3 +7,4 @@ pub mod openclaw;
 pub mod opencode;
 pub mod orca;
 pub mod pi;
+pub mod vscode;

@@ -25,6 +25,9 @@ Local config overrides project config, which overrides the user default. The
 disable the advisory and `on`, `1`, or `true` to enable it. After upgrading, run
 `hookah setup <harness>` again to install the shell hooks or update the bundled plugin.
 
+For supported extensions, detected command vectors, and examples, see
+[Shell guard](shell-guard/index.md).
+
 ## Where configuration lives
 
 | File | Scope | Committed? |

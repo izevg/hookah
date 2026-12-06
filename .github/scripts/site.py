@@ -45,6 +45,7 @@ DESCRIPTIONS = {
     "benchmarks/index.md": "real-world wall-clock and token compaction benchmarks across four codebases (1.06M SLOC)",
     "configuration.md": "per-project tool environment, budgets, shell guard, and the cache",
     "slop/index.md": "native source quality rules, scoring, and the hookah slop command",
+    "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",
     "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, and PHP",
     "architecture.md": "layers, request flow, baseline, and failure handling",
     "mutation.md": "mutation testing of hookah itself",

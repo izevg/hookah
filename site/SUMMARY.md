@@ -30,6 +30,7 @@
 
 - [Benchmarks](benchmarks/index.md)
 - [Sloppiness analysis](slop/index.md)
+- [Shell guard](shell-guard/index.md)
 - [Configuration](configuration.md)
 - [Ecosystems](ecosystems.md)
 - [Architecture](architecture.md)

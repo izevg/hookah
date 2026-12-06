@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before finishing.
+src/Billing/Order.php:13:16: [typecheck] Invalid return type for function `Shop\Billing\Order::total`: expected `int`, but found `string('unknown')`. [invalid-return-statement]

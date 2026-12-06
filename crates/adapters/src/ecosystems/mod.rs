@@ -2,7 +2,7 @@
 //!
 //! [`Ecosystems`] is the registry: it sends each [`ToolchainDetector`] call to the module of the
 //! project's ecosystem. Each module implements toolchain detection, tool-output parsing into
-//! findings, and related-test selection. Rust, Node, Python, and Java are implemented.
+//! findings, and related-test selection. Rust, Node, Python, Java, and PHP are implemented.
 //!
 //! Rust toolchain detection goes through the detection [`cache`]: the result is kept between hook
 //! calls until one of the inputs that the Rust module declares changes.
@@ -11,6 +11,8 @@ mod baseline;
 pub mod cache;
 pub mod java;
 pub mod node;
+mod output;
+pub mod php;
 pub mod python;
 pub mod rust;
 #[cfg(test)]
@@ -28,6 +30,7 @@ use hookah_domain::toolchain::{MutationSelection, TestSelection, Tool, Toolchain
 use cache::{CacheConfig, Origin, detect_cached};
 use java::JavaEcosystem;
 use node::NodeEcosystem;
+use php::PhpEcosystem;
 use python::PythonEcosystem;
 use rust::RustEcosystem;
 
@@ -37,6 +40,7 @@ pub struct Ecosystems {
     java: JavaEcosystem,
     node: NodeEcosystem,
     python: PythonEcosystem,
+    php: PhpEcosystem,
     rust: RustEcosystem,
     cache: CacheConfig,
 }
@@ -53,13 +57,14 @@ impl Ecosystems {
             java: JavaEcosystem::new(),
             node: NodeEcosystem::new(),
             python: PythonEcosystem::new(),
+            php: PhpEcosystem,
             rust: RustEcosystem::with_cache(cache.clone()),
             cache,
         }
     }
 
     /// Like [`ToolchainDetector::detect`], and says whether the result came from the cache. Only
-    /// Rust detection is cached (it runs `cargo`, about 40 ms); Node, Python, and Java detection
+    /// Rust detection is cached (it runs `cargo`, about 40 ms); Node, Python, Java, and PHP detection
     /// reads a few small files and costs about as much as starting the process, so caching it
     /// would add risk for no gain. To cache
     /// another ecosystem, give it a `detection_inputs` and `derived_inputs` like Rust's and add an
@@ -85,6 +90,7 @@ impl Ecosystems {
             Ecosystem::Rust => self.rust.detect(project),
             Ecosystem::Node => self.node.detect(project),
             Ecosystem::Python => self.python.detect(project),
+            Ecosystem::Php => self.php.detect(project),
         }
     }
 }
@@ -100,6 +106,7 @@ impl ToolchainDetector for Ecosystems {
             Ecosystem::Rust => self.rust.classify(project, file, changed),
             Ecosystem::Node => self.node.classify(project, file, changed),
             Ecosystem::Python => self.python.classify(project, file, changed),
+            Ecosystem::Php => self.php.classify(project, file, changed),
         }
     }
 
@@ -119,6 +126,9 @@ impl ToolchainDetector for Ecosystems {
             Ecosystem::Node => self
                 .node
                 .select_mutants(project, changed_tests, changed_sources),
+            Ecosystem::Php => self
+                .php
+                .select_mutants(project, changed_tests, changed_sources),
             Ecosystem::Python => {
                 self.python
                     .select_mutants(project, changed_tests, changed_sources)
@@ -136,6 +146,7 @@ impl ToolchainDetector for Ecosystems {
             Ecosystem::Rust => self.rust.select_tests(project, changed),
             Ecosystem::Node => self.node.select_tests(project, changed),
             Ecosystem::Python => self.python.select_tests(project, changed),
+            Ecosystem::Php => self.php.select_tests(project, changed),
         }
     }
 
@@ -146,6 +157,7 @@ impl ToolchainDetector for Ecosystems {
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
         match project.ecosystem {
             Ecosystem::Node => self.node.specialize(project, tool, targets),
+            Ecosystem::Php => self.php.specialize(project, tool, targets),
             Ecosystem::Java | Ecosystem::Rust | Ecosystem::Python => vec![tool.clone()],
         }
     }
@@ -161,6 +173,7 @@ impl ToolchainDetector for Ecosystems {
             Ecosystem::Rust => self.rust.parse(project, tool, output),
             Ecosystem::Node => self.node.parse(project, tool, output),
             Ecosystem::Python => self.python.parse(project, tool, output),
+            Ecosystem::Php => self.php.parse(project, tool, output),
         }
     }
 }
@@ -194,6 +207,7 @@ mod tests {
             Ecosystem::Rust,
             Ecosystem::Node,
             Ecosystem::Python,
+            Ecosystem::Php,
         ] {
             let out = reg.specialize(&project(ecosystem), &tool, &["a".into()]);
             assert_eq!(out, std::slice::from_ref(&tool), "{ecosystem:?}");
@@ -214,6 +228,8 @@ mod tests {
         let py = project(Ecosystem::Python);
         assert_eq!(reg.baseline_targets(&py, &tool("ruff")), ["."]);
         assert!(reg.baseline_targets(&py, &tool("mypy")).is_empty());
+        let php = project(Ecosystem::Php);
+        assert!(reg.baseline_targets(&php, &tool("mago")).is_empty());
     }
 
     #[test]
@@ -232,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn node_python_and_java_detection_is_never_cached() {
+    fn node_and_php_detection_are_never_cached() {
         use crate::ecosystems::node::detect::package::scratch::Scratch;
 
         let dir = std::env::temp_dir().join(format!("hookah-reg-{}", std::process::id()));
@@ -240,12 +256,17 @@ mod tests {
         let reg = Ecosystems::with_cache(CacheConfig::from_lookup(|_| None).in_dir(dir.clone()));
         let s = Scratch::new();
         s.write("package.json", "{}");
-        let p = Project {
-            root: s.path(""),
-            ecosystem: Ecosystem::Node,
-            manifests: vec![],
-        };
-        assert_eq!(reg.detect_traced(&p).unwrap().1, Origin::Off);
+        s.write("composer.json", "{}");
+        for ecosystem in [Ecosystem::Node, Ecosystem::Php] {
+            let p = Project {
+                root: s.path(""),
+                ecosystem,
+                manifests: vec![],
+            };
+            let (chain, origin) = reg.detect_traced(&p).unwrap();
+            assert_eq!(origin, Origin::Off);
+            assert!(chain.is_empty());
+        }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

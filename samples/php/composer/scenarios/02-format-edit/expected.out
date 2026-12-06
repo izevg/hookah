@@ -1,0 +1,9 @@
+exit: 0
+--- stdout
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "additionalContext": "hookah reformatted src/Billing/Invoice.php. Re-read before editing."
+  }
+}
+--- stderr

@@ -1,0 +1,208 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter::Peekable,
+};
+
+#[derive(Default)]
+pub(super) struct Symbols {
+    namespace: String,
+    names: BTreeSet<String>,
+    declarations: BTreeSet<String>,
+    imports: BTreeMap<String, String>,
+}
+
+impl Symbols {
+    pub fn read(text: &str) -> Self {
+        let mut result = Self::default();
+        let mut tokens = Words { text, php: false }.peekable();
+        let mut previous = "";
+        while let Some(word) = tokens.next() {
+            let normalized = word.trim_start_matches('\\').to_ascii_lowercase();
+            match normalized.as_str() {
+                "namespace" => {
+                    if let Some(namespace) = tokens.next_if(|name| name_word(name)) {
+                        result.namespace = namespace.to_ascii_lowercase();
+                    }
+                }
+                "use"
+                    if tokens.peek().is_some_and(|token| {
+                        name_word(token) && !matches!(*token, "function" | "const")
+                    }) =>
+                {
+                    result.import(&mut tokens)
+                }
+                "class" | "interface" | "trait" | "enum" if previous != "::" => {
+                    if let Some(name) = tokens.next_if(|name| {
+                        name_word(name) && !matches!(*name, "extends" | "implements")
+                    }) {
+                        result.declarations.insert(name.to_ascii_lowercase());
+                    }
+                }
+                _ if name_word(word) && !word.ends_with('\\') => {
+                    result.names.insert(normalized);
+                }
+                _ => {}
+            }
+            previous = word;
+        }
+        result
+    }
+
+    pub fn references(&self, source: &Self, fallback: &str) -> bool {
+        let fallback = fallback.to_ascii_lowercase();
+        let mut classes = source.declarations.iter().map(String::as_str).peekable();
+        let fallback = classes.peek().is_none().then_some(fallback.as_str());
+        classes.chain(fallback).any(|name| {
+            let qualified = if source.namespace.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}\\{name}", source.namespace)
+            };
+            self.names.contains(&qualified)
+                || (self.names.contains(name)
+                    && self
+                        .imports
+                        .get(name)
+                        .is_none_or(|import| import == &qualified))
+        })
+    }
+    fn import<'a>(&mut self, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) {
+        let mut prefix = "";
+        while let Some(word) = tokens.next_if(|word| name_word(word)) {
+            if word.ends_with('\\') && tokens.next_if_eq(&"{").is_some() {
+                prefix = word;
+                continue;
+            }
+            // Mixed grouped imports can contain function and const paths.
+            if matches!(word, "function" | "const") {
+                let _ = tokens.next_if(|word| name_word(word));
+            } else {
+                let imported = format!("{prefix}{word}")
+                    .trim_start_matches('\\')
+                    .to_ascii_lowercase();
+                let short = word.rsplit('\\').next().unwrap_or(word);
+                let alias = if tokens.next_if_eq(&"as").is_some() {
+                    tokens.next_if(|word| name_word(word)).unwrap_or(short)
+                } else {
+                    short
+                };
+                self.imports
+                    .insert(alias.to_ascii_lowercase(), imported.clone());
+                self.names.insert(imported);
+            }
+            if tokens.next_if_eq(&",").is_none() {
+                break;
+            }
+        }
+        if !prefix.is_empty() {
+            let _ = tokens.next_if_eq(&"}");
+        }
+    }
+}
+
+fn name_word(word: &str) -> bool {
+    word.trim_start_matches('\\')
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80)
+}
+
+struct Words<'a> {
+    text: &'a str,
+    php: bool,
+}
+
+impl<'a> Iterator for Words<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let text = self.text;
+            let b = *text.as_bytes().first()?;
+            if !self.php {
+                let at = text.find("<?")?;
+                let tag = &text[at..];
+                let len = if tag
+                    .get(..5)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("<?php"))
+                    && tag.as_bytes().get(5).is_none_or(u8::is_ascii_whitespace)
+                {
+                    5
+                } else if tag.starts_with("<?=") {
+                    3
+                } else {
+                    0
+                };
+                self.php = len > 0;
+                self.text = &tag[len.max(2)..];
+            } else if let Some(rest) = text.strip_prefix("?>") {
+                self.php = false;
+                self.text = rest;
+            } else if text.starts_with("//") || (b == b'#' && !text.starts_with("#[")) {
+                let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
+                let end = text[..line_end].find("?>").unwrap_or(line_end);
+                self.text = &text[end..];
+            } else if let Some(rest) = text.strip_prefix("/*") {
+                self.text = rest.find("*/").map_or("", |at| &rest[at + 2..]);
+            } else if matches!(b, b'\'' | b'"' | b'\x60') {
+                let mut escaped = false;
+                let end = text
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find_map(|(at, &ch)| {
+                        let end = !escaped && ch == b;
+                        escaped = !escaped && ch == b'\\';
+                        end.then_some(at + 1)
+                    });
+                self.text = end.map_or("", |at| &text[at..]);
+            } else if let Some(rest) = text.strip_prefix("<<<") {
+                self.text = after_heredoc(rest);
+            } else {
+                let len = if name_word(text) || b == b'$' {
+                    text.as_bytes()
+                        .iter()
+                        .take_while(|&&ch| {
+                            ch.is_ascii_alphanumeric()
+                                || matches!(ch, b'_' | b'\\' | b'$')
+                                || ch >= 0x80
+                        })
+                        .count()
+                } else if text.starts_with("::") {
+                    2
+                } else {
+                    text.chars().next()?.len_utf8()
+                };
+                self.text = &text[len..];
+                if !b.is_ascii_whitespace() {
+                    return Some(&text[..len]);
+                }
+            }
+        }
+    }
+}
+
+fn after_heredoc(text: &str) -> &str {
+    let Some((header, body)) = text.split_once('\n') else {
+        return "";
+    };
+    let label = header.trim().trim_matches(['\'', '"']);
+    if label.is_empty() {
+        return body;
+    }
+    for line in body.split_inclusive('\n') {
+        let line = line.trim_start_matches([' ', '\t']);
+        if let Some(tail) = line.strip_prefix(label)
+            && tail
+                .as_bytes()
+                .first()
+                .is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
+        {
+            return &text[text
+                .substr_range(tail)
+                .map_or(text.len(), |range| range.start)..];
+        }
+    }
+    ""
+}

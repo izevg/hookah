@@ -27,7 +27,7 @@ paths, as Claude Code on Windows sends them, and every spelling of the project c
 ```
 samples/
   run.sh
-  <ecosystem>/                 rust, node, python, java
+  <ecosystem>/                 rust, node, python, java, php
     <config>/                  one project configuration
       project/                 a self-contained project
       scenarios/
@@ -219,3 +219,15 @@ in each sample's `.venv`, which hookah finds first (see `docs/ecosystems.md`).
   `setup.cfg` (pinned to 1.10 on purpose, to exercise the text-output parser), and plain pytest.
   mutmut is deliberately not installed.
 - `PYTHONHASHSEED=0` is set in both setups. No poetry sample exists yet.
+
+## PHP samples
+
+Run `samples/run.sh php/` with PHP 8.3–8.5 and Composer on `PATH`. The first run fetches
+the locked dependencies and provisions the native Mago binary in the temporary project.
+Hookah runs the installed tools from each project copy.
+
+- `php/composer` covers Pint rewrites, PHPCS diagnostics, PHPStan analysis, PHPUnit failures,
+  and related-test selection.
+- `php/mago` covers Mago formatting, lint, type analysis, and architecture guard findings.
+- `php/infection` covers an escaped mutant after a test-only edit. It uses PCOV or Xdebug
+  for coverage and skips the mutation scenario when neither extension is enabled.

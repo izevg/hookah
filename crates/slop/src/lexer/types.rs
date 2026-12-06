@@ -4,6 +4,10 @@ pub(super) struct TokenClass(u32);
 impl TokenClass {
     pub const IDENT: Self = Self(1);
     pub const LITERAL: Self = Self(2);
+
+    pub const fn keyword(index: usize) -> Self {
+        Self(16 + index as u32)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +89,7 @@ pub(crate) enum Language {
     Python,
     Rust,
     Java,
+    Php,
     Ui,
 }
 
@@ -95,6 +100,7 @@ impl Language {
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             "java" => Some(Self::Java),
+            "php" | "phtml" => Some(Self::Php),
             "css" | "html" => Some(Self::Ui),
             _ => None,
         }
@@ -269,7 +275,7 @@ pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
         Language::Python => PYTHON,
         Language::Rust => RUST,
         Language::Java => JAVA,
-        Language::Ui => 0,
+        Language::Php | Language::Ui => 0,
     };
     match (language, word) {
         (Language::Node | Language::Java, "true" | "false" | "null")
@@ -281,7 +287,7 @@ pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
         return TokenClass::IDENT;
     };
     if KEYWORDS[index].1 & language_mask != 0 {
-        TokenClass(16 + index as u32)
+        TokenClass::keyword(index)
     } else {
         TokenClass::IDENT
     }
@@ -384,6 +390,7 @@ mod tests {
             ("py", Language::Python),
             ("rs", Language::Rust),
             ("java", Language::Java),
+            ("php phtml", Language::Php),
             ("css html", Language::Ui),
         ] {
             for extension in extensions.split_whitespace() {

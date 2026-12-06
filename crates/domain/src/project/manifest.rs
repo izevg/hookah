@@ -1,6 +1,6 @@
 //! `Manifest` value object.
 //!
-//! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`, `build.gradle`): its path and
+//! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`, `build.gradle`, `composer.json`, `mago.toml`): its path and
 //! the ecosystem it implies. It does not parse file contents; adapters do that.
 
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ impl Manifest {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ecosystem = match path.file_name()?.to_str()? {
             "package.json" => Ecosystem::Node,
+            "composer.json" | "mago.toml" => Ecosystem::Php,
             "pyproject.toml" => Ecosystem::Python,
             "Cargo.toml" => Ecosystem::Rust,
             "pom.xml"
@@ -57,6 +58,10 @@ mod tests {
         assert_eq!(node.ecosystem, Ecosystem::Node);
         let py = Manifest::from_path(Path::new("/p/pyproject.toml")).unwrap();
         assert_eq!(py.ecosystem, Ecosystem::Python);
+        for name in ["composer.json", "mago.toml"] {
+            let php = Manifest::from_path(&Path::new("/p").join(name)).unwrap();
+            assert_eq!(php.ecosystem, Ecosystem::Php, "{name}");
+        }
         for name in [
             "pom.xml",
             "build.gradle",

@@ -1,0 +1,262 @@
+use std::time::Duration;
+
+use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, MissingTool, Tool, Toolchain};
+
+use super::config::{Config, PsalmUnused};
+
+pub(super) fn toolchain(config: &Config<'_>) -> Toolchain {
+    let mut checks = Checks {
+        config,
+        tools: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mago = config.file(&["mago.toml"]).is_some();
+    let phpcs = config.phpcs().is_some() || config.package(&["squizlabs/php_codesniffer"]);
+    let phpstan_config = config.file(&["phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"]);
+    let phpstan =
+        phpstan_config.is_some() || config.package(&["phpstan/phpstan", "larastan/larastan"]);
+    let psalm_config = config.file(&["psalm.xml", "psalm.xml.dist"]);
+    let psalm = psalm_config.is_some() || config.package(&["vimeo/psalm"]);
+
+    checks.choose(
+        CheckKind::Format,
+        &[
+            Candidate::files(mago, "mago", &["fmt"], "carthage-software/mago"),
+            Candidate::files(
+                config.file(&["pint.json"]).is_some() || config.package(&["laravel/pint"]),
+                "pint",
+                &["--quiet"],
+                "laravel/pint",
+            ),
+            Candidate::files(
+                config
+                    .file(&[".php-cs-fixer.php", ".php-cs-fixer.dist.php"])
+                    .is_some()
+                    || config.package(&["friendsofphp/php-cs-fixer"]),
+                "php-cs-fixer",
+                &["fix", "--quiet", "--using-cache=yes"],
+                "friendsofphp/php-cs-fixer",
+            ),
+            Candidate::files(
+                config.file(&["ecs.php"]).is_some()
+                    || config.package(&["symplify/easy-coding-standard"]),
+                "ecs",
+                &["check", "--fix", "--no-progress-bar"],
+                "symplify/easy-coding-standard",
+            ),
+            Candidate::files(phpcs, "phpcbf", &[], "squizlabs/php_codesniffer"),
+        ],
+    );
+    checks.choose(
+        CheckKind::Lint,
+        &[
+            Candidate::files(
+                mago,
+                "mago",
+                &["lint", "--reporting-format=json"],
+                "carthage-software/mago",
+            ),
+            Candidate::files(
+                phpcs,
+                "phpcs",
+                &["--report=json", "-q"],
+                "squizlabs/php_codesniffer",
+            ),
+        ],
+    );
+
+    // PHPStan loads configured extensions such as shipmonk/dead-code-detector and phpat/phpat
+    // itself. Keep its configured paths for project-wide symbol and dependency analysis.
+    let mut stan = Candidate::project(
+        phpstan,
+        "phpstan",
+        &["analyse", "--error-format=json", "--no-progress"],
+        "phpstan/phpstan",
+    );
+    if let Some(path) = phpstan_config {
+        stan = stan.option(format!("--configuration={path}"));
+    }
+    if !phpstan_config.is_some_and(|path| config.phpstan_uses_configured_paths(path)) {
+        stan = stan.with_targets();
+    }
+    let psalm_unused = psalm_config.map_or(PsalmUnused::Disabled, |path| config.psalm_unused(path));
+    let mut psalm_typecheck = Candidate::project(
+        psalm,
+        "psalm",
+        &["--output-format=json", "--no-progress"],
+        "vimeo/psalm",
+    );
+    if psalm_unused == PsalmUnused::Implicit {
+        // Psalm 5 defaults to disabled, while Psalm 6 enables unused-code detection.
+        psalm_typecheck = psalm_typecheck.option("--find-dead-code".into());
+    }
+    let typecheck = checks.choose(
+        CheckKind::Typecheck,
+        &[
+            stan,
+            psalm_typecheck,
+            Candidate::project(
+                mago,
+                "mago",
+                &["analyze", "--reporting-format=json"],
+                "carthage-software/mago",
+            ),
+        ],
+    );
+    if typecheck != Some("psalm") && psalm_unused != PsalmUnused::Disabled {
+        checks.choose(
+            CheckKind::Unused,
+            &[Candidate::project(
+                true,
+                "psalm",
+                &["--find-dead-code", "--output-format=json", "--no-progress"],
+                "vimeo/psalm",
+            )],
+        );
+    }
+
+    let deptrac_config = config.file(&["deptrac.yaml", "deptrac.yml", "deptrac.php"]);
+    let mut deptrac = Candidate::project(
+        deptrac_config.is_some() || config.package(&["deptrac/deptrac", "qossmic/deptrac"]),
+        "deptrac",
+        &["analyse", "--formatter=json", "--no-progress"],
+        "deptrac/deptrac",
+    );
+    if let Some(path) = deptrac_config {
+        deptrac = deptrac.option(format!("--config-file={path}"));
+    }
+    checks.choose(
+        CheckKind::Architecture,
+        &[
+            Candidate::project(
+                mago && config.guard(),
+                "mago",
+                &["guard", "--reporting-format=json"],
+                "carthage-software/mago",
+            ),
+            deptrac,
+        ],
+    );
+    checks.choose(
+        CheckKind::Test,
+        &[
+            Candidate::files(
+                config.package(&["pestphp/pest"])
+                    || (config.root.join("tests/Pest.php").is_file()
+                        && config.local("pest").is_some()),
+                "pest",
+                &["--colors=never"],
+                "pestphp/pest",
+            ),
+            Candidate::files(
+                config.file(&["phpunit.xml", "phpunit.xml.dist"]).is_some()
+                    || config.package(&["phpunit/phpunit"]),
+                "phpunit",
+                &["--colors=never"],
+                "phpunit/phpunit",
+            ),
+        ],
+    );
+
+    let infection_config =
+        config.file(&["infection.json5", "infection.json", "infection.json.dist"]);
+    // Infection's diff and file filters are mutually exclusive. The file filter also covers
+    // test-only changes, where Git has no changed production lines to mutate.
+    let mut infection = Candidate::project(
+        infection_config.is_some() || config.package(&["infection/infection"]),
+        "infection",
+        &[
+            "--no-interaction",
+            "--threads=max",
+            "--show-mutations",
+            "--logger-json=php://stdout",
+        ],
+        "infection/infection",
+    );
+    if let Some(path) = infection_config {
+        infection = infection.option(format!("--configuration={path}"));
+    }
+    infection.args.push(Arg::TargetsJoined {
+        prefix: "--filter=".into(),
+        separator: ",".into(),
+    });
+    checks.choose(CheckKind::Mutation, &[infection]);
+
+    Toolchain::new(checks.tools).with_missing(checks.missing)
+}
+
+struct Checks<'a> {
+    config: &'a Config<'a>,
+    tools: Vec<Tool>,
+    missing: Vec<MissingTool>,
+}
+
+impl Checks<'_> {
+    fn choose(&mut self, kind: CheckKind, candidates: &[Candidate]) -> Option<&'static str> {
+        for candidate in candidates.iter().filter(|candidate| candidate.configured) {
+            if let Some(program) = self.config.binary(candidate.name) {
+                let timeout = match kind {
+                    CheckKind::Format | CheckKind::Slop => 30,
+                    CheckKind::Lint => 60,
+                    CheckKind::Typecheck | CheckKind::Architecture | CheckKind::Unused => 120,
+                    CheckKind::Test => 300,
+                    CheckKind::Mutation => 480,
+                };
+                self.tools.push(Tool {
+                    kind,
+                    name: candidate.name.into(),
+                    command: CommandSpec::new(
+                        program.to_string_lossy(),
+                        candidate.args.clone(),
+                        self.config.root,
+                        Duration::from_secs(timeout),
+                    ),
+                });
+                return Some(candidate.name);
+            }
+            self.missing.push(MissingTool::new(
+                candidate.name, kind,
+                if candidate.name == "mago" {
+                    "provide a native mago binary on PATH or initialize the project's Composer Mago installation".into()
+                } else if self.config.package(&[candidate.package]) {
+                    "run composer install".into()
+                } else {
+                    format!("provide {} on PATH or add {} to Composer", candidate.name, candidate.package)
+                },
+            ));
+        }
+        None
+    }
+}
+
+struct Candidate {
+    configured: bool,
+    name: &'static str,
+    args: Vec<Arg>,
+    package: &'static str,
+}
+
+impl Candidate {
+    fn project(configured: bool, name: &'static str, args: &[&str], package: &'static str) -> Self {
+        Self {
+            configured,
+            name,
+            package,
+            args: args.iter().map(|arg| Arg::Literal((*arg).into())).collect(),
+        }
+    }
+
+    fn files(configured: bool, name: &'static str, args: &[&str], package: &'static str) -> Self {
+        Self::project(configured, name, args, package).with_targets()
+    }
+
+    fn option(mut self, option: String) -> Self {
+        self.args.push(Arg::Literal(option));
+        self
+    }
+
+    fn with_targets(mut self) -> Self {
+        self.args.extend([Arg::Literal("--".into()), Arg::Targets]);
+        self
+    }
+}

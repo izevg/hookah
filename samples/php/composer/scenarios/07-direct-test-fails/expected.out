@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before finishing.
+tests/Unit/Billing/InvoiceTest.php:14: Failed asserting that 115 is identical to 116.

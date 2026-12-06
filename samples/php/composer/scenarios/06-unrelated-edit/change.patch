@@ -1,0 +1,9 @@
+--- a/src/Billing/Currency.php
++++ b/src/Billing/Currency.php
+@@ -7,5 +7,5 @@
+ enum Currency: string
+ {
+     case Euro = 'EUR';
+-    case Dollar = 'USD';
++    case Pound = 'GBP';
+ }

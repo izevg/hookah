@@ -1,0 +1,232 @@
+mod symbols;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use hookah_domain::project::Ecosystem;
+use hookah_domain::toolchain::{MutationSelection, TestSelection};
+
+use super::config::Config;
+use symbols::Symbols;
+
+pub(super) fn is_test(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.iter().any(|part| part == "tests" || part == "test"))
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("Test.php") || name == "Pest.php")
+}
+
+fn is_pest_bootstrap(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "Pest.php")
+}
+
+pub(super) fn tests(root: &Path, changed: &[PathBuf]) -> TestSelection {
+    let config = Config::load(root);
+    let changed = changed
+        .iter()
+        .filter_map(|file| relative(root, file))
+        .filter(|path| !is_pest_bootstrap(path));
+    let (tests, sources): (Vec<_>, Vec<_>) = changed.partition(|file| is_test(file));
+    let mut selected: BTreeSet<_> = tests
+        .into_iter()
+        .filter(|path| root.join(path).is_file())
+        .collect();
+    if !sources.is_empty() {
+        let source_roots = source_roots(&config);
+        let sources: Vec<_> = sources
+            .into_iter()
+            .map(|path| PhpFile::read(root, path))
+            .collect();
+        for path in test_files(&config)
+            .into_iter()
+            .filter(|path| !is_pest_bootstrap(path))
+        {
+            let test = PhpFile::read(root, path);
+            if sources
+                .iter()
+                .any(|source| related(source, &test, &source_roots))
+            {
+                selected.insert(test.path);
+            }
+        }
+    }
+    TestSelection::from_targets(selected.into_iter().map(render).collect())
+}
+
+pub(super) fn mutants(root: &Path, changed_tests: &[PathBuf]) -> MutationSelection {
+    let config = Config::load(root);
+    let tests: Vec<_> = changed_tests
+        .iter()
+        .filter_map(|file| relative(root, file))
+        .filter(|file| is_test(file) && !is_pest_bootstrap(file) && root.join(file).is_file())
+        .map(|file| PhpFile::read(root, file))
+        .collect();
+    if tests.is_empty() {
+        return MutationSelection::None;
+    }
+    let source_roots = source_roots(&config);
+    let source_paths = php_files(&config, &[PathBuf::new()]);
+    let selected = source_paths
+        .into_iter()
+        .filter(|path| !is_test(path))
+        .filter_map(|path| {
+            let source = PhpFile::read(root, path);
+            tests
+                .iter()
+                .any(|test| related(&source, test, &source_roots))
+                .then_some(source.path)
+        })
+        .map(render)
+        .filter(|path| !path.contains(','))
+        .collect();
+    MutationSelection::from_targets(selected)
+}
+
+pub(super) fn project_paths(root: &Path) -> Vec<String> {
+    php_files(&Config::load(root), &[PathBuf::new()])
+        .into_iter()
+        .map(render)
+        .collect()
+}
+
+fn relative(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = if path.is_absolute() {
+        path.strip_prefix(root).ok()?
+    } else {
+        path
+    };
+    if !Ecosystem::Php.can_check(path) {
+        return None;
+    }
+    super::config::project_relative(path.to_str()?)
+}
+
+fn render(path: PathBuf) -> String {
+    path.iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn source_roots(config: &Config<'_>) -> Vec<PathBuf> {
+    let mut roots: Vec<_> = config.psr4_roots(false).collect();
+    roots.extend(["src", "app", "lib"].map(PathBuf::from));
+    roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    roots
+}
+
+fn test_files(config: &Config<'_>) -> BTreeSet<PathBuf> {
+    let mut roots: Vec<_> = config.psr4_roots(true).collect();
+    roots.extend(["tests", "test"].map(PathBuf::from));
+    let mut files = php_files(config, &roots);
+    // Also allow conventional *Test.php files in a flat project.
+    if let Ok(entries) = fs::read_dir(config.root) {
+        files.extend(entries.flatten().filter_map(|entry| {
+            let path = PathBuf::from(entry.file_name());
+            (is_test(&path) && entry.file_type().is_ok_and(|kind| kind.is_file())).then_some(path)
+        }));
+    }
+    files
+}
+
+fn php_files(config: &Config<'_>, roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let vendor = config
+        .composer
+        .pointer("/config/vendor-dir")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("vendor");
+    let vendor = super::config::project_relative(vendor).filter(|p| !p.as_os_str().is_empty());
+    let bin = config
+        .bin_dir
+        .strip_prefix(config.root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty());
+    let mut directories = roots.to_vec();
+    let mut visited = BTreeSet::new();
+    let mut files = BTreeSet::new();
+    while let Some(dir) = directories.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(config.root.join(&dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || vendor.as_ref() == Some(&path)
+                || bin == Some(path.as_path())
+            {
+                continue;
+            }
+            if let Ok(kind) = entry.file_type() {
+                if kind.is_dir()
+                    && !matches!(
+                        name.as_ref(),
+                        "vendor" | "node_modules" | "build" | "coverage"
+                    )
+                    && !config.root.join(&path).join("composer.json").is_file()
+                    && !config.root.join(&path).join("mago.toml").is_file()
+                {
+                    directories.push(path);
+                } else if kind.is_file() && Ecosystem::Php.can_check(&path) {
+                    files.insert(path);
+                }
+            }
+        }
+    }
+    files
+}
+
+struct PhpFile {
+    path: PathBuf,
+    symbols: Symbols,
+}
+
+impl PhpFile {
+    fn read(root: &Path, path: PathBuf) -> Self {
+        let symbols = fs::read_to_string(root.join(&path))
+            .ok()
+            .map_or_else(Symbols::default, |text| Symbols::read(&text));
+        Self { path, symbols }
+    }
+}
+
+fn related(source: &PhpFile, test: &PhpFile, roots: &[PathBuf]) -> bool {
+    let Some(stem) = source.path.file_stem().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let suffix = roots
+        .iter()
+        .find_map(|root| source.path.strip_prefix(root).ok())
+        .unwrap_or(&source.path);
+    let expected = suffix.with_file_name(format!("{stem}Test.php"));
+    let test_path = test
+        .path
+        .iter()
+        .skip_while(|part| *part != "test" && *part != "tests")
+        .skip(1)
+        .collect::<PathBuf>();
+    let test_path = if test_path.as_os_str().is_empty() {
+        &test.path
+    } else {
+        &test_path
+    };
+    let mirror = test_path == &expected
+        || ["Unit", "Feature"].iter().any(|tier| {
+            test_path
+                .strip_prefix(tier)
+                .is_ok_and(|path| path == expected)
+        })
+        || ["", "Unit", "Feature"]
+            .iter()
+            .any(|tier| test_path == &Path::new(tier).join(format!("{stem}Test.php")));
+    mirror || test.symbols.references(&source.symbols, stem)
+}

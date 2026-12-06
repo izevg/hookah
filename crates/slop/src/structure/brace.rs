@@ -1,22 +1,29 @@
+use std::borrow::Cow;
+
 use hookah_domain::slop::FunctionMetrics;
 
 use super::{
     Delimiters, FunctionBody, Language, Lexed, Structure, SwallowedError, Token, angle_end, is,
-    parameter_count,
+    parameter_count, php,
 };
 
-struct Span<'a> {
-    start: usize,
-    body: usize,
-    end: usize,
-    name: &'a str,
-    params: u32,
+pub(super) struct Span<'a> {
+    pub(super) start: usize,
+    pub(super) body: usize,
+    pub(super) end: usize,
+    pub(super) name: &'a str,
+    pub(super) params: u32,
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
     let tokens = &lexed.tokens;
     let mut spans = functions(tokens, language, pairs);
     spans.sort_by_key(|span| span.start);
+    let php_arms = if language == Language::Php {
+        php::match_arms(tokens, pairs, &spans)
+    } else {
+        Vec::new()
+    };
     let mut spans = spans.into_iter().peekable();
     let mut result = Structure::default();
     let mut active: Vec<Active> = Vec::new();
@@ -76,8 +83,12 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         if token.is("}") {
             braces.pop();
         }
-        let kind = control(token.text, language);
-        if kind == Some(Control::Catch) {
+        let keyword = keyword(token.text, language);
+        let kind = control(&keyword, language);
+        let member = index
+            .checked_sub(1)
+            .is_some_and(|prior| member_access(tokens[prior].text, language));
+        if kind == Some(Control::Catch) && !member {
             let head = index + 1;
             let body = if is(tokens, head, "(") {
                 pairs.after_group(head)
@@ -102,19 +113,20 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         let mut nested_until = None;
         let mut trailing_while = false;
         if let Some(kind) = kind {
-            let member = index
-                .checked_sub(1)
-                .is_some_and(|prior| matches!(tokens[prior].text, "." | "?." | "::"));
             let in_header = active.last().is_some_and(|frame| index < frame.body);
             if !(member || in_header) {
-                trailing_while = token.is("while") && skip_while[index];
+                trailing_while = keyword == "while" && skip_while[index];
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
                 {
                     if is(tokens, body, "{") {
                         brace_controls[body] = Some(kind);
                     }
-                    if kind == Control::Do && is(tokens, end + 1, "while") {
+                    if kind == Control::Do
+                        && tokens
+                            .get(end + 1)
+                            .is_some_and(|token| keyword_eq(token, "while", language))
+                    {
                         skip_while[end + 1] = true;
                     }
                     if kind != Control::Catch {
@@ -126,7 +138,15 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
 
         if let Some(frame) = active.last().filter(|frame| index >= frame.body) {
             let function = &mut result.functions[frame.function];
-            if !trailing_while && decision(tokens, index, language, arm) {
+            if !trailing_while
+                && decision(
+                    tokens,
+                    index,
+                    &keyword,
+                    language,
+                    arm || php_arms.get(index) == Some(&true),
+                )
+            {
                 function.cc += 1;
             }
             if let Some(end) = nested_until {
@@ -161,12 +181,15 @@ enum Control {
 fn control(text: &str, language: Language) -> Option<Control> {
     match text {
         "if" => Some(Control::Conditional),
+        "elseif" if language == Language::Php => Some(Control::Conditional),
         "else" => Some(Control::Else),
         "while" | "for" | "loop" => Some(Control::Loop),
+        "foreach" if language == Language::Php => Some(Control::Loop),
         "do" if language != Language::Rust => Some(Control::Do),
         "switch" if language != Language::Rust => Some(Control::Match),
-        "match" if language == Language::Rust => Some(Control::Match),
+        "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
         "try" => Some(Control::Try),
+        "finally" if language == Language::Php => Some(Control::Try),
         "catch" | "finally" if language != Language::Rust => Some(Control::Catch),
         _ => None,
     }
@@ -181,7 +204,13 @@ fn control_body(
 ) -> Option<(usize, usize)> {
     let next = index + 1;
     let body = match (language, kind) {
-        (_, Control::Else) if is(tokens, next, "if") => return None,
+        (_, Control::Else)
+            if tokens
+                .get(next)
+                .is_some_and(|token| keyword_eq(token, "if", language)) =>
+        {
+            return None;
+        }
         (_, Control::Else | Control::Do) => next,
         (Language::Rust, Control::Conditional | Control::Loop | Control::Match) => {
             let mut body = next;
@@ -223,7 +252,9 @@ fn control_body(
         if token.is(";") {
             return Some((body, end));
         }
-        if token.is("}") || (end > body && token.line > tokens[end - 1].end_line) {
+        if token.is("}")
+            || (language != Language::Php && end > body && token.line > tokens[end - 1].end_line)
+        {
             return Some((body, end - 1));
         }
         if is(tokens, end, "{") {
@@ -236,10 +267,31 @@ fn control_body(
     None
 }
 
-fn decision(tokens: &[Token<'_>], at: usize, language: Language, arm: bool) -> bool {
-    let text = tokens[at].text;
+fn keyword(text: &str, language: Language) -> Cow<'_, str> {
+    if language == Language::Php && text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn keyword_eq(token: &Token<'_>, word: &str, language: Language) -> bool {
+    !token.literal()
+        && (token.text == word
+            || (language == Language::Php && token.text.eq_ignore_ascii_case(word)))
+}
+
+fn member_access(text: &str, language: Language) -> bool {
+    if language == Language::Php {
+        matches!(text, "->" | "?->" | "::" | "\\")
+    } else {
+        matches!(text, "." | "?." | "::")
+    }
+}
+
+fn decision(tokens: &[Token<'_>], at: usize, text: &str, language: Language, arm: bool) -> bool {
     let previous = at.checked_sub(1).map(|prior| tokens[prior]);
-    if previous.is_some_and(|token| matches!(token.text, "." | "?." | "::")) && text != "?" {
+    if previous.is_some_and(|token| member_access(token.text, language)) && text != "?" {
         return false;
     }
     match language {
@@ -247,6 +299,27 @@ fn decision(tokens: &[Token<'_>], at: usize, language: Language, arm: bool) -> b
         Language::Rust => {
             matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
                 || (arm && previous.is_some_and(|token| !token.is("_")))
+        }
+        Language::Php => {
+            arm || matches!(
+                text,
+                "if" | "elseif"
+                    | "for"
+                    | "foreach"
+                    | "while"
+                    | "do"
+                    | "case"
+                    | "catch"
+                    | "&&"
+                    | "||"
+                    | "and"
+                    | "or"
+                    | "??"
+                    | "??="
+            ) || (text == "?"
+                && previous.is_some_and(|token| {
+                    token.literal() || token.ident() || matches!(token.text, ")" | "]" | "}")
+                }))
         }
         // A do-while loop contributes one decision, at its 'do' token.
         Language::Node | Language::Java => {
@@ -357,7 +430,8 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
                 _ => {}
             }
         }
-        let function = match (language, text) {
+        let function = match (language, keyword(text, language).as_ref()) {
+            (Language::Php, "function" | "fn") => php::function(tokens, pairs, &ends, index),
             (Language::Rust, "fn") => rust_function(tokens, pairs, index),
             (Language::Rust, "|" | "||") if expression_prefix(tokens, index) => {
                 rust_closure(tokens, pairs, &ends, index)
@@ -1006,7 +1080,13 @@ mod tests {
             let lexed = lex(source, language);
 
             assert_eq!(
-                decision(&lexed.tokens, decision_index, language, false),
+                decision(
+                    &lexed.tokens,
+                    decision_index,
+                    lexed.tokens[decision_index].text,
+                    language,
+                    false
+                ),
                 expected,
                 "{source}"
             );

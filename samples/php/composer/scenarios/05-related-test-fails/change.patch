@@ -1,0 +1,10 @@
+--- a/src/Billing/Invoice.php
++++ b/src/Billing/Invoice.php
+@@ -15,6 +15,6 @@
+
+     public function total(): int
+     {
+-        return $this->subtotal + $this->delivery;
++        return $this->subtotal - $this->delivery;
+     }
+ }

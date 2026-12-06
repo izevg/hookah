@@ -1,0 +1,24 @@
+{
+    "name": "hookah/infection-sample",
+    "description": "A small billing fixture for mutation testing.",
+    "license": "Apache-2.0",
+    "type": "project",
+    "require": {
+        "php": "^8.3"
+    },
+    "require-dev": {
+        "infection/infection": "^0.35.15",
+        "phpunit/phpunit": "^12.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Shop\\": "src/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.3.0"
+        },
+        "sort-packages": true
+    }
+}

@@ -1,0 +1,7 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+src/Billing/Order.php:15:16: Unsafe use of error control operator `@`. [no-error-control-operator]
+src/Billing/Order.php was reformatted; re-read it before editing
+src/Billing/Order.php:15: [slop] warning: Suppresses PHP runtime errors [slop/escape-hatch]

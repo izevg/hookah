@@ -1,8 +1,29 @@
 # Configuration
 
-> Partly implemented. The `[env]`, `[slop]`, and `[update]` tables and `models` filtering
+> Partly implemented. The `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
 > work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
 > are planned for the same files.
+
+## Shell guard
+
+A completed shell command that targets a supported source file gets a model advisory to run
+`hookah check` manually. The shell hook runs no checks. The guard looks for explicit paths in
+shell output redirects, editor arguments, inline writes, and other common file-writing commands.
+It does not resolve variables or glob patterns. For a copy into a directory, use a trailing slash
+or an explicit target-directory option to identify the destination in the command text.
+
+The guard is on by default and applies independently of `models`. To disable it, add this table
+to the project, local, or user config:
+
+```toml
+[shell_guard]
+enabled = false
+```
+
+Local config overrides project config, which overrides the user default. The
+`HOOKAH_SHELL_GUARD` environment variable takes priority. It accepts `off`, `0`, or `false` to
+disable the advisory and `on`, `1`, or `true` to enable it. After upgrading, run
+`hookah setup <harness>` again to install the shell hooks or update the bundled plugin.
 
 ## Where configuration lives
 

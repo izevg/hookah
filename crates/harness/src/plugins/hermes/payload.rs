@@ -1,7 +1,7 @@
 //! Hermes plugin payload: the JSON the bundled plugin sends on stdin.
 //!
 //! ```json
-//! {"v": 1, "event": "start" | "edit" | "stop", "cwd": "/abs/dir", "files": ["a.py"],
+//! {"v": 1, "event": "start" | "edit" | "shell" | "stop", "cwd": "/abs/dir", "files": ["a.py"],
 //!  "session_id": "20260101_...", "already_continuing": false}
 //! ```
 //!
@@ -32,6 +32,7 @@ pub const VERSION: u32 = 1;
 struct Payload {
     v: u32,
     event: Event,
+    command: Option<String>,
     cwd: Option<PathBuf>,
     session_id: Option<String>,
     model: Option<String>,
@@ -46,6 +47,7 @@ struct Payload {
 enum Event {
     Start,
     Edit,
+    Shell,
     Stop,
 }
 
@@ -73,6 +75,9 @@ pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
     let invocation = match p.event {
         Event::Start => start_invocation(p.cwd, p.session_id),
         Event::Edit => edit(&p)?,
+        Event::Shell => {
+            crate::protocol::shell_invocation(p.command.as_deref(), p.cwd, p.session_id)
+        }
         Event::Stop => {
             let root = p
                 .cwd

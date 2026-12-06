@@ -190,6 +190,27 @@ impl ProjectEnv {
     }
 }
 
+/// Resolves the shell advisory switch without preparing any tool environment.
+pub fn shell_guard_enabled(dir: Option<&Path>, host: &Host) -> bool {
+    if let Some(value) = (host.var)("HOOKAH_SHELL_GUARD") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" | "1" | "true" => return true,
+            "off" | "0" | "false" => return false,
+            _ => {}
+        }
+    }
+    let enabled = |path: &Path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        file::parse(&text).ok()?.shell_guard.enabled
+    };
+    let root = dir.map(|dir| roots(dir).0);
+    root.and_then(|root| {
+        enabled(&root.join(LOCAL_FILE)).or_else(|| enabled(&root.join(PROJECT_FILE)))
+    })
+    .or_else(|| host.user_config().as_deref().and_then(enabled))
+    .unwrap_or(true)
+}
+
 /// Resolves the environment for tools that run in `dir`.
 pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());

@@ -6,6 +6,7 @@
 pub mod changes;
 pub mod phase;
 pub mod role;
+pub mod shell;
 
 pub use changes::{ChangeSet, ChangedLines, LineRange, ProjectChanges};
 pub use phase::{Phase, TestRun};

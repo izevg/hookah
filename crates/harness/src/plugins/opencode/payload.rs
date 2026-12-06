@@ -1,7 +1,7 @@
 //! opencode plugin payload: the JSON the bundled plugin sends on stdin.
 //!
 //! ```json
-//! {"v": 1, "event": "start" | "edit" | "stop", "cwd": "/abs/dir", "files": ["a.ts"],
+//! {"v": 1, "event": "start" | "edit" | "shell" | "stop", "cwd": "/abs/dir", "files": ["a.ts"],
 //!  "session_id": "ses_...", "already_continuing": false}
 //! ```
 //!
@@ -32,6 +32,7 @@ pub const VERSION: u32 = 1;
 struct Payload {
     v: u32,
     event: Event,
+    command: Option<String>,
     cwd: Option<PathBuf>,
     session_id: Option<String>,
     model: Option<String>,
@@ -46,6 +47,7 @@ struct Payload {
 enum Event {
     Start,
     Edit,
+    Shell,
     Stop,
 }
 
@@ -78,6 +80,9 @@ pub fn parse_event_for(stdin: &str, harness: &str) -> Result<Parsed, PayloadErro
     let invocation = match p.event {
         Event::Start => start_invocation(p.cwd, p.session_id),
         Event::Edit => edit(&p)?,
+        Event::Shell => {
+            crate::protocol::shell_invocation(p.command.as_deref(), p.cwd, p.session_id)
+        }
         Event::Stop => {
             let root = p
                 .cwd

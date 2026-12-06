@@ -25,6 +25,7 @@ struct Payload {
 
 #[derive(Deserialize)]
 struct ToolInput {
+    command: Option<String>,
     file_path: Option<PathBuf>,
     patch_text: Option<String>,
 }
@@ -39,6 +40,16 @@ pub(super) fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
         ..ModelHint::default()
     };
     let invocation = match payload.hook_event_name.as_deref() {
+        Some("PostToolUse") if matches!(payload.tool_name.as_deref(), Some("Bash" | "Shell")) => {
+            crate::protocol::shell_invocation(
+                payload
+                    .tool_input
+                    .as_ref()
+                    .and_then(|input| input.command.as_deref()),
+                payload.cwd.clone(),
+                payload.session_id.clone(),
+            )
+        }
         Some("PostToolUse") => edit(&payload)?,
         Some("SessionStart") => start_invocation(payload.cwd, payload.session_id),
         Some("Stop") => {

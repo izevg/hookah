@@ -51,28 +51,36 @@ const fn hook(event: &'static str, matcher: Option<&'static str>, timeout: i64) 
 const CLAUDE: &[HookSpec] = &[
     hook("SessionStart", Some("startup|resume"), 30),
     hook("PostModelSwitch", None, 30),
-    hook("PostToolUse", Some("Edit|Write|MultiEdit|NotebookEdit"), 30),
+    hook(
+        "PostToolUse",
+        Some("Edit|Write|MultiEdit|NotebookEdit|Bash"),
+        30,
+    ),
     hook("Stop", None, 120),
     hook("SubagentStop", None, 120),
 ];
 const CODEX: &[HookSpec] = &[
     hook("SessionStart", Some("startup|resume"), 30),
-    hook("PostToolUse", Some("^apply_patch$"), 30),
+    hook(
+        "PostToolUse",
+        Some("^(apply_patch|Bash|shell|exec_command)$"),
+        30,
+    ),
     hook("Stop", None, 120),
 ];
 const QODER: &[HookSpec] = &[
     hook("SessionStart", None, 30),
-    hook("PostToolUse", Some("Write|Edit"), 30),
+    hook("PostToolUse", Some("Write|Edit|Bash"), 30),
     hook("Stop", None, 120),
 ];
 const ZCODE: &[HookSpec] = &[
     hook("SessionStart", Some("startup|resume"), 30),
-    hook("PostToolUse", Some("Write|Edit|ApplyPatch"), 30),
+    hook("PostToolUse", Some("Write|Edit|ApplyPatch|Bash"), 30),
     hook("Stop", None, 120),
 ];
 const KIMI: &[HookSpec] = &[
     hook("SessionStart", Some("startup|resume"), 30),
-    hook("PostToolUse", Some("Write|Edit"), 30),
+    hook("PostToolUse", Some("Write|Edit|Shell"), 30),
 ];
 
 const ANTIGRAVITY: &[HookSpec] = &[
@@ -89,6 +97,8 @@ const ANTIGRAVITY: &[HookSpec] = &[
 const CURSOR: &[HookSpec] = &[
     hook("sessionStart", None, 30),
     hook("afterFileEdit", None, 30),
+    hook("afterShellExecution", None, 30),
+    hook("postToolUse", Some("^Shell$"), 30),
     hook("stop", None, 120),
 ];
 
@@ -384,7 +394,7 @@ mod tests {
         assert_eq!(Target::Qoder.hooks().len(), 3);
         assert_eq!(Target::Zcode.hooks().len(), 3);
         assert_eq!(Target::Kimi.hooks().len(), 2);
-        assert_eq!(Target::Cursor.hooks().len(), 3);
+        assert_eq!(Target::Cursor.hooks().len(), 5);
         assert!(Target::Opencode.hooks().is_empty());
         assert!(Target::Hermes.hooks().is_empty());
         assert!(Target::Pi.hooks().is_empty());

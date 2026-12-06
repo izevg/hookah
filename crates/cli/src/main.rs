@@ -259,6 +259,7 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
         .map_or_else(|| "hook".to_owned(), |v| v.get_name().to_owned());
     enum DiagnosticScopes {
         Evaluate(Vec<PathBuf>),
+        ShellAdvisory,
         NoPendingFeedback,
         FeedbackUnavailable(String),
     }
@@ -284,6 +285,9 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             hooks::model::edit_dir(&req).to_path_buf(),
                         ]),
                     ),
+                    antigravity::Event::ShellCommand { .. } => {
+                        ("shell", DiagnosticScopes::ShellAdvisory)
+                    }
                     antigravity::Event::BeforeModel => (
                         "before-model",
                         match hooks::antigravity::before_model_scopes(
@@ -370,6 +374,9 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             discover_stop_scopes(&ports, std::slice::from_ref(&request.root)),
                         )
                     }
+                    Invocation::ShellCommand { .. } => {
+                        return ("shell", parsed.model, DiagnosticScopes::ShellAdvisory);
+                    }
                     Invocation::Ignore if parsed.model.model_switch => (
                         "model-switch",
                         parsed.model.cwd.clone().into_iter().collect(),
@@ -389,6 +396,12 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
             return 1;
         }
     };
+    if matches!(scopes, DiagnosticScopes::ShellAdvisory) {
+        print_out(&format!(
+            "harness: {harness_name}\nevent: {event}\nmodels: bypassed for shell advisories\nShell advisories use [shell_guard] and HOOKAH_SHELL_GUARD.\n"
+        ));
+        return 0;
+    }
     let resolved =
         hooks::model::resolve_model_with_source(&harness_name, &hint).map(|(id, source)| {
             let label = match source {
@@ -404,6 +417,7 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
         .as_ref()
         .map(|(id, source)| (id.as_str(), source.as_str()));
     match scopes {
+        DiagnosticScopes::ShellAdvisory => {}
         DiagnosticScopes::NoPendingFeedback => {
             print_out(&render::hook_model_check_note(
                 &harness_name,
@@ -547,6 +561,18 @@ fn run_harness(name: &str, harness: &dyn Harness, stdin: &str, limit: usize) -> 
         Ok(parsed) => parsed,
         Err(e) => return warning(e.to_string()),
     };
+    if let Invocation::ShellCommand { command, cwd, .. } = &parsed.invocation {
+        return hooks::shell::advisory(command, cwd.as_deref()).map_or_else(
+            Response::silent,
+            |text| {
+                let mut outcome = Outcome::pass();
+                outcome
+                    .notices
+                    .push(hookah_domain::verdict::Notice::Advisory(text));
+                harness.render(&parsed.invocation, &outcome)
+            },
+        );
+    }
     let invocation = parsed.invocation.canonical();
     let gate = hooks::model::ModelGate::new(name, &parsed.model);
     // Record/refresh the active session model at event arrival so slow checks on an older edit
@@ -562,7 +588,10 @@ fn run_invocation(
     limit: usize,
     gate: &hooks::model::ModelGate<'_>,
 ) -> Outcome {
-    if matches!(invocation, Invocation::Ignore) {
+    if matches!(
+        invocation,
+        Invocation::Ignore | Invocation::ShellCommand { .. }
+    ) {
         return Outcome::pass();
     }
     let adapters = wiring::build();
@@ -588,7 +617,7 @@ fn run_invocation(
             outcome.notices.extend(update::session_start_notice());
             outcome
         }
-        Invocation::Ignore => Outcome::pass(),
+        Invocation::Ignore | Invocation::ShellCommand { .. } => Outcome::pass(),
     }
 }
 

@@ -31,3 +31,4 @@ pub mod update;
 pub mod verdict;
 
 pub use finding::slop;
+pub use session::shell;

@@ -145,7 +145,7 @@ reports results in the format that harness expects. The table shows the integrat
 | Harness     | Integration point                                   | Feedback channel                         |
 |-------------|-----------------------------------------------------|------------------------------------------|
 | Claude Code | `PostToolUse` (`Edit\|Write\|MultiEdit`), `Stop`    | exit code 2 + stderr                     |
-| Codex CLI   | `PostToolUse` (`apply_patch`), `Stop` in `config.toml` / `hooks.json` | JSON `decision: block` + `reason` |
+| Codex CLI   | `PostToolUse` (`apply_patch` and shell tools), `Stop` in `config.toml` / `hooks.json` | JSON `decision: block` + `reason`, `additionalContext` for shell advisories |
 | opencode    | bundled plugin (`hookah plugin opencode`): `tool.execute.after`, `session.idle` | appended tool output (edit), injected message (stop) |
 | Hermes Agent | bundled plugin (`hookah setup hermes`): `transform_tool_result` (`write_file`, `patch`), `pre_verify`, `on_session_start` | tool result field (edit), `continue` directive (stop) |
 | Pi          | bundled extension (`hookah plugin pi`): `tool_result`, `agent_end` | appended tool result (edit), injected message (stop) |
@@ -154,7 +154,7 @@ reports results in the format that harness expects. The table shows the integrat
 | Antigravity CLI | `SessionStart`, `PostToolUse`, `PreInvocation`, `Stop` in `hooks.json` | one-time edit context; JSON `decision: continue` at stop |
 | Qoder       | `PostToolUse` (`Write\|Edit`), `Stop` in `.qoder/settings.json` | `additionalContext` (edit), exit 2 + stderr (stop) |
 | ZCode       | `SessionStart`, `PostToolUse` (`Write\|Edit\|ApplyPatch`), `Stop` in `.zcode/config.json` | `additionalContext` (edit), JSON `decision: block` + `reason` (stop) |
-| Cursor      | `afterFileEdit`, `stop`, `sessionStart` in `.cursor/hooks.json` (IDE and `cursor-agent`) | `followup_message` (stop); the edit hook cannot reach the model |
+| Cursor      | `afterFileEdit`, `afterShellExecution`, `postToolUse`, `stop`, `sessionStart` in `.cursor/hooks.json` | `followup_message` at stop, `additional_context` for shell advisories |
 | Orca        | the hooks of the agent it runs, plus a bundled Orca plugin (`hookah plugin orca --out <dir>`): status bar, sidebar panel, palette commands | per hosted agent; plugin shows the verdict per worktree |
 | T3 Code     | the hooks of the agent it runs, plus a local web dashboard (`hookah ui --install-t3`) opened inside T3 Code's Browser panel | per hosted agent; dashboard shows checks, sloppiness, worktrees, and setup |
 

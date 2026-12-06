@@ -94,6 +94,9 @@ fn strip_groups(groups: &mut ArrayOfTables, name: &str) -> bool {
 
 /// Updates every hookah hook of the event in place, or appends a new group when there is none.
 fn upsert(groups: &mut ArrayOfTables, spec: &HookSpec, name: &str, command: &str) {
+    if let Some(matcher) = spec.matcher.filter(|_| spec.event == "PostToolUse") {
+        move_shared_hooks(groups, matcher, name);
+    }
     let mut found = false;
     for group in groups.iter_mut() {
         let mut touched = false;
@@ -139,6 +142,42 @@ fn upsert(groups: &mut ArrayOfTables, spec: &HookSpec, name: &str, command: &str
     }
 }
 
+fn move_shared_hooks(groups: &mut ArrayOfTables, matcher: &str, name: &str) {
+    let mut moved = ArrayOfTables::new();
+    let ours = |hook: &Table| {
+        hook.get("command")
+            .and_then(Item::as_str)
+            .is_some_and(|c| mentions_hookah(c, name))
+    };
+    for group in groups.iter_mut() {
+        if group
+            .get("matcher")
+            .and_then(Item::as_str)
+            .is_none_or(|old| matches!(old, "" | "*") || old == matcher)
+        {
+            continue;
+        }
+        let Some(hooks) = group
+            .get_mut("hooks")
+            .and_then(Item::as_array_of_tables_mut)
+        else {
+            continue;
+        };
+        if hooks.iter().any(|hook| !ours(hook)) {
+            for hook in hooks.iter().filter(|hook| ours(hook)) {
+                moved.push(hook.clone());
+            }
+            hooks.retain(|hook| !ours(hook));
+        }
+    }
+    if !moved.is_empty() {
+        let mut group = Table::new();
+        group["matcher"] = value(matcher);
+        group["hooks"] = Item::ArrayOfTables(moved);
+        groups.push(group);
+    }
+}
+
 /// Sets a string key, keeping the existing formatting when the value is already right.
 pub(super) fn set_str(table: &mut Table, key: &str, new: &str) {
     if table.get(key).and_then(Item::as_str) != Some(new) {
@@ -176,7 +215,7 @@ command = \"/bin/hookah hook codex\"
 timeout = 30
 
 [[hooks.PostToolUse]]
-matcher = \"^apply_patch$\"
+matcher = \"^(apply_patch|Bash|shell|exec_command)$\"
 
 [[hooks.PostToolUse.hooks]]
 type = \"command\"
@@ -232,7 +271,7 @@ timeout = 120
         assert_eq!(post.len(), 1);
         assert_eq!(
             post.get(0).unwrap()["matcher"].as_str(),
-            Some("^apply_patch$")
+            Some("^(apply_patch|Bash|shell|exec_command)$")
         );
     }
 
@@ -242,7 +281,19 @@ timeout = 120
         let text = run(Some(existing)).unwrap();
         let doc: DocumentMut = text.parse().unwrap();
         let post = doc["hooks"]["PostToolUse"].as_array_of_tables().unwrap();
-        assert_eq!(post.get(0).unwrap()["matcher"].as_str(), Some("x"));
+        assert_eq!(post.len(), 2);
+        let other = post.get(0).unwrap();
+        assert_eq!(other["matcher"].as_str(), Some("x"));
+        assert_eq!(other["hooks"].as_array_of_tables().unwrap().len(), 1);
+        let ours = post.get(1).unwrap();
+        assert_eq!(
+            ours["matcher"].as_str(),
+            Some("^(apply_patch|Bash|shell|exec_command)$")
+        );
+        assert_eq!(
+            ours["hooks"].as_array_of_tables().unwrap().get(0).unwrap()["command"].as_str(),
+            Some(CMD)
+        );
     }
 
     #[test]

@@ -61,11 +61,18 @@ fn upsert(entries: &mut Vec<Value>, spec: &HookSpec, name: &str, command: &str) 
         if ours {
             entry.insert("command".into(), json!(command));
             entry.insert("timeout".into(), json!(spec.timeout));
+            if let Some(matcher) = spec.matcher {
+                entry.insert("matcher".into(), json!(matcher));
+            }
             found = true;
         }
     }
     if !found {
-        entries.push(json!({ "command": command, "timeout": spec.timeout }));
+        let mut entry = json!({ "command": command, "timeout": spec.timeout });
+        if let Some(matcher) = spec.matcher {
+            entry["matcher"] = json!(matcher);
+        }
+        entries.push(entry);
     }
 }
 
@@ -89,6 +96,8 @@ mod tests {
             json!({"version": 1, "hooks": {
                 "sessionStart": entry(30),
                 "afterFileEdit": entry(30),
+                "afterShellExecution": entry(30),
+                "postToolUse": [{"command": CMD, "timeout": 30, "matcher": "^Shell$"}],
                 "stop": entry(120),
             }})
         );

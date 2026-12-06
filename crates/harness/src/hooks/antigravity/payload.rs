@@ -6,9 +6,8 @@ use serde::Deserialize;
 
 use crate::protocol::{ModelHint, PayloadError, canonical_dir, clean_model, clean_transcript};
 
-/// The file-writing tools whose completed edit should be checked.
-pub const EDIT_TOOLS: &str =
-    "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$";
+/// The file and shell tools handled after execution.
+pub const EDIT_TOOLS: &str = "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command)$";
 
 /// The events configured by setup, distinguished by their event-specific fields.
 #[derive(Debug, Eq, PartialEq)]
@@ -17,6 +16,8 @@ pub enum Event {
     Start,
     /// Check a successful workspace edit and queue its response for the model.
     Edit(EditRequest),
+    /// A shell tool completed successfully in a workspace.
+    ShellCommand { command: String, root: PathBuf },
     /// Deliver queued edit feedback just before a model call.
     BeforeModel,
     /// Run the stop phase only when the conversation reaches an ordinary, fully idle stop.
@@ -49,6 +50,7 @@ struct Input {
     model: Option<String>,
     transcript_path: Option<PathBuf>,
     last_user_input: Option<String>,
+    #[serde(alias = "tool_call")]
     tool_call: Option<ToolCall>,
     step_idx: Option<usize>,
     invocation_num: Option<usize>,
@@ -68,6 +70,10 @@ struct ToolCall {
 #[serde(rename_all = "PascalCase")]
 struct ToolArgs {
     target_file: Option<PathBuf>,
+    #[serde(alias = "commandLine", alias = "command_line")]
+    command_line: Option<String>,
+    #[serde(alias = "cwd", alias = "WorkingDirectory", alias = "workingDirectory")]
+    cwd: Option<PathBuf>,
     path: Option<PathBuf>,
     #[serde(default)]
     is_artifact: bool,
@@ -76,13 +82,21 @@ struct ToolArgs {
 /// Reads the native Antigravity contract. There is no common event-name field.
 pub fn parse(stdin: &str) -> Result<Payload, PayloadError> {
     let input: Input = serde_json::from_str(stdin).map_err(|e| PayloadError(e.to_string()))?;
+    let shell = input
+        .tool_call
+        .as_ref()
+        .is_some_and(|tool| tool.name == "run_command");
     let mut roots = Vec::new();
     for path in input
         .workspace_paths
         .iter()
         .filter(|path| path.is_absolute())
     {
-        let root = canonical_dir(path);
+        let root = if shell {
+            normalize(path)
+        } else {
+            canonical_dir(path)
+        };
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -106,8 +120,8 @@ pub fn parse(stdin: &str) -> Result<Payload, PayloadError> {
         input
             .tool_call
             .filter(|_| input.error.as_deref().is_none_or(str::is_empty))
-            .and_then(|tool| workspace_edit(tool, &roots, &session))
-            .map_or(Event::Ignore, Event::Edit)
+            .and_then(|tool| tool_event(tool, &roots, &session))
+            .unwrap_or(Event::Ignore)
     } else {
         Event::Start
     };
@@ -126,6 +140,22 @@ pub fn parse(stdin: &str) -> Result<Payload, PayloadError> {
         model,
         event,
     })
+}
+
+fn tool_event(tool: ToolCall, roots: &[PathBuf], session: &str) -> Option<Event> {
+    if tool.name != "run_command" {
+        return workspace_edit(tool, roots, session).map(Event::Edit);
+    }
+    let primary = roots.first()?;
+    let command = tool
+        .args
+        .command_line
+        .filter(|command| !command.trim().is_empty())?;
+    let root = tool
+        .args
+        .cwd
+        .map_or_else(|| primary.clone(), |cwd| normalize(&primary.join(cwd)));
+    Some(Event::ShellCommand { command, root })
 }
 
 fn workspace_edit(tool: ToolCall, roots: &[PathBuf], session: &str) -> Option<EditRequest> {

@@ -21,6 +21,7 @@
  * be a wrapper script, for example one that runs `mise exec -- hookah "$@"`.
  */
 import { spawn } from "node:child_process"
+import { resolve } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 
 const CONTRACT = 1
@@ -35,6 +36,14 @@ type Reply = { v?: number; block?: boolean; model_text?: string; user_text?: str
 
 /** Tools whose `filePath` argument names the one file they write. */
 const FILE_TOOLS = new Set(["write", "edit", "multiedit"])
+
+const SHELL_TOOLS = new Set(["bash", "terminal", "exec", "shell", "exec_command"])
+
+function shellCommand(tool: string, args: any) {
+  if (!SHELL_TOOLS.has(tool)) return
+  const command = args?.command ?? args?.cmd
+  return typeof command === "string" && command.trim() ? command : undefined
+}
 
 /** The files a tool call leaves behind, as the model passed them (possibly relative). */
 function editedFiles(tool: string, args: any): string[] {
@@ -205,6 +214,7 @@ export const HookahPlugin: Plugin = async ({ client, directory }) => {
           if (signal) return done(undefined, `${bin} timed out after ${timeoutMs / 1000}s`)
           // hookah's own warnings (malformed payload, internal error) arrive on stderr.
           const warning = err.trim() || undefined
+          if (code === 0 && payload.event === "shell" && !out.trim()) return done(undefined, warning)
           if (code !== 0 || !out.trim()) return done(undefined, warning ?? `${bin} exited ${code}`)
           try {
             const reply = JSON.parse(out) as Reply
@@ -232,7 +242,7 @@ export const HookahPlugin: Plugin = async ({ client, directory }) => {
 
     "tool.execute.before": async (input, output) => {
       try {
-        if (!editedFiles(input.tool, output.args).length) return
+        if (!shellCommand(input.tool, output.args) && !editedFiles(input.tool, output.args).length) return
         if (pendingArgs.size > 64) pendingArgs.clear()
         pendingArgs.set(input.callID, output.args)
       } catch {}
@@ -243,13 +253,14 @@ export const HookahPlugin: Plugin = async ({ client, directory }) => {
         const args = input.args ?? pendingArgs.get(input.callID)
         pendingArgs.delete(input.callID)
         const files = editedFiles(input.tool, args)
-        if (files.length === 0) return
-        dirty.add(input.sessionID)
+        const command = shellCommand(input.tool, args)
+        if (!command && files.length === 0) return
+        if (!command) dirty.add(input.sessionID)
+        const workdir = typeof args?.workdir === "string" ? resolve(directory, args.workdir) : directory
         const model = getModel(input.sessionID)
         const reply = await callHookah(
           {
-            event: "edit",
-            files,
+            ...(command ? { event: "shell", command, cwd: workdir } : { event: "edit", files }),
             session_id: input.sessionID,
             already_continuing: false,
             ...(model ? { model } : {}),

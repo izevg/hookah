@@ -54,7 +54,7 @@ timeout = 30
 
 [[hooks]]
 event = "PostToolUse"
-matcher = "Write|Edit"
+matcher = "Write|Edit|Shell"
 command = "$HOME/.local/bin/hookah hook kimi"
 timeout = 30
 ```

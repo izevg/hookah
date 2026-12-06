@@ -51,7 +51,7 @@ and include the `.exe` suffix.
     "events": {
       "PostToolUse": [
         {
-          "matcher": "Write|Edit|ApplyPatch",
+          "matcher": "Write|Edit|ApplyPatch|Bash",
           "hooks": [
             {
               "type": "process",

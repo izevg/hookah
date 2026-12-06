@@ -25,6 +25,7 @@ use crate::protocol::{
 /// Renders `outcome` for Qoder CLI.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
+        Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start_response(outcome),
         Invocation::Edit(_) => match blocking_report(outcome) {

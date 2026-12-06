@@ -35,8 +35,17 @@ struct Payload {
     transcript_path: Option<PathBuf>,
     workspace_roots: Option<Vec<PathBuf>>,
     file_path: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    command: Option<String>,
+    tool_name: Option<String>,
+    tool_input: Option<ToolInput>,
     status: Option<String>,
     loop_count: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ToolInput {
+    command: Option<String>,
 }
 
 impl Payload {
@@ -88,6 +97,28 @@ pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
     };
     let invocation = match p.hook_event_name.as_deref() {
         Some("afterFileEdit") => edit(&p)?,
+        Some("afterShellExecution") => crate::protocol::shell_invocation(
+            p.command.as_deref(),
+            p.cwd
+                .as_deref()
+                .filter(|cwd| cwd.is_absolute())
+                .or_else(|| p.root())
+                .map(Path::to_path_buf),
+            p.session(),
+        ),
+        Some("postToolUse") if matches!(p.tool_name.as_deref(), Some("Shell")) => {
+            crate::protocol::shell_invocation(
+                p.tool_input
+                    .as_ref()
+                    .and_then(|input| input.command.as_deref()),
+                p.cwd
+                    .as_deref()
+                    .filter(|cwd| cwd.is_absolute())
+                    .or_else(|| p.root())
+                    .map(Path::to_path_buf),
+                p.session(),
+            )
+        }
         Some("sessionStart") => start_invocation(p.root().map(Path::to_path_buf), p.session()),
         Some("stop") => stop(&p)?,
         _ => Invocation::Ignore,

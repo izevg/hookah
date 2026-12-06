@@ -24,6 +24,7 @@ struct State {
 #[serde(untagged)]
 enum Entry {
     Scoped { message: String, scope: PathBuf },
+    Advisory { advisory: String },
     Legacy(String),
 }
 
@@ -31,13 +32,14 @@ impl Entry {
     fn scope(&self) -> Option<&Path> {
         match self {
             Self::Scoped { scope, .. } => Some(scope.as_path()),
-            Self::Legacy(_) => None,
+            Self::Legacy(_) | Self::Advisory { .. } => None,
         }
     }
 
     fn into_message(self) -> String {
         match self {
             Self::Scoped { message, .. } | Self::Legacy(message) => message,
+            Self::Advisory { advisory } => advisory,
         }
     }
 }
@@ -67,6 +69,9 @@ impl HookFeedback {
         // Writers publish complete snapshots by rename, so readers need no lock.
         let mut scopes = Vec::new();
         for entry in self.read_state()?.pending {
+            if matches!(entry, Entry::Advisory { .. }) {
+                continue;
+            }
             let scope = entry.scope().unwrap_or(primary_root).to_path_buf();
             if !scopes.contains(&scope) {
                 scopes.push(scope);
@@ -83,6 +88,11 @@ impl HookFeedback {
     /// Queue actionable feedback tagged with the config directory that admitted the edit.
     pub fn push_scoped(&self, message: String, scope: PathBuf) -> io::Result<()> {
         self.push_entry(Entry::Scoped { message, scope })
+    }
+
+    /// Queue a shell advisory for delivery independently of check filters.
+    pub fn push_advisory(&self, advisory: String) -> io::Result<()> {
+        self.push_entry(Entry::Advisory { advisory })
     }
 
     fn push_entry(&self, entry: Entry) -> io::Result<()> {
@@ -112,7 +122,7 @@ impl HookFeedback {
             let mut delivered = Vec::new();
             let mut remaining = Vec::new();
             for entry in std::mem::take(&mut state.pending) {
-                if allow(entry.scope()) {
+                if matches!(entry, Entry::Advisory { .. }) || allow(entry.scope()) {
                     let message = entry.into_message();
                     if !delivered.contains(&message) {
                         delivered.push(message);

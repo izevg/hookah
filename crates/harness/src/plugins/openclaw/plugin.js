@@ -44,6 +44,14 @@ function patchedFiles(patch) {
   return [...new Set(files)]
 }
 
+const SHELL_TOOLS = new Set(["bash", "terminal", "exec", "shell", "exec_command"])
+
+function shellCommand(tool, args) {
+  if (!SHELL_TOOLS.has(tool)) return
+  const command = args?.command ?? args?.cmd
+  return typeof command === "string" && command.trim() ? command : undefined
+}
+
 /** The files a tool call leaves behind, as the model passed them (possibly relative). */
 function editedFiles(tool, params) {
   if (!params || typeof params !== "object") return []
@@ -94,8 +102,12 @@ export default {
           resolve(undefined)
         }
         try {
-          const child = execFile(bin, ["hook", "openclaw"], { cwd, env: process.env, timeout, encoding: "utf8" }, (e, out) => {
+          const child = execFile(bin, ["hook", "openclaw"], { cwd, env: process.env, timeout, encoding: "utf8" }, (e, out, err) => {
             if (e) return fail(e.code === "ENOENT" ? `\`${bin}\` not found; install hookah or set HOOKAH_BIN` : e.message)
+            if (payload.event === "shell" && !out.trim()) {
+              if (err.trim()) warn(err.trim())
+              return resolve(undefined)
+            }
             try {
               const reply = JSON.parse(out)
               if (reply.v !== CONTRACT) return fail("unknown reply version")
@@ -205,16 +217,18 @@ export default {
       async (event, ctx) => {
         try {
           const files = editedFiles(event.toolName, event.args)
-          if (!files.length || event.isError) return
+          const command = shellCommand(event.toolName, event.args)
+          if ((!command && !files.length) || event.isError) return
           const cwd = event.cwd || dirOf(ctx)
           const session = sessionOf(ctx)
           const model = modelOf(event, ctx)
-          dirty.add(session)
+          if (!command) dirty.add(session)
           const reply = await callHookah(
             cwd,
             {
-              event: "edit",
-              files: files.map((f) => path.resolve(cwd, f)),
+              ...(command
+                ? { event: "shell", command, cwd: typeof event.args?.workdir === "string" ? path.resolve(cwd, event.args.workdir) : cwd }
+                : { event: "edit", files: files.map((f) => path.resolve(cwd, f)) }),
               session_id: session,
               already_continuing: false,
               ...(model ? { model } : {}),
@@ -228,7 +242,7 @@ export default {
           warn(`edit check failed: ${e}`)
         }
       },
-      { runtimes: ["openclaw"], matcher: ["write", "edit", "apply_patch"] },
+      { runtimes: ["openclaw"], matcher: ["write", "edit", "apply_patch", ...SHELL_TOOLS] },
     )
 
     api.on("before_agent_finalize", async (event, ctx) => {

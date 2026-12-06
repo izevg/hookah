@@ -133,7 +133,7 @@ matcher groups or events this empties. Remove the `hookah` group if it is empty.
 Files: `.cursor/hooks.json` or `~/.cursor/hooks.json`.
 
 Under `hooks`, delete each entry whose `command` contains `hookah hook cursor` in the events
-`sessionStart`, `afterFileEdit`, and `stop`. Delete events and `hooks` when they end up empty. Leave
+`sessionStart`, `afterFileEdit`, `afterShellExecution`, `postToolUse`, and `stop`. Delete events and `hooks` when they end up empty. Leave
 `"version": 1`.
 
 ### opencode

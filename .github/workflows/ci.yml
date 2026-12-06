@@ -132,6 +132,9 @@ jobs:
       - name: Test VS Code and Cursor dashboard extension
         if: matrix.os != 'windows-latest'
         run: mise exec -- node --test crates/harness/src/plugins/vscode/test/extension.test.mjs
+      - name: Test opencode v1 and v2 plugin
+        if: matrix.os != 'windows-latest'
+        run: mise exec -- node --test crates/harness/src/plugins/opencode/tests/plugin.test.mjs
 
   # Only on pull requests: mutate what the branch changed. Any missed mutant fails the job.
   mutation:

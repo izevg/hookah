@@ -191,10 +191,7 @@ fn lex<'a>(mut body: &'a str, language: &str) -> impl Iterator<Item = Token<'a>>
                 body = tail;
                 return Some(value.map_or(Character(quote), Literal));
             } else if identifier_byte(byte) {
-                let end = body
-                    .bytes()
-                    .position(|b| !identifier_byte(b))
-                    .unwrap_or(body.len());
+                let end = body.bytes().take_while(|&b| identifier_byte(b)).count();
                 let (name, tail) = body.split_at(end);
                 body = tail;
                 return Some(Identifier(name));
@@ -222,24 +219,77 @@ fn identifier_byte(byte: u8) -> bool {
 
 fn literal(body: &str, quote: u8, powershell: bool, raw: bool) -> (Option<&str>, &str) {
     let bytes = body.as_bytes();
-    let triple = quote != 96 && bytes.get(..3) == Some(&[quote; 3]);
+    let triple = quote != b'`' && bytes.get(..3) == Some(&[quote; 3]);
     let width = if triple { 3 } else { 1 };
+    let delim = &bytes[..width];
+    let mut rest = &bytes[width..];
     let mut escaped = false;
-    let mut offset = width;
-    while let Some(&byte) = bytes.get(offset) {
-        if (!powershell && byte == b'\\') || (powershell && quote == b'"' && byte == 96) {
+    while let Some(&byte) = rest.first() {
+        if (!powershell && byte == b'\\') || (powershell && quote == b'"' && byte == b'`') {
             escaped |= !raw;
-            offset += 2;
-        } else if byte == quote && (!triple || bytes.get(offset..offset + 3) == Some(&[quote; 3])) {
-            let value = &body[width..offset];
+            rest = rest.get(2..).unwrap_or_default();
+        } else if let Some(after) = rest.strip_prefix(delim) {
+            let end = body.len() - rest.len();
+            let value = &body[width..end];
+            let tail = &body[body.len() - after.len()..];
             // Escaped or interpolated paths need a language-specific evaluator.
-            return (
-                (!escaped && !value.contains("${")).then_some(value),
-                &body[offset + width..],
-            );
+            return ((!escaped && !value.contains("${")).then_some(value), tail);
         } else {
-            offset += 1;
+            rest = &rest[1..];
         }
     }
     (None, "")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writes;
+
+    fn targets(language: &str, body: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        writes(language, body, &mut |path| found.push(path.to_owned()));
+        found
+    }
+
+    #[test]
+    fn resolves_ruby_powershell_and_python_receiver_writes() {
+        assert_eq!(targets("ruby", "File.write('a.rs', 'hi')"), ["a.rs"]);
+        assert_eq!(targets("ruby", "File.binwrite('a.rs', 'hi')"), ["a.rs"]);
+        assert_eq!(targets("ruby", "IO.write('a.rs', 'hi')"), ["a.rs"]);
+        assert!(targets("powershell", "[IO.File]::ReadAllText('a.rs')").is_empty());
+        assert!(targets("powershell", "[Other]::WriteAllText('a.rs', 'x')").is_empty());
+        assert!(targets("python3", "Path('a.rs').read_text()").is_empty());
+    }
+
+    #[test]
+    fn enforces_write_modes_for_open() {
+        assert!(targets("python3", "open('a.rs', 'r')").is_empty());
+        assert!(targets("python3", "open('a.rs', 'r+z')").is_empty());
+        assert_eq!(targets("python3", "open('a.rs', 'r+b')"), ["a.rs"]);
+        assert_eq!(targets("python3", "open('a.rs', 'wb')"), ["a.rs"]);
+    }
+
+    #[test]
+    fn handles_triple_quotes_escapes_and_interpolation_in_literals() {
+        assert_eq!(targets("python3", "open('''a'b.rs''', 'w')"), ["a'b.rs"]);
+        assert!(targets("python3", r"open('a\nb.rs', 'w')").is_empty());
+        assert_eq!(
+            targets("python3", r"open(r'C:\repo\a.rs', 'w')"),
+            [r"C:\repo\a.rs"]
+        );
+
+        assert_eq!(targets("node", "fs.writeFile(`a.rs`, 'x')"), ["a.rs"]);
+        assert!(targets("node", "fs.writeFile(```a.rs```, 'x')").is_empty());
+        assert!(targets("node", "fs.writeFile(`a${x}.rs`, 'x')").is_empty());
+
+        assert_eq!(
+            targets("powershell", r#"[IO.File]::WriteAllText("a.rs", "x")"#),
+            ["a.rs"]
+        );
+        assert!(targets("powershell", r#"[IO.File]::WriteAllText("a`nb.rs", "x")"#).is_empty());
+        assert_eq!(
+            targets("powershell", r"[IO.File]::WriteAllText('a`b.rs', 'x')"),
+            ["a`b.rs"]
+        );
+    }
 }

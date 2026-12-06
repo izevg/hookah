@@ -362,6 +362,10 @@ mod tests {
             "cat a.rs > notes.md",
             "cat a.rs > /tmp/out.txt",
             "rg foo a.rs > results.log",
+            "echo hi > ~/a.rs",
+            "echo hi > $HOME/a.rs",
+            "echo hi > src/*.rs",
+            "echo hi > src/a?.rs",
             "echo hi > /dev/null",
             "echo hi > /tmp/../dev/foo.rs",
             "echo hi 2>&1 1>&2 >&-",
@@ -513,5 +517,11 @@ mod tests {
         });
         assert!(!msg.contains('\n'));
         assert!(msg.contains("one\\ntwo.java"));
+
+        let msg = format_advisory(&ShellBypass {
+            files: vec!["café\n\"a\"'\\b.rs".into()],
+        });
+        assert!(!msg.contains('\n'));
+        assert!(msg.contains(r#"run 'hookah check $'café\n"a"\'\\b.rs'' BY HAND"#));
     }
 }

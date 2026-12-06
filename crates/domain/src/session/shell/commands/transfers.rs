@@ -171,10 +171,14 @@ pub(super) fn copy(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&str)) 
 }
 
 fn rsync_remote(path: &str) -> bool {
+    rsync_remote_for_platform(path, cfg!(windows))
+}
+
+fn rsync_remote_for_platform(path: &str, windows: bool) -> bool {
     let Some((host, _)) = path.split_once(':') else {
         return false;
     };
-    !host.contains('/') && !(cfg!(windows) && host.len() == 1)
+    !host.contains('/') && !(windows && host.len() == 1)
 }
 
 pub(super) fn patch(
@@ -252,5 +256,97 @@ fn patch_text(segment: &tokens::Segment<'_>, pipe: Option<&str>, found: &mut dyn
                 found(path.strip_prefix("b/").unwrap_or(path));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_download(command: &str, args: &[&str]) -> Vec<String> {
+        let args: Vec<_> = args.iter().copied().map(Cow::Borrowed).collect();
+        let mut found = Vec::new();
+        download(&args, command, &mut |path| found.push(path.to_owned()));
+        found
+    }
+
+    fn run_copy(command: &str, args: &[&str]) -> Vec<String> {
+        let args: Vec<_> = args.iter().copied().map(Cow::Borrowed).collect();
+        let mut found = Vec::new();
+        copy(command, &args, &mut |path| found.push(path.to_owned()));
+        found
+    }
+
+    fn run_git_patch(args: &[&str], stdin: &str) -> Vec<String> {
+        let args: Vec<_> = args.iter().copied().map(Cow::Borrowed).collect();
+        let segment = tokens::Segment::default();
+        let mut found = Vec::new();
+        git_patch(&args, &segment, Some(stdin), &mut |path| {
+            found.push(path.to_owned())
+        });
+        found
+    }
+
+    #[test]
+    fn download_strips_command_specific_short_flags() {
+        assert_eq!(
+            run_download("curl", &["-sLo", "a.rs", "https://example.invalid/x"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_download("wget", &["-qO", "a.rs", "https://example.invalid/x"]),
+            ["a.rs"]
+        );
+    }
+
+    #[test]
+    fn copy_handles_double_dash_command_options_and_target_directories() {
+        assert_eq!(
+            run_copy("cp", &["--", "-src.txt", "-dest.rs"]),
+            ["-dest.rs"]
+        );
+        assert_eq!(run_copy("rsync", &["-o", "src.txt", "a.rs"]), ["a.rs"]);
+        assert_eq!(
+            run_copy("rsync", &["-e", "ssh", "src.txt", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(run_copy("cp", &["-e", "src.txt", "a.rs"]), ["a.rs"]);
+        assert_eq!(
+            run_copy("cp", &["--target-directory=out", "src/a.rs"]),
+            ["out/a.rs"]
+        );
+        assert_eq!(run_copy("cp", &["-tout", "src/a.rs"]), ["out/a.rs"]);
+        assert_eq!(run_copy("rsync", &["-tv", "src.txt", "a.rs"]), ["a.rs"]);
+    }
+
+    #[test]
+    fn copy_skips_missing_sources_urls_and_rsync_remotes_and_expands_directories() {
+        assert!(run_copy("cp", &["a.rs"]).is_empty());
+        assert!(run_copy("cp", &["a.rs", "https://example.invalid/b.rs"]).is_empty());
+        assert!(run_copy("rsync", &["src.txt", "host:a.rs"]).is_empty());
+        assert_eq!(run_copy("cp", &["src.txt", "host:a.rs"]), ["host:a.rs"]);
+        assert_eq!(run_copy("cp", &["src/a.rs", "."]), ["./a.rs"]);
+        assert_eq!(run_copy("cp", &["src/a.rs", ".."]), ["../a.rs"]);
+        assert_eq!(
+            run_copy("cp", &["src/a.rs", "src/b.rs", "out"]),
+            ["out/a.rs", "out/b.rs"]
+        );
+    }
+
+    #[test]
+    fn rsync_remote_distinguishes_unix_hosts_paths_and_windows_drives() {
+        assert!(rsync_remote_for_platform("host:a.rs", false));
+        assert!(rsync_remote_for_platform("host:a.rs", true));
+        assert!(rsync_remote_for_platform("a:b.rs", false));
+        assert!(!rsync_remote_for_platform("C:a.rs", true));
+        assert!(!rsync_remote_for_platform("dir/a:b.rs", false));
+        assert!(!rsync_remote_for_platform("a.rs", false));
+    }
+
+    #[test]
+    fn git_patch_skips_cached_and_applies_with_non_cached_flags() {
+        let patch = "--- a/a.rs\n+++ b/a.rs\n";
+        assert!(run_git_patch(&["apply", "--cached"], patch).is_empty());
+        assert_eq!(run_git_patch(&["apply", "-p1"], patch), ["a.rs"]);
     }
 }

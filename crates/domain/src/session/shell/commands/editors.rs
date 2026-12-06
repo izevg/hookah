@@ -112,3 +112,108 @@ fn editor_writes(script: &str, found: &mut dyn FnMut(&str)) -> bool {
     }
     write
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_in_place(command: &str, args: &[&str]) -> Vec<String> {
+        let args: Vec<_> = args.iter().copied().map(Cow::Borrowed).collect();
+        let mut found = Vec::new();
+        in_place(command, &args, &mut |path| found.push(path.to_owned()));
+        found
+    }
+
+    fn run_editor(command: &str, args: &[&str], stdin: Option<&str>) -> Vec<String> {
+        let args: Vec<_> = args.iter().copied().map(Cow::Borrowed).collect();
+        let mut found = Vec::new();
+        editor(command, &args, stdin, &mut |path| {
+            found.push(path.to_owned())
+        });
+        found
+    }
+
+    #[test]
+    fn in_place_handles_program_options_for_sed_and_perl() {
+        assert_eq!(
+            run_in_place(
+                "sed",
+                &[
+                    "-i",
+                    "--expression",
+                    "s/a/b/",
+                    "--expression",
+                    "s/c/d/",
+                    "a.rs",
+                ],
+            ),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-E", "-i", "", "s/a/b/", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("perl", &["-i", "-E", "p1", "-E", "p2", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-i", "--expression=s/a/b/", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-i", "--file=script.sed", "a.rs"]),
+            ["a.rs"]
+        );
+    }
+
+    #[test]
+    fn in_place_handles_awk_include_and_variable_assignments() {
+        assert!(run_in_place("gawk", &["-v", "inplace", "{print}", "a.rs"]).is_empty());
+        assert!(run_in_place("gawk", &["-i", "other", "{print}", "a.rs"]).is_empty());
+        assert!(run_in_place("gawk", &["-xi", "{print}", "a.rs"]).is_empty());
+        assert_eq!(
+            run_in_place("gawk", &["-i", "inplace", "{print}", "x=1", "a.rs"]),
+            ["a.rs"]
+        );
+    }
+
+    #[test]
+    fn in_place_handles_short_flag_suffixes_and_bundled_expressions() {
+        assert!(run_in_place("sed", &["-n", "s/a/b/", "a.rs"]).is_empty());
+        assert_eq!(
+            run_in_place("perl", &["-e", "s/a/b/", "-i", "./a.rs"]),
+            ["./a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-ni", ".bak", "-e", "s/a/b/", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-i", "", "-e", "s/a/b/", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-e", "s/a/b/", "-i.bak", "./a.rs"]),
+            ["./a.rs"]
+        );
+        assert_eq!(
+            run_in_place("sed", &["-i", "-ne", "s/a/b/", "a.rs"]),
+            ["a.rs"]
+        );
+        assert_eq!(run_in_place("sed", &["-i", "-es/a/b/", "a.rs"]), ["a.rs"]);
+    }
+
+    #[test]
+    fn editor_writes_distinguishes_files_pipes_and_appends() {
+        assert_eq!(
+            run_editor("vim", &["-c", "w out.rs", "a.rs"], None),
+            ["out.rs"]
+        );
+        assert!(run_editor("vim", &["-c", "w !cat", "a.rs"], None).is_empty());
+        assert_eq!(
+            run_editor("vim", &["-c", "w >> out.rs", "a.rs"], None),
+            ["out.rs"]
+        );
+    }
+}

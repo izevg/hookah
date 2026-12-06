@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+src/Billing/Invoice.php:22:7: Each class must be in a file by itself [PSR1.Classes.ClassDeclaration.MultipleClasses]

@@ -1,4 +1,4 @@
-//! `Ecosystem`: the language family of a project (`Java`, `Node`, `Python`, `Rust`).
+//! `Ecosystem`: the language family of a project (`Java`, `Node`, `Php`, `Python`, `Rust`).
 //!
 //! Decides which toolchain detector applies. Also maps a file extension to the ecosystems that
 //! can check it, so files the project cannot check are skipped early.
@@ -12,6 +12,8 @@ pub enum Ecosystem {
     Java,
     /// TypeScript and JavaScript.
     Node,
+    /// PHP.
+    Php,
     /// Python.
     Python,
     /// Rust.
@@ -25,6 +27,7 @@ impl Ecosystem {
             Self::Java => "java",
             Self::Node => "node",
             Self::Python => "python",
+            Self::Php => "php",
             Self::Rust => "rust",
         }
     }
@@ -38,6 +41,7 @@ impl Ecosystem {
             Self::Java => &["java"],
             Self::Node => &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
             Self::Python => &["py", "pyi"],
+            Self::Php => &["php", "phtml"],
             Self::Rust => &["rs"],
         };
         exts.contains(&ext)
@@ -52,6 +56,7 @@ mod tests {
     fn names_are_stable() {
         assert_eq!(Ecosystem::Java.name(), "java");
         assert_eq!(Ecosystem::Node.name(), "node");
+        assert_eq!(Ecosystem::Php.name(), "php");
         assert_eq!(Ecosystem::Python.name(), "python");
         assert_eq!(Ecosystem::Rust.name(), "rust");
     }
@@ -62,6 +67,9 @@ mod tests {
         assert!(Ecosystem::Java.can_check(Path::new("/a/Foo.java")));
         assert!(!Ecosystem::Java.can_check(Path::new("Foo.kt")));
         assert!(Ecosystem::Node.can_check(Path::new("x.tsx")));
+        assert!(Ecosystem::Php.can_check(Path::new("src/Invoice.php")));
+        assert!(Ecosystem::Php.can_check(Path::new("views/invoice.phtml")));
+        assert!(!Ecosystem::Php.can_check(Path::new("src/invoice.js")));
         assert!(Ecosystem::Python.can_check(Path::new("x.py")));
         assert!(!Ecosystem::Python.can_check(Path::new("x.rs")));
         assert!(!Ecosystem::Rust.can_check(Path::new("Makefile")));

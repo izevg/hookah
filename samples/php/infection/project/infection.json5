@@ -1,0 +1,4 @@
+{
+    "source": {"directories": ["src"]},
+    "mutators": {"@default": false, "Plus": true}
+}

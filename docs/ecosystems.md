@@ -1,6 +1,6 @@
 # Ecosystems
 
-For each ecosystem (Node, Python, Rust, Java): how its manifests are recognized, which tools are detected and in what order
+For each ecosystem (Node, Python, Rust, Java, PHP): how its manifests are recognized, which tools are detected and in what order
 of preference, how output is parsed, and how related tests are selected.
 
 ## Node (TypeScript / JavaScript)
@@ -675,3 +675,80 @@ PIT needs green tests; a failing run degrades.
   most `HOOKAH_DOWNSTREAM_BUDGET` dependents). The test and
   PIT runs cover the module and what it needs, not the dependents' tests.
 - Source layouts other than `src/<set>/java/<package>/<Class>.java` are not mapped to tests.
+
+## PHP (Composer and Mago)
+
+The nearest `composer.json` or `mago.toml` locates the project. Both manifests can live in the
+same directory. Hookah checks `.php` and `.phtml` files. It looks for installed tools in
+Composer's `config.bin-dir` (by default `vendor/bin`), then on `PATH`. A missing configured
+tool produces a notice. Hookah runs an already provisioned native Mago binary directly, because
+the Composer launcher may download the executable on its first run.
+
+| Check | Tools in preference order | Project configuration |
+|-------|---------------------------|-----------------------|
+| Format | `mago fmt`, Pint, PHP-CS-Fixer, ECS, PHPCBF | `mago.toml`, `pint.json`, `.php-cs-fixer.php` or `.php-cs-fixer.dist.php`, `ecs.php`, `phpcs.xml` or `phpcs.xml.dist` |
+| Lint | `mago lint`, PHPCS | `mago.toml` or a PHPCS ruleset |
+| Typecheck | PHPStan, Psalm, `mago analyze` | `phpstan.neon`, `phpstan.neon.dist`, `phpstan.dist.neon`, `psalm.xml`, `psalm.xml.dist`, or `mago.toml` |
+| Unused | Psalm with `--find-dead-code` | Psalm XML with unused checks enabled or left at their default |
+| Architecture | `mago guard`, Deptrac | A `[guard]` table in `mago.toml`, or `deptrac.yaml`, `deptrac.yml`, or `deptrac.php` |
+| Test | Pest, PHPUnit | `pestphp/pest`, a local Pest binary with `tests/Pest.php`, or `phpunit.xml` or `phpunit.xml.dist` |
+| Mutation | Infection | `infection.json5`, `infection.json`, or `infection.json.dist` |
+
+For Composer tools, declaring the package in `require` or `require-dev` also enables detection.
+PHPStan and Psalm run at stop and honor their configured paths. When PHPStan has no paths or
+configuration includes, hookah passes the changed files. PHPStan also loads Larastan and configured extensions such as
+`phpat/phpat` and [ShipMonk Dead Code Detector][php-dead-code] in the same pass. ShipMonk
+uses PHPStan's symbol analysis and handles framework entry points for Laravel, Symfony, and
+Doctrine. Hookah omits PHPMD. Psalm covers unused-code analysis in a single pass when it serves
+as the typechecker. With PHPStan as the typechecker, the separate Psalm pass reports only
+unused-code diagnostics. Either `findUnusedCode="false"` or `findUnusedVariablesAndParams="false"`
+in the Psalm configuration disables the separate check.
+
+A small Mago configuration can limit all checks to application code:
+
+```toml
+php-version = "8.3"
+
+[source]
+paths = ["src"]
+includes = ["vendor"]
+
+[guard]
+mode = "perimeter"
+
+[[guard.perimeter.rules]]
+namespace = "App\\Domain\\"
+permit = ["@self", "@native"]
+```
+
+For projects using PHPStan and ShipMonk, enable the extension in Composer and use PHPStan's
+extension installer or add this to `phpstan.neon`:
+
+```neon
+includes:
+    - vendor/shipmonk/dead-code-detector/rules.neon
+
+parameters:
+    level: 8
+    paths:
+        - src
+```
+
+**Related tests.** Hookah includes directly edited test files and skips the global Pest bootstrap.
+For changed production files it looks for `FooTest.php` in mirrored layouts such as `tests/Unit` and `tests/Feature`, then
+checks class references in the test files. For example, `src/Billing/Invoice.php` can select
+`tests/Unit/Billing/InvoiceTest.php` and a Pest test that imports `Shop\Billing\Invoice`.
+An edit with no related tests runs no test command.
+
+**Mutation testing.** After related tests pass, a changed test can select production files by
+the same mirrors and references. Infection gets those files with `--filter` and reports escaped
+mutants with their rule and source line. This also covers test-only edits, which leave no
+production lines for Infection's mutually exclusive `--git-diff-lines` option. Infection needs
+a coverage driver such as Xdebug or PCOV.
+
+**Native sloppiness analysis.** The lexer handles PHP tags in templates, PHP 8 attributes,
+docblocks, heredocs, and nowdocs. Methods, closures, and arrow functions get separate
+complexity metrics. The analyzer also records empty catches, tool suppressions, and
+the PHP `@` error control operator.
+
+[php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

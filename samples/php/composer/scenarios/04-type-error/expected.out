@@ -1,0 +1,6 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 2 problems. Fix before finishing.
+src/Billing/Invoice.php:18: [typecheck] Method Shop\Billing\Invoice::total() should return int but returns string. [return.type]
+src/Billing/Invoice.php:18: TypeError: Shop\Billing\Invoice::total(): Return value must be of type int, string returned

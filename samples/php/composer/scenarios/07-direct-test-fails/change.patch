@@ -1,0 +1,10 @@
+--- a/tests/Unit/Billing/InvoiceTest.php
++++ b/tests/Unit/Billing/InvoiceTest.php
+@@ -11,6 +11,6 @@
+ {
+     public function testChargesForDelivery(): void
+     {
+-        self::assertSame(115, (new Invoice(100, 15))->total());
++        self::assertSame(116, (new Invoice(100, 15))->total());
+     }
+ }

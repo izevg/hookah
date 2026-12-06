@@ -1,0 +1,1 @@
+php -r 'exit(extension_loaded("pcov") || extension_loaded("xdebug") ? 0 : 1);'

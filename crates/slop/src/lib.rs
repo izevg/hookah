@@ -227,6 +227,11 @@ fn is_test(path: &Path, language: Language) -> bool {
                     .ancestors()
                     .any(|dir| dir.ends_with(Path::new("src/test")))
         }
+        Language::Php => {
+            name == "Pest.php"
+                || name.ends_with("Test.php")
+                || dirs.iter().any(|part| part == "test")
+        }
         Language::Ui => false,
     }
 }
@@ -362,6 +367,13 @@ mod tests {
             source_language(Path::new("lib.rs"), &config),
             Some(Language::Rust)
         );
+        for name in ["Invoice.php", "invoice.phtml"] {
+            assert_eq!(
+                source_language(Path::new(name), &config),
+                Some(Language::Php),
+                "{name}"
+            );
+        }
         config.rules.ui_a11y = true;
         assert_eq!(
             source_language(Path::new("style.css"), &config),
@@ -378,6 +390,9 @@ mod tests {
             (Language::Python, "checkout_test.py"),
             (Language::Rust, "checkout_test.rs"),
             (Language::Java, "CheckoutTest.java"),
+            (Language::Php, "CheckoutTest.php"),
+            (Language::Php, "Pest.php"),
+            (Language::Php, "app/test/checkout.phtml"),
             (Language::Java, "CheckoutIT.java"),
             (Language::Java, "app/src/test/java/Checkout.java"),
         ] {
@@ -393,6 +408,7 @@ mod tests {
             (Language::Python, "checkout.py"),
             (Language::Rust, "checkout.rs"),
             (Language::Java, "Checkout.java"),
+            (Language::Php, "Checkout.php"),
         ] {
             for dir in ["tests", "__tests__"] {
                 assert!(

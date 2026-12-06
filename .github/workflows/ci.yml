@@ -64,7 +64,7 @@ jobs:
         run: cargo test --workspace --no-fail-fast
 
   # The sample runner (samples/run.sh) is a bash script that applies patches and replays hook
-  # events against Rust, Node, Python, and Java projects. On Windows it runs under Git Bash (the
+  # events against Rust, Node, Python, Java, and PHP projects. On Windows it runs under Git Bash (the
   # runner translates paths with cygpath and sends native `C:\...` paths in the payloads) and
   # replays the Rust samples only: the Java ones need a JDK, Maven, and Gradle (a long install for
   # no new coverage of hookah's Windows paths), and Maven's Spotless file filter is a regular

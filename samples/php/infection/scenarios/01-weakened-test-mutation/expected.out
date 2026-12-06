@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before finishing.
+src/Billing/Totals.php:11: [mutation] Escaped mutant (Plus): return $subtotal + $delivery; → return $subtotal - $delivery; [Plus]

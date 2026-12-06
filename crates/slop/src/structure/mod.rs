@@ -1,4 +1,5 @@
 mod brace;
+mod php;
 mod python;
 pub(super) mod rust;
 
@@ -139,7 +140,7 @@ fn parameter_count(
                 count += 1;
             }
             part = at + 1;
-        } else if language != Language::Python
+        } else if !matches!(language, Language::Python | Language::Php)
             && is(tokens, at, "<")
             && let Some(next) = angle_end(tokens, pairs, at).filter(|&next| next <= end)
         {
@@ -275,6 +276,8 @@ mod tests {
             (Language::Python, "(other, self, cls, /, *)", 3),
             (Language::Python, "(self=0, a=1 < 2, b=3 > 0)", 3),
             (Language::Python, "(a=x < y, b: c > d)", 2),
+            (Language::Php, "<?php ($a = 1 < 2, $b = 3 > 1)", 2),
+            (Language::Php, "<?php ($a = 1 < 2, $b > 1)", 2),
             (
                 Language::Rust,
                 "(&'a mut self, value: Wrap<A, B>, x: self::X,)",
@@ -406,5 +409,83 @@ type Factory = (a: string) => string;
         let result = extract(&lex(source, Language::Rust), Language::Rust);
         assert_eq!(result.functions[0].cc, 5);
         assert_eq!(result.functions[0].max_nesting, 2);
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn php_literal_return_types_keep_function_metrics() {
+        let source = r#"<?php
+function load(bool $available): Foo|null { return $available ? new Foo() : null; }
+class Encoder {
+    public function encode(string $value): string|false { return $value ?: false; }
+}
+$read = function(bool $available): (A&B)|NULL { return $available ? new Both() : null; };
+$count = fn (int $value): int|null => $value ?: null;
+$check = fn (): TrUe => true;
+"#;
+        let lexed = lex(source, Language::Php);
+        let result = extract(&lexed, Language::Php);
+        assert!(!lexed.incomplete && !result.incomplete);
+        assert_eq!(
+            result
+                .functions
+                .iter()
+                .map(|f| (f.name.as_str(), f.cc, f.param_count, f.sloc))
+                .collect::<Vec<_>>(),
+            [
+                ("load", 2, 1, 1),
+                ("encode", 2, 1, 1),
+                ("<anonymous:6>", 2, 1, 1),
+                ("<anonymous:7>", 2, 1, 1),
+                ("<anonymous:8>", 1, 0, 1)
+            ],
+        );
+    }
+
+    #[test]
+    fn php_methods_arrows_and_closures_have_independent_complexity() {
+        let source = r#"<?php
+#[Attribute('if ||')]
+final class Handler {
+    public function handle(#[SensitiveParameter] ?string $id = null, array $options = [1, 2], string ...$args): ?int {
+        $inner = function(int $x, int $y) use ($id): int { return $x && $y ? 1 : 0; };
+        $map = fn (?string $arg): int => $arg ?? ($id ? 1 : 0);
+        $result = match ($id) {
+            'a', 'b' => [1 => $inner(1, 2)],
+            'c' => fn ($v) => $v || false,
+            default => null,
+        };
+        do { $id = $id ??= 'x'; } while ($id && $args);
+        if ($options or $args) { return 1; } elseif ($id) { return 2; }
+        try { $inner(1, 2); } catch (RuntimeException) { /* ignored */ }
+        return $map($id);
+    }
+}
+"#;
+        let lexed = lex(source, Language::Php);
+        let result = extract(&lexed, Language::Php);
+        assert!(!lexed.incomplete && !result.incomplete);
+        assert_eq!(
+            result
+                .functions
+                .iter()
+                .map(|f| (f.name.as_str(), f.cc, f.param_count))
+                .collect::<Vec<_>>(),
+            [
+                ("handle", 10, 3),
+                ("<anonymous:5>", 3, 2),
+                ("<anonymous:6>", 3, 1),
+                ("<anonymous:9>", 2, 1)
+            ],
+        );
+        assert_eq!(
+            result.swallowed.iter().map(|e| e.line).collect::<Vec<_>>(),
+            [14]
+        );
     }
 }

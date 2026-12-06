@@ -1,4 +1,5 @@
 mod brace;
+mod php;
 mod python;
 mod types;
 
@@ -13,6 +14,7 @@ pub(super) fn lex(source: &str, language: Language) -> Lexed<'_> {
 pub(super) fn lex_jsx(source: &str, language: Language, jsx: bool) -> Lexed<'_> {
     match language {
         Language::Python => python::lex(source),
+        Language::Php => php::lex(source),
         _ => brace::lex(source, language, jsx),
     }
 }

@@ -27,7 +27,7 @@ edits a file or tries to finish a turn. It returns a compact report through the 
 > install and configure hookah; "put out my hookah" means uninstall it
 > ([uninstall guide](docs/setup/uninstall.md)).
 
-> **Status:** works for Rust, Node (TypeScript/JavaScript), Python, and Java (Maven and Gradle)
+> **Status:** works for Rust, Node (TypeScript/JavaScript), Python, Java (Maven and Gradle), and PHP
 > projects, with the Claude
 > Code, Codex, Cursor, Qoder, ZCode, Kimi, Antigravity CLI, opencode, Pi, OpenClaw, and Hermes Agent
 > (`hookah check`, `hookah detect`, `hookah slop`, `hookah ui`, `hookah hook <harness>`, `hookah plugin <harness>`, `hookah
@@ -134,6 +134,7 @@ installs anything.
 | Python | Ruff, Black | Ruff | mypy | import-linter, Unref or Vulture (unused code, stop only) | pytest | mutmut |
 | Rust | rustfmt | Clippy | (compiler errors via Clippy) | n/a | `cargo test` | cargo-mutants |
 | Java (Maven, Gradle) | Spotless | Checkstyle, PMD, SpotBugs | `javac` (through the build) | ArchUnit (runs with the tests) | JUnit (light unit tests only) | PIT |
+| PHP (Composer, Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCBF | Mago, PHPCS | PHPStan, Psalm, Mago | Mago Guard, Deptrac | Pest, PHPUnit | Infection |
 
 Details, commands, and test-selection rules: [docs/ecosystems.md](docs/ecosystems.md).
 
@@ -164,7 +165,7 @@ harness.
 ## How it works
 
 1. **Locate.** Walk up from the changed file to the nearest package manifest (`package.json`,
-   `pyproject.toml`, `Cargo.toml`). The nearest manifest wins, so monorepos are
+   `pyproject.toml`, `Cargo.toml`, `composer.json`, `mago.toml`). The nearest manifest wins, so monorepos are
    handled per package.
 2. **Detect.** Read the manifest and config files to find the project's own formatter, linter,
    and test runner. The project's own scripts and configs come first; `.hookah.toml` overrides

@@ -1,0 +1,6 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 2 problems. Fix before finishing.
+src/Billing/Order.php:7:5: [architecture] Illegal dependency on `Shop\Infrastructure\Fee` [disallowed-use]
+src/Billing/Order.php:15:34: [architecture] Illegal dependency on `Shop\Infrastructure\Fee` [disallowed-class-constant]

@@ -71,8 +71,8 @@ fn corpus_recall_and_precision() {
         .analyze_project(&project("sloppy"), &config)
         .unwrap();
 
-    assert_eq!(clean.files.len(), 6);
-    assert_eq!(sloppy.files.len(), 7);
+    assert_eq!(clean.files.len(), 7);
+    assert_eq!(sloppy.files.len(), 8);
     assert_eq!(clean.duplication_state, AnalysisState::Complete);
     assert_eq!(sloppy.duplication_state, AnalysisState::Complete);
     for file in &clean.files {
@@ -141,7 +141,7 @@ fn corpus_recall_and_precision() {
 
     let mut without_tests = clean.clone();
     without_tests.files.retain(|file| !file.is_test);
-    assert_eq!(without_tests.files.len(), 4);
+    assert_eq!(without_tests.files.len(), 5);
     assert_eq!(
         score_project(&without_tests, &config.thresholds),
         clean_score
@@ -208,4 +208,39 @@ fn corpus_latency() {
     }
     assert!(slowest_file < Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 5 }));
     assert!(slowest_project < Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 30 }));
+}
+
+#[test]
+fn php_corpus_separates_clean_and_sloppy_code() {
+    let analyzer = NativeSlopAnalyzer;
+    let config = SlopConfig::default();
+    let analyze = |name| {
+        let mut project = project(name);
+        project.root.push("php");
+        project.ecosystem = Ecosystem::Php;
+        analyzer.analyze_project(&project, &config).unwrap()
+    };
+    let clean = analyze("clean");
+    let sloppy = analyze("sloppy");
+    let clean_file = source(&clean, "ShippingQuote.php");
+    assert!(clean_file.findings.is_empty());
+    assert_eq!(clean_file.functions[1].cc, 3);
+    let sloppy_file = source(&sloppy, "ImportOrders.php");
+    for line in [5, 8, 9, 10, 12] {
+        assert_rule(sloppy_file, "escape-hatch", line);
+    }
+    assert_rule(sloppy_file, "swallowed-error", 25);
+    assert_hotspot(sloppy_file, "importOrders", "<anonymous:11>", (12, 3));
+    let clean_score = score_project(&clean, &config.thresholds);
+    let sloppy_score = score_project(&sloppy, &config.thresholds);
+    assert!(
+        sloppy_score.index >= clean_score.index + 30,
+        "{} vs {}",
+        sloppy_score.index,
+        clean_score.index
+    );
+    eprintln!(
+        "PHP corpus scores: clean {}, sloppy {}",
+        clean_score.index, sloppy_score.index
+    );
 }

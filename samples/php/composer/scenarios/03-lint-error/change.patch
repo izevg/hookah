@@ -1,0 +1,11 @@
+--- a/src/Billing/Invoice.php
++++ b/src/Billing/Invoice.php
+@@ -18,3 +18,8 @@
+         return $this->subtotal + $this->delivery;
+     }
+ }
++
++final class DraftInvoice
++{
++    public const TYPE = 'draft';
++}

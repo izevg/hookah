@@ -10,7 +10,7 @@ compilers, linters, or language runtimes. Hook analysis fails open on internal e
 The analyzer runs in four stages on every audit, without starting a compiler or language runtime:
 
 1. **Lexing and classification.** Each supported source file (Rust, TypeScript, JavaScript, JSX, TSX,
-   Python, Java) is tokenized by a native Rust lexer. Comments, strings, template literals, raw
+   Python, Java, PHP) is tokenized by a native Rust lexer. Comments, strings, template literals, raw
    strings, and JSX/TSX elements are tracked directly so keywords inside strings or comments never
    inflate complexity.
 2. **Structural extraction.** A lightweight parser walks the token stream to find functions, measure
@@ -150,7 +150,7 @@ names or literal values differ.
 1. **Token normalization.** Identifiers and literals are mapped to placeholder token classes while
    keywords, operators, and punctuation stay distinct. Comments and whitespace are ignored.
 2. **Per-language bucketing and boilerplate filtering.** Files are grouped by language family
-   (TypeScript, JavaScript, TSX, and JSX share one family; Rust, Python, and Java are separate) so
+   (TypeScript, JavaScript, TSX, and JSX share one family; Rust, Python, Java, and PHP are separate) so
    unrelated languages never produce cross-language matches. Static import prologues and highly
    periodic data tables are skipped so lookup tables and import headers do not inflate duplication.
 3. **Rolling Rabin–Karp windowing.** Hookah hashes every contiguous window of `min_clone_tokens`
@@ -160,7 +160,7 @@ names or literal values differ.
 4. **Production vs. test isolation.** Production files are matched against production files, and
    test files are matched separately, so repeated test fixtures never affect the production score.
 
-Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, and Java.
+Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, Java, and PHP.
 The optional `ui_a11y` rule family checks common accessibility issues in HTML, CSS, JSX, and TSX.
 It reports findings without adding a fifth score dimension.
 

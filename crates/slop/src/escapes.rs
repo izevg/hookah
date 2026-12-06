@@ -13,11 +13,26 @@ pub(super) fn findings(
     is_test: bool,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
-    for comment in lexed.comments.iter().filter(|comment| !comment.doc) {
-        for (line, text) in content(comment.text).lines().enumerate() {
+    for comment in lexed
+        .comments
+        .iter()
+        .filter(|comment| !comment.doc || language == Language::Php)
+    {
+        let body = if language == Language::Php {
+            comment.text.trim_start_matches(['/', '#'])
+        } else {
+            content(comment.text)
+        };
+        for (line, text) in body.lines().enumerate() {
             let text = text.trim().trim_start_matches('*').trim_start();
+            let text = if language == Language::Php {
+                text.trim_end_matches("*/").trim_end()
+            } else {
+                text
+            };
             let reason = match language {
                 Language::Node => node_directive(text),
+                Language::Php => php_directive(text),
                 Language::Python if python_directive(text) => Some("Python check suppression"),
                 _ => None,
             };
@@ -51,6 +66,21 @@ pub(super) fn findings(
                     "Uses the unconstrained any type",
                 ));
             }
+        }
+        Language::Php => {
+            findings.extend(
+                tokens
+                    .windows(2)
+                    .filter(|pair| pair[0].is("@"))
+                    .map(|pair| {
+                        warning(
+                            path,
+                            pair[0].line,
+                            "slop/escape-hatch",
+                            "Suppresses PHP runtime errors",
+                        )
+                    }),
+            );
         }
         Language::Rust if !is_test => rust_allows(path, tokens, &mut findings),
         Language::Java => {
@@ -103,6 +133,30 @@ fn node_directive(text: &str) -> Option<&'static str> {
         Some("TypeScript suppression has no explanation")
     } else if directive(text, "eslint-disable").is_some() {
         Some("Suppresses ESLint checking")
+    } else {
+        None
+    }
+}
+
+fn php_directive(text: &str) -> Option<&'static str> {
+    if [
+        "@phpstan-ignore-next-line",
+        "@phpstan-ignore-line",
+        "@phpstan-ignore",
+    ]
+    .iter()
+    .any(|name| directive(text, name).is_some_and(|tail| !tail.starts_with('-')))
+    {
+        Some("Suppresses PHPStan checking")
+    } else if directive(text, "@psalm-suppress").is_some() {
+        Some("Suppresses Psalm checking")
+    } else if directive(text, "phpcs:ignore").is_some() {
+        Some("Suppresses PHP_CodeSniffer checking")
+    } else if ["@mago-expect", "@mago-ignore"]
+        .iter()
+        .any(|name| directive(text, name).is_some())
+    {
+        Some("Suppresses Mago checking")
     } else {
         None
     }
@@ -666,5 +720,43 @@ mod tests {
             ".plain { outline: none; }\n.plain:focus-visible { box-shadow: 0 0 0 2px blue; }\n",
         );
         assert!(ui_findings(Path::new("sample.tsx"), good).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn php_directives_do_not_treat_documentation_as_suppression() {
+        let code = r#"<?php
+/** @param string $email */
+// @phpstan-ignore-next-line
+$x = $email; // @phpstan-ignore-line
+$x = '@phpstan-ignore identifier'; // @phpstan-ignore variable.undefined (legacy)
+# phpcs:ignore Standard.Rule
+/** @psalm-suppress MixedArgument */
+$x = "@ops@example.test";
+/** @mago-expect analysis:mixed-argument */
+$x = @$input->read();
+"#;
+        let lexed = lex(code, Language::Php);
+        let findings = findings(Path::new("src/Mailbox.php"), &lexed, Language::Php, false);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| finding.location.line)
+                .collect::<Vec<_>>(),
+            [
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(9),
+                Some(10)
+            ],
+        );
     }
 }

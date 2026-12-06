@@ -1,0 +1,22 @@
+{
+    "name": "hookah/mago-sample",
+    "description": "A small order project for the hookah Mago scenarios.",
+    "type": "project",
+    "require": {
+        "php": "^8.3"
+    },
+    "require-dev": {
+        "carthage-software/mago": "1.65.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Shop\\": "src/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.3.0"
+        },
+        "sort-packages": true
+    }
+}

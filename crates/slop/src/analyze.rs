@@ -184,6 +184,7 @@ fn project_clones(
         Language::Node,
         Language::Python,
         Language::Java,
+        Language::Php,
     ] {
         let mut file_indices = Vec::new();
         let mut inputs = Vec::new();

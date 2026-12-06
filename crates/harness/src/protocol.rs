@@ -37,6 +37,12 @@ pub enum Invocation {
     /// must stay silent on stdout; some harnesses add a session-start hook's stdout to the model
     /// context.
     Start(StartRequest),
+    /// A shell tool ran a command that may have written source files.
+    ShellCommand {
+        command: String,
+        cwd: Option<PathBuf>,
+        session: Option<String>,
+    },
     /// An event `hookah` does not care about.
     Ignore,
 }
@@ -65,6 +71,15 @@ impl Invocation {
             Invocation::Start(r) => {
                 Invocation::Start(StartRequest::new(canonical_dir(&r.cwd), r.session))
             }
+            Invocation::ShellCommand {
+                command,
+                cwd,
+                session,
+            } => Invocation::ShellCommand {
+                command,
+                cwd: cwd.as_deref().map(canonical_dir),
+                session,
+            },
             Invocation::Ignore => Invocation::Ignore,
         }
     }
@@ -192,6 +207,44 @@ pub trait Harness {
 
     /// Renders the use case outcome in this harness's protocol.
     fn render(&self, invocation: &Invocation, outcome: &Outcome) -> Response;
+}
+
+/// Builds a shell invocation without resolving the working directory on disk.
+pub fn shell_invocation(
+    command: Option<&str>,
+    cwd: Option<PathBuf>,
+    session: Option<String>,
+) -> Invocation {
+    match command.filter(|command| !command.trim().is_empty()) {
+        Some(command) => Invocation::ShellCommand {
+            command: command.to_owned(),
+            cwd: cwd.filter(|path| path.is_absolute()),
+            session: session.filter(|session| !session.is_empty()),
+        },
+        None => Invocation::Ignore,
+    }
+}
+
+/// Delivers only advisory notices. A shell event can never block or report check results.
+pub fn shell_response(outcome: &Outcome, render: impl FnOnce(String) -> String) -> Response {
+    let notices = advisory_warnings(outcome);
+    if notices.is_empty() {
+        return Response::silent();
+    }
+    Response {
+        stdout: render(notices.join("\n")),
+        ..Response::silent()
+    }
+}
+
+/// The PostToolUse response shared by the Claude-compatible hook protocols.
+pub fn post_tool_advisory(outcome: &Outcome) -> Response {
+    shell_response(outcome, |context| {
+        let value = serde_json::json!({
+            "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}
+        });
+        format!("{value}\n")
+    })
 }
 
 /// The session-start invocation for a payload's `cwd` and session id; both must be usable, or
@@ -401,6 +454,106 @@ mod tests {
 
     use super::*;
     use crate::testing::abs;
+
+    #[test]
+    fn every_direct_shell_hook_parses_and_renders_a_non_blocking_advisory() {
+        use crate::{claude, codex, cursor, hermes, kimi, openclaw, opencode, pi, qoder, zcode};
+
+        let command = "printf x > src/a.rs";
+        let hook = |tool, key: &str| {
+            let mut value = serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": tool,
+                "tool_input": {},
+            });
+            value["tool_input"][key] = serde_json::json!(command);
+            value
+        };
+        let cursor_shell =
+            serde_json::json!({"hook_event_name": "afterShellExecution", "command": command});
+        let cursor_post = serde_json::json!({
+            "hook_event_name": "postToolUse", "tool_name": "Shell",
+            "tool_input": {"command": command}
+        });
+        let plugin = serde_json::json!({"v": 1, "event": "shell", "command": command});
+        for (harness, mut payload, channel) in [
+            (
+                &claude::Claude as &dyn Harness,
+                hook("Bash", "command"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                &codex::Codex,
+                hook("Bash", "command"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                &codex::Codex,
+                hook("shell", "command"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                &codex::Codex,
+                hook("exec_command", "cmd"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                &qoder::Qoder,
+                hook("Bash", "command"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (
+                &zcode::ZCode,
+                hook("Bash", "command"),
+                "/hookSpecificOutput/additionalContext",
+            ),
+            (&kimi::Kimi, hook("Shell", "command"), ""),
+            (&cursor::Cursor, cursor_shell, "/additional_context"),
+            (&cursor::Cursor, cursor_post, "/additional_context"),
+            (&opencode::Opencode, plugin.clone(), "/model_text"),
+            (&hermes::Hermes, plugin.clone(), "/model_text"),
+            (&pi::Pi, plugin.clone(), "/model_text"),
+            (&openclaw::Openclaw, plugin, "/model_text"),
+        ] {
+            payload["cwd"] = serde_json::json!(abs("/work"));
+            payload["session_id"] = serde_json::json!("session");
+            let invocation = harness.parse(&payload.to_string()).unwrap();
+            assert_eq!(
+                invocation,
+                Invocation::ShellCommand {
+                    command: command.into(),
+                    cwd: Some(abs("/work")),
+                    session: Some("session".into()),
+                }
+            );
+            assert_eq!(
+                harness.render(&invocation, &Outcome::pass()),
+                Response::silent()
+            );
+
+            let mut outcome = failing("bad.rs");
+            outcome
+                .notices
+                .push(Notice::Advisory("shell advisory".into()));
+            let reply = harness.render(&invocation, &outcome);
+            assert_eq!(reply.exit_code, 0);
+            assert!(reply.stderr.is_empty());
+            assert!(!reply.stdout.contains("bad.rs"));
+            if channel.is_empty() {
+                assert_eq!(reply.stdout.trim_end(), "shell advisory");
+            } else {
+                let response: serde_json::Value = serde_json::from_str(&reply.stdout).unwrap();
+                assert_eq!(
+                    response
+                        .pointer(channel)
+                        .and_then(serde_json::Value::as_str),
+                    Some("shell advisory")
+                );
+                assert!(response.get("decision").is_none());
+                assert_ne!(response["block"], true);
+            }
+        }
+    }
 
     fn failing(path: &str) -> Outcome {
         let f = Finding::new(

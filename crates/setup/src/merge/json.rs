@@ -134,6 +134,9 @@ pub(super) fn upsert(
     is_ours: impl Fn(&Value) -> bool,
     configure: impl Fn(&mut Map<String, Value>),
 ) {
+    if let Some(matcher) = spec.matcher.filter(|_| spec.event == "PostToolUse") {
+        move_shared_hooks(groups, matcher, &is_ours);
+    }
     let mut found = false;
     for group in groups.iter_mut().filter_map(Value::as_object_mut) {
         let alone = group
@@ -169,6 +172,34 @@ pub(super) fn upsert(
     }
 }
 
+fn move_shared_hooks(groups: &mut Vec<Value>, matcher: &str, is_ours: &impl Fn(&Value) -> bool) {
+    let mut moved = Vec::new();
+    for group in groups.iter_mut() {
+        if group["matcher"]
+            .as_str()
+            .is_none_or(|old| matches!(old, "" | "*") || old == matcher)
+        {
+            continue;
+        }
+        let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if hooks.iter().any(|hook| !is_ours(hook)) {
+            hooks.retain(|hook| {
+                if is_ours(hook) {
+                    moved.push(hook.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    if !moved.is_empty() {
+        groups.push(json!({"matcher": matcher, "hooks": moved}));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -189,7 +220,7 @@ mod tests {
             json!({"hooks": {
                 "SessionStart": [{"matcher": "startup|resume", "hooks": hook(30)}],
                 "PostModelSwitch": [{"hooks": hook(30)}],
-                "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": hook(30)}],
+                "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": hook(30)}],
                 "Stop": [{"hooks": hook(120)}],
                 "SubagentStop": [{"hooks": hook(120)}],
             }})
@@ -201,7 +232,7 @@ mod tests {
         let text = merge(Target::Qoder, None, "hookah hook qoder").unwrap();
         let got: Value = serde_json::from_str(&text).unwrap();
         assert!(got["hooks"]["SessionStart"][0].get("matcher").is_none());
-        assert_eq!(got["hooks"]["PostToolUse"][0]["matcher"], "Write|Edit");
+        assert_eq!(got["hooks"]["PostToolUse"][0]["matcher"], "Write|Edit|Bash");
     }
 
     #[test]
@@ -249,14 +280,24 @@ mod tests {
         let got = run(Some(existing)).unwrap();
         let post = got["hooks"]["PostToolUse"].as_array().unwrap();
         assert_eq!(post.len(), 1);
-        assert_eq!(post[0]["matcher"], "Edit|Write|MultiEdit|NotebookEdit");
+        assert_eq!(post[0]["matcher"], "Edit|Write|MultiEdit|NotebookEdit|Bash");
     }
 
     #[test]
     fn a_shared_group_keeps_its_matcher() {
         let existing = r#"{"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "a.sh"}, {"type": "command", "command": "hookah hook claude"}]}]}}"#;
         let got = run(Some(existing)).unwrap();
-        assert_eq!(got["hooks"]["PostToolUse"][0]["matcher"], "Edit");
+        let groups = got["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["matcher"], "Edit");
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "a.sh");
+        assert_eq!(
+            groups[1]["matcher"],
+            "Edit|Write|MultiEdit|NotebookEdit|Bash"
+        );
+        assert_eq!(groups[1]["hooks"][0]["command"], CMD);
+        assert_eq!(run(Some(&got.to_string())).unwrap(), got);
     }
 
     #[test]

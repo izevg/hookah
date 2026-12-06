@@ -43,6 +43,9 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
         Ok(payload) => payload,
         Err(error) => return warning(error.to_string()),
     };
+    if let Event::ShellCommand { command, root } = &payload.event {
+        return shell_feedback(command, root, payload.roots.first(), &payload.session);
+    }
     let Some(root) = payload.roots.first() else {
         model::refresh_antigravity_model(&payload.model, arrival_ns);
         return if matches!(payload.event, Event::Stop { .. }) {
@@ -148,11 +151,32 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
             );
             antigravity::stop(None)
         }
+        Event::ShellCommand { .. } => antigravity::acknowledge(),
         Event::Ignore => {
             model::refresh_antigravity_model(&payload.model, arrival_ns);
             antigravity::acknowledge()
         }
     }
+}
+
+fn shell_feedback(
+    command: &str,
+    cwd: &Path,
+    workspace: Option<&PathBuf>,
+    session: &str,
+) -> Response {
+    let Some(message) = super::shell::advisory(command, Some(cwd)) else {
+        return antigravity::acknowledge();
+    };
+    let workspace =
+        hookah_harness::protocol::canonical_dir(workspace.map_or(cwd, PathBuf::as_path));
+    let mut response = antigravity::acknowledge();
+    if let Err(error) = HookFeedback::antigravity(&workspace, session)
+        .and_then(|store| store.push_advisory(message))
+    {
+        response.stderr = feedback_warning(error);
+    }
+    response
 }
 
 fn handle_before_model(

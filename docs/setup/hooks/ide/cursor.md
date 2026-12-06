@@ -14,6 +14,8 @@ carries `hook_event_name` and `workspace_roots`.
   (its `additional_context` output would reach the model). The `session_id` of this event equals
   the `conversation_id` of the later ones, which is how edits and stops find the baseline.
 - `afterFileEdit` runs the edit phase for `file_path`.
+- `afterShellExecution` inspects completed shell commands. `postToolUse` with `^Shell$` delivers
+  a shell advisory to the model through `additional_context`.
 - `stop` runs the stop phase (checks over the files changed in the session, including related
   tests), rooted at the first of `workspace_roots`. A stop with `status` `aborted` or `error` is
   skipped.
@@ -69,6 +71,8 @@ Put `hookah` on `PATH`, then add this to `.cursor/hooks.json` in the project (or
   "hooks": {
     "sessionStart": [{ "command": "hookah hook cursor", "timeout": 30 }],
     "afterFileEdit": [{ "command": "hookah hook cursor", "timeout": 30 }],
+    "afterShellExecution": [{ "command": "hookah hook cursor", "timeout": 30 }],
+    "postToolUse": [{ "command": "hookah hook cursor", "matcher": "^Shell$", "timeout": 30 }],
     "stop": [{ "command": "hookah hook cursor", "timeout": 120 }]
   }
 }
@@ -108,7 +112,8 @@ echo '{"hook_event_name":"afterFileEdit","workspace_roots":["'"$PWD"'"],"file_pa
 - With several workspace roots, the stop phase checks the first one only.
 - On Windows, one forum report says a `followup_message` from `stop` is not picked up. Nothing
   `hookah` can do about it.
-- Files changed through the shell are picked up by the stop phase only (it asks `git`).
+- The shell advisory asks the agent to run checks manually. The stop phase still reads changed
+  files from `git`.
 
 ## Verified against
 

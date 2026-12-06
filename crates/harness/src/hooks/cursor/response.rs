@@ -9,6 +9,7 @@
 //!   holding the report. Cursor submits it as the next user message, so the agent keeps working.
 //! - Stop, `Fail`, `loop_count > 0`: do not follow up again. Exit 0, summary on stderr.
 //! - `Degraded` (and degradation notices): exit 0, warning on stderr only; never blocks.
+//! - Shell writes: exit 0 with the advisory in `additional_context` for `postToolUse`.
 //! - Session start and anything else: exit 0, nothing on stdout (a `sessionStart` hook's
 //!   `additional_context` would go to the model).
 
@@ -24,6 +25,9 @@ use crate::protocol::{
 /// Renders `outcome` for Cursor.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
+        Invocation::ShellCommand { .. } => crate::protocol::shell_response(outcome, |text| {
+            format!("{}\n", json!({"additional_context": text}))
+        }),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start_response(outcome),
         Invocation::Edit(request) => {

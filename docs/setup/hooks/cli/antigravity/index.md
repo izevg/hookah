@@ -17,6 +17,7 @@ The [Antigravity hook contract](https://antigravity.google/docs/hooks) has four 
 that hookah uses:
 
 - `SessionStart` records the baseline.
+- `PostToolUse` queues a manual-check advisory after detected source writes through `run_command`.
 - `PostToolUse` runs formatting and lint after successful file edits, including the CLI
   tools `write_file` and `edit_file`.
 - `PreInvocation` gives the model any pending edit feedback, including which files it

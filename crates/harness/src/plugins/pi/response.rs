@@ -52,6 +52,12 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
         user_text,
     };
     match invocation {
+        Invocation::ShellCommand { .. } => {
+            return crate::protocol::shell_response(outcome, |text| {
+                let value = serde_json::json!({"v": VERSION, "model_text": text});
+                format!("{value}\n")
+            });
+        }
         Invocation::Ignore | Invocation::Start(_) => {}
         Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {
             Some(report) => {

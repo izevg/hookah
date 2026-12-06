@@ -25,6 +25,7 @@ use crate::protocol::{
 /// Renders `outcome` for Codex CLI.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
+        Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore => Response::silent(),
         Invocation::Start(_) => start_response(outcome),
         Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {

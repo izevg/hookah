@@ -9,8 +9,8 @@ Command hooks. Claude Code runs `hookah hook claude` and sends a JSON payload on
   [architecture](../../../architecture.md#baseline)). The hook returns at once and prints nothing.
 - `PostModelSwitch` updates the session's active model when `models` filtering is configured so
   mid-session switches take effect before the next assistant turn is written to the transcript.
-- `PostToolUse` with matcher `Edit|Write|MultiEdit|NotebookEdit` runs the edit phase (format and
-  lint of the edited file).
+- `PostToolUse` with matcher `Edit|Write|MultiEdit|NotebookEdit|Bash` runs the edit phase for
+  file tools and emits a non-blocking shell advisory for detected Bash source writes.
 - `Stop` and `SubagentStop` run the stop phase (checks over the files changed in the session,
   including related tests).
 
@@ -77,7 +77,7 @@ Put `hookah` on `PATH`, then add this to `.claude/settings.json` in the project 
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           { "type": "command", "command": "hookah hook claude", "timeout": 30 }
         ]

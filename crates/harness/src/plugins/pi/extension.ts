@@ -22,6 +22,7 @@
  * be a wrapper script, for example one that runs `mise exec -- hookah "$@"`.
  */
 import { spawn } from "node:child_process"
+import { resolve } from "node:path"
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent"
 
 const CONTRACT = 1
@@ -36,6 +37,19 @@ type Reply = { v?: number; block?: boolean; model_text?: string; user_text?: str
 
 /** Built-in tools whose `path` argument names the one file they write. */
 const FILE_TOOLS = new Set(["write", "edit"])
+
+const SHELL_TOOLS = new Set(["bash", "terminal", "exec", "shell", "exec_command"])
+
+function shellInvocation(tool: string, input: unknown, cwd: string) {
+  if (!SHELL_TOOLS.has(tool) || !input || typeof input !== "object") return
+  const args = input as Record<string, unknown>
+  const command = args.command ?? args.cmd
+  if (typeof command !== "string" || !command.trim()) return
+  const workdir = [args.workdir, args.cwd].find(
+    (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+  )
+  return { event: "shell", command, cwd: workdir ? resolve(cwd, workdir) : cwd }
+}
 
 /** The files a tool call leaves behind, as the model passed them (possibly relative). */
 function editedFiles(tool: string, input: unknown): string[] {
@@ -123,6 +137,7 @@ export default function (pi: ExtensionAPI) {
           if (signal) return done(undefined, `${bin} timed out after ${timeoutMs / 1000}s`)
           // hookah's own warnings (malformed payload, internal error) arrive on stderr.
           const warning = err.trim() || undefined
+          if (code === 0 && payload.event === "shell" && !out.trim()) return done(undefined, warning)
           if (code !== 0 || !out.trim()) return done(undefined, warning ?? `${bin} exited ${code}`)
           try {
             const reply = JSON.parse(out) as Reply
@@ -168,11 +183,16 @@ export default function (pi: ExtensionAPI) {
     try {
       if (event.isError) return
       const files = editedFiles(event.toolName, event.input)
-      if (files.length === 0) return
-      dirty = true
+      const shell = shellInvocation(event.toolName, event.input, ctx.cwd)
+      if (!shell && files.length === 0) return
+      if (!shell) dirty = true
       const reply = await callHookah(
         ctx,
-        { event: "edit", files, session_id: ctx.sessionManager.getSessionId(), already_continuing: false },
+        {
+          ...(shell ?? { event: "edit", files }),
+          session_id: ctx.sessionManager.getSessionId(),
+          already_continuing: false,
+        },
         EDIT_TIMEOUT_MS,
       )
       if (!reply) return

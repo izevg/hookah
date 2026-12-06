@@ -19,6 +19,9 @@ use crate::protocol::{
 /// Renders `outcome` for Kimi Code.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
+        Invocation::ShellCommand { .. } => {
+            return crate::protocol::shell_response(outcome, |text| format!("{text}\n"));
+        }
         Invocation::Edit(_) => {}
         Invocation::Start(_) => return start_response(outcome),
         _ => return Response::silent(),

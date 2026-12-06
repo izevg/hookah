@@ -1,7 +1,8 @@
 //! One config file: the TOML shape and its parser.
 //!
 //! The same shape serves all three sources. A project file (`.hookah.toml`,
-//! `.hookah.local.toml`) uses `[env]` and `[slop]`; the user config also uses `[[project]]` sections, each with a
+//! `.hookah.local.toml`) uses `[env]`, `[shell_guard]`, and `[slop]`; the user config also uses
+//! `[[project]]` sections, each with a
 //! `path` and an `[project.env]`. A source ignores the part it does not use. Unknown keys are
 //! ignored, so a file written for a newer `hookah` still gives an older one its `[env]`.
 
@@ -29,6 +30,15 @@ pub struct ConfigFile {
     pub update: UpdateSection,
     #[serde(default)]
     pub slop: SlopSection,
+    /// Source writes through the shell are reported by default.
+    #[serde(default)]
+    pub shell_guard: ShellGuardSection,
+}
+
+/// Per-layer setting for the shell advisory.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ShellGuardSection {
+    pub enabled: Option<bool>,
 }
 
 /// The `[update]` table of the user config.

@@ -8,7 +8,8 @@ object on stdin. Hooks live in `hooks.json` or inline under `[hooks]` in `config
 - `SessionStart` records the problems the project already has, in the background, so later
   reports show only what the agent introduced (the baseline; see
   [architecture](../../../architecture.md#baseline)). The hook returns at once and prints nothing.
-- `PostToolUse` with matcher `^apply_patch$` runs the edit phase. One patch can touch several
+- `PostToolUse` handles `apply_patch`, `Bash`, `shell`, and `exec_command`. Shell tools can receive
+  a non-blocking advisory. The edit phase runs for `apply_patch`. One patch can touch several
   files; `hookah` reads the `*** Add File:`, `*** Update File:`, and `*** Move to:` headers from
   the patch text (`tool_input.command`), checks each file, and merges the results into one
   response. Deleted files are skipped.
@@ -69,7 +70,7 @@ command = '$HOME/.local/bin/hookah hook codex'
 timeout = 30
 
 [[hooks.PostToolUse]]
-matcher = "^apply_patch$"
+matcher = "^(apply_patch|Bash|shell|exec_command)$"
 
 [[hooks.PostToolUse.hooks]]
 type = "command"
@@ -99,7 +100,7 @@ The same thing as `hooks.json`:
     ],
     "PostToolUse": [
       {
-        "matcher": "^apply_patch$",
+        "matcher": "^(apply_patch|Bash|shell|exec_command)$",
         "hooks": [
           { "type": "command", "command": "$HOME/.local/bin/hookah hook codex", "timeout": 30 }
         ]
@@ -132,8 +133,8 @@ echo '{"cwd":"'"$PWD"'","hook_event_name":"PostToolUse","tool_name":"apply_patch
 - Without the `SessionStart` hook there is no up-front baseline: the first edit of a session
   starts it, and that edit is reported with the changed-lines filter only.
 - The tool already ran; a block only feeds the report back. It cannot undo the patch.
-- Only `apply_patch` is checked. Files changed through shell commands are picked up by the stop
-  phase only.
+- The edit phase runs for `apply_patch`. The shell advisory asks the agent to check source
+  writes manually.
 - The docs say `apply_patch` input is in `tool_input.command` but do not show the patch format
   or how paths appear. The header parsing follows the public `apply_patch` grammar; `hookah` also
   accepts `tool_input.patch`. Neither was verified against a live Codex session.

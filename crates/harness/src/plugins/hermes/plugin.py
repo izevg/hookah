@@ -84,6 +84,10 @@ def _call(payload, timeout, task_id=""):
         return None
     # hookah's own warnings (malformed payload, internal error) arrive on stderr.
     warning = done.stderr.strip()
+    if done.returncode == 0 and payload.get("event") == "shell" and not done.stdout.strip():
+        if warning:
+            _warn(warning)
+        return None
     if done.returncode != 0 or not done.stdout.strip():
         _warn("%s; skipping checks" % (warning or "%s exited %s" % (binary, done.returncode)))
         return None
@@ -132,6 +136,13 @@ def _edited_files(tool, args, result):
         return _patched_files(patch) if isinstance(patch, str) else []
     path = args.get("path")
     return [path] if isinstance(path, str) and path else []
+
+
+def _shell_command(tool, args):
+    if tool not in ("bash", "terminal", "exec", "shell", "exec_command") or not isinstance(args, dict):
+        return None
+    command = args.get("command") or args.get("cmd")
+    return command if isinstance(command, str) and command.strip() else None
 
 
 def _with_report(result, text):
@@ -223,12 +234,19 @@ def register(ctx):
     def on_result(tool_name="", args=None, result=None, session_id="", task_id="", **kwargs):
         try:
             files = _edited_files(tool_name, args, result)
-            if not files:
+            command = _shell_command(tool_name, args)
+            if not command and not files:
                 return None
             sid = session_id or task_id or ""
-            _touch(dirty, sid)
-            _touch(in_flight, sid)
-            payload = {"event": "edit", "files": files, "session_id": sid or None}
+            if command:
+                payload = {"event": "shell", "command": command, "session_id": sid or None}
+                workdir = args.get("workdir") or args.get("cwd")
+                if isinstance(workdir, str) and workdir:
+                    payload["cwd"] = os.path.abspath(os.path.join(_cwd(task_id or session_id), workdir))
+            else:
+                _touch(dirty, sid)
+                _touch(in_flight, sid)
+                payload = {"event": "edit", "files": files, "session_id": sid or None}
             model = _model_for(sid, kwargs)
             if model:
                 payload["model"] = model

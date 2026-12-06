@@ -64,7 +64,7 @@ Put `hookah` at `$HOME/.local/bin/hookah`. Add this to `.qoder/settings.json` in
     ],
     "PostToolUse": [
       {
-        "matcher": "Write|Edit",
+        "matcher": "Write|Edit|Bash",
         "hooks": [
           { "type": "command", "command": "$HOME/.local/bin/hookah hook qoder", "timeout": 30 }
         ]

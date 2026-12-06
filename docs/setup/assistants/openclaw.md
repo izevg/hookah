@@ -177,7 +177,7 @@ plugin's idempotency key).
 
 - The tool already ran; a report is advice, not a rollback.
 - Only `write`, `edit`, and `apply_patch` of OpenClaw's own runtime are checked after the edit.
-  Files changed through `exec` (a shell command) are picked up by the stop phase only.
+  Detected source writes through `exec` add a manual-check advisory to the tool result.
 - The stop phase reaches the model on the next turn, not the same one (see above).
 - The middleware runs inside the tool call, so a slow check delays the model's next step by up to
   the 30 s edit timeout.

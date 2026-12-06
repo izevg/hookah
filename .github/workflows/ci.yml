@@ -115,6 +115,11 @@ jobs:
           else
             MISE="$(command -v mise)" samples/run.sh
           fi
+      - name: Test Pi shell working directory
+        if: matrix.os != 'windows-latest'
+        env:
+          HOOKAH_BIN: target/release/hookah
+        run: mise exec -- node --test crates/harness/src/plugins/pi/tests/workdir.mjs
 
   # Only on pull requests: mutate what the branch changed. Any missed mutant fails the job.
   mutation:

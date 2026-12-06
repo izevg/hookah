@@ -35,6 +35,7 @@ struct Payload {
 
 #[derive(Deserialize)]
 struct ToolInput {
+    command: Option<String>,
     file_path: Option<PathBuf>,
 }
 
@@ -54,6 +55,15 @@ pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
         ..ModelHint::default()
     };
     let invocation = match p.hook_event_name.as_deref() {
+        Some("PostToolUse") if matches!(p.tool_name.as_deref(), Some("Bash" | "Shell")) => {
+            crate::protocol::shell_invocation(
+                p.tool_input
+                    .as_ref()
+                    .and_then(|input| input.command.as_deref()),
+                p.cwd.clone(),
+                p.session_id.clone(),
+            )
+        }
         Some("PostToolUse") => edit(&p)?,
         Some("SessionStart") => start_invocation(p.cwd, p.session_id),
         Some("Stop") => {
@@ -136,9 +146,9 @@ mod tests {
 
     #[test]
     fn other_tools_and_events_are_ignored() {
-        let bash = r#"{"cwd":"/w","hook_event_name":"PostToolUse","tool_name":"Bash",
+        let read = r#"{"cwd":"/w","hook_event_name":"PostToolUse","tool_name":"Read",
             "tool_input":{"command":"ls"}}"#;
-        assert_eq!(parse(bash).unwrap(), Invocation::Ignore);
+        assert_eq!(parse(read).unwrap(), Invocation::Ignore);
         let start = r#"{"cwd":"/w","hook_event_name":"SessionStart"}"#;
         assert_eq!(parse(start).unwrap(), Invocation::Ignore);
     }

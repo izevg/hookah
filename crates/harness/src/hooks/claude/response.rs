@@ -30,6 +30,7 @@ use crate::protocol::{
 /// Renders `outcome` for Claude Code.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
+        Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start(outcome),
         Invocation::Edit(_) => match blocking_report(outcome) {

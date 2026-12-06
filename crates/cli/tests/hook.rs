@@ -6,9 +6,16 @@ use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
 fn run(args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_hookah"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    command
         .args(args)
         .env_remove("HOOKAH_MODELS")
+        .env("HOOKAH_SHELL_GUARD", "on");
+    run_process(&mut command, stdin)
+}
+
+fn run_process(command: &mut Command, stdin: &str) -> Output {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,6 +62,155 @@ fn garbage_payload_fails_open_with_a_warning() {
     let out = run(&["hook", "claude"], "not json at all");
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("hookah: warning"));
+}
+
+#[test]
+fn shell_write_returns_one_model_advisory_without_running_checks() {
+    let payload = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash",
+        "tool_input":{"command":"echo bad > 'src/a b.rs'"}}"#;
+    let out = run(&["hook", "claude"], payload);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let context = reply["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert!(!context.contains('\n'));
+    assert!(context.contains("run 'hookah check 'src/a b.rs'' BY HAND"));
+    assert!(context.ends_with("Use the edit tool next time."));
+    assert!(reply.get("decision").is_none());
+}
+
+#[test]
+fn shell_guard_honors_project_and_user_config_and_environment_precedence() {
+    let root = std::env::temp_dir().join(format!("hookah-shell-config-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join(".hookah.toml");
+    let local = root.join(".hookah.local.toml");
+    let user = root.join("user.toml");
+    let payload = |command| {
+        serde_json::json!({
+            "cwd": root, "hook_event_name": "PostToolUse",
+            "tool_name": "exec_command", "tool_input": {"cmd": command},
+        })
+        .to_string()
+    };
+    let run_shell = |command, setting: Option<&str>| {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_hookah"));
+        process.args(["hook", "codex"]).env("HOOKAH_CONFIG", &user);
+        if let Some(setting) = setting {
+            process.env("HOOKAH_SHELL_GUARD", setting);
+        } else {
+            process.env_remove("HOOKAH_SHELL_GUARD");
+        }
+        let output = run_process(&mut process, &payload(command));
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        !output.stdout.is_empty()
+    };
+    let write = "echo x > a.rs";
+    std::fs::write(&project, "models = []\n").unwrap();
+    assert!(run_shell(write, None));
+    assert!(!run_shell("echo '{}' > settings.json", Some("on")));
+
+    std::fs::write(&user, "[shell_guard]\nenabled = false\n").unwrap();
+    assert!(!run_shell(write, None));
+    std::fs::write(&project, "[shell_guard]\nenabled = true\n").unwrap();
+    assert!(run_shell(write, None));
+    std::fs::write(&local, "[shell_guard]\nenabled = false\n").unwrap();
+    assert!(!run_shell(write, None));
+    for enabled in ["on", "1", "true"] {
+        assert!(run_shell(write, Some(enabled)));
+    }
+    std::fs::write(&local, "[shell_guard]\nenabled = true\n").unwrap();
+    for disabled in ["off", "0", "false"] {
+        assert!(!run_shell(write, Some(disabled)));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn antigravity_delivers_the_shell_advisory_once_on_the_next_model_call() {
+    let root = std::env::temp_dir().join(format!("hookah-shell-agy-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".hookah.toml"), "models = []\n").unwrap();
+    let agy = |mut payload: serde_json::Value| {
+        payload["workspacePaths"] = serde_json::json!([root]);
+        payload["conversationId"] = serde_json::json!("shell-test");
+        let mut process = Command::new(env!("CARGO_BIN_EXE_hookah"));
+        process
+            .args(["hook", "antigravity"])
+            .env_remove("HOOKAH_MODELS")
+            .env("HOOKAH_CONFIG", root.join("user.toml"))
+            .env("HOOKAH_CACHE_DIR", root.join("cache"))
+            .env("HOOKAH_SHELL_GUARD", "on");
+        let result = run_process(&mut process, &payload.to_string());
+        assert_eq!(result.status.code(), Some(0));
+        assert!(result.stderr.is_empty());
+        result.stdout
+    };
+
+    let failed = serde_json::json!({
+        "error": "command failed",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi > failed.rs"}},
+    });
+    agy(failed);
+    let ignored = serde_json::json!({
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi > README.md"}},
+    });
+    assert_eq!(agy(ignored), b"{}\n");
+
+    let completed = serde_json::json!({
+        "tool_call": {"name": "run_command", "args": {
+            "commandLine": "echo x > a.rs", "cwd": root,
+        }},
+    });
+    assert_eq!(agy(completed), b"{}\n");
+    let before_model = serde_json::json!({"invocationNum": 2});
+    let reply: serde_json::Value = serde_json::from_slice(&agy(before_model.clone())).unwrap();
+    let advisory = reply["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(advisory.contains("run 'hookah check a.rs' BY HAND"));
+    assert!(!advisory.contains("failed.rs"));
+    assert!(!advisory.contains('\n'));
+    assert_eq!(agy(before_model), b"{}\n");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn config_hook_explains_shell_advisories_bypass_model_filters() {
+    let claude = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo hi > a.rs"},
+        "cwd": NOWHERE,
+        "model": "unknown-model",
+    });
+    let antigravity = serde_json::json!({
+        "conversationId": "shell-config-test",
+        "workspacePaths": [NOWHERE],
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi > a.rs"}},
+        "modelName": "unknown-model",
+    });
+    for (harness, payload) in [("claude", claude), ("antigravity", antigravity)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hookah"));
+        command
+            .args(["config", "--hook", harness])
+            .env("HOOKAH_MODELS", "other-model");
+        let out = run_process(&mut command, &payload.to_string());
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("event: shell\n"), "{text}");
+        assert!(
+            text.contains("models: bypassed for shell advisories"),
+            "{text}"
+        );
+        assert!(text.contains("[shell_guard]"), "{text}");
+        assert!(!text.contains("decision: skip"), "{text}");
+    }
 }
 
 #[test]

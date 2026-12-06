@@ -10,6 +10,7 @@ use crate::protocol::{
 pub(super) fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     let mut response = Response::silent();
     match invocation {
+        Invocation::ShellCommand { .. } => return crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore => return response,
         Invocation::Start(_) => return start_response(outcome),
         Invocation::Edit(_) | Invocation::EditBatch(_) => {

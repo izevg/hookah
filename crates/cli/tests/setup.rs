@@ -188,7 +188,7 @@ fn codex_toml_keeps_comments() {
     let merged = text(&file);
     assert!(merged.starts_with("# mine\nmodel = \"gpt\" # keep\n"));
     assert!(merged.contains("[[hooks.PostToolUse.hooks]]"));
-    assert!(merged.contains("matcher = \"^apply_patch$\""));
+    assert!(merged.contains("matcher = \"^(apply_patch|Bash|shell|exec_command)$\""));
 }
 
 #[test]
@@ -567,7 +567,9 @@ fn cursor_setup_merges_into_an_existing_hooks_json() {
     let out = sb.ok(&["setup", "cursor"]);
     assert!(out.starts_with("hookah setup: cursor, project scope\nupdated .cursor/hooks.json\n"));
     assert!(
-        out.contains("hooks: sessionStart, afterFileEdit, stop run "),
+        out.contains(
+            "hooks: sessionStart, afterFileEdit, afterShellExecution, postToolUse, stop run "
+        ),
         "{out}"
     );
     assert!(out.contains("next: Restart Cursor"), "{out}");
@@ -615,7 +617,7 @@ fn zcode_project_setup_uses_native_process_hooks() {
         config,
         serde_json::json!({"hooks": {"enabled": true, "events": {
             "SessionStart": [{"matcher": "startup|resume", "hooks": [runner(30000)]}],
-            "PostToolUse": [{"matcher": "Write|Edit|ApplyPatch", "hooks": [runner(30000)]}],
+            "PostToolUse": [{"matcher": "Write|Edit|ApplyPatch|Bash", "hooks": [runner(30000)]}],
             "Stop": [{"hooks": [runner(120000)]}]
         }}})
     );
@@ -779,7 +781,7 @@ fn antigravity_setup_merges_detects_and_removes_only_its_hooks() {
     assert_eq!(hooks["SessionStart"][0]["type"], "command");
     assert_eq!(
         hooks["PostToolUse"][0]["matcher"],
-        "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$"
+        "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command)$"
     );
     assert!(
         hooks["Stop"][0]["command"]

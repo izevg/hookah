@@ -93,7 +93,7 @@ timeout = 30
 
 [[hooks]]
 event = \"PostToolUse\"
-matcher = \"Write|Edit\"
+matcher = \"Write|Edit|Shell\"
 command = \"/bin/hookah hook kimi\"
 timeout = 30
 ";
@@ -118,7 +118,7 @@ timeout = 30
         assert_eq!(rules.len(), 2);
         let first = rules.get(0).unwrap();
         assert_eq!(first["event"].as_str(), Some("PostToolUse"));
-        assert_eq!(first["matcher"].as_str(), Some("Write|Edit"));
+        assert_eq!(first["matcher"].as_str(), Some("Write|Edit|Shell"));
         assert_eq!(first["command"].as_str(), Some(CMD));
         assert_eq!(first["timeout"].as_integer(), Some(30));
         assert_eq!(

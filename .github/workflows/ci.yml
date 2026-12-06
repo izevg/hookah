@@ -106,6 +106,15 @@ jobs:
       - name: Install Chromium for the Storybook sample
         if: matrix.os != 'windows-latest'
         run: mise exec -- npx --yes playwright@1.65.1 install --with-deps chromium
+      # PHP samples (samples/php/*): PHP 8.4 + Composer v2 + PCOV for Infection mutation scenarios.
+      # shivammathur/setup-php v2.40.0
+      - name: Set up PHP and Composer for the PHP samples
+        if: matrix.os != 'windows-latest'
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: "8.4"
+          extensions: pcov
+          tools: composer:v2
       - name: Run the samples
         # run.sh looks for mise at ~/.local/bin/mise by default; on Windows the tools are already
         # on PATH, so it runs them directly.
@@ -120,6 +129,9 @@ jobs:
         env:
           HOOKAH_BIN: target/release/hookah
         run: mise exec -- node --test crates/harness/src/plugins/pi/tests/workdir.mjs
+      - name: Test VS Code and Cursor dashboard extension
+        if: matrix.os != 'windows-latest'
+        run: mise exec -- node --test crates/harness/src/plugins/vscode/test/extension.test.mjs
 
   # Only on pull requests: mutate what the branch changed. Any missed mutant fails the job.
   mutation:

@@ -1,8 +1,9 @@
-//! Local dashboard command and T3 Code action.
+//! Local dashboard command and editor integrations.
 
 mod api;
 mod server;
 mod t3;
+mod vscode;
 
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
@@ -29,7 +30,40 @@ pub(super) fn run(args: UiArgs, limit: usize) -> i32 {
     }
 }
 
+pub(super) fn export_vscode(dir: &Path) -> i32 {
+    match vscode::export(dir) {
+        Ok(files) => {
+            for file in files {
+                let action = if file.wrote { "wrote" } else { "unchanged" };
+                let _ = writeln!(io::stdout(), "{action} {}", file.path.display());
+            }
+            0
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr(), "hookah: plugin: {error}");
+            1
+        }
+    }
+}
+
 fn execute(args: UiArgs, limit: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let editor = if args.install_vscode {
+        Some(vscode::Editor::VsCode)
+    } else if args.install_cursor {
+        Some(vscode::Editor::Cursor)
+    } else {
+        None
+    };
+    if let Some(editor) = editor {
+        let path = editor.install()?;
+        writeln!(
+            io::stdout(),
+            "Installed Hookah Dashboard in {}",
+            path.display()
+        )?;
+        writeln!(io::stdout(), "Run Developer: Reload Window in the editor.")?;
+        return Ok(());
+    }
     if args.print_t3_json {
         writeln!(io::stdout(), "{}", t3::snippet(t3::fixed_port(args.port)?))?;
         return Ok(());

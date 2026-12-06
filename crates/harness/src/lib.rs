@@ -8,13 +8,15 @@
 //!   [`qoder`], [`zcode`].
 //! - Code plugins and extensions ([`plugins`]): [`opencode`] (a TypeScript plugin), [`orca`],
 //!   [`pi`] (a TypeScript extension), [`openclaw`] (a JavaScript plugin), [`hermes`] (a Python
-//!   plugin). Each one calls the `hookah` binary.
+//!   plugin), and [`vscode`] (the dashboard for VS Code and Cursor). Each one calls the `hookah`
+//!   binary.
 
 pub mod hooks;
 pub mod plugins;
 pub mod protocol;
 
 pub use hooks::{antigravity, claude, codex, cursor, kimi, qoder, zcode};
+pub use plugins::vscode;
 pub use plugins::{hermes, openclaw, opencode, orca, pi};
 
 #[cfg(test)]

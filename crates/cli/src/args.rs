@@ -3,7 +3,7 @@
 //! - `hookah check <path>...`: run the edit phase on files directly (for humans and CI).
 //! - `hookah check --changed`: run the stop phase over everything changed in a project.
 //! - `hookah slop [PATHS...] [--json]`: audit source sloppiness without running external checks.
-//! - `hookah ui`: run the local dashboard or configure its T3 Code action.
+//! - `hookah ui`: run the local dashboard or install its editor integration.
 //! - `hookah status [--json]`: print the latest recorded outcome of each project under a directory.
 //! - `hookah hook <harness>`: read a harness hook payload from stdin and answer in that
 //!   harness's protocol.
@@ -60,7 +60,7 @@ pub enum Command {
     },
     /// Audit source sloppiness and optionally enforce score limits.
     Slop(SlopArgs),
-    /// Open a local quality dashboard or configure it as a T3 Code preview.
+    /// Open the local quality dashboard or install its editor integration.
     Ui(UiArgs),
     /// Print the latest check outcome recorded for the project at a directory and for the projects
     /// nested below it. Reads what the hooks recorded; runs no checks.
@@ -85,8 +85,8 @@ pub enum Command {
         /// The harness the plugin is for.
         harness: PluginKind,
 
-        /// Write the plugin's files into this directory instead of printing. Required for Orca,
-        /// whose plugin has several files.
+        /// Write the plugin's files into this directory instead of printing. Required for Orca
+        /// and VS Code / Cursor, whose plugins have several files.
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
     },
@@ -171,6 +171,14 @@ pub struct UiArgs {
     /// Create or update the T3 Code script entry in t3.json and exit.
     #[arg(long, conflicts_with_all = ["open", "print_t3_json"])]
     pub install_t3: bool,
+
+    /// Install the dashboard extension in VS Code and exit.
+    #[arg(long, conflicts_with_all = ["open", "print_t3_json", "install_t3"])]
+    pub install_vscode: bool,
+
+    /// Install the dashboard extension in Cursor and exit.
+    #[arg(long, conflicts_with_all = ["open", "print_t3_json", "install_t3", "install_vscode"])]
+    pub install_cursor: bool,
 }
 
 /// Arguments of `hookah slop`.
@@ -372,6 +380,8 @@ pub enum PluginKind {
     Opencode,
     /// The Orca plugin: a folder with a manifest and TypeScript sources.
     Orca,
+    /// The VS Code and Cursor dashboard extension folder.
+    Vscode,
     /// The Hermes Agent Python plugin (its `__init__.py`).
     Hermes,
     /// The Pi TypeScript extension.
@@ -395,6 +405,7 @@ mod tests {
         let defaults = parse(vec!["hookah", "ui"]);
         assert!(defaults.root.is_none() && defaults.port.is_none());
         assert!(!defaults.open && !defaults.print_t3_json && !defaults.install_t3);
+        assert!(!defaults.install_vscode && !defaults.install_cursor);
         let options = parse(vec![
             "hookah", "ui", "--root", "project", "--port", "0", "--open",
         ]);
@@ -405,13 +416,18 @@ mod tests {
 
     #[test]
     fn ui_requires_a_valid_port_and_disallows_combining_action_flags() {
-        for (one, other) in [
-            ("--open", "--print-t3-json"),
-            ("--open", "--install-t3"),
-            ("--print-t3-json", "--install-t3"),
-        ] {
-            let error = Cli::try_parse_from(["hookah", "ui", one, other]).unwrap_err();
-            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let actions = [
+            "--open",
+            "--print-t3-json",
+            "--install-t3",
+            "--install-vscode",
+            "--install-cursor",
+        ];
+        for (index, one) in actions.iter().enumerate() {
+            for other in &actions[index + 1..] {
+                let error = Cli::try_parse_from(["hookah", "ui", one, other]).unwrap_err();
+                assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
         }
         assert!(Cli::try_parse_from(["hookah", "ui", "--port", "65536"]).is_err());
     }

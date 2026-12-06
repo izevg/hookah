@@ -197,6 +197,14 @@ fn plugin(harness: PluginKind, out: Option<&Path>) -> i32 {
             return 1;
         }
         (PluginKind::Orca, Some(dir)) => return install_orca_plugin(dir),
+        (PluginKind::Vscode, None) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "hookah: the VS Code extension has several files: pass --out <dir>"
+            );
+            return 1;
+        }
+        (PluginKind::Vscode, Some(dir)) => return ui::export_vscode(dir),
     }
     0
 }

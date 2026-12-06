@@ -24,6 +24,7 @@
 - [Pi](setup/plugins/pi.md)
 - [Orca](setup/plugins/orca.md)
 - [T3 Code](setup/plugins/t3code.md)
+- [VS Code and Cursor dashboard](setup/editors/vscode.md)
 
 # Reference
 

@@ -1,0 +1,12 @@
+diff --git a/src/shop/cart.py b/src/shop/cart.py
+--- a/src/shop/cart.py
++++ b/src/shop/cart.py
+@@ -11,3 +11,8 @@ def discount(total: int) -> int:
+ def payable(total: int) -> int:
+     """Return what the customer pays, in cents."""
+     return total - discount(total)
++
++
++def is_free(total: int) -> bool:
++    """Return True when the payable amount is zero."""
++    return payable(total) == 0

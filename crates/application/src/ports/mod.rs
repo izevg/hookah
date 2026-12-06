@@ -84,6 +84,8 @@ pub(crate) mod fakes {
         pub run_fails: Vec<String>,
         pub timeouts: Vec<String>,
         pub calls: RefCell<Vec<String>>,
+        /// Expanded `(program, argv)` recorded on every `run` call.
+        pub expanded_calls: RefCell<Vec<(String, Vec<String>)>>,
         pub rewrite: bool,
         hashes: Cell<u64>,
         pub lines: ChangedLines,
@@ -130,6 +132,7 @@ pub(crate) mod fakes {
                 run_fails: vec![],
                 timeouts: vec![],
                 calls: RefCell::new(vec![]),
+                expanded_calls: RefCell::new(vec![]),
                 rewrite: false,
                 hashes: Cell::new(0),
                 lines: ChangedLines::All,
@@ -327,6 +330,9 @@ pub(crate) mod fakes {
             self.calls
                 .borrow_mut()
                 .push(format!("{} {}", spec.program, targets.join(",")));
+            self.expanded_calls
+                .borrow_mut()
+                .push((spec.program.clone(), spec.expand_args(targets)));
             if self.run_fails.contains(&spec.program) {
                 return Err(PortError::new("not found"));
             }

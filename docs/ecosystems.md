@@ -247,7 +247,7 @@ never as a block. The `sh` scripts of the same names are not used.
 
 Implemented. The project root is the directory of the nearest `pyproject.toml`. Tool
 configuration comes from `pyproject.toml`, `setup.cfg`, `tox.ini`, `ruff.toml`/`.ruff.toml`,
-`mypy.ini`/`.mypy.ini`, and `.importlinter`. Both the flat layout (`pkg/` at the root) and the src
+`ty.toml`, `mypy.ini`/`.mypy.ini`, and `.importlinter`. Both the flat layout (`pkg/` at the root) and the src
 layout (`src/pkg/`) work, and every `pyproject.toml` in a monorepo is its own project.
 
 ### Environment
@@ -284,6 +284,7 @@ files (edit hook) or all changed files of the project (stop hook).
 | format       | `ruff`        | `ruff format --force-exclude {files}`                                                | 30 s    |
 | format       | `black`       | `black {files}`; only without ruff, and only if `[tool.black]` exists or black is a declared dependency | 30 s |
 | lint         | `ruff`        | `ruff check --output-format json --force-exclude --no-fix {files}`                   | 30 s    |
+| typecheck    | `ty`          | `ty check --output-format concise --no-progress --color never --force-exclude [{files}]` (preferred over `mypy`; `{files}` on edit, whole project on stop) | 60 s |
 | typecheck    | `mypy`        | `mypy [-O json] --show-column-numbers --show-error-codes --no-error-summary --no-color-output [{packages} {files outside them}]` | 120 s |
 | architecture | `lint-imports`| `lint-imports` (project-wide; `PYTHONPATH=src` is set in the src layout)   | 60 s    |
 | unused       | `unref`       | `unref --config pyproject.toml --output-format concise` (preferred)                    | 60 s    |
@@ -295,7 +296,16 @@ files (edit hook) or all changed files of the project (stop hook).
   `fix = true` from rewriting files during lint; `--force-exclude` makes ruff honor the project's
   `exclude` for explicitly passed files. Ruff has no warnings, so every diagnostic is an `Error`
   and its code (`F401`) is the rule. Syntax errors come through as findings.
-- **mypy** runs when it is available and configured (`[tool.mypy]`, `mypy.ini`, `.mypy.ini`,
+- **ty** (Astral's Rust type checker) runs when it is available and the project opts in via
+  `ty.toml`, `[tool.ty]` in `pyproject.toml`, or a declared `ty` dependency. When both `ty` and
+  `mypy` are configured, `ty` is preferred (a missing `ty` reports a `MissingTool` notice and
+  falls back to a configured `mypy`). On **edit**, `ty check` receives only the edited file for
+  fast incremental feedback (`--force-exclude` honors project exclusions); on **stop** and in the
+  session baseline, it runs without file arguments so the whole project is checked and broken
+  callers or importers are caught. `error[rule]` becomes `Error`, `warning[rule]` becomes
+  `Warning`, `info[...]` is dropped, and exit code 2 (bad config or I/O failure) degrades rather
+  than blocking.
+- **mypy** runs when `ty` is not selected and mypy is available and configured (`[tool.mypy]`, `mypy.ini`, `.mypy.ini`,
   `setup.cfg [mypy]`, `tox.ini [mypy]`, which gets `--config-file tox.ini`) or declared as a
   dependency. `-O json` is used only when the installed mypy is known to be 1.11 or newer (read
   from the venv's `dist-info`); otherwise the text output is parsed. mypy keeps its default
@@ -353,7 +363,7 @@ files (edit hook) or all changed files of the project (stop hook).
 ### Missing tools
 
 A `MissingTool` notice (never an install) is raised for: mutmut, when pytest is available but
-mutmut is not (or is older than 3); and ruff, mypy, import-linter, Unref, or Vulture, when the project configures
+mutmut is not (or is older than 3); and ruff, ty, mypy, import-linter, Unref, or Vulture, when the project configures
 it but the environment lacks it. The hint matches the package manager, judged by lock files:
 `uv add --dev <pkg>`, `poetry add --group dev <pkg>`, or `pip install <pkg>`.
 

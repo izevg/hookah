@@ -258,7 +258,7 @@ impl<'a> CheckSession<'a> {
                 let mut ran = false;
                 for tool in toolchain.of_kind(kind) {
                     ran = true;
-                    log.run_tool(&self.ports, project, tool, targets);
+                    log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
                 }
                 if kind == CheckKind::Test {
                     let errors = log.findings[found_before..]
@@ -1488,5 +1488,30 @@ mod tests {
             assert_eq!(outcome, Outcome::pass());
             assert!(w.statuses.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn stop_phase_omits_edit_only_targets() {
+        use hookah_domain::toolchain::{Arg, CommandSpec, Tool};
+        use std::time::Duration;
+
+        let ty = Tool {
+            name: "ty".into(),
+            kind: CheckKind::Typecheck,
+            command: CommandSpec::new(
+                "ty",
+                vec![Arg::Literal("check".into()), Arg::EditTargets],
+                "/r",
+                Duration::from_secs(60),
+            ),
+        };
+        let mut w = World::new("/r/pyproject.toml", vec![ty]);
+        w.files = vec!["/r/src/a.py".into()];
+        let outcome = CheckSession::new(w.ports(), 20).run(&StopRequest::new("/r"));
+        assert_eq!(outcome, Outcome::pass());
+        assert_eq!(
+            w.expanded_calls.borrow().as_slice(),
+            [("ty".into(), vec!["check".into()])]
+        );
     }
 }

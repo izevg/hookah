@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+src/shop/cart.py:13:12: [typecheck] Return type does not match returned value: expected `int`, found `str` [invalid-explicit-return]

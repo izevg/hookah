@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::check::CheckKind;
+use crate::session::Phase;
 
 /// One command-line argument of a [`CommandSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,10 @@ pub enum Arg {
     Literal(String),
     /// Placeholder replaced by every target, each as its own argument.
     Targets,
+    /// Placeholder replaced by targets during [`Phase::Edit`] only; omitted at [`Phase::Stop`]
+    /// and in whole-project baselines so the tool checks the whole project (catching broken
+    /// callers and importers).
+    EditTargets,
     /// Placeholder replaced by the targets that are neither one of these paths nor below one of
     /// them (whole path components), each as its own argument. For tools that are handed whole
     /// directories already and reject the same file given twice.
@@ -72,13 +77,27 @@ impl CommandSpec {
         self
     }
 
-    /// The final argument list with each [`Arg::Targets`] replaced by `targets`.
+    /// The same command scoped to `phase`: [`Arg::EditTargets`] is kept for [`Phase::Edit`]
+    /// and omitted for [`Phase::Stop`].
+    #[must_use]
+    pub fn for_phase(&self, phase: Phase) -> Self {
+        match phase {
+            Phase::Edit => self.clone(),
+            Phase::Stop => {
+                let mut spec = self.clone();
+                spec.args.retain(|arg| !matches!(arg, Arg::EditTargets));
+                spec
+            }
+        }
+    }
+
+    /// The final argument list with each target placeholder replaced by `targets`.
     pub fn expand_args(&self, targets: &[String]) -> Vec<String> {
         let mut out = Vec::with_capacity(self.args.len() + targets.len());
         for arg in &self.args {
             match arg {
                 Arg::Literal(s) => out.push(s.clone()),
-                Arg::Targets => out.extend(targets.iter().cloned()),
+                Arg::Targets | Arg::EditTargets => out.extend(targets.iter().cloned()),
                 Arg::TargetsJoined { prefix, separator } => {
                     if !targets.is_empty() {
                         out.push(format!("{prefix}{}", targets.join(separator)));
@@ -105,6 +124,18 @@ pub struct Tool {
     pub kind: CheckKind,
     /// How to run it.
     pub command: CommandSpec,
+}
+
+impl Tool {
+    /// The same tool with its command scoped to `phase`.
+    #[must_use]
+    pub fn for_phase(&self, phase: Phase) -> Self {
+        Self {
+            name: self.name.clone(),
+            kind: self.kind,
+            command: self.command.for_phase(phase),
+        }
+    }
 }
 
 /// A tool the project should have for a check but does not. `hookah` reports it and never
@@ -227,5 +258,33 @@ mod tests {
             ["src/shop", "src/shop2/b.py", "setup.py", "src/other/c.py"]
         );
         assert_eq!(spec.expand_args(&[]), ["src/shop"]);
+    }
+
+    #[test]
+    fn edit_targets_expand_in_edit_phase_and_are_omitted_at_stop() {
+        let tool = Tool {
+            name: "ty".into(),
+            kind: CheckKind::Typecheck,
+            command: CommandSpec::new(
+                "ty",
+                vec![
+                    Arg::Literal("check".into()),
+                    Arg::EditTargets,
+                    Arg::Literal("--no-progress".into()),
+                ],
+                "/r",
+                Duration::from_secs(60),
+            ),
+        };
+        let targets = ["src/a.py".to_string(), "src/b.py".to_string()];
+        assert_eq!(
+            tool.for_phase(Phase::Edit).command.expand_args(&targets),
+            ["check", "src/a.py", "src/b.py", "--no-progress"]
+        );
+        assert_eq!(
+            tool.for_phase(Phase::Stop).command.expand_args(&targets),
+            ["check", "--no-progress"]
+        );
+        assert_eq!(tool.command.expand_args(&[]), ["check", "--no-progress"]);
     }
 }

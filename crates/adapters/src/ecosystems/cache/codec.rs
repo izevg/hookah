@@ -37,6 +37,7 @@ struct MissingDto {
 enum ArgDto {
     Literal(String),
     Targets,
+    EditTargets,
     TargetsOutside(Vec<String>),
     TargetsJoined { prefix: String, separator: String },
 }
@@ -88,6 +89,7 @@ impl From<&Arg> for ArgDto {
         match arg {
             Arg::Literal(s) => Self::Literal(s.clone()),
             Arg::Targets => Self::Targets,
+            Arg::EditTargets => Self::EditTargets,
             Arg::TargetsOutside(paths) => Self::TargetsOutside(paths.clone()),
             Arg::TargetsJoined { prefix, separator } => Self::TargetsJoined {
                 prefix: prefix.clone(),
@@ -102,6 +104,7 @@ impl From<ArgDto> for Arg {
         match arg {
             ArgDto::Literal(s) => Self::Literal(s),
             ArgDto::Targets => Self::Targets,
+            ArgDto::EditTargets => Self::EditTargets,
             ArgDto::TargetsOutside(paths) => Self::TargetsOutside(paths),
             ArgDto::TargetsJoined { prefix, separator } => {
                 Self::TargetsJoined { prefix, separator }
@@ -197,6 +200,7 @@ mod tests {
                     vec![
                         Arg::Literal("--flag".into()),
                         Arg::Targets,
+                        Arg::EditTargets,
                         Arg::TargetsOutside(vec!["src".into(), "tests".into()]),
                         Arg::TargetsJoined {
                             prefix: "-Dx=".into(),

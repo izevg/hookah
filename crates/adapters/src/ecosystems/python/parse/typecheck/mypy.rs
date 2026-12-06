@@ -19,7 +19,7 @@ use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::toolchain::CheckKind;
 use serde::Deserialize;
 
-use super::{Root, failure, parse_position};
+use super::super::{Root, failure, parse_position};
 
 #[derive(Deserialize)]
 struct JsonLine {
@@ -139,7 +139,7 @@ fn split_code(message: &str) -> (&str, Option<&str>) {
 mod tests {
     use std::path::Path;
 
-    use super::super::testing::out;
+    use super::super::super::testing::out;
     use super::*;
 
     fn root() -> Root {

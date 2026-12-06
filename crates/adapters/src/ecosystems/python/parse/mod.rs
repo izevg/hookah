@@ -3,7 +3,7 @@
 //! Each tool's output becomes findings whose paths are relative to the project root:
 //!
 //! - [`style`]: `ruff check --output-format json`, `ruff format` and `black` errors.
-//! - [`mypy`]: mypy's `-O json` lines or its `path:line:col: error: message  [code]` text.
+//! - [`typecheck`]: `ty` concise diagnostics and `mypy` `-O json` / text output.
 //! - [`imports`]: import-linter's "Broken contracts" report.
 //! - [`unused`]: Unref and Vulture unused-code diagnostics.
 //! - [`dynamic`]: pytest failures and mutmut survivors.
@@ -14,9 +14,11 @@
 
 pub mod dynamic;
 pub mod imports;
-pub mod mypy;
 pub mod style;
+pub mod typecheck;
 mod unused;
+
+pub use typecheck::{mypy, ty};
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +42,8 @@ pub fn parse(
         detect::RUFF_FORMAT => style::ruff_format(&root, out),
         detect::BLACK => style::black(&root, out),
         detect::RUFF => style::ruff_check(&root, out),
-        detect::MYPY => mypy::parse(&root, out),
+        detect::TY => typecheck::ty::parse(&root, out),
+        detect::MYPY => typecheck::mypy::parse(&root, out),
         detect::IMPORT_LINTER => imports::parse(&root, out),
         detect::UNREF => unused::unref::parse(&root, out),
         detect::VULTURE => unused::parse(&root, out),
@@ -231,6 +234,14 @@ mod tests {
         let f = parse(&project, &tool(detect::MYPY), &mypy).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].rule.as_deref(), Some("assignment"));
+        let ty = testing::out(
+            1,
+            "a.py:3:5: error[invalid-assignment] Object of type `str` is not assignable to `int`\n",
+            "",
+        );
+        let f = parse(&project, &tool(detect::TY), &ty).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rule.as_deref(), Some("invalid-assignment"));
         let ruff = testing::out(1, "[]", "");
         assert!(
             parse(&project, &tool(detect::RUFF), &ruff)

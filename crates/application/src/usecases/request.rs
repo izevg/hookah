@@ -16,6 +16,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::light::Skip;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
+use hookah_domain::session::Phase;
 use hookah_domain::slop::SlopMode;
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
 use hookah_domain::verdict::{Notice, Report, ReportingFilter, Verdict};
@@ -172,16 +173,18 @@ impl RunLog {
         self.failures.len()
     }
 
-    /// Runs `tool` on `targets`, then parses its output. The detector may turn the tool into
-    /// several commands, or none. Every error becomes a failure entry.
+    /// Runs `tool` on `targets` for `phase`, then parses its output. The detector may turn the
+    /// tool into several commands, or none. Every error becomes a failure entry.
     pub fn run_tool(
         &mut self,
         ports: &Ports<'_>,
         project: &Project,
+        phase: Phase,
         tool: &Tool,
         targets: &[String],
     ) {
-        for tool in &ports.detector.specialize(project, tool, targets) {
+        let scoped = tool.for_phase(phase);
+        for tool in &ports.detector.specialize(project, &scoped, targets) {
             match ports.runner.run(&tool.command, targets) {
                 Err(e) => self.fail(format!("{}: {e}", tool.name)),
                 Ok(out) if out.timed_out => self.fail(format!(

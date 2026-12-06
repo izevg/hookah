@@ -145,7 +145,7 @@ Hookah определяет инструменты по манифестам и 
 | Проект | Статические проверки | Тесты | Мутации |
 |---|---|---|---|
 | TypeScript и JavaScript | Biome, Prettier, ESLint, `tsc`, dependency-cruiser, Knip | Vitest, Jest | Stryker |
-| Python | Ruff, Black, mypy, import-linter, Unref или Vulture | pytest | mutmut |
+| Python | Ruff, Black, ty или mypy, import-linter, Unref или Vulture | pytest | mutmut |
 | Rust | rustfmt, Clippy | `cargo test` | cargo-mutants |
 | Java (Maven и Gradle) | Spotless, Checkstyle, PMD, SpotBugs, `javac`, ArchUnit | JUnit | PIT |
 | PHP (Composer и Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCS/PHPCBF, PHPStan, Psalm, Mago Guard, Deptrac | Pest, PHPUnit | Infection |

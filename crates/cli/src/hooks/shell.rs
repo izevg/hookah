@@ -20,12 +20,11 @@ pub(crate) fn advisory(command: &str, cwd: Option<&Path>) -> Option<String> {
     Some(format_advisory(&bypass))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn advisory_relativizes_targets_against_the_canonical_root() {
         use std::os::unix::fs::symlink;

@@ -141,4 +141,39 @@ mod tests {
         let missing = MissingTool::new("x", CheckKind::Lint, "h");
         assert!(!Toolchain::default().with_missing(vec![missing]).is_empty());
     }
+
+    #[test]
+    fn detection_error_is_none_by_default() {
+        let toolchain = Toolchain::default();
+
+        let error = toolchain.detection_error();
+
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn with_detection_error_preserves_tools_and_records_message() {
+        let existing = tool("fmt", CheckKind::Format);
+
+        let toolchain =
+            Toolchain::new(vec![existing.clone()]).with_detection_error("cargo metadata failed");
+
+        assert_eq!(toolchain.detection_error(), Some("cargo metadata failed"));
+        assert_eq!(toolchain.tools(), [existing]);
+    }
+
+    #[test]
+    fn extend_appends_tools_and_missing_notices() {
+        let initial_tool = tool("fmt", CheckKind::Format);
+        let initial_missing = MissingTool::new("clippy", CheckKind::Lint, "install clippy");
+        let extra_tool = tool("polyscan", CheckKind::Slop);
+        let extra_missing = MissingTool::new("pyscn", CheckKind::Slop, "install pyscn");
+        let mut toolchain =
+            Toolchain::new(vec![initial_tool.clone()]).with_missing(vec![initial_missing.clone()]);
+
+        toolchain.extend(vec![extra_tool.clone()], vec![extra_missing.clone()]);
+
+        assert_eq!(toolchain.tools(), [initial_tool, extra_tool]);
+        assert_eq!(toolchain.missing(), [initial_missing, extra_missing]);
+    }
 }

@@ -9,6 +9,19 @@
 - [Updates](setup/update.md)
 - [Uninstall](setup/uninstall.md)
 
+# Harnesses
+
+- [Harness compatibility matrix](harnesses/matrix.md)
+- [Cross-platform coding agent hooks](harnesses/hooks.md)
+
+# Guides
+
+- [Continuous verification](guides/continuous-verification.md)
+- [Mutation testing](guides/mutation-testing.md)
+- [Quality gates](guides/quality-gates.md)
+- [Architecture enforcement](guides/architecture-enforcement.md)
+- [Verification comparisons](guides/comparisons/index.md)
+
 # Set up your harness
 
 - [Claude Code](setup/hooks/cli/claude-code.md)

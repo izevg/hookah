@@ -1,8 +1,63 @@
 # Configuration
 
-> Partly implemented. The `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
+> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
 > work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
 > are planned for the same files.
+
+## The `[policy]` table: Assist and Strict modes
+
+By default, Hookah runs in `assist` mode: checks above configured budgets are skipped with a non-blocking notice, and timeouts or tool errors fail open. Set `[policy]` in `.hookah.toml`, `.hookah.local.toml`, or `[project.policy]` in the user config to configure strict verification gates and explicit waivers.
+
+```toml
+[policy]
+mode = "assist" # "assist" (default) | "strict"
+required_checks = ["lint", "typecheck", "test"]
+
+[[policy.waivers]]
+check = "mutation"
+reason = "Large refactor covered in nightly CI"
+```
+
+In user config (`~/.config/hookah/config.toml` on Unix, `%APPDATA%\hookah\config.toml` on Windows), put directory-specific rules under `[project.policy]` inside a matching `[[project]]` section:
+
+```toml
+[[project]]
+path = "~/Work/Code/service"
+
+[project.policy]
+mode = "strict"
+required_checks = ["lint", "typecheck", "test", "mutation"]
+```
+
+**Precedence**, lowest to highest:
+
+1. Built-in default (`mode = "assist"`).
+2. Global user `[policy]` table in `~/.config/hookah/config.toml`.
+3. `<project root>/.hookah.toml`.
+4. `<project root>/.hookah.local.toml`.
+5. Matching `[[project]]` sections of the user config, in file order.
+6. `HOOKAH_POLICY_MODE` environment variable (`assist` or `strict`).
+7. CLI flags (`--strict` or `--assist`).
+
+**Explicit check statuses in `hookah check --json`:**
+
+When run with `--json`, `hookah check` reports each check kind with one of five statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `pass` | The check ran and produced no blocking findings |
+| `fail` | The check ran and produced blocking findings |
+| `skipped` | The check did not run (for example, no related tests, no changed test for mutation, or over a budget) |
+| `timeout` | The check exceeded its timeout and its process tree was terminated |
+| `error` | The tool failed to start, crashed, or exited without a readable report |
+
+In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `strict` mode, any required check that ends in `skipped`, `timeout`, or `error` without a matching entry in `[[policy.waivers]]` produces a non-passing outcome. Always record a concrete `reason` in every waiver.
+
+```sh
+hookah check --changed --strict --json
+```
+
+See [Quality gates](guides/quality-gates.md) for CI usage and harness blocking limits.
 
 ## Shell guard
 

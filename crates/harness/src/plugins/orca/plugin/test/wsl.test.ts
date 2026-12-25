@@ -20,19 +20,21 @@ const OK = (stdout: string): ExecResult => ({ code: 0, stdout, stderr: '', faile
 const wslCtx = (workspaceId: string, branch = 'main', displayName = branch): WslContext => ({ workspaceId, branch, displayName, terminals: [] })
 const serverJson = (worktrees: Record<string, unknown>[]) => JSON.stringify({ ok: true, result: { worktrees } })
 
-const LOCAL_WORKTREE = {
-  id: 'local-1', kind: 'worktree', name: 'local-app', projectId: 'loc', path: '/local/app', branch: 'dev', hostId: 'local'
-}
+const LOCAL_WORKTREE = { id: 'local-1', kind: 'worktree', name: 'local-app', projectId: 'loc', path: '/local/app', branch: 'dev', hostId: 'local' }
 const ENOENT: ExecResult = { code: null, stdout: '', stderr: '', failed: 'spawn hookah ENOENT' }
 
 function serverRow(name: string, extra: Record<string, unknown> = {}, repo = 'r', path = `/w/${name}`, branch = 'main') {
   return { id: `${repo}::${path}`, repoId: repo, displayName: name, branch, path, ...extra }
 }
 
+const REPO_A_MAIN = '/home/dev/work/repo-a/main'
+const REPO_A_FIX = '/home/dev/work/repo-a/fix'
+const REPO_B_MAIN = '/home/dev/work/repo-b/main'
+
 const SERVER_WORKTREES_JSON = serverJson([
-  serverRow('main', { hostId: 'local' }, 'repo-a', '/home/dev/work/repo-a/main', 'refs/heads/main'),
-  serverRow('fix', { hostId: 'local' }, 'repo-a', '/home/dev/work/repo-a/fix', 'refs/heads/fix'),
-  serverRow('main', { hostId: 'local' }, 'repo-b', '/home/dev/work/repo-b/main', 'refs/heads/main')
+  serverRow('main', { hostId: 'local' }, 'repo-a', REPO_A_MAIN, 'refs/heads/main'),
+  serverRow('fix', { hostId: 'local' }, 'repo-a', REPO_A_FIX, 'refs/heads/fix'),
+  serverRow('main', { hostId: 'local' }, 'repo-b', REPO_B_MAIN, 'refs/heads/main')
 ])
 
 function statusJson(root: string, standing: 'pass' | 'fail', problems: number, lines: string[]): string {
@@ -42,11 +44,19 @@ function statusJson(root: string, standing: 'pass' | 'fail', problems: number, l
   })
 }
 
-function slopJson(root: string, index: number): string {
-  return JSON.stringify({
-    v: 1, root, index, partial: false, scoring_version: '1', dimensions: [],
-    files: [{ path: 'src/lib.rs', score: index, sloc: 20, max_cc: 3, findings: 0, is_test: false }], findings: []
-  })
+function slopJson(
+  root: string, index: number,
+  files = [{ path: 'src/lib.rs', score: index, sloc: 20, max_cc: 3, findings: 0, is_test: false }]
+): string {
+  return JSON.stringify({ v: 1, root, index, partial: false, scoring_version: '1', dimensions: [], files, findings: [] })
+}
+
+function localWorktreeCommands(path: string, changedIndex: number, files?: { path: string; score: number; sloc: number; max_cc: number; findings: number; is_test: boolean }[]): [string, ExecResult][] {
+  return [
+    ['hookah --version', OK('hookah 0.7.2\n')],
+    [`hookah status --json --root ${path}`, OK(statusJson(path, 'pass', 0, []))],
+    [`hookah slop --changed --json --root ${path}`, OK(slopJson(path, changedIndex, files))]
+  ]
 }
 
 function keyedExec(table: Map<string, ExecResult>, calls: string[]): Exec {
@@ -96,9 +106,7 @@ async function mountWslWorker(options: {
     settings: { wslDistro: options.wslDistro },
     results: {
       'workspace.list': { workspaces: options.workspaces ?? [], truncated: false },
-      'workspace.readContext': options.readContext,
-      'statusBar.update': { ok: true },
-      'notifications.show': { delivered: true }
+      'workspace.readContext': options.readContext, 'statusBar.update': { ok: true }, 'notifications.show': { delivered: true }
     }
   })
   const worker = await mountWorker(main, { host })
@@ -212,11 +220,7 @@ test('parseServerWorktrees accepts rows with hostId local', () => {
 })
 
 test('parseServerWorktrees filters out rows with non-local hostId', () => {
-  const json = serverJson([
-    serverRow('local', { hostId: 'local' }),
-    serverRow('ssh', { hostId: 'ssh:box' }),
-    serverRow('rt', { hostId: 'runtime:other' })
-  ])
+  const json = serverJson([serverRow('local', { hostId: 'local' }), serverRow('ssh', { hostId: 'ssh:box' }), serverRow('rt', { hostId: 'runtime:other' })])
 
   const entries = parseServerWorktrees(json)
 
@@ -225,10 +229,8 @@ test('parseServerWorktrees filters out rows with non-local hostId', () => {
 
 test('parseServerWorktrees filters out rows with non-local host or remote flag', () => {
   const json = serverJson([
-    serverRow('local', { host: 'local' }),
-    serverRow('host', { host: 'ssh:box' }),
-    serverRow('r1', { isRemote: true }),
-    serverRow('r2', { remote: true })
+    serverRow('local', { host: 'local' }), serverRow('host', { host: 'ssh:box' }),
+    serverRow('r1', { isRemote: true }), serverRow('r2', { remote: true })
   ])
 
   const entries = parseServerWorktrees(json)
@@ -301,39 +303,37 @@ test('wslCandidates preserves explicit Linux paths ahead of PATH lookup', () => 
 })
 
 test('configured wslDistro resolves a server workspace absent from Desktop workspace.list', async () => {
-  const repoAMain = '/home/dev/work/repo-a/main'
   const table = wslWorktreeTable('Ubuntu', [
     {
-      path: repoAMain, standing: 'fail', problems: 1, lines: ['src/lib.rs:5: fail'], changedIndex: 12, overallIndex: 28,
+      path: REPO_A_MAIN, standing: 'fail', problems: 1, lines: ['src/lib.rs:5: fail'], changedIndex: 12, overallIndex: 28,
       setupDetect: 'claude: installed (binary /usr/bin/claude); project: configured; user: not configured\n',
-      detectOut: `project: ${repoAMain}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`
+      detectOut: `project: ${REPO_A_MAIN}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`
     },
-    { path: '/home/dev/work/repo-a/fix', standing: 'pass', changedIndex: 4 }
+    { path: REPO_A_FIX, standing: 'pass', changedIndex: 4 }
   ])
-  const { worker } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx('repo-a::/home/dev/work/repo-a/main') })
+  const { worker } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx(`repo-a::${REPO_A_MAIN}`) })
 
   const answer = await worker.request('hookah.list')
 
   assert.equal(answer.error, null)
   assert.equal(answer.unsupportedWorkspace, null)
-  assert.equal(answer.focusedWorkspaceId, 'repo-a::/home/dev/work/repo-a/main')
+  assert.equal(answer.focusedWorkspaceId, `repo-a::${REPO_A_MAIN}`)
   assert.equal(answer.projectId, 'repo-a')
   assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.hostLabel, w.overall, w.problems, w.slop.changed?.index]), [
-    ['repo-a::/home/dev/work/repo-a/main', 'WSL: Ubuntu', 'fail', 1, 12],
-    ['repo-a::/home/dev/work/repo-a/fix', 'WSL: Ubuntu', 'pass', 0, 4]
+    [`repo-a::${REPO_A_MAIN}`, 'WSL: Ubuntu', 'fail', 1, 12], [`repo-a::${REPO_A_FIX}`, 'WSL: Ubuntu', 'pass', 0, 4]
   ])
   assert.equal(answer.worktrees[0].slop.overall?.index, 28)
   await worker.deactivate()
 })
 
 test('switching workspace.changed between two same-name WSL repos emits focusChanged and returns target repo', async () => {
-  const ctxA = wslCtx('repo-a::/home/dev/work/repo-a/main')
-  const ctxB = wslCtx('repo-b::/home/dev/work/repo-b/main')
+  const ctxA = wslCtx(`repo-a::${REPO_A_MAIN}`)
+  const ctxB = wslCtx(`repo-b::${REPO_B_MAIN}`)
   let currentContext = ctxA
   const table = wslWorktreeTable('Ubuntu', [
-    { path: '/home/dev/work/repo-a/main', standing: 'fail', problems: 1, lines: ['a.rs:1: fail'], changedIndex: 12, overallIndex: 28 },
-    { path: '/home/dev/work/repo-a/fix', standing: 'pass', changedIndex: 4 },
-    { path: '/home/dev/work/repo-b/main', standing: 'pass', changedIndex: 3, overallIndex: 9 }
+    { path: REPO_A_MAIN, standing: 'fail', problems: 1, lines: ['a.rs:1: fail'], changedIndex: 12, overallIndex: 28 },
+    { path: REPO_A_FIX, standing: 'pass', changedIndex: 4 },
+    { path: REPO_B_MAIN, standing: 'pass', changedIndex: 3, overallIndex: 9 }
   ])
   const { worker } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: () => currentContext })
   await worker.emit('workspace.changed', { context: ctxA })
@@ -344,15 +344,12 @@ test('switching workspace.changed between two same-name WSL repos emits focusCha
   await worker.emit('workspace.changed', { context: ctxB })
   const answer = await worker.request('hookah.list')
 
-  assert.deepEqual(
-    worker.posts.slice(postsBefore).map(({ event, payload }) => ({ event, payload })),
-    [{ event: 'hookah.changed', payload: { workspaceId: null, focusChanged: true } }]
-  )
-  assert.equal(answer.focusedWorkspaceId, 'repo-b::/home/dev/work/repo-b/main')
-  assert.equal(answer.projectId, 'repo-b')
-  assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.overall, w.slop.overall?.index]), [
-    ['repo-b::/home/dev/work/repo-b/main', 'pass', 9]
+  assert.deepEqual(worker.posts.slice(postsBefore).map(({ event, payload }) => ({ event, payload })), [
+    { event: 'hookah.changed', payload: { workspaceId: null, focusChanged: true } }
   ])
+  assert.equal(answer.focusedWorkspaceId, `repo-b::${REPO_B_MAIN}`)
+  assert.equal(answer.projectId, 'repo-b')
+  assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.overall, w.slop.overall?.index]), [[`repo-b::${REPO_B_MAIN}`, 'pass', 9]])
   await worker.deactivate()
 })
 
@@ -395,12 +392,11 @@ test('WSL bridge rejects status and slop JSON whose root does not match the veri
 })
 
 test('WSL bridge runs hookah check --changed inside WSL for the verified worktree', async () => {
-  const repoBMain = '/home/dev/work/repo-b/main'
-  const checkKey = wslCdArgv('Ubuntu', repoBMain, 'hookah', 'check', '--changed', '--root', repoBMain)
-  const table = wslWorktreeTable('Ubuntu', [{ path: repoBMain, extra: [[checkKey, OK('PASS .\n')]] }])
-  const { worker, calls } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx('repo-b::/home/dev/work/repo-b/main') })
+  const checkKey = wslCdArgv('Ubuntu', REPO_B_MAIN, 'hookah', 'check', '--changed', '--root', REPO_B_MAIN)
+  const table = wslWorktreeTable('Ubuntu', [{ path: REPO_B_MAIN, extra: [[checkKey, OK('PASS .\n')]] }])
+  const { worker, calls } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx(`repo-b::${REPO_B_MAIN}`) })
 
-  const started = await worker.request('hookah.check', { workspaceId: 'repo-b::/home/dev/work/repo-b/main' })
+  const started = await worker.request('hookah.check', { workspaceId: `repo-b::${REPO_B_MAIN}` })
   await tick()
 
   assert.deepEqual(started, { started: true, error: null })
@@ -440,17 +436,65 @@ test('hookah.status reports both unavailable WSL focus and passing local worktre
   const table = new Map<string, ExecResult>([
     [wslListArgv('Ubuntu', 'orca', 'worktree', 'list', '--json'), OK(SERVER_WORKTREES_JSON)],
     [wslCdArgv('Ubuntu', '/', 'hookah', '--version'), ENOENT],
-    ['hookah --version', OK('hookah 0.7.2\n')],
-    ['hookah status --json --root /local/app', OK(statusJson('/local/app', 'pass', 0, []))],
-    ['hookah slop --changed --json --root /local/app', OK(slopJson('/local/app', 5))]
+    ...localWorktreeCommands('/local/app', 5)
   ])
   const { worker } = await mountWslWorker({
-    table, wslDistro: 'Ubuntu', workspaces: [LOCAL_WORKTREE], readContext: wslCtx('repo-b::/home/dev/work/repo-b/main')
+    table, wslDistro: 'Ubuntu', workspaces: [LOCAL_WORKTREE], readContext: wslCtx(`repo-b::${REPO_B_MAIN}`)
   })
 
   const report = String(await worker.command('hookah.status'))
 
   assert.match(report, /^\* main \(main\): Status unavailable \(cannot run `hookah` in WSL distribution Ubuntu/m)
   assert.match(report, /^local-app \(dev\): Passed, diff 1f, slop 5\/100/m)
+  await worker.deactivate()
+})
+
+test('hookah.status reports both WSL discovery error and passing local worktree', async () => {
+  const table = new Map<string, ExecResult>([
+    [wslListArgv('Ubuntu', 'orca', 'worktree', 'list', '--json'), { code: 127, stdout: '', stderr: 'orca: not found\n', failed: null }],
+    ...localWorktreeCommands('/local/app', 0, [])
+  ])
+  const { worker } = await mountWslWorker({
+    table, wslDistro: 'Ubuntu', workspaces: [{ ...LOCAL_WORKTREE, branch: 'main' }], readContext: wslCtx(`repo-b::${REPO_B_MAIN}`)
+  })
+
+  const report = String(await worker.command('hookah.status'))
+
+  assert.match(report, /^\* main \(main\): Status unavailable \(Could not query WSL distribution Ubuntu: orca: not found\)/m)
+  assert.match(report, /^local-app \(main\): Passed, clean$/m)
+  await worker.deactivate()
+})
+
+test('hookah.setup installs missing project hooks inside WSL for a bridged worktree', async () => {
+  const setupKey = wslCdArgv('Ubuntu', REPO_A_MAIN, 'hookah', 'setup', 'claude', '--scope', 'project')
+  const setupDetect = 'claude: installed (binary /usr/bin/claude); project: not configured; user: not configured\n'
+  const table = wslWorktreeTable('Ubuntu', [{ path: REPO_A_MAIN, setupDetect, extra: [[setupKey, OK('wrote .claude/settings.json\n')]] }, { path: REPO_A_FIX }])
+  const { worker, calls } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx(`repo-a::${REPO_A_MAIN}`) })
+  calls.length = 0
+
+  const answer = await worker.request('hookah.setup', { workspaceId: `repo-a::${REPO_A_MAIN}` })
+
+  assert.equal(answer.ok, true)
+  assert.match(answer.message, /claude: wrote its project config/)
+  assert.equal(calls.includes(`${setupKey} [cwd=.]`), true)
+  assert.equal(calls.every((call) => call.startsWith('wsl.exe ')), true)
+  await worker.deactivate()
+})
+
+test('hookah.inspect reads a bridged WSL sibling inside WSL', async () => {
+  const detectOut = `project: ${REPO_A_FIX}\necosystem: python\ncache: hit\ntools:\n  lint ruff: ruff check\n`
+  const table = wslWorktreeTable('Ubuntu', [{ path: REPO_A_MAIN }, { path: REPO_A_FIX, standing: 'pass', changedIndex: 6, overallIndex: 17, detectOut }])
+  const { worker, calls } = await mountWslWorker({ table, wslDistro: 'Ubuntu', readContext: wslCtx(`repo-a::${REPO_A_MAIN}`) })
+  calls.length = 0
+
+  const answer = await worker.request('hookah.inspect', { workspaceId: `repo-a::${REPO_A_FIX}` })
+
+  assert.equal(answer.error, null)
+  assert.equal(answer.worktree?.workspaceId, `repo-a::${REPO_A_FIX}`)
+  assert.equal(answer.worktree?.hostLabel, 'WSL: Ubuntu')
+  assert.equal(answer.worktree?.slop.overall?.index, 17)
+  assert.equal(answer.worktree?.projects[0]?.toolchain?.ecosystem, 'python')
+  assert.notEqual(calls.length, 0)
+  assert.equal(calls.every((call) => call.startsWith('wsl.exe ')), true)
   await worker.deactivate()
 })

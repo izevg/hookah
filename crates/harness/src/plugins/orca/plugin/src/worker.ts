@@ -220,6 +220,14 @@ function toDiffSummary(row: WorktreeRow, focus: Worktree | null, w: Worktree): W
   }
 }
 
+function unsupportedDiffSummary(workspace: UnsupportedWorkspace): WorktreeDiffSummary {
+  return {
+    name: workspace.name, branch: workspace.branch, focused: true, sameProject: false,
+    overall: null, problems: 0, statusError: workspace.reason,
+    changedFilesCount: null, diffSlopIndex: null, diffFindingsCount: null, lines: []
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const running = new Set<string>()
   const checkErrors = new Map<string, string>()
@@ -491,9 +499,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         ])
         return formatStatusReport([...wslRows, ...localRows])
       }
-      if (local.length === 0) {
-        return resolved.kind === 'unsupported' ? unsupportedCommandMessage(resolved.workspace) : 'hookah: no local worktrees'
+      if (resolved.kind === 'unsupported') {
+        if (local.length === 0) return unsupportedCommandMessage(resolved.workspace)
+        const localRows = await scanHostDiffs(local, null)
+        return formatStatusReport([unsupportedDiffSummary(resolved.workspace), ...localRows])
       }
+      if (local.length === 0) return 'hookah: no local worktrees'
       const focus = resolved.kind === 'local' ? resolved.focus : null
       return formatStatusReport(await scanDiffs(scanOrder(local, focus), focus))
     } catch (e) {

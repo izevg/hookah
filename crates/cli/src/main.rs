@@ -596,11 +596,11 @@ fn run_invocation(
         }
         Invocation::Stop { request, .. } => {
             let allow = |dir: &Path| gate.allows(dir);
-            let policy = check::resolve_policy(&request.root, None);
+            let policy_for = |dir: &Path| check::resolve_policy(dir, None);
             CheckSession::new(ports, limit)
                 .with_budgets(wiring::budgets())
                 .with_dir_filter(&allow)
-                .run_detailed(request, &policy)
+                .run_detailed_with_policy(request, &policy_for)
                 .outcome
         }
         Invocation::Start(request) => {

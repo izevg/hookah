@@ -3,7 +3,7 @@
 mod antigravity;
 mod support;
 
-use hookah_application::Outcome;
+use hookah_application::{Outcome, StopRequest};
 use hookah_domain::verdict::{Notice, Verdict};
 use hookah_harness::protocol::{Harness, Invocation, Response};
 
@@ -16,6 +16,13 @@ use crate::support::{
     outcome, parse_ok, shell_invocation, start_invocation, stop_invocation,
     synthetic_stop_invocation,
 };
+
+fn continuing_stop_invocation() -> Invocation {
+    Invocation::Stop {
+        request: StopRequest::new(abs("/w")).with_session(Some("s".into())),
+        already_continuing: true,
+    }
+}
 
 macro_rules! stop_section {
     ($name:ident, $harness:expr, $spec:expr, ignored) => {
@@ -37,29 +44,42 @@ macro_rules! stop_section {
     };
     ($name:ident, $harness:expr, $spec:expr, $stop_mode:expr) => {
         #[test]
-        fn stop_first_attempt_matches_blocking_mode() {
-            let first = parse_ok(&$harness, $spec.stop0, stringify!($name));
+        fn stop_parses_first_event() {
+            let parsed = parse_ok(&$harness, $spec.stop0, stringify!($name));
 
-            let response = $harness.render(&first, &fail(vec![]));
+            assert_eq!(parsed, stop_invocation());
+        }
 
-            assert_eq!(first, stop_invocation());
+        #[test]
+        fn stop_parses_continuing_event() {
+            let parsed = parse_ok(&$harness, $spec.stop1, stringify!($name));
+
+            assert_eq!(parsed, continuing_stop_invocation());
+        }
+
+        #[test]
+        fn stop_fail_renders_expected_mode() {
+            let inv = stop_invocation();
+
+            let response = $harness.render(&inv, &fail(vec![]));
+
             assert_eq!(classify(&response), $stop_mode);
         }
 
         #[test]
-        fn stop_degraded_warns_without_blocking() {
-            let first = parse_ok(&$harness, $spec.stop0, stringify!($name));
+        fn stop_degraded_never_blocks() {
+            let inv = stop_invocation();
 
-            let response = $harness.render(&first, &Outcome::degraded("timeout"));
+            let response = $harness.render(&inv, &Outcome::degraded("timeout"));
 
             assert_degraded_safe(&response, "timeout", stringify!($name));
         }
 
         #[test]
-        fn stop_loop_guard_allows_second_attempt() {
-            let second = parse_ok(&$harness, $spec.stop1, stringify!($name));
+        fn stop_loop_guard_never_blocks_twice() {
+            let inv = continuing_stop_invocation();
 
-            let response = $harness.render(&second, &fail(vec![]));
+            let response = $harness.render(&inv, &fail(vec![]));
 
             let non_blocking = !matches!(
                 classify(&response),
@@ -85,25 +105,31 @@ macro_rules! harness_contract_suite {
             use super::*;
 
             #[test]
-            fn start_pass_succeeds() {
-                let event = $harness
-                    .parse_event(&fmt_m($spec.start, $model))
-                    .unwrap_or_else(|e| panic!("{}: {e}", stringify!($name)));
+            fn start_parses_event() {
+                let raw = fmt_m($spec.start, $model);
 
-                let response = $harness.render(&event.invocation, &Outcome::pass());
+                let event = $harness
+                    .parse_event(&raw)
+                    .unwrap_or_else(|e| panic!("{}: {e}", stringify!($name)));
 
                 assert_eq!(event.invocation, start_invocation());
                 assert_eq!(event.model.model.as_deref(), Some($model));
+            }
+
+            #[test]
+            fn start_pass_renders_silent() {
+                let inv = start_invocation();
+
+                let response = $harness.render(&inv, &Outcome::pass());
+
                 assert_start_pass($spec.plugin, &response, stringify!($name));
             }
 
             #[test]
             fn start_degraded_warns_without_blocking() {
-                let event = $harness
-                    .parse_event(&fmt_m($spec.start, $model))
-                    .unwrap_or_else(|e| panic!("{}: {e}", stringify!($name)));
+                let inv = start_invocation();
 
-                let response = $harness.render(&event.invocation, &Outcome::degraded("no store"));
+                let response = $harness.render(&inv, &Outcome::degraded("no store"));
 
                 assert_start_degraded($spec.plugin, &response, "no store", stringify!($name));
             }
@@ -122,7 +148,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn edit_pass_exits_zero() {
-                let inv = parse_ok(&$harness, &fmt_m($spec.edit, $model), stringify!($name));
+                let inv = edit_invocation($spec.batch);
 
                 let response = $harness.render(&inv, &Outcome::pass());
 
@@ -131,7 +157,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn edit_degraded_warns_without_blocking() {
-                let inv = parse_ok(&$harness, &fmt_m($spec.edit, $model), stringify!($name));
+                let inv = edit_invocation($spec.batch);
 
                 let response = $harness.render(&inv, &Outcome::degraded("timeout"));
 
@@ -140,7 +166,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn edit_rewrite_asks_agent_to_reread() {
-                let inv = parse_ok(&$harness, &fmt_m($spec.edit, $model), stringify!($name));
+                let inv = edit_invocation($spec.batch);
                 let rewritten = outcome(
                     Verdict::Pass,
                     vec![Notice::FileRewritten(abs("/w/src/a.rs"))],
@@ -155,7 +181,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn edit_fail_matches_blocking_mode() {
-                let inv = parse_ok(&$harness, &fmt_m($spec.edit, $model), stringify!($name));
+                let inv = edit_invocation($spec.batch);
 
                 let response = $harness.render(&inv, &fail(vec![]));
 
@@ -174,7 +200,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn shell_pass_is_silent() {
-                let inv = parse_ok(&$harness, $spec.shell, stringify!($name));
+                let inv = shell_invocation();
 
                 let response = $harness.render(&inv, &Outcome::pass());
 
@@ -183,7 +209,7 @@ macro_rules! harness_contract_suite {
 
             #[test]
             fn shell_advisory_is_non_blocking() {
-                let inv = parse_ok(&$harness, $spec.shell, stringify!($name));
+                let inv = shell_invocation();
                 let advisory = fail(vec![Notice::Advisory(SHELL_ADVISORY.into())]);
 
                 let response = $harness.render(&inv, &advisory);

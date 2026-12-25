@@ -640,37 +640,58 @@ mod tests {
     }
 
     #[test]
-    fn check_needs_a_path_or_changed() {
-        assert!(Cli::try_parse_from(["hookah", "check"]).is_err());
-        assert!(Cli::try_parse_from(["hookah", "check", "a.rs", "--changed"]).is_err());
+    fn check_rejects_missing_path_and_changed() {
+        let result = Cli::try_parse_from(["hookah", "check"]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn check_rejects_path_combined_with_changed() {
+        let result = Cli::try_parse_from(["hookah", "check", "a.rs", "--changed"]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn check_parses_changed_with_root_and_default_policy_flags() {
         let cli = Cli::try_parse_from(["hookah", "check", "--changed", "--root", "d"]).unwrap();
-        match cli.command {
-            Command::Check {
-                paths,
-                changed,
-                root,
-                json,
-                strict,
-                assist,
-            } => {
-                assert!(paths.is_empty() && changed);
-                assert_eq!(root, Some(PathBuf::from("d")));
-                assert!(!json && !strict && !assist);
-            }
-            other => panic!("expected check, got {other:?}"),
-        }
-        let strict_json =
-            Cli::try_parse_from(["hookah", "check", "a.rs", "--json", "--strict"]).unwrap();
+
         assert!(matches!(
-            strict_json.command,
+            cli.command,
             Command::Check {
+                ref paths,
+                changed: true,
+                ref root,
+                json: false,
+                strict: false,
+                assist: false,
+            } if paths.is_empty() && *root == Some(PathBuf::from("d"))
+        ));
+    }
+
+    #[test]
+    fn check_parses_json_and_strict_flags() {
+        let cli = Cli::try_parse_from(["hookah", "check", "a.rs", "--json", "--strict"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Check {
+                ref paths,
+                changed: false,
                 json: true,
                 strict: true,
                 assist: false,
                 ..
-            }
+            } if *paths == vec![PathBuf::from("a.rs")]
         ));
-        assert!(Cli::try_parse_from(["hookah", "check", "a.rs", "--strict", "--assist"]).is_err());
+    }
+
+    #[test]
+    fn check_rejects_conflicting_strict_and_assist_flags() {
+        let result = Cli::try_parse_from(["hookah", "check", "a.rs", "--strict", "--assist"]);
+
+        assert!(result.is_err());
     }
 
     #[test]

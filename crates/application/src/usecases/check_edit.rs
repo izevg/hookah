@@ -16,8 +16,7 @@ use std::time::Instant;
 use hookah_domain::finding::Finding;
 use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::display_path;
-use hookah_domain::project::Project;
-use hookah_domain::project::locate_project;
+use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::{ChangedLines, FileRole, Phase};
 use hookah_domain::slop::{FileSlop, SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
 use hookah_domain::toolchain::{CheckKind, Toolchain};
@@ -102,6 +101,11 @@ impl<'a> CheckEdit<'a> {
             }
         };
         let Some(project) = locate_project(file, &manifests) else {
+            if policy.is_strict() && is_supported_source(file) {
+                return Err(Box::new(
+                    self.manifestless_strict_run(request, policy, scope),
+                ));
+            }
             return Ok(None);
         };
         if !project.ecosystem.can_check(file) {
@@ -133,6 +137,26 @@ impl<'a> CheckEdit<'a> {
             }
         };
         Ok(Some((project, rel, toolchain)))
+    }
+
+    fn manifestless_strict_run(
+        &self,
+        request: &EditRequest,
+        policy: &CheckPolicy,
+        scope: &[PathBuf],
+    ) -> CheckRun {
+        let shown = request.shown_file();
+        let mut log = RunLog::for_project(shown.clone());
+        if policy.required_checks.is_empty() {
+            log.record_skipped(
+                CheckKind::Lint,
+                "project",
+                vec![shown.to_string_lossy().into_owned()],
+                "no project manifest found",
+            );
+        }
+        log.apply_policy(policy, Phase::Edit);
+        log.finish_run(self.report_limit, policy.clone(), scope.to_vec())
     }
 
     fn error_run(
@@ -255,6 +279,18 @@ impl<'a> CheckEdit<'a> {
             self.report_limit,
         );
     }
+}
+
+const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
+    Ecosystem::Java,
+    Ecosystem::Node,
+    Ecosystem::Php,
+    Ecosystem::Python,
+    Ecosystem::Rust,
+];
+
+fn is_supported_source(file: &Path) -> bool {
+    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
 }
 
 fn collect_edit_slop_findings(
@@ -994,5 +1030,65 @@ mod tests {
         );
         assert_eq!(lint_rec.status, CheckStatus::Timeout);
         assert!(lint_rec.waived);
+    }
+
+    #[test]
+    fn manifestless_supported_source_passes_in_assist_mode() {
+        let w = world();
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_in_strict_mode() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let w = world();
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "project");
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("no project manifest found")
+        );
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_with_explicit_required_checks() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let w = world();
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Lint];
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &policy);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].kind, CheckKind::Lint);
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn manifestless_unsupported_file_passes_in_strict_mode() {
+        let w = world();
+        let req = EditRequest::new("/elsewhere/README.md", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
     }
 }

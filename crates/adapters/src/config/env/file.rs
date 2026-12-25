@@ -82,9 +82,10 @@ pub struct PolicySection {
 
 /// One waiver entry in `[[policy.waivers]]`.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct PolicyWaiverSection {
-    pub check: String,
-    pub reason: String,
+    pub check: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Sloppiness settings provided by a single config layer.

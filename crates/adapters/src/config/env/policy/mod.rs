@@ -106,18 +106,23 @@ fn parse_waiver(
     source: &str,
     warnings: &mut Vec<String>,
 ) -> Option<PolicyWaiver> {
-    let Some(check) = parse_check_kind(&waiver.check) else {
+    let Some(raw_check) = waiver.check else {
         warnings.push(format!(
-            "{source}: invalid policy waiver check {:?}; ignoring it",
-            waiver.check
+            "{source}: policy waiver missing check; ignoring it"
         ));
         return None;
     };
-    let reason = waiver.reason.trim();
-    if reason.is_empty() {
+    let Some(check) = parse_check_kind(&raw_check) else {
         warnings.push(format!(
-            "{source}: empty policy waiver reason for {}; ignoring it",
-            check.name()
+            "{source}: invalid policy waiver check {raw_check:?}; ignoring it"
+        ));
+        return None;
+    };
+    let reason = waiver.reason.as_deref().map(str::trim).unwrap_or("");
+    if reason.is_empty() {
+        let name = check.name();
+        warnings.push(format!(
+            "{source}: policy waiver for {name:?} needs a non-empty reason; ignoring it"
         ));
         return None;
     }
@@ -346,5 +351,67 @@ reason = "   "
         assert_eq!(setting.source.as_deref(), Some(".hookah.toml"));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(POLICY_MODE_VAR));
+    }
+
+    #[test]
+    fn waiver_missing_check_warns_while_preserving_strict_mode_and_required_checks() {
+        let parsed = file::parse(
+            r#"
+[policy]
+mode = "strict"
+required_checks = ["lint", "test"]
+
+[[policy.waivers]]
+reason = "missing check key"
+"#,
+        )
+        .unwrap();
+        let mut setting = PolicySetting::default();
+        let mut warnings = Vec::new();
+
+        setting.apply(parsed.policy, ".hookah.toml", &mut warnings);
+
+        assert_eq!(setting.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            setting.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Test]
+        );
+        assert!(setting.policy.waivers.is_empty());
+        assert_eq!(
+            warnings,
+            vec![".hookah.toml: policy waiver missing check; ignoring it"]
+        );
+    }
+
+    #[test]
+    fn waiver_missing_reason_warns_while_preserving_strict_mode_and_required_checks() {
+        let parsed = file::parse(
+            r#"
+[policy]
+mode = "strict"
+required_checks = ["lint", "mutation"]
+
+[[policy.waivers]]
+check = "mutation"
+"#,
+        )
+        .unwrap();
+        let mut setting = PolicySetting::default();
+        let mut warnings = Vec::new();
+
+        setting.apply(parsed.policy, ".hookah.toml", &mut warnings);
+
+        assert_eq!(setting.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            setting.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Mutation]
+        );
+        assert!(setting.policy.waivers.is_empty());
+        assert_eq!(
+            warnings,
+            vec![
+                ".hookah.toml: policy waiver for \"mutation\" needs a non-empty reason; ignoring it"
+            ]
+        );
     }
 }

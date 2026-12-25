@@ -58,10 +58,12 @@ async function inspect(workspaceId: string): Promise<void> {
   }
 }
 
-async function refresh(): Promise<void> {
+async function refresh(force = false): Promise<void> {
   const id = ++latestRefresh
   try {
-    const answer = await plugin.request('hookah.list')
+    const answer = force
+      ? await plugin.request('hookah.list', { refresh: true })
+      : await plugin.request('hookah.list')
     if (id !== latestRefresh) return
     const pick = read(selected)
     if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) clearSelection()
@@ -148,15 +150,18 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
-    return refresh()
+    return refresh(true)
   }} />
 }
 
 function UnfocusedState({ unsupported }: { unsupported: UnsupportedWorkspace | null }) {
   if (unsupported === null) return <EmptyState title="No local worktree focused" icon="branch" />
+  const title = unsupported.hostId?.startsWith('ssh:')
+    ? `Remote workspace (${unsupported.name})`
+    : `Paired workspace (${unsupported.name})`
   return (
     <Stack gap="xs">
-      <Callout tone="neutral" icon="info" title={`Paired workspace (${unsupported.name})`}>
+      <Callout tone="neutral" icon="info" title={title}>
         {unsupported.reason}
       </Callout>
       <Row gap="xs">

@@ -355,7 +355,7 @@ test('settings default to expected values', async () => {
 
   const initial = await worker.request('hookah.settings.get')
 
-  assert.deepEqual(initial, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' })
+  assert.deepEqual(initial, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' })
   await worker.deactivate()
 })
 
@@ -366,7 +366,7 @@ test('settings reject invalid modes without persisting or posting a refresh', as
   const invalid = await worker.request('hookah.settings.set', { setup: 'invalid' as 'suggest', hookahPath: '/bin/bad' })
 
   assert.match(invalid.error ?? '', /suggest, auto, or off/)
-  assert.deepEqual(invalid.settings, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' })
+  assert.deepEqual(invalid.settings, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' })
   assert.equal(worker.posts.length, before)
   await worker.deactivate()
 })
@@ -382,7 +382,7 @@ test('settings persist normalized values and refresh the panel and status bar', 
   const stored = await worker.request('hookah.settings.get')
   await tick()
 
-  const expected = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '' }
+  const expected = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '', remoteHosts: '' }
   assert.deepEqual(updated, { settings: expected, error: null })
   assert.deepEqual(stored, expected)
   assert.deepEqual(host.data().settings, { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 })

@@ -368,7 +368,9 @@ test('hookahClient with verifyRoot accepts a matching slop root with trailing sl
 test('hookahClient with verifyRoot rejects a mismatched status root', async () => {
   const client = verifiedClient([['status --json --root /wsl/repo-a', { v: 1, root: '/wsl/repo-b', projects: [] }]])
 
-  await assert.rejects(() => client.status('/wsl/repo-a'), /root mismatch/)
+  const statusResult = client.status('/wsl/repo-a')
+
+  await assert.rejects(statusResult, /root mismatch/)
 })
 
 test('hookahClient with verifyRoot returns null for a mismatched slop root', async () => {

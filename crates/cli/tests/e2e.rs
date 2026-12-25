@@ -1264,6 +1264,71 @@ fn antigravity_only_continues_a_fully_idle_stop_once_per_prompt() {
     assert_eq!(stop(true, "model_stop", "Second").0["decision"], "continue");
 }
 
+fn antigravity_stop_payload(
+    root: &Path,
+    session: &str,
+    execution_num: u32,
+    continuation_active: bool,
+) -> String {
+    serde_json::json!({
+        "hookEventName": "Stop",
+        "conversationId": session,
+        "workspacePaths": [root],
+        "lastUserInput": "Run checks.",
+        "executionNum": execution_num,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "continuationActive": continuation_active,
+    })
+    .to_string()
+}
+
+#[test]
+fn antigravity_stop_continues_when_continuation_active_is_false() {
+    let fixture = Fixture::new("antigravity-cont-false", CLEAN_LIB);
+    fixture.write("src/lib.rs", FAILING_TEST_LIB);
+    let payload = antigravity_stop_payload(&fixture.root, "stop-cont-false", 0, false);
+
+    let out = fixture.hookah(&["hook", "antigravity"], &payload);
+    let reply: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+
+    assert!(out.status.success());
+    assert_eq!(reply["decision"], "continue");
+    assert!(reply["reason"].as_str().unwrap().contains("answers"));
+}
+
+#[test]
+fn antigravity_stop_repeats_continue_for_same_prompt_when_continuation_active_is_false() {
+    let fixture = Fixture::new("antigravity-cont-false-repeat", CLEAN_LIB);
+    fixture.write("src/lib.rs", FAILING_TEST_LIB);
+    let payload = antigravity_stop_payload(&fixture.root, "stop-cont-false-repeat", 0, false);
+
+    let first_out = fixture.hookah(&["hook", "antigravity"], &payload);
+    let first_reply: serde_json::Value = serde_json::from_str(&stdout(&first_out)).unwrap();
+    let second_out = fixture.hookah(&["hook", "antigravity"], &payload);
+    let second_reply: serde_json::Value = serde_json::from_str(&stdout(&second_out)).unwrap();
+
+    assert!(first_out.status.success());
+    assert!(second_out.status.success());
+    assert_eq!(first_reply["decision"], "continue");
+    assert_eq!(second_reply["decision"], "continue");
+}
+
+#[test]
+fn antigravity_stop_allows_and_warns_when_continuation_active_is_true() {
+    let fixture = Fixture::new("antigravity-cont-true", CLEAN_LIB);
+    fixture.write("src/lib.rs", FAILING_TEST_LIB);
+    let payload = antigravity_stop_payload(&fixture.root, "stop-cont-true", 1, true);
+
+    let out = fixture.hookah(&["hook", "antigravity"], &payload);
+    let reply: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let err = stderr(&out);
+
+    assert!(out.status.success());
+    assert_eq!(reply, serde_json::json!({"decision": "allow"}));
+    assert!(err.contains("answers"));
+}
+
 #[test]
 fn antigravity_warns_and_allows_progress_when_feedback_storage_fails() {
     let fixture = Fixture::new("antigravity-cache-error", CLEAN_LIB);

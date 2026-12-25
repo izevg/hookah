@@ -90,7 +90,7 @@ const ANTIGRAVITY: &[HookSpec] = &[
         Some(hookah_harness::antigravity::EDIT_TOOLS),
         30,
     ),
-    hook("PreInvocation", None, 5),
+    hook("PreInvocation", None, 10),
     hook("Stop", None, 120),
 ];
 

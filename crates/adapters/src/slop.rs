@@ -3,9 +3,10 @@
 use std::path::Path;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{SlopAnalyzer, SlopTarget};
+use hookah_application::ports::{ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
+use hookah_domain::toolchain::Tool;
 pub use hookah_slop::NativeSlopAnalyzer;
 
 use crate::config::env::{self, Host};
@@ -46,6 +47,10 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError> {
         NativeSlopAnalyzer.analyze_project(project, config)
+    }
+
+    fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
+        crate::ecosystems::external_slop::health_score(tool, output)
     }
 }
 

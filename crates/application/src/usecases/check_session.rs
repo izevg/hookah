@@ -20,24 +20,21 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use hookah_domain::finding::{Finding, Location, Severity};
-use hookah_domain::light::{Admission, Budgets, CheckPolicy, PolicyMode, Skip};
+use hookah_domain::finding::Severity;
+use hookah_domain::light::{Budgets, CheckPolicy, PolicyMode};
 use hookah_domain::path::display_path;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
-use hookah_domain::session::{
-    ChangeSet, ChangedLines, FileRole, Phase, ProjectChanges, TestRun, mutation_applies,
-};
-use hookah_domain::slop::{
-    SlopMode, clone_findings, hotspot_findings, is_hotspot_rule, regression_notice, score_project,
-};
-use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Toolchain};
-use hookah_domain::verdict::{CheckStatus, Notice, ReportingFilter, Verdict};
+use hookah_domain::session::{ChangeSet, Phase, ProjectChanges, TestRun};
+use hookah_domain::slop::SlopMode;
+use hookah_domain::toolchain::{CheckKind, Toolchain};
+use hookah_domain::verdict::Verdict;
 
-use super::baseline::{lookup, probe};
-use super::request::{CheckRun, Outcome, RunLog, StopRequest, elapsed_ms};
+use super::baseline::probe;
+use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
+use super::stop::slop::{StopSlopInput, run_slop};
+use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
 
 struct LocatedChanges {
@@ -51,21 +48,6 @@ struct ManifestlessEval {
     policy: CheckPolicy,
     scope: BTreeSet<PathBuf>,
     log: RunLog,
-}
-
-struct ProjectTargets {
-    filter: ReportingFilter,
-    static_targets: Vec<String>,
-    touched: BTreeSet<PathBuf>,
-    tests: Vec<PathBuf>,
-    sources: Vec<PathBuf>,
-    line_counts: Vec<(PathBuf, Option<usize>)>,
-}
-
-struct MutantPlan {
-    applies: bool,
-    targets: Vec<String>,
-    budget_skip: Option<(Skip, Vec<String>)>,
 }
 
 /// Runs the static checks, related tests, and mutation testing for everything changed in the
@@ -315,48 +297,56 @@ impl<'a> CheckSession<'a> {
     ) -> RunLog {
         let project = &group.project;
         let project_display = display_path(&project.root, &request.display_root);
-        let mut log = RunLog::for_project(project_display.clone());
-        let toolchain = match self.ports.detector.detect(project) {
-            Ok(t) => t,
-            Err(e) => {
-                log.record_error(
-                    CheckKind::Lint,
-                    "detect",
-                    Vec::new(),
-                    format!("detecting toolchain: {e}"),
-                );
-                log.apply_policy(policy, Phase::Stop);
-                return log;
-            }
+        let mut log = RunLog::for_project(project_display);
+        let Some(toolchain) = self.detect_project_toolchain(project, policy, &mut log) else {
+            return log;
         };
-        let targets = self.collect_project_targets(group, request.session.as_deref());
-        let changed: Vec<_> = group.files.iter().cloned().collect();
-        let test_targets = self.select_project_tests(project, &changed, &mut log);
-        let mutants = self.select_project_mutants(project, &toolchain, &targets, &mut log);
-
+        let prep = prepare_project(
+            &self.ports,
+            project,
+            &group.files,
+            request.session.as_deref(),
+        );
+        let test_targets =
+            select_test_targets(&self.ports, &self.budgets, project, &group.files, &mut log);
+        let mutants = select_mutation_targets(
+            &self.ports,
+            &self.budgets,
+            project,
+            &toolchain,
+            &prep,
+            &mut log,
+        );
+        let slop_config = self.ports.slop.config_for(project);
         log.report_missing(&toolchain, |k| match k {
             CheckKind::Format => false,
             CheckKind::Test => !test_targets.is_empty(),
             CheckKind::Mutation => mutants.applies,
+            CheckKind::Slop => {
+                slop_config.mode != SlopMode::Off && slop_config.external.runs_in(Phase::Stop)
+            }
             _ => true,
         });
         self.run_project_tools(
             project,
             &toolchain,
-            &targets.static_targets,
+            &prep.static_targets,
             &test_targets,
             &mutants,
             &mut log,
         );
-
-        log.filter(&targets.filter, &project.root, &request.display_root);
-        let slop_index = self.check_slop(
+        log.filter(&prep.filter, policy, &project.root, &request.display_root);
+        let slop_input = StopSlopInput {
+            ports: &self.ports,
             project,
-            &targets.touched,
-            &targets.filter,
-            &request.display_root,
-            &mut log,
-        );
+            toolchain: &toolchain,
+            config: &slop_config,
+            policy,
+            prep: &prep,
+            display_root: &request.display_root,
+            report_limit: self.report_limit,
+        };
+        let slop_index = run_slop(&slop_input, &mut log);
         log.apply_policy(policy, Phase::Stop);
         let project_outcome = log.clone().finish(self.report_limit);
         record(
@@ -369,136 +359,34 @@ impl<'a> CheckSession<'a> {
         log
     }
 
-    fn collect_project_targets(
-        &self,
-        group: &ProjectChanges,
-        session: Option<&str>,
-    ) -> ProjectTargets {
-        let project = &group.project;
-        let mut filter = ReportingFilter::new();
-        if let Some(baseline) = lookup(&self.ports, project, session, false) {
-            filter = filter.with_baseline(baseline);
-        }
-        let mut static_targets = Vec::new();
-        let mut touched = BTreeSet::new();
-        let (mut tests, mut sources) = (Vec::new(), Vec::new());
-        let mut line_counts = Vec::new();
-        for file in &group.files {
-            let Ok(rel) = project.relative(file) else {
-                continue;
-            };
-            static_targets.push(rel.to_string_lossy().into_owned());
-            let lines = self.ports.changes.changed_lines(&project.root, file).ok();
-            let fallback = ChangedLines::All;
-            let role =
-                self.ports
-                    .detector
-                    .classify(project, file, lines.as_ref().unwrap_or(&fallback));
-            match role {
-                FileRole::Test => tests.push(file.clone()),
-                FileRole::Source => sources.push(file.clone()),
-            }
-            line_counts.push((file.clone(), lines.as_ref().and_then(ChangedLines::count)));
-            if let Some(lines) = lines {
-                filter.track(&rel, lines);
-            }
-            touched.insert(rel);
-        }
-        ProjectTargets {
-            filter,
-            static_targets,
-            touched,
-            tests,
-            sources,
-            line_counts,
-        }
-    }
-
-    fn select_project_tests(
+    fn detect_project_toolchain(
         &self,
         project: &Project,
-        changed: &[PathBuf],
+        policy: &CheckPolicy,
         log: &mut RunLog,
-    ) -> Vec<String> {
-        match self.ports.detector.select_tests(project, changed) {
-            Ok(TestSelection::Targets(t)) => match self.budgets.admit_tests(t.len()) {
-                Admission::Run => t,
-                Admission::Off => {
-                    if !t.is_empty() {
-                        log.record_skipped(CheckKind::Test, "tests", t, "disabled by budget=0");
-                    }
-                    vec![]
-                }
-                Admission::Skip(skip) => {
-                    log.skipped(&skip);
-                    log.record_skipped(CheckKind::Test, "tests", t, skip.to_string());
-                    vec![]
-                }
-            },
-            Ok(TestSelection::None) => vec![],
+    ) -> Option<Toolchain> {
+        let toolchain = match self.ports.detector.detect(project) {
+            Ok(t) => t,
             Err(e) => {
                 log.record_error(
-                    CheckKind::Test,
-                    "tests",
+                    CheckKind::Lint,
+                    "detect",
                     Vec::new(),
-                    format!("selecting tests: {e}"),
+                    format!("detecting toolchain: {e}"),
                 );
-                vec![]
+                log.apply_policy(policy, Phase::Stop);
+                return None;
             }
-        }
-    }
-
-    fn select_project_mutants(
-        &self,
-        project: &Project,
-        toolchain: &Toolchain,
-        targets: &ProjectTargets,
-        log: &mut RunLog,
-    ) -> MutantPlan {
-        let applies = mutation_applies(
-            std::iter::repeat_n(FileRole::Test, targets.tests.len())
-                .chain(std::iter::repeat_n(FileRole::Source, targets.sources.len())),
-        );
-        let mut mutant_targets = if applies {
-            match self
-                .ports
-                .detector
-                .select_mutants(project, &targets.tests, &targets.sources)
-            {
-                MutationSelection::Targets(t) => t,
-                MutationSelection::None => vec![],
-            }
-        } else {
-            vec![]
         };
-        let mut budget_skip = None;
-        if !mutant_targets.is_empty() && toolchain.of_kind(CheckKind::Mutation).next().is_some() {
-            let lines = self.changed_line_total(&targets.line_counts);
-            match self
-                .budgets
-                .admit_mutation(targets.line_counts.len(), lines)
-            {
-                Admission::Run => {}
-                Admission::Off => {
-                    let skipped = std::mem::take(&mut mutant_targets);
-                    log.record_skipped(
-                        CheckKind::Mutation,
-                        "mutation",
-                        skipped,
-                        "disabled by budget=0",
-                    );
-                }
-                Admission::Skip(skip) => {
-                    let skipped = std::mem::take(&mut mutant_targets);
-                    budget_skip = Some((skip, skipped));
-                }
-            }
+        if let Some(err) = toolchain.detection_error() {
+            log.record_error(
+                CheckKind::Lint,
+                "detect",
+                Vec::new(),
+                format!("detecting toolchain: {err}"),
+            );
         }
-        MutantPlan {
-            applies,
-            targets: mutant_targets,
-            budget_skip,
-        }
+        Some(toolchain)
     }
 
     fn run_project_tools(
@@ -560,76 +448,6 @@ impl<'a> CheckSession<'a> {
             .iter()
             .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
         TestRun::observe(ran, errors, log.failure_count() > failed_before)
-    }
-
-    fn check_slop(
-        &self,
-        project: &Project,
-        touched: &BTreeSet<PathBuf>,
-        filter: &ReportingFilter,
-        display_root: &Path,
-        log: &mut RunLog,
-    ) -> Option<u8> {
-        let config = self.ports.slop.config_for(project);
-        if config.mode == SlopMode::Off {
-            return None;
-        }
-        let scope: Vec<String> = touched
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let started = Instant::now();
-        let project_slop = match self.ports.slop.analyze_project(project, &config) {
-            Ok(project_slop) => project_slop,
-            Err(e) => {
-                log.record_slop_check(
-                    CheckStatus::Error,
-                    elapsed_ms(started),
-                    scope,
-                    0,
-                    Some(format!("slop: {e}")),
-                );
-                return None;
-            }
-        };
-        let duration_ms = elapsed_ms(started);
-        let score = score_project(&project_slop, &config.thresholds);
-        let snapshot = filter.slop_snapshot();
-        let findings = collect_slop_findings(project_slop, touched, filter, &config);
-        let regression =
-            snapshot.and_then(|before| regression_notice(before, &score, &config.thresholds));
-        let blocking = if config.mode == SlopMode::Block {
-            findings.len() + usize::from(regression.is_some())
-        } else {
-            0
-        };
-        let status = if blocking > 0 {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Pass
-        };
-        log.record_slop_check(status, duration_ms, scope, blocking, None);
-        log.report_slop(
-            config.mode,
-            findings,
-            &project.root,
-            display_root,
-            self.report_limit,
-        );
-        if let Some(message) = regression {
-            report_slop_regression(config.mode, &project.root, display_root, message, log);
-        }
-        Some(score.index)
-    }
-
-    /// The changed lines over all files; a new file counts as long as the file is.
-    fn changed_line_total(&self, counts: &[(PathBuf, Option<usize>)]) -> usize {
-        counts
-            .iter()
-            .map(|(file, count)| {
-                count.unwrap_or_else(|| self.ports.changes.line_count(file).unwrap_or(0))
-            })
-            .sum()
     }
 
     /// Records a clean stop pass for the root project when nothing changed, and clears stale
@@ -697,65 +515,10 @@ fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
             target.waivers.push(waiver);
         }
     }
-}
-
-fn collect_slop_findings(
-    project_slop: hookah_domain::slop::ProjectSlop,
-    touched: &BTreeSet<PathBuf>,
-    filter: &ReportingFilter,
-    config: &hookah_domain::slop::SlopConfig,
-) -> Vec<Finding> {
-    let snapshot = filter.slop_snapshot();
-    let mut discrete = Vec::new();
-    let mut hotspots = Vec::new();
-    for file_slop in project_slop
-        .files
-        .into_iter()
-        .filter(|file| touched.contains(&file.path))
-    {
-        if config.rules.complexity {
-            hotspots.extend(hotspot_findings(&file_slop, &config.thresholds, snapshot));
+    for waiver in next.finding_waivers {
+        if !target.finding_waivers.contains(&waiver) {
+            target.finding_waivers.push(waiver);
         }
-        discrete.extend(file_slop.findings.into_iter().filter(|f| {
-            !is_hotspot_rule(f.rule.as_deref()) && f.rule.as_deref() != Some("slop/duplication")
-        }));
-    }
-    if config.rules.duplication {
-        discrete.extend(clone_findings(
-            &project_slop.production_clones,
-            Some(touched),
-        ));
-    }
-    if snapshot.is_none() {
-        hotspots.retain(|f| filter.keeps(f));
-    }
-    let mut findings = filter.apply(discrete);
-    findings.extend(hotspots);
-    findings
-}
-
-fn report_slop_regression(
-    mode: SlopMode,
-    project_root: &Path,
-    display_root: &Path,
-    message: String,
-    log: &mut RunLog,
-) {
-    match mode {
-        SlopMode::Off => {}
-        SlopMode::Warn => log.notices.push(Notice::Advisory(message)),
-        SlopMode::Block => log.push_findings(
-            vec![
-                Finding::new(
-                    CheckKind::Slop,
-                    Severity::Warning,
-                    Location::file(display_path(project_root, display_root)),
-                    message,
-                )
-                .with_rule("slop/regression"),
-            ],
-            None,
-        ),
     }
 }
 
@@ -765,8 +528,11 @@ mod tests {
     use std::path::Path;
 
     use hookah_domain::finding::{Finding, Location, Severity};
-    use hookah_domain::toolchain::MissingTool;
-    use hookah_domain::verdict::{Notice, Verdict};
+    use hookah_domain::light::{CheckPolicy, FindingWaiver, POLICY_RULE_ID, PolicyMode};
+    use hookah_domain::session::ChangedLines;
+    use hookah_domain::slop::clone_findings;
+    use hookah_domain::toolchain::{MissingTool, MutationSelection, TestSelection};
+    use hookah_domain::verdict::{CheckStatus, Notice, Verdict};
 
     use super::*;
     use crate::ports::fakes::{World, tool};
@@ -1867,6 +1633,324 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stop_phase_runs_builtin_and_external_slop_with_baseline_filtering() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopMode};
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.py".into()];
+        w.slop_config.mode = SlopMode::Block;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.py".into(),
+            ..Default::default()
+        }];
+        let old = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("src/a.py", 3),
+            "legacy has high complexity (21)",
+        )
+        .with_rule("pyscn/complexity");
+        let fresh = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("src/a.py", 45),
+            "dead code in dispatch: unreachable_after_return",
+        )
+        .with_rule("pyscn/dead-code");
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::from_findings(std::slice::from_ref(&old))),
+        );
+        w.findings.insert("pyscn".into(), vec![old, fresh]);
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
+
+        assert_eq!(w.calls(), ["pyscn src/a.py"]);
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(r) if r.lines() == ["src/a.py:45: [slop] dead code in dispatch: unreachable_after_return [pyscn/dead-code]"]
+        ));
+    }
+
+    #[test]
+    fn stop_phase_external_slop_warn_mode_emits_advisory_without_failing() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        w.findings.insert(
+            "polyscan".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.rs", 9),
+                    "run has high complexity (24)",
+                )
+                .with_rule("polyscan/complexity"),
+            ],
+        );
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(
+            detailed.outcome.notices,
+            [Notice::Advisory(
+                "src/a.rs:9: [slop] run has high complexity (24) [polyscan/complexity]".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn stop_phase_external_slop_parse_error_records_error_and_degrades_in_assist_mode() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Block;
+        w.parse_results.insert(
+            "polyscan".into(),
+            Err(crate::PortError::new(
+                "polyscan analysis error (exit 2): bad config",
+            )),
+        );
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Error);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Degraded(ref msg) if msg.contains("exit 2")
+        ));
+    }
+
+    #[test]
+    fn stop_phase_external_slop_timeout_records_timeout_and_degrades_in_assist_mode() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Block;
+        w.timeouts.push("polyscan".into());
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Timeout);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Degraded(ref msg) if msg.contains("timed out")
+        ));
+    }
+
+    #[test]
+    fn stop_phase_strict_policy_fails_closed_on_external_slop_error() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        w.parse_results.insert(
+            "polyscan".into(),
+            Err(crate::PortError::new("polyscan analysis error (exit 2)")),
+        );
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Error);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(ref report) if report.lines().iter().any(|line| line.contains(POLICY_RULE_ID))
+        ));
+    }
+
+    #[test]
+    fn stop_phase_strict_policy_fails_closed_on_external_slop_timeout() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        w.timeouts.push("polyscan".into());
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Timeout);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(ref report) if report.lines().iter().any(|line| line.contains("timed out"))
+        ));
+    }
+
+    #[test]
+    fn stop_phase_strict_policy_escalates_warn_findings_and_honors_waivers() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver {
+            rule: Some("polyscan/complexity".into()),
+            tool: None,
+            path: Some("src/a.rs".into()),
+            reason: Some("approved legacy hotspot".into()),
+        });
+        w.findings.insert(
+            "polyscan".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.rs", 9),
+                    "waived complexity",
+                )
+                .with_rule("polyscan/complexity"),
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Warning,
+                    Location::line("src/a.rs", 12),
+                    "unwaived clone",
+                )
+                .with_rule("polyscan/clone"),
+            ],
+        );
+
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"), &policy);
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(ref report) if report.lines() == ["src/a.rs:12: [slop] warning: unwaived clone [polyscan/clone]"]
+        ));
+    }
+
+    #[test]
+    fn stop_phase_regular_check_record_counts_findings_after_changed_lines_filtering() {
+        use hookah_domain::session::LineRange;
+
+        let mut w = World::new("/r/package.json", vec![tool("eslint", CheckKind::Lint)]);
+        w.files = vec!["/r/src/a.ts".into()];
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(1, 3).unwrap()]);
+        w.findings.insert(
+            "eslint".into(),
+            vec![Finding::new(
+                CheckKind::Lint,
+                Severity::Warning,
+                Location::line("src/a.ts", 50),
+                "untouched warning",
+            )],
+        );
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert_eq!(detailed.checks[0].tool, "eslint");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[0].findings_count, 0);
+    }
+
+    #[test]
+    fn stop_phase_preserves_new_project_level_external_slop_finding_without_baseline() {
+        use hookah_domain::session::LineRange;
+
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(1, 2).unwrap()]);
+        w.slop_config.mode = SlopMode::Block;
+        w.findings.insert(
+            "polyscan".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Warning,
+                    Location::file("."),
+                    "polyscan reported quality issues (health score 62/100)",
+                )
+                .with_rule("polyscan/check"),
+            ],
+        );
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(detailed.outcome.verdict, Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn stop_phase_suppresses_preexisting_project_level_external_slop_finding_in_baseline() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.rs".into()];
+        w.slop_config.mode = SlopMode::Block;
+        let existing = Finding::new(
+            CheckKind::Slop,
+            Severity::Warning,
+            Location::file("."),
+            "polyscan reported quality issues (health score 62/100)",
+        )
+        .with_rule("polyscan/check");
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::from_findings(std::slice::from_ref(&existing))),
+        );
+        w.findings.insert("polyscan".into(), vec![existing]);
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[1].findings_count, 0);
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn stop_phase_strict_policy_waiver_suppresses_native_slop_regression() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopSnapshot, score_project};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.rules.complexity = false;
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver::rule("slop/*"));
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            sloc: 500,
+            escape_count: 100,
+            ..Default::default()
+        }];
+        let index = score_project(&w.slop_project, &w.slop_config.thresholds).index;
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+        );
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request, &policy);
+
+        assert!(index > w.slop_config.thresholds.max_index_delta);
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert!(detailed.outcome.notices.is_empty());
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[0].findings_count, 0);
+    }
+
     fn fail_rules(verdict: &Verdict) -> Vec<(CheckKind, Option<String>)> {
         match verdict {
             Verdict::Fail(report) => report
@@ -1938,8 +2022,6 @@ mod tests {
 
     #[test]
     fn strict_stop_fails_closed_on_budget_skip() {
-        use hookah_domain::light::POLICY_RULE_ID;
-
         let w = budget_skip_world();
 
         let run = CheckSession::new(w.ports(), 20)
@@ -1977,8 +2059,6 @@ mod tests {
 
     #[test]
     fn strict_stop_enforces_required_checks_when_no_related_tests_exist() {
-        use hookah_domain::light::POLICY_RULE_ID;
-
         let w = world();
         let mut policy = CheckPolicy::strict();
         policy.required_checks = vec![CheckKind::Test];
@@ -1998,7 +2078,7 @@ mod tests {
 
     #[test]
     fn run_detailed_with_policy_resolves_distinct_policy_per_project() {
-        use hookah_domain::light::{POLICY_RULE_ID, PolicyWaiver};
+        use hookah_domain::light::PolicyWaiver;
         use hookah_domain::project::Manifest;
 
         let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
@@ -2081,8 +2161,6 @@ mod tests {
 
     #[test]
     fn manifestless_supported_source_fails_closed_in_strict_stop() {
-        use hookah_domain::light::POLICY_RULE_ID;
-
         let mut w = world();
         w.files = vec!["/elsewhere/orphan.rs".into()];
 
@@ -2103,8 +2181,6 @@ mod tests {
 
     #[test]
     fn manifestless_supported_source_enforces_required_checks_in_strict_stop() {
-        use hookah_domain::light::POLICY_RULE_ID;
-
         let mut w = world();
         w.files = vec!["/elsewhere/orphan.rs".into()];
         let mut policy = CheckPolicy::strict();
@@ -2150,7 +2226,6 @@ mod tests {
 
     #[test]
     fn manifestless_strict_failure_preserves_stale_nested_status() {
-        use hookah_domain::light::POLICY_RULE_ID;
         use hookah_domain::project::Manifest;
         use hookah_domain::status::Standing;
 

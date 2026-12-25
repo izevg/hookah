@@ -1,9 +1,11 @@
 //! Configuration, measurements, and policy for native sloppiness analysis.
 
+mod external;
 mod metrics;
 mod policy;
 mod score;
 
+pub use external::*;
 pub use metrics::*;
 pub use policy::*;
 pub use score::*;
@@ -124,6 +126,7 @@ pub struct SlopConfig {
     pub profile: SlopProfile,
     pub thresholds: SlopThresholds,
     pub rules: SlopRules,
+    pub external: ExternalSlopConfig,
 }
 
 impl SlopConfig {

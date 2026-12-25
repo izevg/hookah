@@ -37,6 +37,7 @@ extensions `ts tsx js jsx mjs cjs mts cts` are checked.
 | test         | vitest     | `vitest` present (preferred)           | `vitest related --run --reporter=json --outputFile=<cache>/vitest-report.json --passWithNoTests --exclude=<heavy glob>... <files>` | 300 s |
 | test         | jest       | `jest` present                         | `jest --ci --json --no-watchman --passWithNoTests --testPathIgnorePatterns=<heavy regex>... --findRelatedTests <files>` | 300 s |
 | mutation     | stryker    | `@stryker-mutator/core` present        | `stryker run --incremental --reporters json --mutate <comma-joined files>`                                     | 480 s   |
+| slop         | polyscan   | `polyscan.toml`/`.polyscan.toml` or `[slop.external].engines` (stop phase by default) | `polyscan analyze --format json <targets>` (local `node_modules/.bin` or `PATH`, never `npx`) | 60 s |
 
 `<cache>` is `<hookah cache>/<hash of project root>/` (see `configuration.md`; macOS fallback
 `~/Library/Caches`, elsewhere `~/.cache`), created with mode `0700`; without it the incremental
@@ -291,6 +292,7 @@ files (edit hook) or all changed files of the project (stop hook).
 | unused       | `vulture`     | `vulture` (configured paths)                                                         | 60 s    |
 | test         | `pytest`      | `pytest [--testmon --ignore-glob=<heavy>...] [-m "not (<heavy markers>)"] -rfE --tb=short -q --color=no --rootdir=. {tests}` | 300 s |
 | mutation     | `mutmut`      | `mutmut run {globs}` (mutmut 3 only)                                                 | 480 s   |
+| slop         | `pyscn`       | `pyscn analyze --json --output - {files}` (`.pyscn.toml`/`pyscn.toml`/`[tool.pyscn]` or `[slop.external].engines`; stop phase by default, venv then `PATH`, never `uvx`) | 60 s |
 
 - **ruff** is preferred for format and lint when available. `--no-fix` keeps a project's
   `fix = true` from rewriting files during lint; `--force-exclude` makes ruff honor the project's
@@ -425,6 +427,7 @@ no toolchain, and a missing `cargo` degrades the run instead of failing it.
 | format | `rustfmt`    | `rustfmt --edition <edition> <file>` (also formats the file's out-of-line modules) |
 | lint   | `clippy`     | `cargo clippy -p <pkg> [-p <dependent>]... --all-targets --message-format=json --quiet` |
 | test   | `cargo-test` | `cargo test --message-format=json --quiet --package=<pkg> ... --no-fail-fast`      |
+| slop   | `polyscan`   | `polyscan analyze --format json <targets>` (when `polyscan.toml`/`.polyscan.toml` exists or `[slop.external].engines` lists `polyscan`; `PATH` only, stop phase by default) |
 
 - Output: clippy and cargo JSON compiler messages (error and warning, primary span, rule from the
   diagnostic code, duplicates across targets merged, external-crate spans dropped); rustfmt parse
@@ -532,6 +535,7 @@ Scala files in the same build are not.
 | typecheck | `javac`      | always (the build compiles)        | 180 s   |
 | test      | `surefire` (Maven), `gradle-test` | always        | 480 s   |
 | mutation  | `pitest`     | the PIT plugin                     | 600 s   |
+| slop      | `polyscan`   | `polyscan.toml`/`.polyscan.toml` or `[slop.external].engines` (`PATH` only, stop phase by default) | 60 s |
 
 There is no separate architecture tool: ArchUnit rules are ordinary tests, so they run, and fail,
 with the tests at stop. google-java-format and palantir-java-format are used through Spotless

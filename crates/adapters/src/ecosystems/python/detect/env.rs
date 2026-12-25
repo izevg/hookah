@@ -214,7 +214,7 @@ impl Env {
 /// The directories searched for environments and lock files, nearest first: the project, then
 /// its parents up to and including the repository root or uv workspace root. Without such a
 /// boundary only the project itself is searched.
-fn search_dirs(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn search_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for dir in root.ancestors() {
         dirs.push(dir.to_path_buf());
@@ -234,7 +234,7 @@ fn is_uv_workspace_root(dir: &Path) -> bool {
 
 /// The file names a tool can have on disk. Unix has the bare name; Windows tools carry an
 /// executable extension (`ruff.exe` from a wheel, `.cmd` or `.bat` from some installers).
-fn exe_names(exe: &str, windows: bool) -> Vec<String> {
+pub(crate) fn exe_names(exe: &str, windows: bool) -> Vec<String> {
     if windows {
         ["exe", "cmd", "bat"]
             .iter()
@@ -245,7 +245,7 @@ fn exe_names(exe: &str, windows: bool) -> Vec<String> {
     }
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && has_execute_permission(&m))
 }
 

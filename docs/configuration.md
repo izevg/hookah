@@ -16,7 +16,17 @@ required_checks = ["lint", "typecheck", "test"]
 [[policy.waivers]]
 check = "mutation"
 reason = "Large refactor covered in nightly CI"
+
+[[policy.waivers]]
+rule = "polyscan/complexity"
+path = "src/legacy/**"
+reason = "Tracked refactoring"
 ```
+
+Short string entries (`waivers = ["pyscn/dead-code"]`) are also accepted when waiving a finding
+rule across the whole project. Check-level waivers (`check` + required `reason`) exempt an
+incomplete or absent check kind from `strict` mode, while finding-level waivers (`rule`, `tool`,
+and/or `path`) suppress matching findings.
 
 In user config (`~/.config/hookah/config.toml` on Unix, `%APPDATA%\hookah\config.toml` on Windows), put directory-specific rules under `[project.policy]` inside a matching `[[project]]` section:
 
@@ -57,8 +67,9 @@ In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `s
 
 - When `required_checks` is empty (`[]`, default), every incomplete check (`skipped`, `timeout`, `error`) fails closed unless it has a matching entry in `[[policy.waivers]]`.
 - When `required_checks` is non-empty, `strict` mode enforces only the listed check kinds. Unlisted incomplete checks are reported in `checks` without failing closed, and every listed kind applicable to the active phase must pass or have a valid waiver (absent ones get a `skipped` record).
+- Non-waived slop findings in `warn` mode escalate to blocking findings (`block`) under `strict` mode (`[slop].mode = "off"` stays disabled).
 
-Always record a concrete `reason` in every waiver. An invalid waiver entry (missing `check`, unknown check kind, or empty `reason`) logs a warning and is ignored without dropping the rest of `[policy]`.
+Always record a concrete `reason` in every check waiver. An invalid waiver entry (missing `check` and finding criteria, unknown check kind, or empty `reason` on a check waiver) logs a warning and is ignored without dropping the rest of `[policy]`.
 
 ```sh
 hookah check --changed --strict --json
@@ -383,6 +394,28 @@ overrides.
 `hookah config [PATH]` prints the effective mode and profile, for example
 `slop: warn (default)`. It also shows the highest-precedence source that supplied a slop
 setting, when present.
+
+### External analyzers (`[slop.external]`)
+
+Configure external sloppiness analyzers (`pyscn` for Python; `polyscan` for Node, Rust, and Java)
+under `[slop.external]` in `.hookah.toml`, `.hookah.local.toml`, or the user config, or under
+`[project.slop.external]` in a matching `[[project]]` section:
+
+```toml
+[slop.external]
+enabled = true
+engines = ["pyscn", "polyscan"]
+phase = "stop"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Auto-detect installed external engines configured by the project. Set `false` to disable all external sloppiness engines. |
+| `engines` | unset | Optional allowlist (`["pyscn"]`, `["polyscan"]`, or both). When set, an installed matching engine activates even without `.pyscn.toml` or `polyscan.toml`. An empty list `[]` disables all external engines. |
+| `phase` | `"stop"` | `"stop"` runs external engines only in the stop phase (keeping edit hooks fast). `"both"` runs them in both edit and stop phases. |
+
+`[slop.external]` follows the same layering precedence as `[slop]`. Setting `[slop].profile`
+resets built-in rules and thresholds without clearing `[slop.external]` settings.
 
 ## The `[update]` table: self-update
 

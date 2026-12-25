@@ -41,12 +41,30 @@ impl Fixture {
         fixture
     }
 
+    fn empty(name: &str) -> Self {
+        static NEXT_EMPTY: AtomicUsize = AtomicUsize::new(0);
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "e2e-empty-{name}-{}-{}",
+            std::process::id(),
+            NEXT_EMPTY.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let fixture = Self { root };
+        fixture.git(&["init", "-q"]);
+        fixture
+    }
+
     fn path(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
 
     fn write(&self, rel: &str, content: &str) {
-        fs::write(self.path(rel), content).unwrap();
+        let path = self.path(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
     }
 
     fn read(&self, rel: &str) -> String {
@@ -2872,5 +2890,426 @@ fn skipped_edit_emits_config_warning_once_to_stderr() {
         f.read("child/src/lib.rs"),
         "pub fn answer()->i32{52}\n",
         "excluded model must not format the file"
+    );
+}
+
+#[cfg(unix)]
+fn setup_polyscan_fixture(name: &str, hookah_toml: &str, script: &str) -> (Fixture, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new(name, CLEAN_LIB);
+    f.write("polyscan.toml", "");
+    f.write(".hookah.toml", hookah_toml);
+    let bin_dir = f.cache().join("ext-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let bin = bin_dir.join("polyscan");
+    fs::write(&bin, script).unwrap();
+    let mut perms = fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bin, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (f, path_env)
+}
+
+#[cfg(unix)]
+const POLYSCAN_FAILING_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":77,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[{\"name\":\"answer\",\"file_path\":\"src/lib.rs\",\"start_line\":1,\"risk_level\":\"high\",\"metrics\":{\"complexity\":22}}]}}\nEOF\nexit 1\n";
+
+#[cfg(unix)]
+const POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":100,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 2\n";
+
+#[cfg(unix)]
+const POLYSCAN_EXIT_ONE_UNLOCATED_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":55,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 1\n";
+
+#[cfg(unix)]
+#[test]
+fn external_slop_detect_lists_configured_polyscan_tool() {
+    let (f, path_env) = setup_polyscan_fixture(
+        "ext-slop-detect",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+    );
+    let env = [("PATH", path_env.as_str())];
+
+    let detected = f.hookah_with(&["detect", "src/lib.rs"], "", &env);
+
+    assert!(detected.status.success(), "{}", stderr(&detected));
+    assert!(
+        stdout(&detected).contains("slop polyscan:"),
+        "{}",
+        stdout(&detected)
+    );
+    assert!(
+        stdout(&detected).contains("--config polyscan.toml"),
+        "{}",
+        stdout(&detected)
+    );
+}
+
+#[cfg(unix)]
+fn run_polyscan_changed(
+    name: &str,
+    hookah_toml: &str,
+    script: &str,
+    args: &[&str],
+) -> (std::process::Output, serde_json::Value) {
+    let (f, path_env) = setup_polyscan_fixture(name, hookah_toml, script);
+    f.write("src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
+    let env = [("PATH", path_env.as_str())];
+    let out = f.hookah_with(args, "", &env);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    (out, doc)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_check_changed_json_reports_builtin_and_polyscan_checks() {
+    let (checked, doc) = run_polyscan_changed(
+        "ext-slop-check",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+        &["check", "--changed", "--json"],
+    );
+    let checks = doc["checks"].as_array().unwrap();
+
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["verdict"], "fail");
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["tool"] == "hookah-slop" && c["kind"] == "slop" && c["status"] == "pass")
+    );
+    assert!(checks.iter().any(|c| {
+        c["tool"] == "polyscan"
+            && c["kind"] == "slop"
+            && c["status"] == "fail"
+            && c["findings_count"] == 1
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_slop_changed_json_appends_polyscan_without_changing_native_index() {
+    let (slop, doc) = run_polyscan_changed(
+        "ext-slop-audit",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+        &["slop", "--changed", "--json"],
+    );
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["index"], 0);
+    assert_eq!(doc["external"][0]["engine"], "polyscan");
+    assert_eq!(doc["external"][0]["status"], "fail");
+    assert_eq!(doc["external"][0]["health_score"], 77);
+    assert_eq!(doc["external"][0]["findings_count"], 1);
+}
+
+#[cfg(unix)]
+fn check_entry<'a>(doc: &'a serde_json::Value, tool: &str) -> &'a serde_json::Value {
+    doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["tool"] == tool)
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn check_polyscan_changed(
+    name: &str,
+    hookah_toml: &str,
+    script: &str,
+) -> (Option<i32>, serde_json::Value) {
+    let (out, doc) =
+        run_polyscan_changed(name, hookah_toml, script, &["check", "--changed", "--json"]);
+    (out.status.code(), doc)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_two_with_valid_json_reports_compact_error_in_check() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-exit2-check",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+    );
+    let polyscan = check_entry(&doc, "polyscan");
+
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["verdict"], "degraded");
+    assert_eq!(polyscan["status"], "error");
+    assert_eq!(polyscan["reason"], "polyscan analysis error (exit 2)");
+    assert!(!doc.to_string().contains("health_score"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_two_with_valid_json_reports_compact_error_in_slop() {
+    let (slop, doc) = run_polyscan_changed(
+        "ext-slop-exit2-slop",
+        "[slop]\nmode = \"warn\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+        &["slop", "--changed", "--json"],
+    );
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert_eq!(doc["external"][0]["engine"], "polyscan");
+    assert_eq!(doc["external"][0]["status"], "error");
+    assert_eq!(doc["external"][0]["health_score"], serde_json::Value::Null);
+    assert_eq!(
+        doc["external"][0]["detail"],
+        "polyscan analysis error (exit 2)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_one_unlocated_failure_fails_consistently_in_check() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-exit1-unlocated",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_EXIT_ONE_UNLOCATED_SCRIPT,
+    );
+    let polyscan = check_entry(&doc, "polyscan");
+
+    assert_eq!(code, Some(1));
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(polyscan["status"], "fail");
+    assert_eq!(polyscan["findings_count"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_strict_policy_fails_closed_on_exit_two_error() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-strict-exit2",
+        "[slop]\nmode = \"warn\"\n[policy]\nmode = \"strict\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+    );
+
+    assert_eq!(code, Some(1));
+    assert_eq!(doc["verdict"], "fail");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_strict_check_preserves_broken_cargo_toml_detection_error() {
+    let clean_polyscan = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":100,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 0\n";
+    let (f, path_env) = setup_polyscan_fixture(
+        "ext-slop-strict-broken-cargo",
+        "[slop]\nmode = \"warn\"\n[slop.external]\nphase = \"both\"\n[policy]\nmode = \"strict\"\n",
+        clean_polyscan,
+    );
+    f.write("Cargo.toml", "[package\nbroken");
+    let env = [("PATH", path_env.as_str())];
+
+    let checked = f.hookah_with(&["check", "src/lib.rs", "--json"], "", &env);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&checked)).unwrap();
+    let polyscan = check_entry(&doc, "polyscan");
+    let findings = doc["findings"].as_array().unwrap();
+
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(polyscan["status"], "pass");
+    assert!(findings.iter().any(|line| {
+        line.as_str().is_some_and(|text| {
+            text.contains("primary toolchain detection failed")
+                && text.contains("policy/required-check")
+        })
+    }));
+}
+
+#[cfg(unix)]
+fn install_fixture_bin(f: &Fixture, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = f.cache().join("ext-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let bin = bin_dir.join(name);
+    fs::write(&bin, script).unwrap();
+    let mut perms = fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&bin, perms).unwrap();
+    format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+#[cfg(unix)]
+fn setup_partial_parse_python_fixture(name: &str) -> Fixture {
+    let f = Fixture::empty(name);
+    f.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\n[tool.pyscn]\n",
+    );
+    f.write(
+        ".hookah.toml",
+        "[slop]\nmode = \"warn\"\n[policy]\nmode = \"strict\"\n",
+    );
+    f.write("ok.py", "def ok(x):\n    return x + 1\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "init"]);
+    f.write("ok.py", "def ok(x):\n    return x + 2\n");
+    f.write("broken.py", "def broken(:\n    pass\n");
+    f
+}
+
+#[cfg(unix)]
+fn assert_strict_partial_parse_failure(checked: &Output) {
+    let doc: serde_json::Value = serde_json::from_str(&stdout(checked)).unwrap();
+    let pyscn = check_entry(&doc, "pyscn");
+
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(checked));
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(pyscn["status"], "error");
+    assert!(
+        pyscn["reason"]
+            .as_str()
+            .is_some_and(|text| text.contains("broken.py") && text.contains("parse_error"))
+    );
+    assert!(!pyscn["reason"].as_str().unwrap_or("").contains('{'));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_strict_check_fails_on_partial_parse_error_exit_zero() {
+    let f = setup_partial_parse_python_fixture("ext-slop-strict-partial-parse");
+    let pyscn_script = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":72,\"total_files\":2,\"analyzed_files\":1,\"skipped_files\":1},\"complexity\":{\"functions\":[{\"name\":\"ok\",\"file_path\":\"ok.py\",\"start_line\":1,\"risk_level\":\"low\",\"metrics\":{\"complexity\":1}}],\"errors\":[\"[broken.py] Parse error: syntax errors found in source code\"]},\"diagnostics\":[{\"file_path\":\"broken.py\",\"code\":\"parse_error\",\"message\":\"syntax errors found in source code\"}]}\nEOF\nexit 0\n";
+    let path_env = install_fixture_bin(&f, "pyscn", pyscn_script);
+    let env = [("PATH", path_env.as_str())];
+
+    let checked = f.hookah_with(&["check", "--changed", "--json"], "", &env);
+
+    assert_strict_partial_parse_failure(&checked);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "live smoke test requiring pyscn binary on PATH"]
+fn live_pyscn_strict_check_fails_on_broken_and_ok_python_files() {
+    let f = setup_partial_parse_python_fixture("live-pyscn-strict-partial");
+
+    let checked = f.hookah(&["check", "--changed", "--json"], "");
+
+    assert_strict_partial_parse_failure(&checked);
+}
+
+#[cfg(unix)]
+fn run_slop_dot_with_bin(
+    f: &Fixture,
+    bin_name: &str,
+    script: &str,
+) -> (Output, serde_json::Value, String) {
+    let path_env = install_fixture_bin(f, bin_name, script);
+    let env = [("PATH", path_env.as_str())];
+    let slop = f.hookah_with(&["slop", ".", "--json"], "", &env);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&slop)).unwrap();
+    (slop, doc, path_env)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_full_audit_discovers_nested_python_subproject_and_rebases_findings() {
+    let f = Fixture::empty("ext-slop-nested-subproject");
+    f.write("package.json", r#"{"name":"root"}"#);
+    f.write(
+        "sub/pyproject.toml",
+        "[project]\nname = \"sub\"\n[tool.pyscn]\n",
+    );
+    f.write("sub/old.py", "def old():\n    return 1\n    dead = 2\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "init"]);
+    let pyscn_script = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":80,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"dead_code\":{\"files\":[{\"file_path\":\"old.py\",\"functions\":[{\"name\":\"old\",\"findings\":[{\"location\":{\"file_path\":\"old.py\",\"start_line\":3},\"function_name\":\"old\",\"reason\":\"unreachable_after_return\",\"severity\":\"critical\"}]}]}]}}\nEOF\nexit 0\n";
+
+    let (slop, doc, _) = run_slop_dot_with_bin(&f, "pyscn", pyscn_script);
+    let external = doc["external"].as_array().unwrap();
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert_eq!(external.len(), 1);
+    assert_eq!(external[0]["engine"], "pyscn");
+    assert_eq!(external[0]["status"], "fail");
+    assert!(
+        external[0]["findings"][0]
+            .as_str()
+            .is_some_and(|line| line.starts_with("sub/old.py:3:"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_full_audit_deduplicates_polyscan_for_node_and_rust_same_dir() {
+    let f = Fixture::new("ext-slop-dual-manifest-dedup", CLEAN_LIB);
+    f.write("package.json", r#"{"name":"dual"}"#);
+    f.write("polyscan.toml", "");
+    f.write("src/app.ts", "export const answer = 42;\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "dual"]);
+    let log_file = f.cache().join("polyscan-invocations.log");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> {:?}\ncat <<'EOF'\n{{\"summary\":{{\"health_score\":77,\"total_files\":2,\"analyzed_files\":2,\"skipped_files\":0}},\"complexity\":{{\"functions\":[{{\"name\":\"answer\",\"file_path\":\"src/lib.rs\",\"start_line\":1,\"risk_level\":\"high\",\"metrics\":{{\"complexity\":22}}}}]}}}}\nEOF\nexit 1\n",
+        log_file.display()
+    );
+
+    let (slop, doc, _) = run_slop_dot_with_bin(&f, "polyscan", &script);
+    let invocations: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert_eq!(invocations.len(), 1, "{invocations:?}");
+    assert_eq!(doc["external"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["external"][0]["findings_count"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_readme_only_python_repo_skips_pyscn_in_slop_and_baseline() {
+    let f = Fixture::empty("ext-slop-readme-only");
+    f.write("README.md", "# Demo\n");
+    f.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\n[tool.pyscn]\n",
+    );
+    f.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "init"]);
+    let log_file = f.cache().join("pyscn-called.log");
+    let script = format!(
+        "#!/bin/sh\necho called >> {:?}\necho 'Error: no Python files found' >&2\nexit 1\n",
+        log_file.display()
+    );
+
+    let (slop, slop_doc, path_env) = run_slop_dot_with_bin(&f, "pyscn", &script);
+    let env = [("PATH", path_env.as_str())];
+    let baseline = f.hookah_with(
+        &["hook", "claude"],
+        &f.start_payload("readme-only-session"),
+        &env,
+    );
+    let base_dir = f.cache().join("baselines");
+    let baseline_files: Vec<String> = fs::read_dir(&base_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert!(slop_doc.get("external").is_none());
+    assert!(baseline.status.success(), "{}", stderr(&baseline));
+    assert!(!log_file.exists(), "pyscn must not be spawned");
+    assert!(
+        baseline_files.iter().all(|name| !name.ends_with(".failed")),
+        "baseline must not fail: {baseline_files:?}"
     );
 }

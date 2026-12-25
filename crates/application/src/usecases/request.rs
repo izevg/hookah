@@ -18,7 +18,7 @@ use hookah_domain::light::{CheckPolicy, Skip, evaluate_policy};
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
-use hookah_domain::slop::SlopMode;
+use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine, SlopMode};
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
 use hookah_domain::verdict::{CheckRecord, CheckStatus, Notice, Report, ReportingFilter, Verdict};
 
@@ -165,6 +165,19 @@ impl CheckRun {
     }
 }
 
+/// Shared inputs for running external sloppiness tools in a hook phase.
+pub(crate) struct ExternalSlopContext<'a> {
+    pub ports: &'a Ports<'a>,
+    pub project: &'a Project,
+    pub phase: Phase,
+    pub targets: &'a [String],
+    pub filter: &'a ReportingFilter,
+    pub mode: SlopMode,
+    pub policy: &'a CheckPolicy,
+    pub display_root: &'a Path,
+    pub limit: usize,
+}
+
 /// Collects findings, notices, per-check records, and failures while tools run.
 #[derive(Clone)]
 pub(crate) struct RunLog {
@@ -283,6 +296,80 @@ impl RunLog {
         }
     }
 
+    /// Runs external sloppiness tools for `ctx.phase` when enabled by `config`.
+    pub fn run_external_slop_tools(
+        &mut self,
+        ctx: &ExternalSlopContext<'_>,
+        toolchain: &Toolchain,
+        config: &ExternalSlopConfig,
+    ) {
+        if !config.runs_in(ctx.phase) {
+            if config.enabled {
+                for tool in toolchain.of_kind(CheckKind::Slop) {
+                    self.record_skipped(
+                        CheckKind::Slop,
+                        &tool.name,
+                        Vec::new(),
+                        "configured for stop phase only",
+                    );
+                }
+            }
+            return;
+        }
+        if ctx.targets.is_empty() {
+            return;
+        }
+        let effective_mode = ctx.policy.effective_slop_mode(ctx.mode);
+        for tool in toolchain.of_kind(CheckKind::Slop) {
+            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, ctx.targets);
+            if tool_targets.is_empty() {
+                continue;
+            }
+            let scoped = tool.for_phase(ctx.phase);
+            for tool in &ctx
+                .ports
+                .detector
+                .specialize(ctx.project, &scoped, &tool_targets)
+            {
+                let started = Instant::now();
+                let result = ctx.ports.runner.run(&tool.command, &tool_targets);
+                let duration_ms = elapsed_ms(started);
+                let Some(found) = self.parse_tool_result(
+                    ctx.ports,
+                    ctx.project,
+                    tool,
+                    &tool_targets,
+                    duration_ms,
+                    result,
+                ) else {
+                    continue;
+                };
+                let filtered = ctx
+                    .policy
+                    .apply_finding_waivers(Some(&tool.name), ctx.filter.apply(found));
+                let count = filtered.len();
+                let status = if count > 0 {
+                    CheckStatus::Fail
+                } else {
+                    CheckStatus::Pass
+                };
+                let rec =
+                    CheckRecord::new(&self.project_display, CheckKind::Slop, &tool.name, status)
+                        .with_duration_ms(duration_ms)
+                        .with_scope(tool_targets.clone())
+                        .with_findings_count(count);
+                self.push_check(rec);
+                self.report_slop(
+                    effective_mode,
+                    filtered,
+                    &ctx.project.root,
+                    ctx.display_root,
+                    ctx.limit,
+                );
+            }
+        }
+    }
+
     fn record_tool_result(
         &mut self,
         ports: &Ports<'_>,
@@ -292,49 +379,72 @@ impl RunLog {
         duration_ms: u64,
         result: Result<crate::ports::ProcessOutput, crate::PortError>,
     ) {
+        let Some(found) =
+            self.parse_tool_result(ports, project, tool, targets, duration_ms, result)
+        else {
+            return;
+        };
+        let count = found.len();
+        let status = if count > 0 {
+            CheckStatus::Fail
+        } else {
+            CheckStatus::Pass
+        };
+        let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
+            .with_duration_ms(duration_ms)
+            .with_scope(targets.to_vec())
+            .with_findings_count(count);
+        let idx = self.push_check(rec);
+        self.push_findings(found, Some(idx));
+    }
+
+    fn parse_tool_result(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        duration_ms: u64,
+        result: Result<crate::ports::ProcessOutput, crate::PortError>,
+    ) -> Option<Vec<Finding>> {
         let scope = targets.to_vec();
         match result {
-            Err(e) => self.record_tool_problem(
-                tool,
-                CheckStatus::Error,
-                duration_ms,
-                scope,
-                format!("{}: {e}", tool.name),
-            ),
-            Ok(out) if out.timed_out => self.record_tool_problem(
-                tool,
-                CheckStatus::Timeout,
-                duration_ms,
-                scope,
-                format!(
-                    "{} timed out after {}s",
-                    tool.name,
-                    tool.command.timeout.as_secs()
-                ),
-            ),
-            Ok(out) => match ports.detector.parse(project, tool, &out) {
-                Ok(found) => {
-                    let count = found.len();
-                    let status = if count > 0 {
-                        CheckStatus::Fail
-                    } else {
-                        CheckStatus::Pass
-                    };
-                    let rec =
-                        CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
-                            .with_duration_ms(duration_ms)
-                            .with_scope(scope)
-                            .with_findings_count(count);
-                    let idx = self.push_check(rec);
-                    self.push_findings(found, Some(idx));
-                }
-                Err(e) => self.record_tool_problem(
+            Err(e) => {
+                self.record_tool_problem(
                     tool,
                     CheckStatus::Error,
                     duration_ms,
                     scope,
-                    format!("{}: {e}", tool.name),
-                ),
+                    prefixed_error(&tool.name, &e.to_string()),
+                );
+                None
+            }
+            Ok(out) if out.timed_out => {
+                self.record_tool_problem(
+                    tool,
+                    CheckStatus::Timeout,
+                    duration_ms,
+                    scope,
+                    format!(
+                        "{} timed out after {}s",
+                        tool.name,
+                        tool.command.timeout.as_secs()
+                    ),
+                );
+                None
+            }
+            Ok(out) => match ports.detector.parse(project, tool, &out) {
+                Ok(found) => Some(found),
+                Err(e) => {
+                    self.record_tool_problem(
+                        tool,
+                        CheckStatus::Error,
+                        duration_ms,
+                        scope,
+                        prefixed_error(&tool.name, &e.to_string()),
+                    );
+                    None
+                }
             },
         }
     }
@@ -380,15 +490,38 @@ impl RunLog {
         self.push_check(rec);
     }
 
-    /// Keeps reportable findings (by project-relative path), updates post-filter per-check counts,
-    /// and renders finding paths relative to `display_root`.
-    pub fn filter(&mut self, filter: &ReportingFilter, project_root: &Path, display_root: &Path) {
-        let orig_findings = std::mem::take(&mut self.findings);
-        let orig_owners = std::mem::take(&mut self.finding_checks);
-        let pairs: Vec<(Finding, Option<usize>)> =
-            orig_findings.iter().cloned().zip(orig_owners).collect();
-        let mut kept = filter.apply(orig_findings);
-        let (kept_owners, counts) = tally_kept_findings(&pairs, &kept, self.checks.len());
+    /// Keeps reportable findings (by project-relative path), drops waived findings, updates
+    /// post-filter per-check counts, and renders finding paths relative to `display_root`.
+    pub fn filter(
+        &mut self,
+        filter: &ReportingFilter,
+        policy: &CheckPolicy,
+        project_root: &Path,
+        display_root: &Path,
+    ) {
+        let findings = std::mem::take(&mut self.findings);
+        let mut owners = std::mem::take(&mut self.finding_checks);
+        owners.resize(findings.len(), None);
+        let mask = filter.keep_mask(&findings);
+        let mut counts = vec![0usize; self.checks.len()];
+        let mut kept = Vec::new();
+        let mut kept_owners = Vec::new();
+        for ((finding, owner), pass_filter) in findings.into_iter().zip(owners).zip(mask) {
+            if !pass_filter {
+                continue;
+            }
+            let tool_name = owner
+                .and_then(|idx| self.checks.get(idx))
+                .map(|record| record.tool.as_str());
+            if policy.is_finding_waived(&finding, tool_name) {
+                continue;
+            }
+            if let Some(idx) = owner {
+                counts[idx] += 1;
+            }
+            kept.push(finding);
+            kept_owners.push(owner);
+        }
         for (idx, record) in self.checks.iter_mut().enumerate() {
             if matches!(record.status, CheckStatus::Pass | CheckStatus::Fail) {
                 let count = counts[idx];
@@ -515,32 +648,14 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn tally_kept_findings(
-    orig: &[(Finding, Option<usize>)],
-    kept: &[Finding],
-    check_count: usize,
-) -> (Vec<Option<usize>>, Vec<usize>) {
-    let mut kept_owners = Vec::with_capacity(kept.len());
-    let mut counts = vec![0usize; check_count];
-    let mut pos = 0;
-    for finding in kept {
-        let mut owner = None;
-        while pos < orig.len() {
-            let (orig_finding, check_idx) = &orig[pos];
-            pos += 1;
-            if orig_finding == finding {
-                owner = *check_idx;
-                break;
-            }
-        }
-        if let Some(idx) = owner
-            && idx < counts.len()
-        {
-            counts[idx] += 1;
-        }
-        kept_owners.push(owner);
+fn prefixed_error(tool_name: &str, message: &str) -> String {
+    if message.starts_with(&format!("{tool_name} "))
+        || message.starts_with(&format!("{tool_name}:"))
+    {
+        message.to_owned()
+    } else {
+        format!("{tool_name}: {message}")
     }
-    (kept_owners, counts)
 }
 
 fn display_findings(findings: &mut [Finding], project_root: &Path, display_root: &Path) {

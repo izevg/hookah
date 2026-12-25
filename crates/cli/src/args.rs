@@ -671,6 +671,20 @@ mod tests {
     }
 
     #[test]
+    fn check_parses_changed_with_json_enabled() {
+        let cli = Cli::try_parse_from(["hookah", "check", "--changed", "--json"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Command::Check {
+                changed: true,
+                json: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn check_parses_json_and_strict_flags() {
         let cli = Cli::try_parse_from(["hookah", "check", "a.rs", "--json", "--strict"]).unwrap();
 

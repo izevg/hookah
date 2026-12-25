@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
+use hookah_domain::toolchain::Tool;
 
 use crate::error::PortError;
+use crate::ports::ProcessOutput;
 
 /// An existing explicit target, resolved relative to the audit root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,4 +37,9 @@ pub trait SlopAnalyzer {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError>;
+
+    /// Extracts an optional 0-100 health score from an external sloppiness analyzer output.
+    fn external_health_score(&self, _tool: &Tool, _output: &ProcessOutput) -> Option<u8> {
+        None
+    }
 }

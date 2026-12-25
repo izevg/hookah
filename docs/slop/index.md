@@ -289,3 +289,45 @@ and session baselines intact.
 | `dimensions` | Four objects with string `dimension`, integer `points`, numeric `normalized` (percent, rounded to one decimal), boolean `degraded`, and string `summary` |
 | `files` | Objects with root-relative string `path`, integer `score`, `sloc`, `max_cc`, and `findings`, and boolean `is_test` for test files |
 | `findings` | An array of formatted strings such as `src/calc.rs:8: [slop] warning: Decorative comment banner [slop/comment-banner]` |
+| `external` | Optional array (omitted when no external analyzer ran) of side-by-side external analyzer reports with `engine`, `status`, `health_score`, `findings_count`, `findings`, and `detail` |
+
+## External analyzers (pyscn and polyscan)
+
+Hookah can run locally installed external sloppiness analyzers alongside the built-in Rust
+analyzer without changing the built-in 0-100 Sloppiness Index or `scoring_version`:
+
+- **`pyscn`** for Python projects (`pyscn analyze --json --output - <targets>`). Detected from
+  the project virtual environment (`.venv/bin/pyscn`, `venv/bin/pyscn`, or `$UV_PROJECT_ENVIRONMENT`)
+  and then `PATH`.
+- **`polyscan`** for Node (TypeScript/JavaScript), Rust, and Java projects
+  (`polyscan analyze --format json [--config polyscan.toml] <targets>`). Detected from
+  `node_modules/.bin/polyscan` (Node) and then `PATH`. When `polyscan.toml` is present without
+  `.polyscan.toml`, Hookah forwards `--config polyscan.toml` so project thresholds apply.
+
+Hookah never installs `pyscn` or `polyscan`, and never invokes `uvx` or `npx` to download them.
+By default, an external analyzer activates only when the project configures it (`.pyscn.toml`,
+`pyscn.toml`, or `[tool.pyscn]` in `pyproject.toml` for `pyscn`; `polyscan.toml` or
+`.polyscan.toml` for `polyscan`), or when `[slop.external].engines` explicitly requests it. If a
+project configures or requests an engine whose binary is not installed, `hookah detect` and hook
+notices report a missing-tool hint.
+
+### Phase defaults, baseline filtering, and exit codes
+
+- **Stop phase by default.** External analyzers run during the stop phase (`phase = "stop"`) so
+  single-file edit hooks stay fast. Set `phase = "both"` under `[slop.external]` to run them on
+  edited files as well.
+- **Session baseline filtering.** Session baselines capture pre-existing `pyscn` and `polyscan`
+  findings over the project so stop and edit checks report only new findings introduced by the
+  change, in compact format such as
+  `pkg/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]`.
+- **Exit-code handling.** Exit `0` and exit `1` parse structured JSON findings (complexity, dead
+  code, clones, circular dependencies, and architecture layer violations). Exit `2` (analysis
+  error), non-0/1 exit codes, malformed JSON, and unparseable target summaries map to
+  `CheckStatus::Error` (degraded, fail-open). Timeouts map to `CheckStatus::Timeout`.
+- **Structured check output.** `hookah check --changed --json` emits distinct `checks` records
+  for `hookah-slop` and each external engine (`pass`, `fail`, `skipped`, `timeout`, or `error`).
+  `hookah slop [--changed] [--json]` keeps the built-in `v: 1` score unchanged and appends an
+  optional `external` breakdown when an external engine runs.
+
+See [configuration](../configuration.md#external-analyzers-slopexternal) to configure engines,
+activation, and hook phases.

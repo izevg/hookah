@@ -5,9 +5,16 @@ small, zero-dependency Rust crate (`samples/demo/fixture`) through `cargo test`,
 exact same change into `hookah hook claude` as a Claude Code `Stop` event with `cargo-mutants`
 enabled, and finally re-runs the stop hook after adding boundary assertions.
 
-All logs shown below are real outputs captured by `samples/demo/run-demo.sh --save-logs` and
-checked into [`samples/demo/logs/`](../../samples/demo/logs/). Temporary directory paths are
-normalized to `<demo-root>`.
+All logs shown below are real outputs captured by `samples/demo/run-demo.sh --save-logs` and a real
+two-pass local coding agent run (`agy 1.6.4`, model `gemini-helium-high`, `hookah 0.7.2`,
+`cargo-mutants 27.1.0`), checked into [`samples/demo/logs/`](../../samples/demo/logs/). Temporary
+directory paths are normalized to `<demo-root>`.
+
+<img src="../assets/demo-mutation-loop.gif" width="960" height="540" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
+
+The GIF above is generated directly from `samples/demo/logs/*.log` by
+[`samples/demo/render-gif.py`](../../samples/demo/render-gif.py) (`960x540`, `17.0s`, flat dark-slate
+palette with no window chrome).
 
 ## Fixture
 
@@ -148,13 +155,49 @@ feedback to the agent. Other harnesses differ: some plugins and non-blocking hoo
 same findings as feedback without preventing the turn from ending. See
 [docs/setup/agents.md](../setup/agents.md) for each harness's hook contract.
 
+## Real local agent run (`agent-session.log`)
+
+[`agent-session.log`](../../samples/demo/logs/agent-session.log) records a two-pass run of `agy`
+(`1.6.4`, model `gemini-helium-high`) against a temporary Git copy of `samples/demo/fixture/`:
+
+In Pass A (without Hookah), `HOOKAH_MODELS=never-match` prevented the user-installed Antigravity
+`Stop` hook from firing so the baseline stayed isolated. Prompted to add
+`eligible_order_gets_discount` checking `discount_percent(25_000, 24) == 10`, the agent added only
+that test, ran `cargo test` (`2 passed; 0 failed`), and exited `0`. Running `hookah hook claude`
+with a `Stop` payload against that exact diff exited `2` with the three surviving mutants on
+`src/lib.rs:6` (`<` to `<=`, `<` to `==`, `||` to `&&`).
+
+In Pass B (with Hookah feedback), the verbatim `Stop` stderr was sent back to `agy`. The agent
+added three boundary tests inside `#[cfg(test)]` without modifying `discount_percent`:
+
+- `exact_minimum_order_and_loyalty_gets_discount`: `(10_000, 12) == 10`
+- `order_below_minimum_gets_no_discount`: `(9_999, 12) == 0`
+- `loyalty_below_minimum_gets_no_discount`: `(10_000, 11) == 0`
+
+`cargo test` passed (`5 passed; 0 failed`), and re-running `hookah hook claude` with the `Stop`
+payload exited `0` with empty stderr.
+
+In an earlier unisolated check where the user-installed Antigravity `Stop` hook remained active,
+`agy` automatically entered the fix turn after the first edit and added equivalent boundary tests
+to kill all three surviving mutants before finishing in a single prompt.
+
+## Reproduce the GIF
+
+```sh
+uv run --with pillow python3 samples/demo/render-gif.py
+```
+
+Requires `uv` (to run Pillow without global installs) and `ffmpeg` (`/opt/homebrew/bin/ffmpeg` or
+on `PATH`).
+
 ## Deterministic hook run vs live agent recording
 
-The logs above come from `samples/demo/run-demo.sh`, which drives `hookah hook claude` directly
-with a deterministic `Stop` JSON payload. This page does not include a fabricated agent
-transcript.
+The deterministic hook logs (`without-hookah.log`, `with-hookah-caught.log`, and
+`with-hookah-fixed.log`) come from `samples/demo/run-demo.sh`, which drives `hookah hook claude`
+directly with a `Stop` JSON payload. `agent-session.log` records the real `agy 1.6.4` two-pass
+transcript verbatim with only the temporary directory path normalized to `<demo-root>`.
 
-To record a live interactive session with a local coding agent:
+To record your own session with another local coding agent:
 
 1. Copy `samples/demo/fixture/` into a temporary Git repository and run `git init && git add -A && git commit -m pristine`.
 2. Install `hookah` hooks for your chosen agent harness in that temporary repo.

@@ -367,8 +367,11 @@ mod tests {
         let input = os_json(
             r#"{"workspacePaths":["/w"],"fullyIdle":true,"terminationReason":"model_stop"}"#,
         );
+
+        let parsed = parse(&input).unwrap();
+
         assert_eq!(
-            parse(&input).unwrap().event,
+            parsed.event,
             Event::Stop {
                 eligible: false,
                 continuation_active: None,
@@ -423,64 +426,113 @@ mod tests {
     }
 
     #[test]
-    fn stop_requires_an_ordinary_idle_completion_without_a_runtime_error() {
-        for (fields, eligible) in [
-            (
-                r#""executionNum":0,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","error":"""#,
-                true,
-            ),
-            (
-                r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop""#,
-                true,
-            ),
-            (
-                r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop","error":"failed""#,
-                false,
-            ),
-            (
-                r#""executionNum":0,"fullyIdle":false,"terminationReason":"model_stop""#,
-                false,
-            ),
-            (
-                r#""executionNum":0,"fullyIdle":true,"terminationReason":"error""#,
-                false,
-            ),
-        ] {
-            assert_eq!(
-                decode(fields).event,
-                Event::Stop {
-                    eligible,
-                    continuation_active: None,
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn reads_native_model_name_field_with_fallback_to_model() {
-        let start = decode(r#""modelName":"gemini-4-neon-low""#);
-        assert_eq!(start.event, Event::Start);
-        assert_eq!(start.model.model.as_deref(), Some("gemini-4-neon-low"));
-
-        let pre = decode(r#""invocationNum":1,"modelName":"gemini-4-neon-low""#);
-        assert_eq!(pre.event, Event::BeforeModel);
-        assert_eq!(pre.model.model.as_deref(), Some("gemini-4-neon-low"));
-
-        let stop = decode(
-            r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop","modelName":"gemini-4-neon-low""#,
+    fn stop_is_eligible_for_idle_no_tool_call_with_empty_error() {
+        let parsed = decode(
+            r#""executionNum":0,"fullyIdle":true,"terminationReason":"NO_TOOL_CALL","error":"""#,
         );
+
         assert_eq!(
-            stop.event,
+            parsed.event,
             Event::Stop {
                 eligible: true,
                 continuation_active: None,
             }
         );
-        assert_eq!(stop.model.model.as_deref(), Some("gemini-4-neon-low"));
+    }
 
-        // Blank modelName falls back to `model` when present.
-        let fallback = decode(r#""modelName":"  ","model":"gemini-4-pro""#);
-        assert_eq!(fallback.model.model.as_deref(), Some("gemini-4-pro"));
+    #[test]
+    fn stop_is_eligible_for_idle_model_stop() {
+        let parsed =
+            decode(r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop""#);
+
+        assert_eq!(
+            parsed.event,
+            Event::Stop {
+                eligible: true,
+                continuation_active: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stop_is_ineligible_when_runtime_error_is_present() {
+        let parsed = decode(
+            r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop","error":"failed""#,
+        );
+
+        assert_eq!(
+            parsed.event,
+            Event::Stop {
+                eligible: false,
+                continuation_active: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stop_is_ineligible_when_not_fully_idle() {
+        let parsed =
+            decode(r#""executionNum":0,"fullyIdle":false,"terminationReason":"model_stop""#);
+
+        assert_eq!(
+            parsed.event,
+            Event::Stop {
+                eligible: false,
+                continuation_active: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stop_is_ineligible_for_error_termination_reason() {
+        let parsed = decode(r#""executionNum":0,"fullyIdle":true,"terminationReason":"error""#);
+
+        assert_eq!(
+            parsed.event,
+            Event::Stop {
+                eligible: false,
+                continuation_active: None,
+            }
+        );
+    }
+
+    #[test]
+    fn reads_native_model_name_on_session_start() {
+        let parsed = decode(r#""modelName":"gemini-4-neon-low""#);
+
+        assert_eq!(parsed.event, Event::Start);
+        assert_eq!(parsed.model.model.as_deref(), Some("gemini-4-neon-low"));
+    }
+
+    #[test]
+    fn reads_native_model_name_on_pre_invocation() {
+        let parsed = decode(r#""invocationNum":1,"modelName":"gemini-4-neon-low""#);
+
+        assert_eq!(parsed.event, Event::BeforeModel);
+        assert_eq!(parsed.model.model.as_deref(), Some("gemini-4-neon-low"));
+    }
+
+    #[test]
+    fn reads_native_model_name_on_stop() {
+        let parsed = decode(
+            r#""executionNum":0,"fullyIdle":true,"terminationReason":"model_stop","modelName":"gemini-4-neon-low""#,
+        );
+
+        assert_eq!(
+            parsed.event,
+            Event::Stop {
+                eligible: true,
+                continuation_active: None,
+            }
+        );
+        assert_eq!(parsed.model.model.as_deref(), Some("gemini-4-neon-low"));
+    }
+
+    #[test]
+    fn falls_back_to_model_when_model_name_is_blank() {
+        let parsed = decode(r#""modelName":"  ","model":"gemini-4-pro""#);
+
+        assert_eq!(parsed.model.model.as_deref(), Some("gemini-4-pro"));
     }
 
     #[test]
@@ -748,6 +800,30 @@ mod tests {
     fn tool_args_ignores_agy_164_artifact_metadata_writes() {
         let raw = os_json(
             r#"{"conversationId":"s","workspacePaths":["/w"],"hookEventName":"PostToolUse","toolCall":{"name":"write_file","args":{"Path":"/w/plan.md","ArtifactMetadata":{"Summary":"plan","UserFacing":true,"RequestFeedback":false}}}}"#,
+        );
+
+        let parsed = parse(&raw).unwrap();
+
+        assert_eq!(parsed.event, Event::Ignore);
+        assert_eq!(parsed.drop_reason, Some("artifact_edit"));
+    }
+
+    #[test]
+    fn tool_args_ignores_camel_case_artifact_metadata() {
+        let raw = os_json(
+            r#"{"conversationId":"s","workspacePaths":["/w"],"hookEventName":"PostToolUse","toolCall":{"name":"write_file","args":{"Path":"/w/plan.md","artifactMetadata":{}}}}"#,
+        );
+
+        let parsed = parse(&raw).unwrap();
+
+        assert_eq!(parsed.event, Event::Ignore);
+        assert_eq!(parsed.drop_reason, Some("artifact_edit"));
+    }
+
+    #[test]
+    fn tool_args_ignores_snake_case_artifact_metadata() {
+        let raw = os_json(
+            r#"{"conversationId":"s","workspacePaths":["/w"],"hookEventName":"PostToolUse","toolCall":{"name":"write_file","args":{"Path":"/w/plan.md","artifact_metadata":{}}}}"#,
         );
 
         let parsed = parse(&raw).unwrap();

@@ -100,19 +100,40 @@ mod tests {
     }
 
     #[test]
-    fn model_and_stop_responses_match_the_native_json_contract() {
-        let as_json = |response: Response| {
-            assert_eq!(response.exit_code, 0);
-            serde_json::from_str::<serde_json::Value>(&response.stdout).unwrap()
-        };
-        assert_eq!(as_json(acknowledge()), json!({}));
-        assert_eq!(as_json(stop(None)), json!({"decision": "allow"}));
+    fn acknowledge_returns_empty_json_object() {
+        let response = acknowledge();
+        let body: serde_json::Value = serde_json::from_str(&response.stdout).unwrap();
+
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn stop_without_reason_allows() {
+        let allow_resp = stop(None);
+        let body: serde_json::Value = serde_json::from_str(&allow_resp.stdout).unwrap();
+
+        assert_eq!(allow_resp.exit_code, 0);
+        assert_eq!(body, json!({"decision": "allow"}));
+    }
+
+    #[test]
+    fn stop_with_reason_continues() {
+        let continue_resp = stop(Some("reason".into()));
+        let body: serde_json::Value = serde_json::from_str(&continue_resp.stdout).unwrap();
+
+        assert_eq!(continue_resp.exit_code, 0);
+        assert_eq!(body, json!({"decision": "continue", "reason": "reason"}));
+    }
+
+    #[test]
+    fn inject_emits_pre_invocation_protojson_shape() {
+        let inject_resp = inject("feedback".into());
+        let body: serde_json::Value = serde_json::from_str(&inject_resp.stdout).unwrap();
+
+        assert_eq!(inject_resp.exit_code, 0);
         assert_eq!(
-            as_json(stop(Some("reason".into()))),
-            json!({"decision": "continue", "reason": "reason"})
-        );
-        assert_eq!(
-            as_json(inject("feedback".into())),
+            body,
             json!({
                 "injectSteps": [{"systemMessage": {"systemMessage": "feedback"}}],
                 "terminationBehavior": ""

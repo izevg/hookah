@@ -1,13 +1,14 @@
 //! Wire Antigravity's hook events and its per-conversation feedback to the use cases.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hookah_adapters::store::hook_feedback::HookFeedback;
 use hookah_adapters::store::session_model;
 use hookah_application::{EditRequest, Outcome, StartRequest, StopRequest};
+use hookah_domain::path::normalize;
 use hookah_domain::verdict::Report;
 use hookah_harness::antigravity::{self, Event, Payload};
 use hookah_harness::protocol::{Invocation, ModelHint, Response, blocking_report, merge_outcomes};
@@ -50,11 +51,7 @@ struct TraceOutcome {
 
 impl TraceOutcome {
     fn ok(response: Response, decision: &'static str) -> Self {
-        Self {
-            response,
-            decision,
-            reason: None,
-        }
+        Self::with_reason(response, decision, None)
     }
 
     fn with_reason(
@@ -94,42 +91,28 @@ pub(crate) fn run(stdin: &str, limit: usize) -> Response {
 fn run_with_trace(stdin: &str, limit: usize, trace_setting: Option<&str>) -> Response {
     let arrival_ns = session_model::now_ns();
     let trace = trace_target(trace_setting);
-    let payload = match antigravity::parse(stdin) {
-        Ok(payload) => payload,
+    let (mut response, entry) = match antigravity::parse(stdin) {
+        Ok(payload) => {
+            let outcome = dispatch_payload(&payload, limit, arrival_ns);
+            let entry = json!({
+                "ts_ns": arrival_ns, "hookEventName": payload.hook_event_name,
+                "event": event_name(&payload.event), "session": payload.session,
+                "roots": payload.roots, "decision": outcome.decision,
+                "reason": outcome.reason.or(payload.drop_reason),
+            });
+            (outcome.response, entry)
+        }
         Err(error) => {
             let message = error.to_string();
-            let mut response = warning(message.clone());
-            write_trace(
-                trace.as_ref(),
-                &mut response,
-                json!({
-                    "ts_ns": arrival_ns,
-                    "hookEventName": null,
-                    "event": "parse_error",
-                    "session": "",
-                    "roots": [],
-                    "decision": "warning",
-                    "reason": message,
-                }),
-            );
-            return response;
+            let entry = json!({
+                "ts_ns": arrival_ns, "hookEventName": null, "event": "parse_error",
+                "session": "", "roots": [], "decision": "warning", "reason": message,
+            });
+            (warning(message), entry)
         }
     };
-    let mut outcome = dispatch_payload(&payload, limit, arrival_ns);
-    write_trace(
-        trace.as_ref(),
-        &mut outcome.response,
-        json!({
-            "ts_ns": arrival_ns,
-            "hookEventName": payload.hook_event_name,
-            "event": event_name(&payload.event),
-            "session": payload.session,
-            "roots": payload.roots,
-            "decision": outcome.decision,
-            "reason": outcome.reason.or(payload.drop_reason),
-        }),
-    );
-    outcome.response
+    write_trace(trace.as_ref(), &mut response, entry);
+    response
 }
 
 fn dispatch_payload(payload: &Payload, limit: usize, arrival_ns: u128) -> TraceOutcome {
@@ -138,15 +121,12 @@ fn dispatch_payload(payload: &Payload, limit: usize, arrival_ns: u128) -> TraceO
     }
     let Some(root) = payload.roots.first() else {
         model::refresh_antigravity_model(&payload.model, arrival_ns);
-        return if matches!(payload.event, Event::Stop { .. }) {
-            TraceOutcome::with_reason(antigravity::stop(None), "stop:allow", Some("missing_roots"))
+        let (resp, dec) = if matches!(payload.event, Event::Stop { .. }) {
+            (antigravity::stop(None), "stop:allow")
         } else {
-            TraceOutcome::with_reason(
-                antigravity::acknowledge(),
-                "acknowledge",
-                Some("missing_roots"),
-            )
+            (antigravity::acknowledge(), "acknowledge")
         };
+        return TraceOutcome::with_reason(resp, dec, Some("missing_roots"));
     };
     let gate = ModelGate::with_arrival("antigravity", &payload.model, arrival_ns);
     let ctx = HookContext {
@@ -290,11 +270,7 @@ fn resolve_stop_outcome(
         }
         Some(false) => {
             let reason = report.map(|text| format!("Fix these findings before finishing:\n{text}"));
-            let decision = if reason.is_some() {
-                "stop:continue"
-            } else {
-                "stop:allow"
-            };
+            let decision = reason.as_ref().map_or("stop:allow", |_| "stop:continue");
             TraceOutcome::ok(antigravity::stop_with_outcome(reason, outcome), decision)
         }
         None => resolve_legacy_stop_outcome(ctx, prompt, report, outcome),
@@ -404,11 +380,49 @@ fn write_trace(target: Option<&TraceTarget>, response: &mut Response, entry: ser
     match target {
         TraceTarget::Stderr => response.stderr.push_str(&line),
         TraceTarget::File(path) => {
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            if let Some(mut file) = open_trace_file(path) {
                 let _ = file.write_all(line.as_bytes());
             }
         }
     }
+}
+
+fn is_special_mount(path: &Path) -> bool {
+    path.starts_with("/dev") || path.starts_with("/proc")
+}
+
+fn is_device_trace_path(path: &Path) -> bool {
+    let joined = (!path.is_absolute())
+        .then(|| std::env::current_dir().ok().map(|cwd| cwd.join(path)))
+        .flatten();
+    if is_special_mount(&normalize(joined.as_deref().unwrap_or(path))) {
+        return true;
+    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::canonicalize(parent).is_ok_and(|dir| is_special_mount(&dir))
+}
+
+fn open_trace_file(path: &Path) -> Option<File> {
+    if is_device_trace_path(path) {
+        return None;
+    }
+    // Check lstat before opening so symlinks, FIFOs, and devices are rejected without blocking.
+    let reject = match fs::symlink_metadata(path) {
+        Ok(meta) => !meta.file_type().is_file(),
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    };
+    if reject {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.file_type().is_file().then_some(file)
 }
 
 fn feedback_warning(error: std::io::Error) -> String {
@@ -591,117 +605,79 @@ mod tests {
         assert!(response.stderr.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn before_model_records_model_only_when_delayed_feedback_hits_restricted_scope() {
+    fn hook_trace_rejects_symlink_without_writing_through_it() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("trace-symlink");
+        let target = dir.join("real-target.jsonl");
+        let link = dir.join("trace-link.jsonl");
+        fs::write(&target, "").unwrap();
+        symlink(&target, &link).unwrap();
+        let raw = r#"{"conversationId":"ses-symlink","workspacePaths":[],"hookEventName":"SessionStart"}"#;
+
+        let response = run_with_trace(raw, 20, Some(link.to_str().unwrap()));
+        let target_contents = fs::read_to_string(&target).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.stdout, "{}\n");
+        assert!(response.stderr.is_empty());
+        assert!(target_contents.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn create_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    #[cfg(unix)]
+    fn run_with_trace_timeout(stdin: &str, trace_path: &str, timeout: Duration) -> Response {
+        let stdin = stdin.to_owned();
+        let trace_path = trace_path.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let response = run_with_trace(&stdin, 20, Some(&trace_path));
+            let _ = tx.send(response);
+        });
+        rx.recv_timeout(timeout)
+            .expect("trace writer must reject FIFO without blocking")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_trace_rejects_fifo_without_blocking() {
+        let dir = scratch("trace-fifo");
+        let fifo_path = dir.join("trace.fifo");
+        create_fifo(&fifo_path);
+        let raw =
+            r#"{"conversationId":"ses-fifo","workspacePaths":[],"hookEventName":"SessionStart"}"#;
+
+        let started = Instant::now();
+        let response =
+            run_with_trace_timeout(raw, fifo_path.to_str().unwrap(), Duration::from_millis(500));
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.stdout, "{}\n");
+        assert!(response.stderr.is_empty());
+        assert!(elapsed < Duration::from_millis(500));
+    }
+
+    fn run_isolated_child(test_name: &str, name: &str, body: impl FnOnce(&Path)) {
         const CHILD_DIR: &str = "HOOKAH_TEST_ANTIGRAVITY_DELAYED_DIR";
         if let Some(base) = std::env::var_os(CHILD_DIR) {
-            let base = PathBuf::from(base);
-            let root = base.join("unrestricted-root");
-            let restricted_scope = base.join("restricted-scope");
-            let open_scope = base.join("open-scope");
-            fs::create_dir_all(&root).unwrap();
-            fs::create_dir_all(&restricted_scope).unwrap();
-            fs::create_dir_all(&open_scope).unwrap();
-            fs::write(
-                restricted_scope.join(".hookah.toml"),
-                "models = [\"gemini-4-*\"]\n",
-            )
-            .unwrap();
-
-            // Arrange: delayed feedback arrives after peek and before dequeue for a restricted
-            // scope outside the scanned workspace root.
-            let restricted_session = "ses-delayed-restricted";
-            let restricted_hint = ModelHint {
-                model: Some("gemini-4-neon-medium".into()),
-                session: Some(restricted_session.into()),
-                ..ModelHint::default()
-            };
-            let restricted_gate = ModelGate::with_arrival("antigravity", &restricted_hint, 1_000);
-            let roots = vec![root.clone()];
-            let restricted_ctx = HookContext {
-                root: &root,
-                roots: &roots,
-                session: restricted_session,
-                model: &restricted_hint,
-                gate: &restricted_gate,
-                arrival_ns: 1_000,
-            };
-
-            // Act
-            let outcome = handle_before_model(&restricted_ctx, None, || {
-                HookFeedback::antigravity(&root, restricted_session)
-                    .unwrap()
-                    .push_scoped(
-                        "delayed restricted finding".into(),
-                        restricted_scope.clone(),
-                    )
-                    .unwrap();
-            });
-
-            // Assert
-            assert!(
-                outcome
-                    .response
-                    .stdout
-                    .contains("delayed restricted finding"),
-                "expected injected feedback, got: {}",
-                outcome.response.stdout
-            );
-            assert!(
-                session_model::exists("antigravity", restricted_session),
-                "fallback must persist session model when delayed feedback hits restricted scope"
-            );
-            assert_eq!(
-                session_model::resolve("antigravity", Some(restricted_session), None, true)
-                    .as_deref(),
-                Some("gemini-4-neon-medium")
-            );
-
-            // Arrange: delayed feedback for an unrestricted scope must not create a session cache.
-            let open_session = "ses-delayed-open";
-            let open_hint = ModelHint {
-                model: Some("gemini-4-neon-medium".into()),
-                session: Some(open_session.into()),
-                ..ModelHint::default()
-            };
-            let open_gate = ModelGate::with_arrival("antigravity", &open_hint, 2_000);
-            let open_ctx = HookContext {
-                root: &root,
-                roots: &roots,
-                session: open_session,
-                model: &open_hint,
-                gate: &open_gate,
-                arrival_ns: 2_000,
-            };
-
-            // Act
-            let open_outcome = handle_before_model(&open_ctx, None, || {
-                HookFeedback::antigravity(&root, open_session)
-                    .unwrap()
-                    .push_scoped("delayed open finding".into(), open_scope.clone())
-                    .unwrap();
-            });
-
-            // Assert
-            assert!(
-                open_outcome
-                    .response
-                    .stdout
-                    .contains("delayed open finding"),
-                "expected injected feedback, got: {}",
-                open_outcome.response.stdout
-            );
-            assert!(
-                !session_model::exists("antigravity", open_session),
-                "unrestricted delayed feedback must not write a session-model cache file"
-            );
+            body(&PathBuf::from(base));
             return;
         }
-
-        // Isolate HOOKAH_CACHE_DIR and HOOKAH_CONFIG in a child test process.
-        let dir = scratch("delayed-feedback");
+        let dir = scratch(name);
         let cache = dir.join("cache");
-        let test_name = "hooks::antigravity::tests::before_model_records_model_only_when_delayed_feedback_hits_restricted_scope";
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name])
             .env(CHILD_DIR, &dir)
@@ -716,6 +692,120 @@ mod tests {
             "stdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn run_delayed_before_model(
+        root: &Path,
+        scope: &Path,
+        session: &str,
+        arrival_ns: u128,
+        message: &str,
+    ) -> TraceOutcome {
+        let hint = ModelHint {
+            model: Some("gemini-4-neon-medium".into()),
+            session: Some(session.into()),
+            ..ModelHint::default()
+        };
+        let gate = ModelGate::with_arrival("antigravity", &hint, arrival_ns);
+        let roots = vec![root.to_path_buf()];
+        let ctx = HookContext {
+            root,
+            roots: &roots,
+            session,
+            model: &hint,
+            gate: &gate,
+            arrival_ns,
+        };
+        let queued_scope = scope.to_path_buf();
+        let queued_message = message.to_owned();
+        handle_before_model(&ctx, None, move || {
+            HookFeedback::antigravity(root, session)
+                .unwrap()
+                .push_scoped(queued_message, queued_scope)
+                .unwrap();
+        })
+    }
+
+    #[test]
+    fn before_model_records_model_when_delayed_feedback_hits_restricted_scope() {
+        run_isolated_child(
+            "hooks::antigravity::tests::before_model_records_model_when_delayed_feedback_hits_restricted_scope",
+            "delayed-restricted",
+            |base| {
+                let root = base.join("unrestricted-root");
+                let restricted_scope = base.join("restricted-scope");
+                fs::create_dir_all(&root).unwrap();
+                fs::create_dir_all(&restricted_scope).unwrap();
+                fs::write(
+                    restricted_scope.join(".hookah.toml"),
+                    "models = [\"gemini-4-*\"]\n",
+                )
+                .unwrap();
+
+                let outcome = run_delayed_before_model(
+                    &root,
+                    &restricted_scope,
+                    "ses-delayed-restricted",
+                    1_000,
+                    "delayed restricted finding",
+                );
+
+                assert!(
+                    outcome
+                        .response
+                        .stdout
+                        .contains("delayed restricted finding"),
+                    "expected injected feedback, got: {}",
+                    outcome.response.stdout
+                );
+                assert!(
+                    session_model::exists("antigravity", "ses-delayed-restricted"),
+                    "fallback must persist session model when delayed feedback hits restricted scope"
+                );
+                assert_eq!(
+                    session_model::resolve(
+                        "antigravity",
+                        Some("ses-delayed-restricted"),
+                        None,
+                        true
+                    )
+                    .as_deref(),
+                    Some("gemini-4-neon-medium")
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn before_model_skips_model_cache_when_delayed_feedback_hits_open_scope() {
+        run_isolated_child(
+            "hooks::antigravity::tests::before_model_skips_model_cache_when_delayed_feedback_hits_open_scope",
+            "delayed-open",
+            |base| {
+                let root = base.join("unrestricted-root");
+                let open_scope = base.join("open-scope");
+                fs::create_dir_all(&root).unwrap();
+                fs::create_dir_all(&open_scope).unwrap();
+
+                let outcome = run_delayed_before_model(
+                    &root,
+                    &open_scope,
+                    "ses-delayed-open",
+                    2_000,
+                    "delayed open finding",
+                );
+
+                assert!(
+                    outcome.response.stdout.contains("delayed open finding"),
+                    "expected injected feedback, got: {}",
+                    outcome.response.stdout
+                );
+                assert!(
+                    !session_model::exists("antigravity", "ses-delayed-open"),
+                    "unrestricted delayed feedback must not write a session-model cache file"
+                );
+            },
         );
     }
 }

@@ -136,7 +136,7 @@ mod tests {
     }"#;
 
     #[test]
-    fn setup_creates_the_expected_events_and_is_idempotent() {
+    fn setup_creates_expected_events_with_ten_second_pre_invocation_timeout() {
         let installed = crate::merge::merge(Target::Antigravity, None, "hookah").unwrap();
         let value: Value = serde_json::from_str(&installed).unwrap();
 
@@ -152,12 +152,26 @@ mod tests {
                 "Stop": [{"type": "command", "command": "hookah hook antigravity", "timeout": 120}]
             }})
         );
+    }
+
+    #[test]
+    fn setup_re_merge_is_idempotent() {
+        let installed = crate::merge::merge(Target::Antigravity, None, "hookah").unwrap();
+
+        let remerged =
+            crate::merge::merge(Target::Antigravity, Some(&installed), "hookah").unwrap();
+
+        assert_eq!(remerged, installed);
+    }
+
+    #[test]
+    fn setup_unmerge_removes_managed_group_cleanly() {
+        let installed = crate::merge::merge(Target::Antigravity, None, "hookah").unwrap();
+
+        let removed = crate::merge::unmerge(Target::Antigravity, &installed).unwrap();
+
         assert_eq!(
-            crate::merge::merge(Target::Antigravity, Some(&installed), "hookah").unwrap(),
-            installed
-        );
-        assert_eq!(
-            crate::merge::unmerge(Target::Antigravity, &installed).unwrap(),
+            removed,
             Unmerged::Removed {
                 text: "{}\n".into(),
                 empty: true

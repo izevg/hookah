@@ -343,17 +343,27 @@ test('exec reports an exit code, and a program that cannot start', async () => {
   assert.notEqual(missing.failed, null)
 })
 
-test('hookahClient with verifyRoot accepts matching roots with trailing slashes', async () => {
+test('hookahClient with verifyRoot accepts a matching status root with trailing slash', async () => {
   const table = new Map([
-    ['status --json --root /wsl/repo', { code: 0, stdout: JSON.stringify({ v: 1, root: '/wsl/repo/', projects: [] }), stderr: '', failed: null }],
+    ['status --json --root /wsl/repo', { code: 0, stdout: JSON.stringify({ v: 1, root: '/wsl/repo/', projects: [] }), stderr: '', failed: null }]
+  ])
+  const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
+  const client = hookahClient(run, 'hookah', { verifyRoot: true })
+
+  const statusRows = await client.status('/wsl/repo')
+
+  assert.deepEqual(statusRows, [])
+})
+
+test('hookahClient with verifyRoot accepts a matching slop root with trailing slash', async () => {
+  const table = new Map([
     ['slop --json --root /wsl/repo', { code: 0, stdout: JSON.stringify({ ...SLOP, root: '/wsl/repo/' }), stderr: '', failed: null }]
   ])
   const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
   const client = hookahClient(run, 'hookah', { verifyRoot: true })
 
-  const [statusRows, slopSummary] = await Promise.all([client.status('/wsl/repo'), client.slop('/wsl/repo', false)])
+  const slopSummary = await client.slop('/wsl/repo', false)
 
-  assert.deepEqual(statusRows, [])
   assert.equal(slopSummary?.index, 42)
 })
 

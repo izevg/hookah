@@ -102,16 +102,29 @@ function normalizeBranch(value: unknown): string | null {
   return stripped === '' ? null : stripped
 }
 
+function isNonLocalHostField(value: unknown): boolean {
+  return value !== undefined && value !== null && value !== 'local'
+}
+
+function isLocalServerRow(raw: Record<string, unknown>): boolean {
+  return !isNonLocalHostField(raw.hostId)
+    && !isNonLocalHostField(raw.host)
+    && raw.isRemote !== true
+    && raw.remote !== true
+}
+
+function worktreeName(raw: Record<string, unknown>, path: string): string {
+  return nonEmptyString(raw.displayName) ?? nonEmptyString(raw.name) ?? (path.split('/').at(-1) || path)
+}
+
 function toServerWorktree(raw: unknown): ServerWorktree | null {
-  if (!isRecord(raw)) return null
+  if (!isRecord(raw) || !isLocalServerRow(raw)) return null
   const id = nonEmptyString(raw.id) ?? nonEmptyString(raw.worktreeId)
   const rawPath = nonEmptyString(raw.path)
   if (id === null || rawPath === null || !rawPath.startsWith('/')) return null
   const path = normalizePosixRoot(rawPath)
   const projectId = nonEmptyString(raw.repoId) ?? nonEmptyString(raw.projectId)
-  const fallbackName = path.split('/').at(-1) || path
-  const name = nonEmptyString(raw.displayName) ?? nonEmptyString(raw.name) ?? fallbackName
-  return { id, projectId, name, branch: normalizeBranch(raw.branch), path }
+  return { id, projectId, name: worktreeName(raw, path), branch: normalizeBranch(raw.branch), path }
 }
 
 function extractWorktreeArray(doc: unknown): unknown[] {
@@ -149,7 +162,7 @@ export function matchWslWorktree(
 export async function listWslWorktrees(exec: Exec, distro: string): Promise<ServerWorktree[]> {
   const result = await exec(
     'wsl.exe',
-    ['-d', distro, '--', 'sh', '-lc', WSL_SH_WRAPPER, '_', 'orca', 'worktree', 'list', '--json'],
+    ['-d', distro, '--exec', 'sh', '-lc', WSL_SH_WRAPPER, '_', 'orca', 'worktree', 'list', '--json'],
     { cwd: '.', timeoutMs: LIST_TIMEOUT_MS }
   )
   if (result.failed !== null) throw new Error(result.failed)
@@ -164,7 +177,7 @@ export async function listWslWorktrees(exec: Exec, distro: string): Promise<Serv
 export function wslExec(exec: Exec, distro: string): Exec {
   return (file, args, { cwd, timeoutMs }) => exec(
     'wsl.exe',
-    ['-d', distro, '--cd', cwd, '--', 'sh', '-lc', WSL_SH_WRAPPER, '_', file, ...args],
+    ['-d', distro, '--cd', cwd, '--exec', 'sh', '-lc', WSL_SH_WRAPPER, '_', file, ...args],
     { cwd: '.', timeoutMs }
   )
 }

@@ -134,12 +134,28 @@ pub fn render_json(phase: Phase, run: &CheckRun) -> String {
         .iter()
         .map(ToString::to_string)
         .collect();
-    let waivers: Vec<Value> = run
+    let mut waivers: Vec<Value> = run
         .policy
         .waivers
         .iter()
         .map(|w| json!({"check": w.check.name(), "reason": w.reason}))
         .collect();
+    for w in &run.policy.finding_waivers {
+        let mut obj = serde_json::Map::new();
+        if let Some(rule) = &w.rule {
+            obj.insert("rule".into(), json!(rule));
+        }
+        if let Some(tool) = &w.tool {
+            obj.insert("tool".into(), json!(tool));
+        }
+        if let Some(path) = &w.path {
+            obj.insert("path".into(), json!(path));
+        }
+        if let Some(reason) = &w.reason {
+            obj.insert("reason".into(), json!(reason));
+        }
+        waivers.push(Value::Object(obj));
+    }
     let doc = json!({
         "v": 1,
         "hookah_version": env!("CARGO_PKG_VERSION"),
@@ -188,6 +204,7 @@ fn combine_runs(
         }
         extend_unique(&mut policy.required_checks, run.policy.required_checks);
         extend_unique(&mut policy.waivers, run.policy.waivers);
+        extend_unique(&mut policy.finding_waivers, run.policy.finding_waivers);
         extend_unique(&mut scope, run.scope);
         checks.extend(run.checks);
         outcomes.push(run.outcome);
@@ -312,5 +329,35 @@ mod tests {
         let actual = mode_override(false, false);
 
         assert_eq!(actual, None);
+    }
+
+    #[test]
+    fn render_json_emits_distinct_builtin_and_external_slop_records() {
+        let run = CheckRun {
+            outcome: Outcome::pass(),
+            checks: vec![
+                CheckRecord::new(".", CheckKind::Slop, "hookah-slop", CheckStatus::Pass),
+                CheckRecord::new(".", CheckKind::Slop, "pyscn", CheckStatus::Fail)
+                    .with_findings_count(2),
+                CheckRecord::new(".", CheckKind::Slop, "polyscan", CheckStatus::Error)
+                    .with_reason("exit 2"),
+            ],
+            policy: CheckPolicy::assist(),
+            scope: vec![PathBuf::from("src/lib.rs")],
+        };
+
+        let text = render_json(Phase::Stop, &run);
+        let doc: Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(doc["v"], 1);
+        assert_eq!(doc["verdict"], "pass");
+        assert_eq!(doc["checks"][0]["tool"], "hookah-slop");
+        assert_eq!(doc["checks"][0]["status"], "pass");
+        assert_eq!(doc["checks"][1]["tool"], "pyscn");
+        assert_eq!(doc["checks"][1]["status"], "fail");
+        assert_eq!(doc["checks"][1]["findings_count"], 2);
+        assert_eq!(doc["checks"][2]["tool"], "polyscan");
+        assert_eq!(doc["checks"][2]["status"], "error");
+        assert_eq!(doc["checks"][2]["reason"], "exit 2");
     }
 }

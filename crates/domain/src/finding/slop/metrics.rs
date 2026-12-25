@@ -121,7 +121,7 @@ pub fn eroded_share(functions: &[FunctionMetrics], max_cc: u32) -> Option<f64> {
                     },
             )
         });
-    (total > 0.0).then(|| eroded / total)
+    (total > 0.0).then_some(eroded / total)
 }
 
 pub fn cc_distribution(values: &[u32]) -> Option<CcDistribution> {

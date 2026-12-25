@@ -1,11 +1,16 @@
 //! Verification policy: Assist (fail-open default) vs Strict (fail-closed enforcement).
 
+mod waiver;
+
 use std::path::Path;
 
 use crate::finding::{Finding, Location, Severity};
 use crate::session::Phase;
+use crate::slop::SlopMode;
 use crate::toolchain::CheckKind;
 use crate::verdict::{CheckRecord, CheckStatus};
+
+pub use waiver::FindingWaiver;
 
 /// Rule identifier attached to policy-enforced findings.
 pub const POLICY_RULE_ID: &str = "policy/required-check";
@@ -48,7 +53,7 @@ pub struct PolicyWaiver {
     pub reason: String,
 }
 
-/// Policy configuration governing check enforcement for a project.
+/// Policy configuration governing check enforcement and finding waivers for a project.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CheckPolicy {
     /// Active enforcement mode.
@@ -57,6 +62,8 @@ pub struct CheckPolicy {
     pub required_checks: Vec<CheckKind>,
     /// Explicit waivers that exempt incomplete or missing required checks.
     pub waivers: Vec<PolicyWaiver>,
+    /// Explicit waivers suppressing matching findings by rule, tool, and/or path.
+    pub finding_waivers: Vec<FindingWaiver>,
 }
 
 impl CheckPolicy {
@@ -71,6 +78,7 @@ impl CheckPolicy {
             mode: PolicyMode::Strict,
             required_checks: Vec::new(),
             waivers: Vec::new(),
+            finding_waivers: Vec::new(),
         }
     }
 
@@ -79,7 +87,7 @@ impl CheckPolicy {
         self.mode == PolicyMode::Strict
     }
 
-    /// Returns the waiver matching `kind`, if configured.
+    /// Returns the check-kind waiver matching `kind`, if configured.
     pub fn waiver_for(&self, kind: CheckKind) -> Option<&PolicyWaiver> {
         self.waivers.iter().find(|w| w.check == kind)
     }
@@ -87,6 +95,40 @@ impl CheckPolicy {
     /// True when `kind` is explicitly listed in `required_checks`.
     pub fn requires(&self, kind: CheckKind) -> bool {
         self.required_checks.contains(&kind)
+    }
+
+    /// Returns whether any configured finding waiver suppresses `finding`.
+    pub fn is_finding_waived(&self, finding: &Finding, tool: Option<&str>) -> bool {
+        self.finding_waivers
+            .iter()
+            .any(|waiver| waiver.matches(finding, tool))
+    }
+
+    /// Removes findings matched by a configured finding waiver while preserving order.
+    pub fn apply_finding_waivers(
+        &self,
+        tool: Option<&str>,
+        findings: Vec<Finding>,
+    ) -> Vec<Finding> {
+        if self.finding_waivers.is_empty() {
+            return findings;
+        }
+        findings
+            .into_iter()
+            .filter(|finding| !self.is_finding_waived(finding, tool))
+            .collect()
+    }
+
+    /// Resolves the effective slop reporting mode under this policy.
+    ///
+    /// `Off` stays disabled; in `Strict` mode, `Warn` escalates to `Block` so non-waived
+    /// findings fail closed.
+    pub fn effective_slop_mode(&self, configured: SlopMode) -> SlopMode {
+        match (self.mode, configured) {
+            (_, SlopMode::Off) => SlopMode::Off,
+            (PolicyMode::Strict, SlopMode::Warn) => SlopMode::Block,
+            (_, mode) => mode,
+        }
     }
 }
 
@@ -299,6 +341,18 @@ mod tests {
             (rejects_bogus, "bogus", None),
         ]
     );
+
+    #[test]
+    fn strict_policy_escalates_warn_slop_mode_to_block() {
+        let policy = CheckPolicy::strict();
+
+        let resolved = (
+            policy.effective_slop_mode(SlopMode::Warn),
+            policy.effective_slop_mode(SlopMode::Off),
+        );
+
+        assert_eq!(resolved, (SlopMode::Block, SlopMode::Off));
+    }
 
     #[test]
     fn assist_mode_returns_no_findings_and_does_not_mutate_checks() {

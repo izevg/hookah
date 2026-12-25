@@ -67,20 +67,40 @@ impl ReportingFilter {
         }
         match finding.severity {
             Severity::Error => true,
-            Severity::Warning => match self.changed.get(&finding.location.path) {
-                None => false,
-                Some(lines) => finding.location.line.is_none_or(|l| lines.contains(l)),
-            },
+            Severity::Warning => {
+                if is_project_level(&finding.location) {
+                    return true;
+                }
+                match self.changed.get(&finding.location.path) {
+                    None => false,
+                    Some(lines) => finding.location.line.is_none_or(|l| lines.contains(l)),
+                }
+            }
+        }
+    }
+
+    /// Returns a boolean mask (same length as `findings`) indicating which findings are reportable.
+    pub fn keep_mask(&self, findings: &[Finding]) -> Vec<bool> {
+        match &self.baseline {
+            Some(baseline) => baseline.introduced_mask(findings),
+            None => findings.iter().map(|f| self.keeps(f)).collect(),
         }
     }
 
     /// Keeps only the reportable findings, preserving order.
     pub fn apply(&self, findings: Vec<Finding>) -> Vec<Finding> {
-        match &self.baseline {
-            Some(baseline) => baseline.introduced(findings),
-            None => findings.into_iter().filter(|f| self.keeps(f)).collect(),
-        }
+        let mask = self.keep_mask(&findings);
+        findings
+            .into_iter()
+            .zip(mask)
+            .filter_map(|(f, keep)| keep.then_some(f))
+            .collect()
     }
+}
+
+fn is_project_level(location: &crate::finding::Location) -> bool {
+    location.line.is_none()
+        && (location.path == Path::new(".") || location.path.as_os_str().is_empty())
 }
 
 #[cfg(test)]
@@ -221,5 +241,38 @@ mod tests {
         ]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn project_level_warning_passes_changed_lines_filter() {
+        let f = filter();
+        let project_warning = Finding::new(
+            CheckKind::Slop,
+            Severity::Warning,
+            Location::file("."),
+            "polyscan reported quality issues",
+        )
+        .with_rule("polyscan/check");
+
+        let kept = f.apply(vec![project_warning.clone()]);
+
+        assert_eq!(kept, vec![project_warning]);
+    }
+
+    #[test]
+    fn project_level_warning_is_suppressed_when_present_in_baseline() {
+        let project_warning = Finding::new(
+            CheckKind::Slop,
+            Severity::Warning,
+            Location::file("."),
+            "polyscan reported quality issues",
+        )
+        .with_rule("polyscan/check");
+        let base = Baseline::from_findings(std::slice::from_ref(&project_warning));
+        let f = filter().with_baseline(base);
+
+        let kept = f.apply(vec![project_warning]);
+
+        assert!(kept.is_empty());
     }
 }

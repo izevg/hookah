@@ -84,7 +84,13 @@ fn antigravity_stop_idle_payload_is_eligible() {
 
     let payload = parse_ag(raw);
 
-    assert_eq!(payload.event, ag::Event::Stop { eligible: true });
+    assert_eq!(
+        payload.event,
+        ag::Event::Stop {
+            eligible: true,
+            continuation_active: None,
+        }
+    );
 }
 
 #[test]
@@ -93,7 +99,13 @@ fn antigravity_stop_busy_payload_is_ineligible() {
 
     let payload = parse_ag(raw);
 
-    assert_eq!(payload.event, ag::Event::Stop { eligible: false });
+    assert_eq!(
+        payload.event,
+        ag::Event::Stop {
+            eligible: false,
+            continuation_active: None,
+        }
+    );
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! On-demand sloppiness analysis and optional score gates.
 
+mod external;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -8,10 +10,12 @@ use hookah_domain::finding::Finding;
 use hookah_domain::path::normalize;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::slop::{
-    FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopScore, SlopThresholds, clone_findings,
-    hotspot_findings, index_regression_notice, is_hotspot_rule, score_file, score_project,
+    ExternalSlopReport, FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopScore, SlopThresholds,
+    clone_findings, hotspot_findings, index_regression_notice, is_hotspot_rule, score_file,
+    score_project,
 };
 
+use self::external::ExternalTarget;
 use crate::ports::SlopTarget;
 use crate::{PortError, Ports};
 
@@ -41,6 +45,7 @@ pub struct SlopAudit {
     pub score: SlopScore,
     pub files: Vec<FileAudit>,
     pub findings: Vec<Finding>,
+    pub external: Vec<ExternalSlopReport>,
     pub previous_index: Option<u8>,
     pub gate_failures: Vec<String>,
 }
@@ -69,11 +74,14 @@ impl<'a> AuditSlop<'a> {
         if config.mode == SlopMode::Off {
             config.mode = SlopMode::Warn;
         }
-        let (score, mut files, mut findings) = if request.changed {
-            self.changed(&project, &config)?
-        } else {
-            self.selected(&project, &request.paths, &config)?
-        };
+        let (score, mut files, mut findings, external_targets, discovered_files) =
+            if request.changed {
+                self.changed(&project, &config)?
+            } else {
+                self.selected(&project, &request.paths, &config)?
+            };
+        let external =
+            external::run_external(&self.ports, &project, &external_targets, &discovered_files);
         files.sort_by(|a, b| {
             (Reverse(a.score), Reverse(a.sloc), &a.path).cmp(&(
                 Reverse(b.score),
@@ -100,6 +108,7 @@ impl<'a> AuditSlop<'a> {
             score,
             files,
             findings,
+            external,
             previous_index,
             gate_failures,
         })
@@ -123,7 +132,9 @@ impl<'a> AuditSlop<'a> {
         } else {
             self.ports.slop.analyze_project(project, config)?
         };
-        Ok(measure_project(measured, Some(&touched), config))
+        let external_targets = touched.iter().cloned().map(ExternalTarget::File).collect();
+        let (score, files, findings) = measure_project(measured, Some(&touched), config);
+        Ok((score, files, findings, external_targets, Vec::new()))
     }
 
     fn selected(
@@ -136,6 +147,17 @@ impl<'a> AuditSlop<'a> {
             .iter()
             .map(|path| self.ports.slop.resolve_target(&project.root, path))
             .collect::<Result<Vec<_>, _>>()?;
+        let external_targets = if targets.is_empty() {
+            vec![ExternalTarget::Dir(PathBuf::from("."))]
+        } else {
+            targets
+                .iter()
+                .map(|target| match target {
+                    SlopTarget::File { path, .. } => ExternalTarget::File(path.clone()),
+                    SlopTarget::Directory(path) => ExternalTarget::Dir(path.clone()),
+                })
+                .collect()
+        };
         if let [SlopTarget::File { path, is_test }] = targets.as_slice() {
             let file = self
                 .ports
@@ -143,9 +165,20 @@ impl<'a> AuditSlop<'a> {
                 .analyze_file(project, path, *is_test, config)?;
             let score = score_file(&file, &config.thresholds);
             let row = file_row(&file, score.index, file.findings.len());
-            return Ok((score, vec![row], file.findings));
+            return Ok((
+                score,
+                vec![row],
+                file.findings,
+                external_targets,
+                Vec::new(),
+            ));
         }
         let measured = self.ports.slop.analyze_project(project, config)?;
+        let discovered_files: Vec<PathBuf> = measured
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
         let touched = (!targets.is_empty()).then(|| {
             measured
                 .files
@@ -159,17 +192,24 @@ impl<'a> AuditSlop<'a> {
                 .map(|file| file.path.clone())
                 .collect()
         });
-        Ok(measure_project(measured, touched.as_ref(), config))
+        let (score, files, findings) = measure_project(measured, touched.as_ref(), config);
+        Ok((score, files, findings, external_targets, discovered_files))
     }
 }
 
-type Measurement = (SlopScore, Vec<FileAudit>, Vec<Finding>);
+type Measurement = (
+    SlopScore,
+    Vec<FileAudit>,
+    Vec<Finding>,
+    Vec<ExternalTarget>,
+    Vec<PathBuf>,
+);
 
 fn measure_project(
     mut measured: ProjectSlop,
     touched: Option<&BTreeSet<PathBuf>>,
     config: &SlopConfig,
-) -> Measurement {
+) -> (SlopScore, Vec<FileAudit>, Vec<Finding>) {
     if let Some(touched) = touched {
         measured.files.retain(|file| touched.contains(&file.path));
         measured

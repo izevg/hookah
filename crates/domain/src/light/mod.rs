@@ -13,6 +13,7 @@ pub mod weight;
 
 pub use budgets::{Admission, Budgets, Skip};
 pub use policy::{
-    CheckPolicy, POLICY_RULE_ID, PolicyMode, PolicyWaiver, evaluate_policy, parse_check_kind,
+    CheckPolicy, FindingWaiver, POLICY_RULE_ID, PolicyMode, PolicyWaiver, evaluate_policy,
+    parse_check_kind,
 };
 pub use weight::TestWeight;

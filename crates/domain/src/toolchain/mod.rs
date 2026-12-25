@@ -17,6 +17,7 @@ pub struct Toolchain {
     tools: Vec<Tool>,
     missing: Vec<MissingTool>,
     notes: Vec<ToolNote>,
+    detection_error: Option<String>,
 }
 
 impl Toolchain {
@@ -26,6 +27,7 @@ impl Toolchain {
             tools,
             missing: vec![],
             notes: vec![],
+            detection_error: None,
         }
     }
 
@@ -39,6 +41,23 @@ impl Toolchain {
     pub fn with_notes(mut self, notes: Vec<ToolNote>) -> Self {
         self.notes = notes;
         self
+    }
+
+    /// Records a primary ecosystem detection failure preserved alongside partial tools.
+    pub fn with_detection_error(mut self, error: impl Into<String>) -> Self {
+        self.detection_error = Some(error.into());
+        self
+    }
+
+    /// Appends additional tools and missing-tool notices to this toolchain.
+    pub fn extend(&mut self, tools: Vec<Tool>, missing: Vec<MissingTool>) {
+        self.tools.extend(tools);
+        self.missing.extend(missing);
+    }
+
+    /// Primary detection failure preserved when fallback tools were still discovered.
+    pub fn detection_error(&self) -> Option<&str> {
+        self.detection_error.as_deref()
     }
 
     /// Heads-ups about how the tools run. Use cases turn each into a non-blocking notice.

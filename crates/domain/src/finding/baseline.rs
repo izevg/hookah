@@ -82,28 +82,35 @@ impl Baseline {
         self.counts.is_empty() && self.slop.is_none()
     }
 
-    /// The findings this change introduced, in their original order: findings that the baseline
-    /// does not cover pass through; for the others, each fingerprint keeps only the occurrences
-    /// beyond its baseline count, the last ones by line and column first.
-    pub fn introduced(&self, findings: Vec<Finding>) -> Vec<Finding> {
+    /// Returns a boolean mask (same length as `findings`) where `true` marks findings introduced
+    /// after this baseline.
+    pub fn introduced_mask(&self, findings: &[Finding]) -> Vec<bool> {
         let mut groups: BTreeMap<Fingerprint, Vec<usize>> = BTreeMap::new();
         for (i, finding) in findings.iter().enumerate() {
             if Self::covers(finding.kind) {
                 groups.entry(Fingerprint::of(finding)).or_default().push(i);
             }
         }
-        let mut hidden = vec![false; findings.len()];
+        let mut keep = vec![true; findings.len()];
         for (fingerprint, mut indices) in groups {
             indices.sort_by_key(|&i| (findings[i].location.line, findings[i].location.column, i));
             let known = (self.count(&fingerprint) as usize).min(indices.len());
             for &i in &indices[..known] {
-                hidden[i] = true;
+                keep[i] = false;
             }
         }
+        keep
+    }
+
+    /// The findings this change introduced, in their original order: findings that the baseline
+    /// does not cover pass through; for the others, each fingerprint keeps only the occurrences
+    /// beyond its baseline count, the last ones by line and column first.
+    pub fn introduced(&self, findings: Vec<Finding>) -> Vec<Finding> {
+        let keep = self.introduced_mask(&findings);
         findings
             .into_iter()
-            .zip(hidden)
-            .filter_map(|(finding, hide)| (!hide).then_some(finding))
+            .zip(keep)
+            .filter_map(|(finding, kept)| kept.then_some(finding))
             .collect()
     }
 }

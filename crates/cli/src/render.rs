@@ -232,9 +232,22 @@ fn format_policy_line(found: &ProjectEnv) -> String {
         let names: Vec<&str> = policy.required_checks.iter().map(|k| k.name()).collect();
         parts.push(format!("required: {}", names.join(", ")));
     }
-    if !policy.waivers.is_empty() {
-        let names: Vec<&str> = policy.waivers.iter().map(|w| w.check.name()).collect();
-        parts.push(format!("waivers: {}", names.join(", ")));
+    if !policy.waivers.is_empty() || !policy.finding_waivers.is_empty() {
+        let mut labels: Vec<String> = policy
+            .waivers
+            .iter()
+            .map(|w| w.check.name().to_owned())
+            .collect();
+        for w in &policy.finding_waivers {
+            let label = w
+                .rule
+                .as_deref()
+                .or(w.tool.as_deref())
+                .or(w.path.as_deref())
+                .unwrap_or("finding");
+            labels.push(label.to_owned());
+        }
+        parts.push(format!("waivers: {}", labels.join(", ")));
     }
     let detail = if parts.is_empty() {
         String::new()

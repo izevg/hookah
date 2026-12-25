@@ -23,7 +23,7 @@ use hookah_domain::toolchain::{CheckKind, Toolchain};
 use hookah_domain::verdict::{CheckStatus, Notice, ReportingFilter};
 
 use super::baseline::lookup;
-use super::request::{CheckRun, EditRequest, Outcome, RunLog, elapsed_ms};
+use super::request::{CheckRun, EditRequest, ExternalSlopContext, Outcome, RunLog, elapsed_ms};
 use super::status::record;
 use crate::ports::Ports;
 
@@ -61,13 +61,39 @@ impl<'a> CheckEdit<'a> {
         let project_display = display_path(&project.root, &request.display_root);
 
         let mut log = RunLog::for_project(project_display);
+        if let Some(err) = toolchain.detection_error() {
+            log.record_error(
+                CheckKind::Lint,
+                "detect",
+                Vec::new(),
+                format!("detecting toolchain: {err}"),
+            );
+        }
         log.report_missing(&toolchain, |k| Phase::Edit.check_kinds().contains(&k));
         self.run_edit_tools(&project, &toolchain, request, &targets, &mut log);
 
         let (filter, edit_lines) =
             self.build_filter(&project, request.file.as_path(), rel, baseline, &mut log);
-        log.filter(&filter, &project.root, &request.display_root);
-        self.check_slop(&project, request, &edit_lines, &filter, &mut log);
+        log.filter(&filter, policy, &project.root, &request.display_root);
+        let slop_config =
+            self.check_slop(&project, request, &edit_lines, &filter, policy, &mut log);
+        if slop_config.mode != SlopMode::Off {
+            if slop_config.external.runs_in(Phase::Edit) {
+                log.report_missing(&toolchain, |k| k == CheckKind::Slop);
+            }
+            let ctx = ExternalSlopContext {
+                ports: &self.ports,
+                project: &project,
+                phase: Phase::Edit,
+                targets: &targets,
+                filter: &filter,
+                mode: slop_config.mode,
+                policy,
+                display_root: &request.display_root,
+                limit: self.report_limit,
+            };
+            log.run_external_slop_tools(&ctx, &toolchain, &slop_config.external);
+        }
         log.apply_policy(policy, Phase::Edit);
 
         let run = log.finish_run(self.report_limit, policy.clone(), scope);
@@ -231,11 +257,12 @@ impl<'a> CheckEdit<'a> {
         request: &EditRequest,
         edit_lines: &ChangedLines,
         filter: &ReportingFilter,
+        policy: &CheckPolicy,
         log: &mut RunLog,
-    ) {
+    ) -> SlopConfig {
         let config = self.ports.slop.config_for(project);
         if config.mode == SlopMode::Off {
-            return;
+            return config;
         }
         let file = &request.file;
         let scope = vec![request.shown_file().to_string_lossy().into_owned()];
@@ -255,29 +282,28 @@ impl<'a> CheckEdit<'a> {
                     0,
                     Some(format!("slop: {e}")),
                 );
-                return;
+                return config;
             }
         };
         let duration_ms = elapsed_ms(started);
-        let findings = collect_edit_slop_findings(file_slop, &config, edit_lines, filter);
-        let blocking = if config.mode == SlopMode::Block {
-            findings.len()
-        } else {
-            0
-        };
-        let status = if blocking > 0 {
-            CheckStatus::Fail
-        } else {
+        let findings = policy.apply_finding_waivers(
+            Some("hookah-slop"),
+            collect_edit_slop_findings(file_slop, &config, edit_lines, filter),
+        );
+        let status = if findings.is_empty() {
             CheckStatus::Pass
+        } else {
+            CheckStatus::Fail
         };
-        log.record_slop_check(status, duration_ms, scope, blocking, None);
+        log.record_slop_check(status, duration_ms, scope, findings.len(), None);
         log.report_slop(
-            config.mode,
+            policy.effective_slop_mode(config.mode),
             findings,
             &project.root,
             &request.display_root,
             self.report_limit,
         );
+        config
     }
 }
 
@@ -919,6 +945,108 @@ mod tests {
             w.expanded_calls.borrow().as_slice(),
             [("ty".into(), vec!["check".into(), "src/a.py".into()])]
         );
+    }
+
+    #[test]
+    fn external_slop_is_skipped_in_edit_phase_by_default() {
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.findings.insert(
+            "pyscn".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.py", 3),
+                    "high complexity",
+                )
+                .with_rule("pyscn/complexity"),
+            ],
+        );
+
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.py", "/r"),
+            &CheckPolicy::assist(),
+        );
+
+        assert!(w.calls().is_empty());
+        assert_eq!(detailed.outcome, Outcome::pass());
+        assert_eq!(detailed.checks.len(), 2);
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn external_slop_runs_on_edited_file_when_phase_is_both() {
+        use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Block;
+        w.slop_config.external.phase = ExternalSlopPhase::Both;
+        w.findings.insert(
+            "pyscn".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.py", 3),
+                    "dispatch has high complexity (21)",
+                )
+                .with_rule("pyscn/complexity"),
+            ],
+        );
+
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.py", "/r"),
+            &CheckPolicy::assist(),
+        );
+
+        assert_eq!(w.calls(), ["pyscn src/a.py"]);
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(r) if r.lines() == ["src/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]"]
+        ));
+    }
+
+    #[test]
+    fn strict_policy_preserves_primary_detection_error_while_running_external_slop() {
+        use hookah_domain::light::POLICY_RULE_ID;
+        use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
+        use hookah_domain::toolchain::Toolchain;
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/Cargo.toml", vec![]);
+        w.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])
+            .with_detection_error("primary toolchain detection failed: cargo metadata failed");
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.phase = ExternalSlopPhase::Both;
+
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/lib.rs", "/r"),
+            &CheckPolicy::strict(),
+        );
+
+        let polyscan = detailed
+            .checks
+            .iter()
+            .find(|c| c.tool == "polyscan")
+            .unwrap();
+        assert_eq!(w.calls(), ["polyscan src/lib.rs"]);
+        assert_eq!(polyscan.status, CheckStatus::Pass);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(ref report)
+                if report.lines().iter().any(|line| line.contains("primary toolchain detection failed")
+                    && line.contains(POLICY_RULE_ID))
+        ));
     }
 
     #[test]

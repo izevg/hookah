@@ -36,6 +36,33 @@ pub trait ToolchainDetector {
     /// project should have but lacks go to [`Toolchain::missing`]; nothing is ever installed.
     fn detect(&self, project: &Project) -> Result<Toolchain, PortError>;
 
+    /// Detects configured external sloppiness tools independently of primary build-tool probes.
+    /// Default delegates to [`ToolchainDetector::detect`] and retains only `CheckKind::Slop` items.
+    fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
+        let toolchain = self.detect(project)?;
+        let tools = toolchain
+            .tools()
+            .iter()
+            .filter(|tool| tool.kind == hookah_domain::toolchain::CheckKind::Slop)
+            .cloned()
+            .collect();
+        let missing = toolchain
+            .missing()
+            .iter()
+            .filter(|item| item.kind == hookah_domain::toolchain::CheckKind::Slop)
+            .cloned()
+            .collect();
+        let notes = toolchain
+            .notes()
+            .iter()
+            .filter(|note| note.kind == hookah_domain::toolchain::CheckKind::Slop)
+            .cloned()
+            .collect();
+        Ok(Toolchain::new(tools)
+            .with_missing(missing)
+            .with_notes(notes))
+    }
+
     /// Whether `file` (absolute, inside the project) is production code or a test, given its
     /// `changed` lines. The lines let an adapter treat an edit inside a trailing Rust
     /// `#[cfg(test)]` module as a test edit. Default: everything is [`FileRole::Source`].

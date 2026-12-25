@@ -148,7 +148,7 @@ mod tests {
                     "matcher": hookah_harness::antigravity::EDIT_TOOLS,
                     "hooks": [{"type": "command", "command": "hookah hook antigravity", "timeout": 30}]
                 }],
-                "PreInvocation": [{"type": "command", "command": "hookah hook antigravity", "timeout": 5}],
+                "PreInvocation": [{"type": "command", "command": "hookah hook antigravity", "timeout": 10}],
                 "Stop": [{"type": "command", "command": "hookah hook antigravity", "timeout": 120}]
             }})
         );

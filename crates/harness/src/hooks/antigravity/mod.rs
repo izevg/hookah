@@ -26,7 +26,8 @@ pub fn acknowledge() -> Response {
 /// Adds the pending edit feedback to the next model call.
 pub fn inject(feedback: String) -> Response {
     json_response(json!({
-        "injectSteps": [{"systemMessage": {"systemMessage": feedback}}]
+        "injectSteps": [{"systemMessage": {"systemMessage": feedback}}],
+        "terminationBehavior": ""
     }))
 }
 
@@ -104,6 +105,7 @@ mod tests {
             assert_eq!(response.exit_code, 0);
             serde_json::from_str::<serde_json::Value>(&response.stdout).unwrap()
         };
+        assert_eq!(as_json(acknowledge()), json!({}));
         assert_eq!(as_json(stop(None)), json!({"decision": "allow"}));
         assert_eq!(
             as_json(stop(Some("reason".into()))),
@@ -111,7 +113,10 @@ mod tests {
         );
         assert_eq!(
             as_json(inject("feedback".into())),
-            json!({"injectSteps": [{"systemMessage": {"systemMessage": "feedback"}}]})
+            json!({
+                "injectSteps": [{"systemMessage": {"systemMessage": "feedback"}}],
+                "terminationBehavior": ""
+            })
         );
     }
 

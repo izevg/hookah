@@ -305,7 +305,7 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             }
                         },
                     ),
-                    antigravity::Event::Stop { eligible: true } => {
+                    antigravity::Event::Stop { eligible: true, .. } => {
                         let adapters = wiring::build();
                         let ports = adapters.ports();
                         (
@@ -316,7 +316,9 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             )),
                         )
                     }
-                    antigravity::Event::Stop { eligible: false } => (
+                    antigravity::Event::Stop {
+                        eligible: false, ..
+                    } => (
                         "stop (ineligible)",
                         DiagnosticScopes::Evaluate(payload.roots),
                     ),

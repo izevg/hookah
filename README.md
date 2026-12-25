@@ -49,14 +49,16 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 
 At stop, mutation testing catches a boundary condition that existing tests did not check:
 
+<img src="docs/assets/demo-mutation-preview.png" width="960" height="540" alt="Static preview of Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes">
+
 <details>
 <summary>Play animated terminal walkthrough (GIF)</summary>
 
-<img src="docs/assets/demo-mutation-loop.gif" width="960" height="540" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
+<img src="docs/assets/demo-mutation-loop.gif" width="960" height="540" loading="lazy" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
 
 </details>
 
-The animation is rendered from real captured logs (`samples/demo/logs/`), including a real two-pass `agy 1.6.4` (`gemini-helium-high`) session. See the [reproducible demo walkthrough](docs/benchmarks/demo.md) and [`samples/demo/render-gif.py`](samples/demo/render-gif.py).
+Collapse the disclosure above to stop playback, or open the [animated GIF directly](docs/assets/demo-mutation-loop.gif). The animation is rendered from real captured logs (`samples/demo/logs/`), including a real two-pass `agy 1.6.4` (`gemini-helium-high`) session. See the [reproducible demo walkthrough](docs/benchmarks/demo.md) and [`samples/demo/render-gif.py`](samples/demo/render-gif.py).
 
 ## Quick start
 

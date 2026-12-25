@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use hookah_domain::finding::Location;
 use serde_json::Value;
 
 use super::{array_at, string_field};
@@ -111,7 +112,7 @@ fn is_non_fatal_severity(entry: &Value) -> bool {
 
 fn format_entry(root: &Path, entry: &Value) -> Option<String> {
     let file = string_field(entry, &["file_path", "file", "path"])
-        .map(|path| relative(root, path).display().to_string());
+        .map(|path| Location::file(relative(root, path)).to_string());
     let code = string_field(entry, &["code"]);
     let message = string_field(entry, &["message", "error", "reason", "detail"]);
     let detail = match (code, message) {

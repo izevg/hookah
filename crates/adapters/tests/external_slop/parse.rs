@@ -1,6 +1,6 @@
 //! JSON and exit-code parser invariants for `pyscn` and `polyscan`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hookah_adapters::ecosystems::external_slop::{
@@ -11,9 +11,25 @@ use hookah_domain::finding::Severity;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::{CheckKind, CommandSpec, Tool};
 
+fn abs_path(path: &str) -> PathBuf {
+    if cfg!(windows) && path.starts_with('/') {
+        PathBuf::from(format!("C:{path}"))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn rooted_proj(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace("/proj", "C:/proj")
+    } else {
+        text.to_owned()
+    }
+}
+
 pub(crate) fn project_at(root: &str, ecosystem: Ecosystem) -> Project {
     Project {
-        root: root.into(),
+        root: abs_path(root),
         ecosystem,
         manifests: vec![],
     }
@@ -23,15 +39,15 @@ pub(crate) fn tool(name: &str) -> Tool {
     Tool {
         name: name.into(),
         kind: CheckKind::Slop,
-        command: CommandSpec::new(name, vec![], "/proj", Duration::from_secs(60)),
+        command: CommandSpec::new(name, vec![], abs_path("/proj"), Duration::from_secs(60)),
     }
 }
 
 pub(crate) fn output(code: i32, stdout: &str, stderr: &str) -> ProcessOutput {
     ProcessOutput {
         exit_code: Some(code),
-        stdout: stdout.into(),
-        stderr: stderr.into(),
+        stdout: rooted_proj(stdout),
+        stderr: rooted_proj(stderr),
         timed_out: false,
     }
 }

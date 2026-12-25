@@ -49,9 +49,14 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 
 At stop, mutation testing catches a boundary condition that existing tests did not check:
 
+<details>
+<summary>Play animated terminal walkthrough (GIF)</summary>
+
 <img src="docs/assets/demo-mutation-loop.gif" width="960" height="540" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
 
-The animation above is rendered from real captured logs (`samples/demo/logs/`), including a real two-pass `agy 1.6.4` (`gemini-helium-high`) session. See the [reproducible demo walkthrough](docs/benchmarks/demo.md) and [`samples/demo/render-gif.py`](samples/demo/render-gif.py).
+</details>
+
+The animation is rendered from real captured logs (`samples/demo/logs/`), including a real two-pass `agy 1.6.4` (`gemini-helium-high`) session. See the [reproducible demo walkthrough](docs/benchmarks/demo.md) and [`samples/demo/render-gif.py`](samples/demo/render-gif.py).
 
 ## Quick start
 
@@ -99,7 +104,7 @@ Compact reporting cuts model-facing output by **5.4x to 148x** in the measured f
 ## Explicit limitations
 
 - **Blocking semantics depend on the harness.** Some harnesses hard-block turn completion on a failing stop check (Claude Code, Codex CLI, Qoder, ZCode), some send a follow-up or continuation prompt (Cursor, Antigravity CLI, opencode, Hermes Agent, Pi), OpenClaw queues feedback for the next turn, and Kimi Code has no stop phase. Every stop-capable harness enforces loop prevention so it will not block twice on the same failure. See the [Harness Compatibility Matrix](docs/harnesses/matrix.md).
-- **Budgets and skips in Assist mode.** By default (`Assist` policy), Hookah runs light checks only and skips expensive work above configured budgets (`HOOKAH_TEST_BUDGET`, `HOOKAH_MUTATION_MAX_FILES`, `HOOKAH_MUTATION_MAX_LINES`) with a non-blocking notice instead of failing. Integration tests, E2E suites, and full suites never run in default hook mode. For mandatory merge enforcement, configure `[policy] mode = "strict"` (see [Configuration](docs/configuration.md#the-policy-table-assist-and-strict-modes)) and run `hookah check --changed --strict --json` in CI alongside your full test suite.
+- **Budgets and skips in Assist mode.** By default (`Assist` policy), Hookah runs light checks only and skips expensive work above configured budgets (`HOOKAH_TEST_BUDGET`, `HOOKAH_MUTATION_MAX_FILES`, `HOOKAH_MUTATION_MAX_LINES`) with a non-blocking notice instead of failing. Integration tests, E2E suites, and full suites never run in default hook mode. For mandatory merge enforcement, configure `[policy] mode = "strict"` (see [Configuration](docs/configuration.md#the-policy-table-assist-and-strict-modes)) and run `hookah check --changed --strict --json` in CI alongside your full test suite. On a clean PR checkout, fetch full history (`fetch-depth: 0`) or the base branch and run `git reset --soft "$(git merge-base HEAD "origin/${GITHUB_BASE_REF:-main}")"` first so the PR diff is staged against `HEAD` (never do this on a branch you push back). See [Quality gates](docs/guides/quality-gates.md#running-a-ci-gate-with-codex-claude-code-or-other-harnesses) for why.
 - **Not a security boundary.** Hookah checks code quality, tests, and architecture rules. It does not provide sandboxing, credential isolation, network restriction, or adversarial containment.
 
 ## Supported agent harnesses

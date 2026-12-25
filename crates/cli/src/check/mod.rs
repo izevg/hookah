@@ -82,12 +82,12 @@ pub fn run_changed(
     override_mode: Option<PolicyMode>,
 ) -> i32 {
     let root_dir = canonical_dir(&absolute_dir(root));
-    let policy = resolve_policy(&root_dir, override_mode);
     let request = StopRequest::new(root_dir);
     let adapters = wiring::build();
+    let policy_for = |dir: &Path| resolve_policy(dir, override_mode);
     let run = CheckSession::new(adapters.ports(), limit)
         .with_budgets(wiring::budgets())
-        .run_detailed(&request, &policy);
+        .run_detailed_with_policy(&request, &policy_for);
     let failed = matches!(run.outcome.verdict, Verdict::Fail(_));
     if as_json {
         write_stdout(&render_json(Phase::Stop, &run));

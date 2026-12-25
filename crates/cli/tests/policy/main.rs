@@ -12,33 +12,84 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 const CLEAN_LIB: &str = "pub fn answer() -> i32 {\n    42\n}\n";
+const CARGO_TOML: &str =
+    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
 
 struct Fixture {
     root: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_dir_all(&self.root);
+            let _ = fs::remove_dir_all(self.cache());
+        }
+    }
 }
 
 impl Fixture {
-    fn new(name: &str, lib: &str) -> Self {
+    fn unique_dir(base: &Path, name: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        let dir = base.join(format!(
             "policy-{name}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn new(name: &str, lib: &str) -> Self {
+        let root = Self::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
         fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
-        )
-        .unwrap();
-        fs::write(root.join(".gitignore"), "target\n").unwrap();
-        let fixture = Self { root };
+        let fixture = Self {
+            root,
+            cleanup: false,
+        };
+        fixture.write("Cargo.toml", CARGO_TOML);
+        fixture.write(".gitignore", "target\n");
         fixture.write("src/lib.rs", lib);
-        fixture.git(&["init", "-q"]);
-        fixture.git(&["add", "-A"]);
-        fixture.git(&["commit", "-q", "-m", "init"]);
+        fixture.init_git();
         fixture
+    }
+
+    fn nested_strict(name: &str) -> Self {
+        let root = Self::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
+        fs::create_dir_all(root.join("nested/src")).unwrap();
+        let f = Self {
+            root,
+            cleanup: false,
+        };
+        f.write(".gitignore", "target\n");
+        f.write("nested/Cargo.toml", CARGO_TOML);
+        f.write(
+            "nested/.hookah.toml",
+            "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n",
+        );
+        f.write("nested/src/lib.rs", CLEAN_LIB);
+        f.init_git();
+        f.write("nested/src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
+        f
+    }
+
+    fn manifestless(name: &str) -> Self {
+        let root = Self::unique_dir(&std::env::temp_dir(), name);
+        fs::create_dir_all(&root).unwrap();
+        let f = Self {
+            root,
+            cleanup: true,
+        };
+        f.write("orphan.rs", CLEAN_LIB);
+        f.write("README.md", "# notes\n");
+        f
+    }
+
+    fn init_git(&self) {
+        self.git(&["init", "-q"]);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "init"]);
     }
 
     fn with_policy(name: &str, policy_toml: &str, edited_lib: &str) -> Self {
@@ -139,6 +190,32 @@ fn has_check(doc: &Value, kind: &str, status: &str, waived: bool) -> bool {
         .any(|c| c["kind"] == kind && c["status"] == status && c["waived"] == waived)
 }
 
+fn has_finding(doc: &Value, needle: &str) -> bool {
+    doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().is_some_and(|s| s.contains(needle)))
+}
+
+fn claude_stop_payload(cwd: &Path) -> String {
+    json!({
+        "hook_event_name": "Stop",
+        "session_id": "s",
+        "cwd": cwd,
+        "stop_hook_active": false,
+    })
+    .to_string()
+}
+
+fn assert_json_verdict(out: &Output, code: i32, mode: &str, verdict: &str) -> Value {
+    let doc = stdout_json(out);
+    assert_eq!(out.status.code(), Some(code));
+    assert_eq!(doc["mode"], mode);
+    assert_eq!(doc["verdict"], verdict);
+    doc
+}
+
 #[test]
 fn check_edit_json_emits_v1_schema_on_clean_file() {
     let f = Fixture::new("edit-pass", CLEAN_LIB);
@@ -200,10 +277,7 @@ fn check_changed_json_strict_fails_on_missing_required_check() {
     assert_eq!(doc["verdict"], "fail");
     assert_eq!(doc["scope"], json!(["src/lib.rs"]));
     assert!(has_check(&doc, "mutation", "skipped", false));
-    assert!(doc["findings"].as_array().unwrap().iter().any(|line| {
-        line.as_str()
-            .is_some_and(|s| s.contains("policy/required-check"))
-    }));
+    assert!(has_finding(&doc, "policy/required-check"));
 }
 
 #[test]
@@ -216,10 +290,7 @@ fn check_changed_json_assist_flag_overrides_strict_config() {
 
     let out = f.hookah(&["check", "--changed", "--json", "--assist"]);
 
-    let doc = stdout_json(&out);
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(doc["mode"], "assist");
-    assert_eq!(doc["verdict"], "pass");
+    let doc = assert_json_verdict(&out, 0, "assist", "pass");
     assert_eq!(doc["findings"], json!([]));
 }
 
@@ -233,10 +304,7 @@ fn check_changed_strict_honors_waivers_and_records_them_in_json() {
 
     let out = f.hookah(&["check", "--changed", "--json"]);
 
-    assert_eq!(out.status.code(), Some(0));
-    let doc = stdout_json(&out);
-    assert_eq!(doc["mode"], "strict");
-    assert_eq!(doc["verdict"], "pass");
+    let doc = assert_json_verdict(&out, 0, "strict", "pass");
     assert_eq!(
         doc["waivers"],
         json!([{"check": "mutation", "reason": "covered in integration suite"}])
@@ -260,10 +328,7 @@ fn check_changed_env_strict_fails_closed_on_budget_skip() {
         ],
     );
 
-    let doc = stdout_json(&out);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(doc["mode"], "strict");
-    assert_eq!(doc["verdict"], "fail");
+    let doc = assert_json_verdict(&out, 1, "strict", "fail");
     assert!(has_check(&doc, "test", "skipped", false));
 }
 
@@ -280,10 +345,7 @@ fn check_changed_cli_strict_flag_fails_closed_on_budget_skip() {
         &[("HOOKAH_TEST_BUDGET", "0")],
     );
 
-    let doc = stdout_json(&out);
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(doc["mode"], "strict");
-    assert_eq!(doc["verdict"], "fail");
+    let doc = assert_json_verdict(&out, 1, "strict", "fail");
     assert!(has_check(&doc, "test", "skipped", false));
 }
 
@@ -324,13 +386,7 @@ fn hook_claude_stop_enforces_strict_policy_from_project_config() {
         "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n",
         "pub fn answer() -> i32 {\n    46\n}\n",
     );
-    let payload = json!({
-        "hook_event_name": "Stop",
-        "session_id": "s",
-        "cwd": f.root,
-        "stop_hook_active": false,
-    })
-    .to_string();
+    let payload = claude_stop_payload(&f.root);
 
     let out = f.hookah_stdin(&["hook", "claude"], &payload);
 
@@ -369,4 +425,100 @@ fn strict_and_assist_flags_conflict() {
     let out = f.hookah(&["check", "src/lib.rs", "--strict", "--assist"]);
 
     assert_ne!(out.status.code(), Some(0));
+}
+
+#[test]
+fn config_warns_on_incomplete_waivers_while_preserving_strict_policy() {
+    let f = Fixture::new("incomplete-waivers", CLEAN_LIB);
+    f.write(
+        ".hookah.toml",
+        "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n\n[[policy.waivers]]\nreason = \"missing check\"\n\n[[policy.waivers]]\ncheck = \"mutation\"\n",
+    );
+
+    let out = f.hookah(&["config"]);
+
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        text.contains("policy: strict (required: lint, mutation)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("policy waiver missing check; ignoring it"),
+        "{text}"
+    );
+    assert!(
+        text.contains("policy waiver for \"mutation\" needs a non-empty reason; ignoring it"),
+        "{text}"
+    );
+}
+
+#[test]
+fn check_changed_from_parent_enforces_nested_strict_policy() {
+    let f = Fixture::nested_strict("parent-stop-strict");
+
+    let out = f.hookah(&["check", "--changed", "--json"]);
+
+    let doc = assert_json_verdict(&out, 1, "strict", "fail");
+    assert_eq!(doc["scope"], json!(["nested/src/lib.rs"]));
+    assert!(has_check(&doc, "mutation", "skipped", false));
+    assert!(has_finding(&doc, "policy/required-check"));
+}
+
+#[test]
+fn hook_claude_stop_from_parent_enforces_nested_strict_policy() {
+    let f = Fixture::nested_strict("parent-hook-strict");
+    let payload = claude_stop_payload(&f.root);
+
+    let out = f.hookah_stdin(&["hook", "claude"], &payload);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("policy/required-check"), "stderr: {stderr}");
+}
+
+#[test]
+fn manifestless_rust_file_passes_in_assist_mode() {
+    let f = Fixture::manifestless("assist-rs");
+
+    let out = f.hookah(&["check", "orphan.rs", "--json"]);
+
+    assert_json_verdict(&out, 0, "assist", "pass");
+}
+
+#[test]
+fn manifestless_rust_file_fails_closed_under_strict() {
+    let f = Fixture::manifestless("strict-rs");
+
+    let out = f.hookah(&["check", "orphan.rs", "--strict", "--json"]);
+
+    let doc = assert_json_verdict(&out, 1, "strict", "fail");
+    assert!(has_check(&doc, "lint", "skipped", false));
+    assert!(has_finding(&doc, "policy/required-check"));
+}
+
+#[test]
+fn manifestless_markdown_file_passes_under_strict() {
+    let f = Fixture::manifestless("strict-md");
+
+    let out = f.hookah(&["check", "README.md", "--strict", "--json"]);
+
+    assert_json_verdict(&out, 0, "strict", "pass");
+}
+
+#[test]
+fn ci_soft_reset_to_base_exposes_committed_pr_errors_to_strict_check() {
+    let f = Fixture::new("ci-soft-reset", CLEAN_LIB);
+    f.write("src/lib.rs", "pub fn answer() -> i32 {\n    \"bad\"\n}\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-q", "-m", "break compile"]);
+    f.git(&["reset", "--soft", "HEAD~1"]);
+
+    let out = f.hookah(&["check", "--changed", "--strict", "--json"]);
+
+    let doc = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(doc["scope"], json!(["src/lib.rs"]));
+    assert!(!doc["findings"].as_array().unwrap().is_empty());
 }

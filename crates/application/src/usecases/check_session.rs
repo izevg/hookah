@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hookah_domain::finding::{Finding, Location, Severity};
-use hookah_domain::light::{Admission, Budgets, CheckPolicy, Skip};
+use hookah_domain::light::{Admission, Budgets, CheckPolicy, PolicyMode, Skip};
 use hookah_domain::path::display_path;
 use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{
@@ -143,39 +143,75 @@ impl<'a> CheckSession<'a> {
 
     /// Runs the stop phase under `policy` and returns full per-check execution evidence.
     pub fn run_detailed(&self, request: &StopRequest, policy: &CheckPolicy) -> CheckRun {
+        self.run_detailed_with_policy(request, &|_| policy.clone())
+    }
+
+    /// Runs the stop phase, resolving the effective [`CheckPolicy`] per project root.
+    pub fn run_detailed_with_policy(
+        &self,
+        request: &StopRequest,
+        policy_for: &dyn Fn(&Path) -> CheckPolicy,
+    ) -> CheckRun {
+        let root_policy = policy_for(&request.root);
         let found = match self.collect_changed_files(&request.root) {
             Ok(found) => found,
             Err(_) if !self.allows(&request.root) => {
-                return CheckRun::pass(policy.clone(), Vec::new());
+                return CheckRun::pass(root_policy, Vec::new());
             }
-            Err(e) => {
-                let root_display = display_path(&request.root, &request.display_root);
-                let mut log = RunLog::for_project(root_display);
-                log.record_error(
-                    CheckKind::Lint,
-                    "changes",
-                    Vec::new(),
-                    format!("reading changes: {e}"),
-                );
-                log.apply_policy(policy, Phase::Stop);
-                return log.finish_run(self.report_limit, policy.clone(), Vec::new());
-            }
+            Err(e) => return self.changes_error_run(request, root_policy, e),
         };
-        let root_display = display_path(&request.root, &request.display_root);
-        let mut total = RunLog::for_project(root_display);
-        for err in found.errors {
-            total.record_error(CheckKind::Lint, "locate", Vec::new(), err);
-        }
-        if !total.checks.is_empty() {
-            total.apply_policy(policy, Phase::Stop);
-        }
+        let (mut total, has_root_errors) = self.root_locate_log(request, &found, &root_policy);
         let (set, scope) = self.build_change_set(&found.located, &request.display_root);
-        for group in set.groups() {
-            let log = self.run_project(group, request, policy);
+        let groups: Vec<_> = set.groups().collect();
+        let mut combined_policy = if groups.is_empty() || has_root_errors {
+            root_policy
+        } else {
+            CheckPolicy::assist()
+        };
+        for group in groups {
+            let project_policy = policy_for(&group.project.root);
+            let log = self.run_project(group, request, &project_policy);
+            merge_policy(&mut combined_policy, project_policy);
             total.absorb(log);
         }
         self.record_clean(&request.root, &found.located);
-        total.finish_run(self.report_limit, policy.clone(), scope)
+        total.finish_run(self.report_limit, combined_policy, scope)
+    }
+
+    fn changes_error_run(
+        &self,
+        request: &StopRequest,
+        root_policy: CheckPolicy,
+        error: crate::PortError,
+    ) -> CheckRun {
+        let root_display = display_path(&request.root, &request.display_root);
+        let mut log = RunLog::for_project(root_display);
+        log.record_error(
+            CheckKind::Lint,
+            "changes",
+            Vec::new(),
+            format!("reading changes: {error}"),
+        );
+        log.apply_policy(&root_policy, Phase::Stop);
+        log.finish_run(self.report_limit, root_policy, Vec::new())
+    }
+
+    fn root_locate_log(
+        &self,
+        request: &StopRequest,
+        found: &LocatedChanges,
+        root_policy: &CheckPolicy,
+    ) -> (RunLog, bool) {
+        let root_display = display_path(&request.root, &request.display_root);
+        let mut total = RunLog::for_project(root_display);
+        for err in &found.errors {
+            total.record_error(CheckKind::Lint, "locate", Vec::new(), err.clone());
+        }
+        let has_errors = !total.checks.is_empty();
+        if has_errors {
+            total.apply_policy(root_policy, Phase::Stop);
+        }
+        (total, has_errors)
     }
 
     fn build_change_set(
@@ -554,6 +590,22 @@ impl<'a> CheckSession<'a> {
                     None,
                 );
             }
+        }
+    }
+}
+
+fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
+    if next.is_strict() {
+        target.mode = PolicyMode::Strict;
+    }
+    for kind in next.required_checks {
+        if !target.required_checks.contains(&kind) {
+            target.required_checks.push(kind);
+        }
+    }
+    for waiver in next.waivers {
+        if !target.waivers.contains(&waiver) {
+            target.waivers.push(waiver);
         }
     }
 }
@@ -1853,5 +1905,62 @@ mod tests {
         assert_eq!(rules, vec![(CheckKind::Test, Some(POLICY_RULE_ID.into()))]);
         assert_eq!(test_rec.status, CheckStatus::Skipped);
         assert!(!test_rec.waived);
+    }
+
+    #[test]
+    fn run_detailed_with_policy_resolves_distinct_policy_per_project() {
+        use hookah_domain::light::{POLICY_RULE_ID, PolicyWaiver};
+        use hookah_domain::project::Manifest;
+
+        let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/b/Cargo.toml")).unwrap());
+        w.files = vec!["/r/a/src/lib.rs".into(), "/r/b/src/lib.rs".into()];
+        let mut strict_b = CheckPolicy::strict();
+        strict_b.required_checks = vec![CheckKind::Lint, CheckKind::Mutation];
+        strict_b.waivers.push(PolicyWaiver {
+            check: CheckKind::Test,
+            reason: "waived in b".into(),
+        });
+        let policies = std::collections::BTreeMap::from([
+            (PathBuf::from("/r/a"), CheckPolicy::assist()),
+            (PathBuf::from("/r/b"), strict_b),
+        ]);
+        let policy_for = |dir: &Path| policies.get(dir).cloned().unwrap_or_default();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        let missing = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Mutation)
+            .unwrap();
+        assert_eq!(run.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            run.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Mutation]
+        );
+        assert_eq!(run.policy.waivers.len(), 1);
+        assert_eq!(
+            rules,
+            vec![(CheckKind::Mutation, Some(POLICY_RULE_ID.into()))]
+        );
+        assert_eq!(missing.project, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn run_detailed_with_policy_uses_root_policy_when_no_files_changed() {
+        let mut w = world();
+        w.files = Vec::new();
+        let policy_for = |_: &Path| CheckPolicy::strict();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert_eq!(run.policy, CheckPolicy::strict());
+        assert!(run.scope.is_empty());
     }
 }

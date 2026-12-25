@@ -1,7 +1,6 @@
 // The plugin's worker. It never edits anything on its own: per-edit feedback comes from the hooks
-// of the agent Orca hosts (`hookah setup <agent>`). The worker adds what only Orca can: it reads
-// hookah's latest verdict per worktree, runs a check on demand, and (when the user allows it)
-// sets hookah up for an agent right before Orca starts it.
+// of the agent Orca hosts (`hookah setup <agent>`). The worker reads hookah's latest verdict per
+// worktree, runs checks on demand, and optionally prepares hooks before local agent launches.
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   candidates,
@@ -17,12 +16,35 @@ import {
   truncateTooltip,
   type Exec,
   type Hookah,
+  type Label,
   type WorktreeDiffSummary
 } from './hookah'
-import type { PluginSettings, ProjectRow, WorktreeRow } from './protocol'
+import type { PluginSettings, ProjectRow, UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
+import {
+  listWslWorktrees,
+  matchWslWorktree,
+  parseWslMapping,
+  resolveWslDistro,
+  wslCandidates,
+  wslExec,
+  type ServerWorktree
+} from './wsl/bridge'
 
-/** A worktree on this machine, as `workspace.list` reports it. */
-type Worktree = { id: string; projectId: string | null; name: string; branch: string | null; path: string }
+type Worktree = {
+  id: string
+  projectId: string | null
+  name: string
+  branch: string | null
+  path: string
+  hostId: string | null
+  wslDistro: string | null
+}
+
+type FocusResult =
+  | { kind: 'none' }
+  | { kind: 'local'; focus: Worktree; list: Worktree[] }
+  | { kind: 'wsl'; distro: string; focus: Worktree; list: Worktree[] }
+  | { kind: 'unsupported'; workspace: UnsupportedWorkspace }
 
 /** Tests replace the process runner. */
 export const runner: { exec: Exec } = { exec }
@@ -30,7 +52,16 @@ export const runner: { exec: Exec } = { exec }
 const PARALLEL = 4
 const TOOLTIP_WORKTREES = 12
 const OUTSIDE_PROJECT = 'That worktree is outside the focused project or is no longer available.'
-const DEFAULT_SETTINGS: PluginSettings = { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300 }
+const UNBRIDGED_REASON =
+  'This workspace is on a paired or remote Orca Server. On Windows with WSL, set WSL distribution in Settings. Otherwise run `hookah ui` inside the worktree on that server.'
+const REMOTE_LABEL: Label = { text: 'hookah: remote', tone: 'neutral', icon: 'info' }
+const UNAVAILABLE_LABEL: Label = { text: 'hookah: unavailable', tone: 'warning', icon: 'warning' }
+const DEFAULT_SETTINGS: PluginSettings = {
+  hookahPath: 'hookah',
+  setup: 'suggest',
+  checkTimeoutSeconds: 300,
+  wslDistro: ''
+}
 
 function clampTimeout(seconds: number): number {
   return Math.min(1800, Math.max(10, Math.round(seconds)))
@@ -38,6 +69,75 @@ function clampTimeout(seconds: number): number {
 
 function isSetup(value: unknown): value is PluginSettings['setup'] {
   return value === 'suggest' || value === 'auto' || value === 'off'
+}
+
+function isLocalHost(hostId: string | null | undefined): boolean {
+  return hostId === null || hostId === undefined || hostId === 'local'
+}
+
+function onlyLocal(list: Worktree[]): Worktree[] {
+  return list.filter((w) => isLocalHost(w.hostId))
+}
+
+function findById(list: Worktree[], id: string): Worktree | null {
+  return list.find((w) => w.id === id)
+    ?? list.find((w) => w.projectId !== null && `${w.projectId}::${w.path}` === id)
+    ?? null
+}
+
+function findByNameOrBranch(list: Worktree[], branch?: string, name?: string): Worktree | null {
+  const byBranch = branch ? list.filter((w) => w.branch === branch) : []
+  if (byBranch.length === 1) return byBranch[0]
+  const byName = name ? list.filter((w) => w.name === name) : []
+  return byName.length === 1 ? byName[0] : null
+}
+
+function siblingsOf(list: Worktree[], focus: Worktree): Worktree[] {
+  if (focus.projectId === null) return [focus]
+  return [focus, ...list.filter((w) => w.id !== focus.id && w.projectId === focus.projectId)]
+}
+
+function fromServerWorktree(entry: ServerWorktree, hostId: string | null, distro: string): Worktree {
+  return { ...entry, hostId: hostId ?? `wsl:${distro}`, wslDistro: distro }
+}
+
+function scanOrder(list: Worktree[], focus: Worktree | null): Worktree[] {
+  const sameProject = (w: Worktree) => focus?.projectId != null && focus.projectId === w.projectId
+  return [...list].sort((a, b) =>
+    Number(b.id === focus?.id) - Number(a.id === focus?.id) || Number(sameProject(b)) - Number(sameProject(a))
+  )
+}
+
+function validateSettingsPatch(patch: Partial<PluginSettings>): string | null {
+  if (patch.setup !== undefined && !isSetup(patch.setup)) {
+    return 'Choose suggest, auto, or off for hosted agent hooks.'
+  }
+  if (patch.hookahPath !== undefined && typeof patch.hookahPath !== 'string') {
+    return 'Enter a hookah command as text.'
+  }
+  if (patch.checkTimeoutSeconds !== undefined && !Number.isFinite(patch.checkTimeoutSeconds)) {
+    return 'Enter a numeric check timeout.'
+  }
+  if (patch.wslDistro !== undefined) {
+    if (typeof patch.wslDistro !== 'string') return 'Enter a WSL distribution as text.'
+    return parseWslMapping(patch.wslDistro).error
+  }
+  return null
+}
+
+function unsupportedTooltip(workspace: UnsupportedWorkspace): string {
+  if (workspace.reason === UNBRIDGED_REASON) {
+    return `${workspace.name}: Set WSL distribution in Settings or run hookah ui on the server.`
+  }
+  return `${workspace.name}: ${workspace.reason}`
+}
+
+function unsupportedCommandMessage(workspace: UnsupportedWorkspace): string {
+  return `hookah: ${workspace.name} is on an unbridged paired or remote server. ${workspace.reason}`
+}
+
+function emptyList(unsupportedWorkspace: UnsupportedWorkspace | null = null, error: string | null = null): WorktreeList {
+  return { worktrees: [], focusedWorkspaceId: null, projectId: null, error, unsupportedWorkspace }
 }
 
 async function mapWorktrees<T>(list: Worktree[], read: (worktree: Worktree, index: number) => Promise<T>): Promise<T[]> {
@@ -58,11 +158,77 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function remoteWorkspaceInfo(
+  worktrees: Worktree[],
+  ctx: { workspaceId: string; branch: string; displayName: string }
+): { workspaceId: string; name: string; branch: string | null; hostId: string | null } {
+  const remote = findById(worktrees.filter((w) => !isLocalHost(w.hostId)), ctx.workspaceId)
+  return {
+    workspaceId: ctx.workspaceId,
+    name: remote?.name ?? (ctx.displayName || ctx.workspaceId),
+    branch: remote?.branch ?? (ctx.branch || null),
+    hostId: remote?.hostId ?? null
+  }
+}
+
+function launchNoticeBody(harness: string, scope: 'project' | 'user', name: string): string {
+  return scope === 'user'
+    ? `Run ${userSetupCommand(harness)} in a terminal.`
+    : `Run "hookah: set up hooks for this worktree" in ${name}, or \`hookah setup ${harness}\` in a terminal.`
+}
+
+function processEnv(): Record<string, string | undefined> {
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
+}
+
+async function resolveWslFocus(
+  distro: string,
+  workspace: { workspaceId: string; name: string; branch: string | null; hostId: string | null }
+): Promise<FocusResult> {
+  try {
+    const entries = await listWslWorktrees(runner.exec, distro)
+    const matched = matchWslWorktree(entries, workspace.workspaceId)
+    if (matched === null) {
+      return {
+        kind: 'unsupported',
+        workspace: {
+          ...workspace,
+          reason: `Workspace was not found in WSL distribution ${distro}. Check the WSL distribution setting or map this host with hostId=Distro.`
+        }
+      }
+    }
+    const focus = fromServerWorktree(matched.focus, workspace.hostId, distro)
+    const siblings = matched.siblings.map((entry) => fromServerWorktree(entry, workspace.hostId, distro))
+    return { kind: 'wsl', distro, focus, list: [focus, ...siblings] }
+  } catch (e) {
+    return {
+      kind: 'unsupported',
+      workspace: { ...workspace, reason: `Could not query WSL distribution ${distro}: ${errorMessage(e)}` }
+    }
+  }
+}
+
+function toDiffSummary(row: WorktreeRow, focus: Worktree | null, w: Worktree): WorktreeDiffSummary {
+  const diff = row.slop.changed
+  return {
+    name: w.name, branch: w.branch, focused: w.id === focus?.id,
+    sameProject: focus?.projectId != null && w.projectId === focus.projectId,
+    overall: row.overall, problems: row.problems, statusError: row.statusError,
+    changedFilesCount: diff?.filesCount ?? null, diffSlopIndex: diff?.index ?? null,
+    diffFindingsCount: diff?.findingsCount ?? null,
+    lines: row.projects.flatMap(({ status }) => status?.standing === 'fail' ? status.lines : [])
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const running = new Set<string>()
   const checkErrors = new Map<string, string>()
   const settingUp = new Map<string, Promise<string>>()
   const told = new Set<string>()
+  let statusRefresh = 0
+  let refreshingStatus = false
+  let settingsWrites = 0
+  let previousFocus: string | null | undefined
 
   async function settings(): Promise<PluginSettings> {
     const all = await orca.settings.get()
@@ -71,65 +237,76 @@ export default function activate(orca: OrcaWorkerApi): void {
       hookahPath: (typeof all.hookahPath === 'string' && all.hookahPath.trim()) || DEFAULT_SETTINGS.hookahPath,
       setup: isSetup(all.setup) ? all.setup : DEFAULT_SETTINGS.setup,
       checkTimeoutSeconds: typeof timeout === 'number' && Number.isFinite(timeout)
-        ? clampTimeout(timeout) : DEFAULT_SETTINGS.checkTimeoutSeconds
+        ? clampTimeout(timeout) : DEFAULT_SETTINGS.checkTimeoutSeconds,
+      wslDistro: typeof all.wslDistro === 'string' ? all.wslDistro.trim() : DEFAULT_SETTINGS.wslDistro
     }
   }
 
-  /** The hookah client for the first candidate program that starts. */
-  async function hookah(): Promise<Hookah> {
+  async function localHookah(): Promise<Hookah> {
     const configured = (await settings()).hookahPath
-    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
-    for (const bin of candidates(configured, env)) {
+    for (const bin of candidates(configured, processEnv())) {
       const probe = await runner.exec(bin, ['--version'], { cwd: '.', timeoutMs: 5000 })
       if (probe.code === 0) return hookahClient(runner.exec, bin)
     }
     throw new Error(`cannot run \`${configured}\`: install hookah or set its path in the plugin settings`)
   }
 
-  async function worktrees(): Promise<Worktree[]> {
-    const { workspaces } = await orca.host.call('workspace.list')
-    return workspaces
-      .filter((w) => w.kind === 'worktree' && (w.hostId === null || w.hostId === 'local'))
-      .map((w) => ({ id: w.id, projectId: w.projectId ?? null, name: w.name, branch: w.branch, path: w.path }))
-  }
-
-  /** Launch hooks can identify a worktree by its project ID and path instead of its list ID. */
-  function find(list: Worktree[], id: string | null | undefined, branch?: string, name?: string): Worktree | null {
-    if (id) {
-      const byId = list.find((w) => w.id === id)
-        ?? list.find((w) => w.projectId !== null && `${w.projectId}::${w.path}` === id)
-      if (byId) return byId
+  async function wslHookah(distro: string): Promise<Hookah> {
+    const configured = (await settings()).hookahPath
+    const bridged = wslExec(runner.exec, distro)
+    for (const bin of wslCandidates(configured)) {
+      const probe = await bridged(bin, ['--version'], { cwd: '/', timeoutMs: 5000 })
+      if (probe.code === 0) return hookahClient(bridged, bin, { verifyRoot: true })
     }
-    const byBranch = branch ? list.filter((w) => w.branch === branch) : []
-    if (byBranch.length === 1) return byBranch[0]
-    const byName = name ? list.filter((w) => w.name === name) : []
-    return byName.length === 1 ? byName[0] : null
+    throw new Error(`cannot run \`hookah\` in WSL distribution ${distro}: install hookah in WSL or check the WSL distribution setting`)
   }
 
-  async function focused(list?: Worktree[]): Promise<Worktree | null> {
+  function hookahFor(w: Worktree): Promise<Hookah> {
+    return w.wslDistro !== null ? wslHookah(w.wslDistro) : localHookah()
+  }
+
+  async function listAllWorkspaces() {
+    const { workspaces } = await orca.host.call('workspace.list')
+    const worktrees: Worktree[] = workspaces
+      .filter((w) => w.kind === 'worktree')
+      .map((w) => ({
+        id: w.id, projectId: w.projectId ?? null, name: w.name, branch: w.branch,
+        path: w.path, hostId: w.hostId ?? null, wslDistro: null
+      }))
+    return { workspaces, worktrees }
+  }
+
+  async function focused(known?: { workspaces: { id: string; kind: string; hostId: string | null }[]; worktrees: Worktree[] }): Promise<FocusResult> {
     const ctx = await orca.host.call('workspace.readContext')
-    if (ctx === null) return null
-    const local = list ?? await worktrees()
+    if (ctx === null) return { kind: 'none' }
+    const { workspaces, worktrees } = known ?? await listAllWorkspaces()
+    const local = onlyLocal(worktrees)
     // When Orca provides an ID, never substitute a local worktree with the same branch or name.
-    return ctx.workspaceId ? find(local, ctx.workspaceId) : find(local, null, ctx.branch, ctx.displayName)
-  }
-
-  async function projectWorktrees() {
-    const local = await worktrees()
-    const focus = await focused(local)
-    if (focus === null) return { focus, list: [] }
-    const siblings = focus.projectId === null ? [] : local.filter((w) => w.id !== focus.id && w.projectId === focus.projectId)
-    return { focus, list: [focus, ...siblings] }
+    const localMatch = ctx.workspaceId ? findById(local, ctx.workspaceId) : findByNameOrBranch(local, ctx.branch, ctx.displayName)
+    if (localMatch !== null) return { kind: 'local', focus: localMatch, list: siblingsOf(local, localMatch) }
+    if (!ctx.workspaceId) return { kind: 'none' }
+    if (workspaces.some((w) => w.id === ctx.workspaceId && w.kind !== 'worktree' && isLocalHost(w.hostId))) {
+      return { kind: 'none' }
+    }
+    const info = remoteWorkspaceInfo(worktrees, { ...ctx, workspaceId: ctx.workspaceId })
+    const distro = resolveWslDistro(parseWslMapping((await settings()).wslDistro), info.hostId)
+    if (distro === null) return { kind: 'unsupported', workspace: { ...info, reason: UNBRIDGED_REASON } }
+    return resolveWslFocus(distro, info)
   }
 
   async function projectWorktree(id: string): Promise<Worktree | undefined> {
-    return (await projectWorktrees()).list.find((w) => w.id === id)
+    const resolved = await focused()
+    return resolved.kind === 'local' || resolved.kind === 'wsl'
+      ? resolved.list.find((w) => w.id === id)
+      : undefined
   }
 
   function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
     return {
-      workspaceId: w.id, name: w.name, branch: w.branch, path: w.path, running: running.has(w.id),
-      statusError, checkError: checkErrors.get(w.id) ?? null, ...summarize(rows),
+      workspaceId: w.id, name: w.name, branch: w.branch, path: w.path,
+      hostLabel: w.wslDistro !== null ? `WSL: ${w.wslDistro}` : null,
+      running: running.has(w.id), statusError, checkError: checkErrors.get(w.id) ?? null,
+      ...summarize(rows),
       projects: rows.map((project) => ({ ...project, toolchain: null, health: [] })),
       agentHooks: [], slop: { overall: null, changed: null }
     }
@@ -172,30 +349,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  function scanOrder(list: Worktree[], focus: Worktree | null): Worktree[] {
-    const sameProject = (w: Worktree) => focus?.projectId != null && focus.projectId === w.projectId
-    return [...list].sort((a, b) =>
-      Number(b.id === focus?.id) - Number(a.id === focus?.id) || Number(sameProject(b)) - Number(sameProject(a)))
-  }
-
-  async function scanDiffs(list: Worktree[], focus: Worktree | null): Promise<WorktreeDiffSummary[]> {
+  async function scanDiffs(list: Worktree[], focus: Worktree | null, client?: Hookah): Promise<WorktreeDiffSummary[]> {
     if (list.length === 0) return []
-    const client = await hookah()
-    return mapWorktrees(list, async (w) => {
-      const { overall, problems, statusError, projects, slop: { changed: diff } } = await readDiff(client, w)
-      return {
-        name: w.name, branch: w.branch, focused: w.id === focus?.id,
-        sameProject: focus?.projectId != null && w.projectId === focus.projectId,
-        overall, problems, statusError,
-        changedFilesCount: diff?.filesCount ?? null, diffSlopIndex: diff?.index ?? null,
-        diffFindingsCount: diff?.findingsCount ?? null,
-        lines: projects.flatMap(({ status }) => status?.standing === 'fail' ? status.lines : [])
-      }
-    })
+    const active = client ?? await hookahFor(list[0])
+    return mapWorktrees(list, async (w) => toDiffSummary(await readDiff(active, w), focus, w))
   }
-
-  let statusRefresh = 0
-  let refreshingStatus = false
 
   function changed(workspaceId: string | null, focusChanged = false): void {
     orca.panels.post('hookah.changed', focusChanged ? { workspaceId, focusChanged } : { workspaceId })
@@ -206,33 +364,36 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sequence = ++statusRefresh
     if (refreshingStatus) return
     refreshingStatus = true
-    const update = async (display: ReturnType<typeof label>, tooltip: string) => {
+    const update = async (display: Label, tooltip: string) => {
       if (sequence !== statusRefresh) return
       await orca.host.call('statusBar.update', { id: 'status', ...display, tooltip: truncateTooltip(tooltip) })
     }
-    const unavailable = { text: 'hookah: unavailable', tone: 'warning', icon: 'warning' } as const
     try {
-      const local = await worktrees()
-      const focus = await focused(local)
-      if (focus === null) {
+      const known = await listAllWorkspaces()
+      const resolved = await focused(known)
+      if (resolved.kind === 'none') {
         await update(label({ overall: null, problems: 0 }), 'hookah: no worktree focused')
         return
       }
-      const summaries = await scanDiffs(scanOrder(local, focus).slice(0, TOOLTIP_WORKTREES), focus)
+      if (resolved.kind === 'unsupported') {
+        await update(REMOTE_LABEL, unsupportedTooltip(resolved.workspace))
+        return
+      }
+      const allTargets = resolved.kind === 'local' ? scanOrder(onlyLocal(known.worktrees), resolved.focus) : resolved.list
+      const summaries = await scanDiffs(allTargets.slice(0, TOOLTIP_WORKTREES), resolved.focus)
       const current = summaries[0]
-      await update(current.statusError === null ? label(current) : unavailable,
-        formatStatusTooltip(summaries, 256, local.length - summaries.length))
+      await update(current.statusError === null ? label(current) : UNAVAILABLE_LABEL,
+        formatStatusTooltip(summaries, 256, allTargets.length - summaries.length))
     } catch (e) {
       const message = errorMessage(e)
       orca.log(`status bar: ${message}`)
-      await update(unavailable, message).catch(() => undefined)
+      await update(UNAVAILABLE_LABEL, message).catch(() => undefined)
     } finally {
       refreshingStatus = false
       if (sequence !== statusRefresh) void refreshStatusBar()
     }
   }
 
-  /** Runs `hookah check --changed` in the background; false when one is running already. */
   function startCheck(w: Worktree): boolean {
     if (running.has(w.id)) return false
     checkErrors.delete(w.id)
@@ -241,7 +402,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     void (async () => {
       let message: string
       try {
-        const client = await hookah()
+        const client = await hookahFor(w)
         const timeout = (await settings()).checkTimeoutSeconds * 1000
         const result = await client.check(w.path, timeout)
         message = result.output.trim() || (result.passed ? 'ok' : 'failed')
@@ -258,7 +419,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function installHooks(w: Worktree): Promise<string> {
-    const client = await hookah()
+    const client = await hookahFor(w)
     const out: string[] = []
     let wrote = false
     try {
@@ -290,23 +451,95 @@ export default function activate(orca: OrcaWorkerApi): void {
     return setup
   }
 
+  async function saveSettings(patch: Partial<PluginSettings>) {
+    const invalid = validateSettingsPatch(patch)
+    if (invalid !== null) return { settings: await settings(), error: invalid }
+    let error: string | null = null
+    settingsWrites++
+    try {
+      if (patch.hookahPath !== undefined) await orca.settings.set('hookahPath', patch.hookahPath.trim() || DEFAULT_SETTINGS.hookahPath)
+      if (patch.setup !== undefined) await orca.settings.set('setup', patch.setup)
+      if (patch.checkTimeoutSeconds !== undefined) await orca.settings.set('checkTimeoutSeconds', clampTimeout(patch.checkTimeoutSeconds))
+      if (patch.wslDistro !== undefined) await orca.settings.set('wslDistro', patch.wslDistro.trim())
+    } catch (e) {
+      error = errorMessage(e)
+    } finally {
+      settingsWrites--
+      changed(null)
+    }
+    return { settings: await settings(), error }
+  }
+
+  async function statusCommand(): Promise<string> {
+    try {
+      const known = await listAllWorkspaces()
+      const local = onlyLocal(known.worktrees)
+      const resolved = await focused(known)
+      if (resolved.kind === 'wsl') {
+        const wslRows = await scanDiffs([resolved.focus], resolved.focus)
+        const localRows = local.length > 0 ? await scanDiffs(local, null).catch(() => []) : []
+        return formatStatusReport([...wslRows, ...localRows])
+      }
+      if (local.length === 0) {
+        return resolved.kind === 'unsupported' ? unsupportedCommandMessage(resolved.workspace) : 'hookah: no local worktrees'
+      }
+      const focus = resolved.kind === 'local' ? resolved.focus : null
+      return formatStatusReport(await scanDiffs(scanOrder(local, focus), focus))
+    } catch (e) {
+      return errorMessage(e)
+    }
+  }
+
+  async function applyLaunchHook(client: Hookah, w: Worktree, harness: string, mode: 'suggest' | 'auto'): Promise<void> {
+    const detection = (await client.detect(w.path)).find((x) => x.harness === harness)
+    const scope = detection === undefined ? null : setupScope(detection)
+    if (scope === null) return
+    const key = `${w.path}|${harness}`
+    if (mode === 'auto' && scope === 'project') {
+      await client.setup(w.path, harness)
+      told.add(key)
+      void orca.host.call('notifications.show', {
+        title: `hookah: set up for ${harness}`,
+        body: `Wrote the ${harness} project config in ${w.name}. Review it before you commit.`
+      })
+      return
+    }
+    if (told.has(key)) return
+    told.add(key)
+    void orca.host.call('notifications.show', {
+      title: `hookah is not set up for ${harness}`,
+      body: launchNoticeBody(harness, scope, w.name)
+    })
+  }
+
+  async function prepareLocalAgent(event: { agent: string; workspaceKind: string | null; workspaceId: string | null }): Promise<void> {
+    const harness = harnessFor(event.agent)
+    if (harness === null || event.workspaceKind !== 'worktree' || event.workspaceId === null) return
+    const mode = (await settings()).setup
+    if (mode === 'off') return
+    const w = findById(onlyLocal((await listAllWorkspaces()).worktrees), event.workspaceId)
+    if (w === null) return
+    await applyLaunchHook(await localHookah(), w, harness, mode)
+  }
+
   // ---- panel -------------------------------------------------------------------------------
 
   orca.panels.handle('hookah.list', async () => {
     try {
-      const { focus, list } = await projectWorktrees()
-      if (focus === null) return { worktrees: [], focusedWorkspaceId: null, projectId: null, error: null }
-      const scope = { focusedWorkspaceId: focus.id, projectId: focus.projectId }
+      const resolved = await focused()
+      if (resolved.kind === 'none') return emptyList()
+      if (resolved.kind === 'unsupported') return emptyList(resolved.workspace)
+      const scope = { focusedWorkspaceId: resolved.focus.id, projectId: resolved.focus.projectId, unsupportedWorkspace: null }
       let client: Hookah
       try {
-        client = await hookah()
+        client = await hookahFor(resolved.focus)
       } catch (e) {
-        return { worktrees: list.map((w) => row(w, [])), ...scope, error: errorMessage(e) }
+        return { worktrees: resolved.list.map((w) => row(w, [])), ...scope, error: errorMessage(e) }
       }
-      const rows = await mapWorktrees(list, (w, index) => index === 0 ? inspect(client, w) : readDiff(client, w))
+      const rows = await mapWorktrees(resolved.list, (w, index) => index === 0 ? inspect(client, w) : readDiff(client, w))
       return { worktrees: rows, ...scope, error: null }
     } catch (e) {
-      return { worktrees: [], focusedWorkspaceId: null, projectId: null, error: errorMessage(e) }
+      return emptyList(null, errorMessage(e))
     }
   })
 
@@ -314,7 +547,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const w = await projectWorktree(workspaceId)
       if (w === undefined) return { worktree: null, error: OUTSIDE_PROJECT }
-      return { worktree: await inspect(await hookah(), w), error: null }
+      return { worktree: await inspect(await hookahFor(w), w), error: null }
     } catch (e) {
       return { worktree: null, error: errorMessage(e) }
     }
@@ -336,67 +569,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  let settingsWrites = 0
   orca.settings.onDidChange?.(() => {
     if (settingsWrites === 0) changed(null)
   })
   orca.panels.handle('hookah.settings.get', settings)
-  orca.panels.handle('hookah.settings.set', async ({ hookahPath, setup, checkTimeoutSeconds }) => {
-    if (setup !== undefined && !isSetup(setup)) {
-      return { settings: await settings(), error: 'Choose suggest, auto, or off for hosted agent hooks.' }
-    }
-    if (hookahPath !== undefined && typeof hookahPath !== 'string') {
-      return { settings: await settings(), error: 'Enter a hookah command as text.' }
-    }
-    if (checkTimeoutSeconds !== undefined && !Number.isFinite(checkTimeoutSeconds)) {
-      return { settings: await settings(), error: 'Enter a numeric check timeout.' }
-    }
-
-    let error = null
-    settingsWrites++
-    try {
-      if (hookahPath !== undefined) await orca.settings.set('hookahPath', hookahPath.trim() || DEFAULT_SETTINGS.hookahPath)
-      if (setup !== undefined) await orca.settings.set('setup', setup)
-      if (checkTimeoutSeconds !== undefined) await orca.settings.set('checkTimeoutSeconds', clampTimeout(checkTimeoutSeconds))
-    } catch (e) {
-      error = errorMessage(e)
-    } finally {
-      settingsWrites--
-      changed(null)
-    }
-    return { settings: await settings(), error }
-  })
+  orca.panels.handle('hookah.settings.set', saveSettings)
 
   // ---- palette commands --------------------------------------------------------------------
 
-  orca.commands.register('hookah.status', async () => {
-    try {
-      const local = await worktrees()
-      if (local.length === 0) return 'hookah: no local worktrees'
-      const focus = await focused(local)
-      return formatStatusReport(await scanDiffs(scanOrder(local, focus), focus))
-    } catch (e) {
-      return errorMessage(e)
-    }
-  })
+  orca.commands.register('hookah.status', statusCommand)
 
   orca.commands.register('hookah.check', async () => {
-    const w = await focused()
-    if (w === null) return 'hookah: no worktree is focused'
-    return startCheck(w)
-      ? `hookah: checking ${w.name}; a notification shows the result`
-      : `hookah: a check is already running in ${w.name}`
+    const resolved = await focused()
+    if (resolved.kind === 'none') return 'hookah: no worktree is focused'
+    if (resolved.kind === 'unsupported') return unsupportedCommandMessage(resolved.workspace)
+    return startCheck(resolved.focus)
+      ? `hookah: checking ${resolved.focus.name}; a notification shows the result`
+      : `hookah: a check is already running in ${resolved.focus.name}`
   })
 
   orca.commands.register('hookah.setup', async () => {
-    const w = await focused()
-    if (w === null) return 'hookah: no worktree is focused'
-    return setupHooks(w)
+    const resolved = await focused()
+    if (resolved.kind === 'none') return 'hookah: no worktree is focused'
+    if (resolved.kind === 'unsupported') return unsupportedCommandMessage(resolved.workspace)
+    return setupHooks(resolved.focus)
   })
 
   // ---- events ------------------------------------------------------------------------------
 
-  /** The stop hook may still be writing its verdict when the agent reports done: look again. */
   function settle(workspaceId: string | null): void {
     for (const ms of [1500, 8000]) {
       const timer = setTimeout(() => changed(workspaceId), ms) as { unref?: () => void } & ReturnType<typeof setTimeout>
@@ -410,7 +610,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       settle(e.workspaceListId ?? e.workspaceId)
     }
   })
-  let previousFocus: string | null | undefined
   orca.events.on('workspace.changed', ({ context }) => {
     const focus = context === null ? null : JSON.stringify([context.workspaceId, context.branch, context.displayName])
     if (focus === previousFocus) return
@@ -424,38 +623,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     changed(id)
   })
 
-  // ---- hook: set hookah up before an agent starts ------------------------------------------
+  // ---- hook: set hookah up before a local agent starts -------------------------------------
 
-  /** Never denies and never changes the launch, and never throws: the hook only prepares. */
   orca.hooks.on('agent.launch.before', async (event) => {
     try {
-      const harness = harnessFor(event.agent)
-      if (harness === null || event.workspaceKind !== 'worktree' || event.workspaceId === null) return
-      const mode = (await settings()).setup
-      if (mode === 'off') return
-      const w = find(await worktrees(), event.workspaceId)
-      if (w === null) return
-      const client = await hookah()
-      const d = (await client.detect(w.path)).find((x) => x.harness === harness)
-      const scope = d === undefined ? null : setupScope(d)
-      if (scope === null) return
-      const key = `${w.path}|${harness}`
-      if (mode === 'auto' && scope === 'project') {
-        await client.setup(w.path, harness)
-        told.add(key)
-        void orca.host.call('notifications.show', {
-          title: `hookah: set up for ${harness}`,
-          body: `Wrote the ${harness} project config in ${w.name}. Review it before you commit.`
-        })
-      } else if (!told.has(key)) {
-        told.add(key)
-        void orca.host.call('notifications.show', {
-          title: `hookah is not set up for ${harness}`,
-          body: scope === 'user'
-            ? `Run ${userSetupCommand(harness)} in a terminal.`
-            : `Run "hookah: set up hooks for this worktree" in ${w.name}, or \`hookah setup ${harness}\` in a terminal.`
-        })
-      }
+      await prepareLocalAgent(event)
     } catch (e) {
       orca.log(`agent.launch.before: ${errorMessage(e)}`)
     }

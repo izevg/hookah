@@ -168,7 +168,7 @@ test('the panel queries only local worktrees of the focused project, with focus 
 test('without a valid focus the list is empty and runs no commands', async () => {
   const { worker, fake } = await setupWorker({}, null)
   assert.deepEqual(await worker.request('hookah.list'), {
-    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null
+    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null, unsupportedWorkspace: null
   })
   assert.deepEqual(fake.calls, [])
   await worker.deactivate()
@@ -277,8 +277,11 @@ test('a failed status read is distinct from a worktree without a result', async 
 test('an explicit non-local focus never substitutes a matching local name or branch', async () => {
   // setupWorker supplies "feat" as the context name and branch even for this remote ID.
   const { worker, fake } = await setupWorker({}, 'w3')
-  assert.equal((await worker.request('hookah.list')).focusedWorkspaceId, null)
-  assert.equal(String(await worker.command('hookah.check')), 'hookah: no worktree is focused')
+  const listed = await worker.request('hookah.list')
+  assert.equal(listed.focusedWorkspaceId, null)
+  assert.equal(listed.unsupportedWorkspace?.workspaceId, 'w3')
+  assert.equal(listed.unsupportedWorkspace?.hostId, 'ssh:box')
+  assert.match(String(await worker.command('hookah.check')), /unbridged paired or remote server/)
   assert.equal(fake.calls.some((call) => call.startsWith('check')), false)
   await worker.deactivate()
 })
@@ -323,7 +326,7 @@ test('an unavailable binary with a long path still fits the tooltip limit', asyn
 
 test('settings reject invalid modes and persist normalized values with a live refresh', async () => {
   const { worker, host } = await setupWorker()
-  const initial = { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300 }
+  const initial = { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' }
   assert.deepEqual(await worker.request('hookah.settings.get'), initial)
 
   const before = worker.posts.length
@@ -333,12 +336,12 @@ test('settings reject invalid modes and persist normalized values with a live re
   assert.equal(worker.posts.length, before)
 
   const barBefore = host.callsOf('statusBar.update').length
-  const saved = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 }
+  const saved = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '' }
   assert.deepEqual(await worker.request('hookah.settings.set', {
     hookahPath: '  /bin/custom  ', setup: 'off', checkTimeoutSeconds: 2500
   }), { settings: saved, error: null })
   assert.deepEqual(await worker.request('hookah.settings.get'), saved)
-  assert.deepEqual(host.data().settings, saved)
+  assert.deepEqual(host.data().settings, { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 })
   assert.ok(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'))
   await tick()
   assert.ok(host.callsOf('statusBar.update').length > barBefore)
@@ -530,5 +533,50 @@ test('a focus change refreshes the panel once, even as the terminal list changes
     context: { workspaceId: 'w1', branch: 'feat', displayName: 'feat', terminals: [] }
   })
   assert.equal(worker.posts.length, before + 2)
+  await worker.deactivate()
+})
+
+test('unbridged remote focus sets status bar to hookah: remote with actionable tooltip', async () => {
+  const { worker, host } = await setupWorker({}, 'w3')
+
+  const last = (host.callsOf('statusBar.update') as { text?: string; tone?: string; icon?: string; tooltip?: string }[]).at(-1)
+
+  assert.equal(last?.text, 'hookah: remote')
+  assert.equal(last?.tone, 'neutral')
+  assert.equal(last?.icon, 'info')
+  assert.match(last?.tooltip ?? '', /^far: Set WSL distribution in Settings or run hookah ui on the server\.$/)
+  await worker.deactivate()
+})
+
+test('settings reject invalid wslDistro values without persisting', async () => {
+  const { worker } = await setupWorker()
+
+  const rejected = await worker.request('hookah.settings.set', { wslDistro: '-bad;id' })
+
+  assert.match(rejected.error ?? '', /Invalid WSL distribution name/)
+  assert.equal(rejected.settings.wslDistro, '')
+  await worker.deactivate()
+})
+
+test('settings persist trimmed valid wslDistro values and refresh the panel', async () => {
+  const { worker } = await setupWorker()
+  const before = worker.posts.length
+
+  const saved = await worker.request('hookah.settings.set', { wslDistro: '  runtime:a=Ubuntu, wsl:d=Debian  ' })
+
+  assert.equal(saved.error, null)
+  assert.equal(saved.settings.wslDistro, 'runtime:a=Ubuntu, wsl:d=Debian')
+  assert.equal(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'), true)
+  await worker.deactivate()
+})
+
+test('agent.launch.before stays local-only and never runs setup on a remote workspace ID', async () => {
+  const { worker, fake } = await setupWorker({ setup: 'auto', wslDistro: 'Ubuntu' }, 'w1')
+  const remoteEvent = launch('claude', { workspaceId: 'w3' })
+
+  const decision = await worker.hooks.fire('agent.launch.before', remoteEvent)
+
+  assert.deepEqual(decision, { kind: 'continue', event: remoteEvent })
+  assert.equal(fake.calls.some((call) => call.startsWith('setup claude')), false)
   await worker.deactivate()
 })

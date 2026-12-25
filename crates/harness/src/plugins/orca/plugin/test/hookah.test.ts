@@ -342,3 +342,39 @@ test('exec reports an exit code, and a program that cannot start', async () => {
   assert.equal(missing.code, null)
   assert.notEqual(missing.failed, null)
 })
+
+test('hookahClient with verifyRoot accepts matching roots with trailing slashes', async () => {
+  const table = new Map([
+    ['status --json --root /wsl/repo', { code: 0, stdout: JSON.stringify({ v: 1, root: '/wsl/repo/', projects: [] }), stderr: '', failed: null }],
+    ['slop --json --root /wsl/repo', { code: 0, stdout: JSON.stringify({ ...SLOP, root: '/wsl/repo/' }), stderr: '', failed: null }]
+  ])
+  const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
+  const client = hookahClient(run, 'hookah', { verifyRoot: true })
+
+  const [statusRows, slopSummary] = await Promise.all([client.status('/wsl/repo'), client.slop('/wsl/repo', false)])
+
+  assert.deepEqual(statusRows, [])
+  assert.equal(slopSummary?.index, 42)
+})
+
+test('hookahClient with verifyRoot rejects a mismatched status root', async () => {
+  const table = new Map([
+    ['status --json --root /wsl/repo-a', { code: 0, stdout: JSON.stringify({ v: 1, root: '/wsl/repo-b', projects: [] }), stderr: '', failed: null }]
+  ])
+  const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
+  const client = hookahClient(run, 'hookah', { verifyRoot: true })
+
+  await assert.rejects(() => client.status('/wsl/repo-a'), /root mismatch/)
+})
+
+test('hookahClient with verifyRoot returns null for a mismatched slop root', async () => {
+  const table = new Map([
+    ['slop --json --root /wsl/repo-a', { code: 0, stdout: JSON.stringify({ ...SLOP, root: '/wsl/repo-b' }), stderr: '', failed: null }]
+  ])
+  const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
+  const client = hookahClient(run, 'hookah', { verifyRoot: true })
+
+  const summary = await client.slop('/wsl/repo-a', false)
+
+  assert.equal(summary, null)
+})

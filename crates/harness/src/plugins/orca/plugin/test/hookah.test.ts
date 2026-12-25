@@ -342,3 +342,41 @@ test('exec reports an exit code, and a program that cannot start', async () => {
   assert.equal(missing.code, null)
   assert.notEqual(missing.failed, null)
 })
+
+function verifiedClient(responses: [string, unknown][]) {
+  const table = new Map(responses.map(([key, body]) => [key, { code: 0, stdout: JSON.stringify(body), stderr: '', failed: null }]))
+  const run: Exec = async (_file, args) => table.get(args.join(' ')) ?? { code: 2, stdout: '', stderr: 'unexpected', failed: null }
+  return hookahClient(run, 'hookah', { verifyRoot: true })
+}
+
+test('hookahClient with verifyRoot accepts a matching status root with trailing slash', async () => {
+  const client = verifiedClient([['status --json --root /wsl/repo', { v: 1, root: '/wsl/repo/', projects: [] }]])
+
+  const statusRows = await client.status('/wsl/repo')
+
+  assert.deepEqual(statusRows, [])
+})
+
+test('hookahClient with verifyRoot accepts a matching slop root with trailing slash', async () => {
+  const client = verifiedClient([['slop --json --root /wsl/repo', { ...SLOP, root: '/wsl/repo/' }]])
+
+  const slopSummary = await client.slop('/wsl/repo', false)
+
+  assert.equal(slopSummary?.index, 42)
+})
+
+test('hookahClient with verifyRoot rejects a mismatched status root', async () => {
+  const client = verifiedClient([['status --json --root /wsl/repo-a', { v: 1, root: '/wsl/repo-b', projects: [] }]])
+
+  const statusResult = client.status('/wsl/repo-a')
+
+  await assert.rejects(statusResult, /root mismatch/)
+})
+
+test('hookahClient with verifyRoot returns null for a mismatched slop root', async () => {
+  const client = verifiedClient([['slop --json --root /wsl/repo-a', { ...SLOP, root: '/wsl/repo-b' }]])
+
+  const summary = await client.slop('/wsl/repo-a', false)
+
+  assert.equal(summary, null)
+})

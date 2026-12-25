@@ -1,9 +1,9 @@
-// The dashboard follows Orca's focused project and can inspect one of its local worktrees.
+// The dashboard follows Orca's focused project and can inspect one of its worktrees.
 import {
   atom, Badge, Button, Callout, EmptyState, Heading, IconButton, plugin, read, Row, set, Spinner, Stack, Tab, Tabs, Text,
   type PanelContext
 } from 'orca'
-import type { WorktreeList, WorktreeRow } from './protocol'
+import type { UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
 import Overview, { standing, standingTone } from './tabs/overview'
 import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
@@ -41,6 +41,12 @@ function openTab(value: string): void {
   if (tab === 'settings') void refreshSettings()
 }
 
+function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeList, pick: Selection): boolean {
+  if (previous?.focusedWorkspaceId !== answer.focusedWorkspaceId) return true
+  if (previous?.projectId !== answer.projectId) return true
+  return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
+}
+
 async function inspect(workspaceId: string): Promise<void> {
   const id = ++latestInspection
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
@@ -57,12 +63,8 @@ async function refresh(): Promise<void> {
   try {
     const answer = await plugin.request('hookah.list')
     if (id !== latestRefresh) return
-    const previous = read(snapshot)
     const pick = read(selected)
-    if (pick !== null && (previous?.focusedWorkspaceId !== answer.focusedWorkspaceId || previous?.projectId !== answer.projectId ||
-        !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId))) {
-      clearSelection()
-    }
+    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) clearSelection()
     set(snapshot, answer)
     set(requestError, null)
     if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
@@ -99,13 +101,27 @@ export function setup(ctx: PanelContext): void {
   void refresh()
 }
 
+function DashboardMeta({ worktree }: { worktree: WorktreeRow }) {
+  const showBranch = worktree.branch !== null && worktree.branch !== worktree.name
+  const hostLabel = worktree.hostLabel ?? null
+  const ecosystems = [...new Set(worktree.projects.flatMap(({ toolchain }) => toolchain === null ? [] : [toolchain.ecosystem]))]
+  if (!showBranch && hostLabel === null && ecosystems.length === 0) return null
+  return (
+    <Row gap="xs" align="center" wrap>
+      {showBranch && <Text muted size="xs">{worktree.branch}</Text>}
+      {hostLabel !== null && <Badge>{hostLabel}</Badge>}
+      {ecosystems.map((ecosystem) => <Badge key={ecosystem}>{ecosystem}</Badge>)}
+    </Row>
+  )
+}
+
 function DashboardBar({ worktree, focusId, unavailable }: {
   worktree: WorktreeRow
   focusId: string | null
   unavailable: boolean
 }) {
   const pending = read(startingCheck)
-  const ecosystems = [...new Set(worktree.projects.flatMap(({ toolchain }) => toolchain === null ? [] : [toolchain.ecosystem]))]
+  const checking = worktree.running || pending === worktree.workspaceId
   return (
     <Stack gap="xs">
       <Row justify="between" align="center">
@@ -119,17 +135,12 @@ function DashboardBar({ worktree, focusId, unavailable }: {
           )}
           <Button size="sm" variant="solid" icon="play" disabled={unavailable || worktree.running || pending !== null}
             onPress={() => check(worktree.workspaceId)}>
-            {worktree.running || pending === worktree.workspaceId ? 'Checking\u2026' : 'Check'}
+            {checking ? 'Checking\u2026' : 'Check'}
           </Button>
           <RefreshButton />
         </Row>
       </Row>
-      {((worktree.branch !== null && worktree.branch !== worktree.name) || ecosystems.length > 0) && (
-        <Row gap="xs" align="center" wrap>
-          {worktree.branch !== null && worktree.branch !== worktree.name && <Text muted size="xs">{worktree.branch}</Text>}
-          {ecosystems.map((ecosystem) => <Badge key={ecosystem}>{ecosystem}</Badge>)}
-        </Row>
-      )}
+      <DashboardMeta worktree={worktree} />
     </Stack>
   )
 }
@@ -141,21 +152,79 @@ function RefreshButton() {
   }} />
 }
 
+function UnfocusedState({ unsupported }: { unsupported: UnsupportedWorkspace | null }) {
+  if (unsupported === null) return <EmptyState title="No local worktree focused" icon="branch" />
+  return (
+    <Stack gap="xs">
+      <Callout tone="neutral" icon="info" title={`Paired workspace (${unsupported.name})`}>
+        {unsupported.reason}
+      </Callout>
+      <Row gap="xs">
+        <Button variant="outline" size="sm" onPress={() => openTab('settings')}>Open Settings</Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function OverviewTab({ current, pick, unavailable, checkError, unsupported }: {
+  current: WorktreeRow | null
+  pick: Selection | null
+  unavailable: string | null
+  checkError: string | null
+  unsupported: UnsupportedWorkspace | null
+}) {
+  if (current !== null) {
+    return (
+      <Overview worktree={current} unavailable={unavailable !== null} checkError={checkError}
+        onDetails={() => openTab('slop')} onConfigure={() => openTab('settings')} />
+    )
+  }
+  if (pick !== null) return !pick.error && unavailable === null ? <Spinner label="Inspecting worktree" /> : null
+  return unavailable === null ? <UnfocusedState unsupported={unsupported} /> : null
+}
+
+function SlopTab({ current, unsupported }: {
+  current: WorktreeRow | null
+  unsupported: UnsupportedWorkspace | null
+}) {
+  if (current === null && unsupported !== null) return <UnfocusedState unsupported={unsupported} />
+  return <Slop slop={current?.slop ?? { overall: null, changed: null }} />
+}
+
+function WorktreesTab({ worktrees, focusId, selectedId, unavailable, unsupported, onSelect }: {
+  worktrees: WorktreeRow[]
+  focusId: string | null
+  selectedId: string | null
+  unavailable: boolean
+  unsupported: UnsupportedWorkspace | null
+  onSelect: (id: string) => void
+}) {
+  if (worktrees.length === 0) return <UnfocusedState unsupported={unsupported} />
+  return (
+    <Worktrees worktrees={worktrees} focusId={focusId} selectedId={selectedId}
+      unavailable={unavailable} onSelect={onSelect} />
+  )
+}
+
+function activeCheckError(current: WorktreeRow | null, failure: ActionReport | null): string | null {
+  if (current === null) return null
+  return failure?.workspaceId === current.workspaceId ? failure.message : current.checkError
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const pick = read(selected)
   const tab = tabId(read(activeTab))
   const unavailable = read(requestError) ?? data?.error ?? null
+  if (data === null && unavailable === null) return <Spinner label="Reading Hookah status" />
+
   const focusId = data?.focusedWorkspaceId ?? null
   const worktrees = data?.worktrees ?? []
+  const unsupported = data?.unsupportedWorkspace ?? null
   const focus = worktrees.find((w) => w.workspaceId === focusId) ?? null
   const current = pick === null ? focus : pick.worktree
   const header = current ?? worktrees.find((w) => w.workspaceId === pick?.workspaceId) ?? null
-  const requestFailure = read(checkRequestError)
-  const checkError = current !== null && requestFailure?.workspaceId === current.workspaceId
-    ? requestFailure.message : current?.checkError ?? null
-
-  if (data === null && unavailable === null) return <Spinner label="Reading Hookah status" />
+  const checkError = activeCheckError(current, read(checkRequestError))
 
   function selectWorktree(id: string): void {
     openTab('overview')
@@ -175,21 +244,19 @@ export default function Panel() {
       {pick?.error && <Callout tone="warning" title="Could not inspect worktree">{pick.error}</Callout>}
       <Tabs label="Sections" value={tab} onChange={openTab}>
         <Tab label="Overview" value="overview" icon="gauge">
-          {tab === 'overview' && (current !== null ? (
-            <Overview worktree={current} unavailable={unavailable !== null} checkError={checkError}
-              onDetails={() => openTab('slop')} onConfigure={() => openTab('settings')} />
-          ) : pick !== null ? (
-            !pick.error && unavailable === null && <Spinner label="Inspecting worktree" />
-          ) : unavailable === null && <EmptyState title="No local worktree focused" icon="branch" />)}
+          {tab === 'overview' && (
+            <OverviewTab current={current} pick={pick} unavailable={unavailable}
+              checkError={checkError} unsupported={unsupported} />
+          )}
         </Tab>
         <Tab label="Slop" value="slop" icon="bar-chart-3">
-          {tab === 'slop' && <Slop slop={current?.slop ?? { overall: null, changed: null }} />}
+          {tab === 'slop' && <SlopTab current={current} unsupported={unsupported} />}
         </Tab>
         <Tab label="Worktrees" value="worktrees" icon="branch">
-          {tab === 'worktrees' && (worktrees.length > 0 ? (
-            <Worktrees worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
-              unavailable={unavailable !== null} onSelect={selectWorktree} />
-          ) : <EmptyState title="No local worktree focused" icon="branch" />)}
+          {tab === 'worktrees' && (
+            <WorktreesTab worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
+              unavailable={unavailable !== null} unsupported={unsupported} onSelect={selectWorktree} />
+          )}
         </Tab>
         <Tab label="Settings" value="settings" icon="settings">
           {tab === 'settings' && <Settings worktree={current} unavailable={unavailable !== null} refresh={refresh} />}

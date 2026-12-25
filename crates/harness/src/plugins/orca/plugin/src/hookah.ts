@@ -3,6 +3,7 @@
 import type {
   ProjectRow, SlopDimensionRow, SlopFileRow, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
 } from './protocol'
+import { normalizePosixRoot, verifyRootMatch } from './wsl/bridge'
 
 export type ExecResult = { code: number | null; stdout: string; stderr: string; failed: string | null }
 export type Exec = (
@@ -139,25 +140,46 @@ function isNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+function parseDimension(row: unknown, invalid: () => Error): SlopDimensionRow {
+  if (!isRecord(row) || typeof row.dimension !== 'string' || !isNumber(row.points) || !isNumber(row.normalized) ||
+      typeof row.degraded !== 'boolean' || typeof row.summary !== 'string') throw invalid()
+  return { dimension: row.dimension, points: row.points, normalized: row.normalized, degraded: row.degraded, summary: row.summary }
+}
+
+function parseSlopFile(row: unknown, invalid: () => Error): SlopFileRow {
+  if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
+      !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
+  return {
+    path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings,
+    isTest: typeof row.is_test === 'boolean' ? row.is_test : false
+  }
+}
+
+function assertRoot(doc: Record<string, unknown>, expectedRoot: string | undefined, command: string): void {
+  if (expectedRoot === undefined) return
+  const reported = typeof doc.root === 'string' ? doc.root : null
+  if (!verifyRootMatch(expectedRoot, reported)) {
+    throw new Error(`hookah ${command} root mismatch: expected ${expectedRoot}, got ${reported ?? 'none'}`)
+  }
+}
+
+function isSlopDocument(doc: unknown): doc is Record<string, unknown> & {
+  index: number; partial: boolean; scoring_version: string; dimensions: unknown[]; files: unknown[]; findings: string[]
+} {
+  return isRecord(doc) && doc.v === 1 && isNumber(doc.index) &&
+    typeof doc.partial === 'boolean' && typeof doc.scoring_version === 'string' &&
+    Array.isArray(doc.dimensions) && Array.isArray(doc.files) &&
+    Array.isArray(doc.findings) && doc.findings.every((line) => typeof line === 'string')
+}
+
 /** Reads one versioned `hookah slop --json` report. */
-export function parseSlop(text: string): SlopSummary {
+export function parseSlop(text: string, expectedRoot?: string): SlopSummary {
   const doc: unknown = JSON.parse(text)
   const invalid = () => new Error('unexpected `hookah slop` output')
-  if (!isRecord(doc) || doc.v !== 1 || !isNumber(doc.index) ||
-      typeof doc.partial !== 'boolean' || typeof doc.scoring_version !== 'string' ||
-      !Array.isArray(doc.dimensions) || !Array.isArray(doc.files) ||
-      !Array.isArray(doc.findings) || !doc.findings.every((line) => typeof line === 'string')) throw invalid()
-  const dimensions = doc.dimensions.map((row: unknown): SlopDimensionRow => {
-    if (!isRecord(row) || typeof row.dimension !== 'string' || !isNumber(row.points) || !isNumber(row.normalized) ||
-        typeof row.degraded !== 'boolean' || typeof row.summary !== 'string') throw invalid()
-    return { dimension: row.dimension, points: row.points, normalized: row.normalized, degraded: row.degraded, summary: row.summary }
-  })
-  const files = doc.files.map((row: unknown): SlopFileRow => {
-    if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
-        !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
-    const isTest = typeof row.is_test === 'boolean' ? row.is_test : false
-    return { path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings, isTest }
-  })
+  if (!isSlopDocument(doc)) throw invalid()
+  assertRoot(doc, expectedRoot, 'slop')
+  const dimensions = doc.dimensions.map((row) => parseDimension(row, invalid))
+  const files = doc.files.map((row) => parseSlopFile(row, invalid))
   const production = files.filter((file) => !file.isTest)
   return {
     index: doc.index, partial: doc.partial, scoringVersion: doc.scoring_version, dimensions,
@@ -183,9 +205,10 @@ function asStatus(value: unknown): StatusEntry | null {
 }
 
 /** Parses `hookah status --json`. Throws when the text is not that document. */
-export function parseStatus(text: string): ProjectRow[] {
-  const doc = JSON.parse(text) as { v?: unknown; projects?: unknown }
-  if (doc.v !== 1 || !Array.isArray(doc.projects)) throw new Error('unexpected `hookah status` output')
+export function parseStatus(text: string, expectedRoot?: string): ProjectRow[] {
+  const doc: unknown = JSON.parse(text)
+  if (!isRecord(doc) || doc.v !== 1 || !Array.isArray(doc.projects)) throw new Error('unexpected `hookah status` output')
+  assertRoot(doc, expectedRoot, 'status')
   return doc.projects.map((p: { root?: unknown; status?: unknown }) => ({
     root: String(p.root),
     status: asStatus(p.status)
@@ -242,22 +265,22 @@ function reason(r: ExecResult): string {
 export type Hookah = ReturnType<typeof hookahClient>
 
 /** A client for the executable at `bin`. */
-export function hookahClient(run: Exec, bin: string) {
+export function hookahClient(run: Exec, bin: string, options: { verifyRoot?: boolean } = {}) {
+  const expected = (dir: string) => options.verifyRoot ? dir : undefined
   return {
     /** The latest recorded status of the projects under `dir`. */
     async status(dir: string): Promise<ProjectRow[]> {
       const r = await run(bin, ['status', '--json', '--root', dir], { cwd: dir, timeoutMs: QUICK_MS })
       if (r.code !== 0) throw new Error(reason(r))
-      return parseStatus(r.stdout)
+      return parseStatus(r.stdout, expected(dir))
     },
     async toolchain(dir: string): Promise<ToolchainInfo | null> {
-      const normalize = (path: string) => path.replaceAll('\\', '/').replace(/\/+$/, '')
-      const root = normalize(dir)
+      const root = normalizePosixRoot(dir)
       const detectAtRoot = async (args: string[]) => {
         const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
         if (r.code !== 0) throw new Error(reason(r))
         const found = parseToolchain(r.stdout)
-        return found !== null && normalize(found.project) === root ? found : null
+        return found !== null && normalizePosixRoot(found.project) === root ? found : null
       }
       // Some hookah versions start at the input's parent. A path inside the root
       // makes those versions look for manifests in the root, even if the file is absent.
@@ -267,7 +290,7 @@ export function hookahClient(run: Exec, bin: string) {
       const args = changed ? ['slop', '--changed', '--json', '--root', dir] : ['slop', '--json', '--root', dir]
       try {
         const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
-        return r.code === 0 ? parseSlop(r.stdout) : null
+        return r.code === 0 ? parseSlop(r.stdout, expected(dir)) : null
       } catch {
         return null
       }
@@ -375,14 +398,20 @@ function singleLine(text: string): string {
   return text.replace(/[\r\n\u2028\u2029]+/g, ' ').trim()
 }
 
+const STANDING_LABELS: Record<'pass' | 'degraded' | 'none', readonly [string, string]> = {
+  pass: ['ok', 'Passed'],
+  degraded: ['skipped', 'Skipped'],
+  none: ['unchecked', 'Unchecked']
+}
+
 function statusText(entry: WorktreeDiffSummary, compact: boolean): string {
   if (entry.statusError !== null) return compact ? 'status unavailable' : `Status unavailable (${singleLine(entry.statusError)})`
   if (entry.overall === 'fail') {
-    return `${entry.problems} ${compact ? 'prob' : entry.problems === 1 ? 'problem' : 'problems'}`
+    const unit = compact ? 'prob' : entry.problems === 1 ? 'problem' : 'problems'
+    return `${entry.problems} ${unit}`
   }
-  if (entry.overall === 'pass') return compact ? 'ok' : 'Passed'
-  if (entry.overall === 'degraded') return compact ? 'skipped' : 'Skipped'
-  return compact ? 'unchecked' : 'Unchecked'
+  const pair = STANDING_LABELS[entry.overall ?? 'none']
+  return compact ? pair[0] : pair[1]
 }
 
 function diffText(entry: WorktreeDiffSummary, compact: boolean): string {

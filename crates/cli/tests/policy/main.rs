@@ -340,6 +340,29 @@ fn hook_claude_stop_enforces_strict_policy_from_project_config() {
 }
 
 #[test]
+fn hook_claude_edit_enforces_strict_policy_from_project_config() {
+    let f = Fixture::with_policy(
+        "hook-claude-edit-strict",
+        "[policy]\nmode = \"strict\"\nrequired_checks = [\"architecture\"]\n",
+        "pub fn answer() -> i32 {\n    47\n}\n",
+    );
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "session_id": "s",
+        "cwd": f.root,
+        "tool_input": { "file_path": "src/lib.rs" },
+    })
+    .to_string();
+
+    let out = f.hookah_stdin(&["hook", "claude"], &payload);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("policy/required-check"), "stderr: {stderr}");
+}
+
+#[test]
 fn strict_and_assist_flags_conflict() {
     let f = Fixture::new("flag-conflict", CLEAN_LIB);
 

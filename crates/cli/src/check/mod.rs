@@ -294,9 +294,23 @@ mod tests {
     }
 
     #[test]
-    fn mode_override_maps_flags_cleanly() {
-        assert_eq!(mode_override(true, false), Some(PolicyMode::Strict));
-        assert_eq!(mode_override(false, true), Some(PolicyMode::Assist));
-        assert_eq!(mode_override(false, false), None);
+    fn mode_override_strict_flag_returns_strict() {
+        let actual = mode_override(true, false);
+
+        assert_eq!(actual, Some(PolicyMode::Strict));
+    }
+
+    #[test]
+    fn mode_override_assist_flag_returns_assist() {
+        let actual = mode_override(false, true);
+
+        assert_eq!(actual, Some(PolicyMode::Assist));
+    }
+
+    #[test]
+    fn mode_override_without_flags_returns_none() {
+        let actual = mode_override(false, false);
+
+        assert_eq!(actual, None);
     }
 }

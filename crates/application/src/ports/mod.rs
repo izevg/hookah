@@ -79,6 +79,10 @@ pub(crate) mod fakes {
         pub mutant_calls: RefCell<Vec<(Vec<PathBuf>, Vec<PathBuf>)>>,
         /// Findings returned by `parse`, keyed by tool name.
         pub findings: HashMap<String, Vec<Finding>>,
+        /// Parse errors returned by `parse`, keyed by tool name.
+        pub parse_fails: HashMap<String, String>,
+        /// Optional external slop health scores returned by `external_health_score`, keyed by tool name.
+        pub external_health_scores: HashMap<String, u8>,
         /// What `specialize` returns, keyed by tool name; other tools stay as they are.
         pub specialized: HashMap<String, Vec<Tool>>,
         pub run_fails: Vec<String>,
@@ -128,6 +132,8 @@ pub(crate) mod fakes {
                 test_files: vec![],
                 mutant_calls: RefCell::new(vec![]),
                 findings: HashMap::new(),
+                parse_fails: HashMap::new(),
+                external_health_scores: HashMap::new(),
                 specialized: HashMap::new(),
                 run_fails: vec![],
                 timeouts: vec![],
@@ -258,6 +264,10 @@ pub(crate) mod fakes {
             }
             Ok(self.slop_project.clone())
         }
+
+        fn external_health_score(&self, tool: &Tool, _: &ProcessOutput) -> Option<u8> {
+            self.external_health_scores.get(&tool.name).copied()
+        }
     }
 
     impl ProjectLocator for World {
@@ -321,6 +331,9 @@ pub(crate) mod fakes {
             tool: &Tool,
             _: &ProcessOutput,
         ) -> Result<Vec<Finding>, PortError> {
+            if let Some(reason) = self.parse_fails.get(&tool.name) {
+                return Err(PortError::new(reason.clone()));
+            }
             Ok(self.findings.get(&tool.name).cloned().unwrap_or_default())
         }
     }

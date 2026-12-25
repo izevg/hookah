@@ -14,12 +14,12 @@ use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::project::locate_project;
 use hookah_domain::session::{ChangedLines, FileRole, Phase};
-use hookah_domain::slop::{SlopMode, hotspot_findings, is_hotspot_rule};
+use hookah_domain::slop::{SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
 use hookah_domain::toolchain::CheckKind;
-use hookah_domain::verdict::{Notice, ReportingFilter};
+use hookah_domain::verdict::{CheckRecord, Notice, ReportingFilter};
 
 use super::baseline::lookup;
-use super::request::{EditRequest, Outcome, RunLog};
+use super::request::{CheckRun, EditRequest, ExternalSlopContext, Outcome, RunLog};
 use super::status::record;
 use crate::ports::Ports;
 
@@ -40,24 +40,29 @@ impl<'a> CheckEdit<'a> {
 
     /// Checks `request.file`. Never panics and never fails on a port error.
     pub fn run(&self, request: &EditRequest) -> Outcome {
+        self.run_detailed(request).outcome
+    }
+
+    /// Checks `request.file` and returns per-check records alongside the verdict.
+    pub fn run_detailed(&self, request: &EditRequest) -> CheckRun {
         let file = request.file.as_path();
         let manifests = match self.ports.locator.manifests_above(file) {
             Ok(m) => m,
-            Err(e) => return Outcome::degraded(format!("locating project: {e}")),
+            Err(e) => return CheckRun::degraded(format!("locating project: {e}")),
         };
         let Some(project) = locate_project(file, &manifests) else {
-            return Outcome::pass();
+            return CheckRun::pass();
         };
         if !project.ecosystem.can_check(file) {
-            return Outcome::pass();
+            return CheckRun::pass();
         }
         let rel = match project.relative(file) {
             Ok(r) => r,
-            Err(e) => return Outcome::degraded(e.to_string()),
+            Err(e) => return CheckRun::degraded(e.to_string()),
         };
         let toolchain = match self.ports.detector.detect(&project) {
             Ok(t) => t,
-            Err(e) => return Outcome::degraded(format!("detecting toolchain: {e}")),
+            Err(e) => return CheckRun::degraded(format!("detecting toolchain: {e}")),
         };
         let targets = [rel.to_string_lossy().into_owned()];
         // Looked up before the tools run: a baseline job started by this very edit must not
@@ -66,21 +71,38 @@ impl<'a> CheckEdit<'a> {
 
         let mut log = RunLog::default();
         log.report_missing(&toolchain, |k| Phase::Edit.check_kinds().contains(&k));
-        for &kind in Phase::Edit.check_kinds() {
-            for tool in toolchain.of_kind(kind) {
-                let before = self.ports.hasher.content_hash(file).ok();
-                log.run_tool(&self.ports, &project, Phase::Edit, tool, &targets);
-                if kind == CheckKind::Format {
-                    let after = self.ports.hasher.content_hash(file).ok();
-                    let rewritten = matches!((before, after), (Some(b), Some(a)) if a != b);
-                    let notice = Notice::FileRewritten(display_path(file, &request.display_root));
-                    if rewritten && !log.notices.contains(&notice) {
-                        log.notices.push(notice);
-                    }
-                }
-            }
-        }
+        self.run_edit_tools(&project, &toolchain, request, &targets, &mut log);
 
+        let (filter, edit_lines) = self.build_filter(&project, file, rel, baseline, &mut log);
+        log.filter(&filter, &project.root, &request.display_root);
+        let slop_config = self.check_slop(&project, request, &edit_lines, &filter, &mut log);
+        self.run_external_slop(
+            &project,
+            &toolchain,
+            &slop_config,
+            &targets,
+            (&filter, &request.display_root),
+            &mut log,
+        );
+        let run = log.finish_detailed(self.report_limit);
+        record(
+            &self.ports,
+            &project.root,
+            Phase::Edit,
+            &run.outcome.verdict,
+            None,
+        );
+        run
+    }
+
+    fn build_filter(
+        &self,
+        project: &Project,
+        file: &std::path::Path,
+        rel: std::path::PathBuf,
+        baseline: Option<hookah_domain::finding::baseline::Baseline>,
+        log: &mut RunLog,
+    ) -> (ReportingFilter, ChangedLines) {
         let mut filter = ReportingFilter::new();
         if let Some(baseline) = baseline {
             filter = filter.with_baseline(baseline);
@@ -93,17 +115,60 @@ impl<'a> CheckEdit<'a> {
             }
         };
         filter.track(rel, edit_lines.clone());
-        log.filter(&filter, &project.root, &request.display_root);
-        self.check_slop(&project, request, &edit_lines, &filter, &mut log);
-        let outcome = log.finish(self.report_limit);
-        record(
-            &self.ports,
-            &project.root,
-            Phase::Edit,
-            &outcome.verdict,
-            None,
-        );
-        outcome
+        (filter, edit_lines)
+    }
+
+    fn run_edit_tools(
+        &self,
+        project: &Project,
+        toolchain: &hookah_domain::toolchain::Toolchain,
+        request: &EditRequest,
+        targets: &[String],
+        log: &mut RunLog,
+    ) {
+        let file = request.file.as_path();
+        for &kind in Phase::Edit.check_kinds() {
+            for tool in toolchain.of_kind(kind) {
+                let before = self.ports.hasher.content_hash(file).ok();
+                log.run_tool(&self.ports, project, Phase::Edit, tool, targets);
+                if kind == CheckKind::Format {
+                    let after = self.ports.hasher.content_hash(file).ok();
+                    let rewritten = matches!((before, after), (Some(b), Some(a)) if a != b);
+                    let notice = Notice::FileRewritten(display_path(file, &request.display_root));
+                    if rewritten && !log.notices.contains(&notice) {
+                        log.notices.push(notice);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_external_slop(
+        &self,
+        project: &Project,
+        toolchain: &hookah_domain::toolchain::Toolchain,
+        slop_config: &SlopConfig,
+        targets: &[String],
+        display: (&ReportingFilter, &std::path::Path),
+        log: &mut RunLog,
+    ) {
+        if slop_config.mode == SlopMode::Off {
+            return;
+        }
+        if slop_config.external.runs_in(Phase::Edit) {
+            log.report_missing(toolchain, |k| k == CheckKind::Slop);
+        }
+        let ctx = ExternalSlopContext {
+            ports: &self.ports,
+            project,
+            phase: Phase::Edit,
+            targets,
+            filter: display.0,
+            mode: slop_config.mode,
+            display_root: display.1,
+            limit: self.report_limit,
+        };
+        log.run_external_slop_tools(&ctx, toolchain, &slop_config.external);
     }
 
     fn check_slop(
@@ -113,10 +178,10 @@ impl<'a> CheckEdit<'a> {
         edit_lines: &ChangedLines,
         filter: &ReportingFilter,
         log: &mut RunLog,
-    ) {
+    ) -> SlopConfig {
         let config = self.ports.slop.config_for(project);
         if config.mode == SlopMode::Off {
-            return;
+            return config;
         }
         let file = &request.file;
         let is_test = self.ports.detector.classify(project, file, edit_lines) == FileRole::Test;
@@ -127,8 +192,14 @@ impl<'a> CheckEdit<'a> {
         {
             Ok(file_slop) => file_slop,
             Err(e) => {
-                log.fail(format!("slop: {e}"));
-                return;
+                let detail = format!("slop: {e}");
+                log.checks.push(CheckRecord::error(
+                    "hookah-slop",
+                    CheckKind::Slop,
+                    detail.clone(),
+                ));
+                log.fail(detail);
+                return config;
             }
         };
         let mut hotspots = Vec::new();
@@ -150,6 +221,12 @@ impl<'a> CheckEdit<'a> {
                 .collect(),
         );
         findings.extend(hotspots);
+        let record = if findings.is_empty() {
+            CheckRecord::pass("hookah-slop", CheckKind::Slop)
+        } else {
+            CheckRecord::fail("hookah-slop", CheckKind::Slop, findings.len())
+        };
+        log.checks.push(record);
         log.report_slop(
             config.mode,
             findings,
@@ -157,6 +234,7 @@ impl<'a> CheckEdit<'a> {
             &request.display_root,
             self.report_limit,
         );
+        config
     }
 }
 
@@ -758,5 +836,70 @@ mod tests {
             w.expanded_calls.borrow().as_slice(),
             [("ty".into(), vec!["check".into(), "src/a.py".into()])]
         );
+    }
+
+    #[test]
+    fn external_slop_is_skipped_in_edit_phase_by_default() {
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.findings.insert(
+            "pyscn".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.py", 3),
+                    "high complexity",
+                )
+                .with_rule("pyscn/complexity"),
+            ],
+        );
+
+        let detailed =
+            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/a.py", "/r"));
+
+        assert!(w.calls().is_empty());
+        assert_eq!(detailed.outcome, Outcome::pass());
+        assert_eq!(detailed.checks.len(), 2);
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn external_slop_runs_on_edited_file_when_phase_is_both() {
+        use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Block;
+        w.slop_config.external.phase = ExternalSlopPhase::Both;
+        w.findings.insert(
+            "pyscn".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.py", 3),
+                    "dispatch has high complexity (21)",
+                )
+                .with_rule("pyscn/complexity"),
+            ],
+        );
+
+        let detailed =
+            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/a.py", "/r"));
+
+        assert_eq!(w.calls(), ["pyscn src/a.py"]);
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(r) if r.lines() == ["src/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]"]
+        ));
     }
 }

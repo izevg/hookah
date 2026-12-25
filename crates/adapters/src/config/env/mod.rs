@@ -138,6 +138,7 @@ impl SlopSetting {
             if let Some(profile) = SlopProfile::from_name(&profile) {
                 self.config = SlopConfig {
                     mode: self.config.mode,
+                    external: self.config.external.clone(),
                     ..SlopConfig::for_profile(profile)
                 };
                 applied = true;
@@ -152,6 +153,9 @@ impl SlopSetting {
         }
         if let Some(rules) = section.rules {
             applied |= rules.apply(&mut self.config.rules);
+        }
+        if let Some(external) = section.external {
+            applied |= external.apply(&mut self.config.external, source, warnings);
         }
         if applied {
             self.source = Some(source.to_owned());

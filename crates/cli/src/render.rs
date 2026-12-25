@@ -8,7 +8,7 @@ use std::path::Path;
 
 use hookah_adapters::config::env::ProjectEnv;
 use hookah_adapters::ecosystems::cache::Origin;
-use hookah_application::{Outcome, ProjectStatus};
+use hookah_application::{CheckRun, Outcome, ProjectStatus};
 use hookah_domain::model::{ModelDecision, ModelFilter};
 use hookah_domain::path::slashed;
 use hookah_domain::project::Project;
@@ -70,6 +70,62 @@ pub fn outcome(style: Style, path: &Path, outcome: &Outcome) -> String {
         out.push_str(&format!("  {}\n", style.paint("33", &notice.to_string())));
     }
     out
+}
+
+/// Renders `hookah check --changed --json` as one JSON document with per-check records.
+pub fn check_json(root: &Path, run: &CheckRun) -> String {
+    let doc = check_run_value(&slashed(root), run);
+    format!("{doc}\n")
+}
+
+/// Renders `hookah check <paths> --json` as one JSON document.
+pub fn check_edit_json(runs: &[(std::path::PathBuf, CheckRun)]) -> String {
+    let files: Vec<_> = runs
+        .iter()
+        .map(|(path, run)| check_run_value(&slashed(path), run))
+        .collect();
+    let doc = serde_json::json!({
+        "v": 1,
+        "files": files,
+    });
+    format!("{doc}\n")
+}
+
+fn check_run_value(target: &str, run: &CheckRun) -> serde_json::Value {
+    use serde_json::json;
+    let (verdict, detail, findings) = match &run.outcome.verdict {
+        Verdict::Pass => ("pass", None, Vec::new()),
+        Verdict::Fail(report) => ("fail", None, report.lines()),
+        Verdict::Degraded(reason) => ("degraded", Some(reason.as_str()), Vec::new()),
+    };
+    let notices: Vec<String> = run
+        .outcome
+        .notices
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let checks: Vec<_> = run
+        .checks
+        .iter()
+        .map(|check| {
+            json!({
+                "tool": check.tool,
+                "kind": check.kind.name(),
+                "status": check.status.name(),
+                "findings_count": check.findings_count,
+                "detail": check.detail,
+            })
+        })
+        .collect();
+    json!({
+        "v": 1,
+        "root": target,
+        "verdict": verdict,
+        "detail": detail,
+        "findings": findings,
+        "notices": notices,
+        "checks": checks,
+    })
 }
 
 /// Renders the located project and its toolchain.
@@ -476,5 +532,34 @@ mod tests {
     #[test]
     fn no_project_message() {
         assert_eq!(detection(Style::plain(), None), "no project found\n");
+    }
+
+    #[test]
+    fn check_json_emits_distinct_builtin_and_external_slop_records() {
+        use hookah_domain::toolchain::CheckKind;
+        use hookah_domain::verdict::CheckRecord;
+
+        let run = CheckRun {
+            outcome: Outcome::pass(),
+            checks: vec![
+                CheckRecord::pass("hookah-slop", CheckKind::Slop),
+                CheckRecord::fail("pyscn", CheckKind::Slop, 2),
+                CheckRecord::error("polyscan", CheckKind::Slop, "exit 2"),
+            ],
+        };
+
+        let text = check_json(Path::new("/w"), &run);
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+        assert_eq!(doc["v"], 1);
+        assert_eq!(doc["verdict"], "pass");
+        assert_eq!(doc["checks"][0]["tool"], "hookah-slop");
+        assert_eq!(doc["checks"][0]["status"], "pass");
+        assert_eq!(doc["checks"][1]["tool"], "pyscn");
+        assert_eq!(doc["checks"][1]["status"], "fail");
+        assert_eq!(doc["checks"][1]["findings_count"], 2);
+        assert_eq!(doc["checks"][2]["tool"], "polyscan");
+        assert_eq!(doc["checks"][2]["status"], "error");
+        assert_eq!(doc["checks"][2]["detail"], "exit 2");
     }
 }

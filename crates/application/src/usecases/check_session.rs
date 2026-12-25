@@ -27,19 +27,46 @@ use hookah_domain::path::display_path;
 use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{ChangeSet, ChangedLines, FileRole, Phase, TestRun, mutation_applies};
 use hookah_domain::slop::{
-    SlopMode, clone_findings, hotspot_findings, is_hotspot_rule, regression_notice, score_project,
+    SlopConfig, SlopMode, clone_findings, hotspot_findings, is_hotspot_rule, regression_notice,
+    score_project,
 };
 use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection};
-use hookah_domain::verdict::{Notice, ReportingFilter, Verdict};
+use hookah_domain::verdict::{CheckRecord, Notice, ReportingFilter, Verdict};
 
 use super::baseline::{lookup, probe};
-use super::request::{Outcome, RunLog, StopRequest};
+use super::request::{CheckRun, ExternalSlopContext, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
 use crate::ports::Ports;
 
 struct LocatedChanges {
     located: Vec<(hookah_domain::project::Project, std::path::PathBuf)>,
     errors: Vec<String>,
+}
+
+struct PreparedProject {
+    filter: ReportingFilter,
+    static_targets: Vec<String>,
+    touched: BTreeSet<PathBuf>,
+    tests: Vec<PathBuf>,
+    sources: Vec<PathBuf>,
+    line_counts: Vec<(PathBuf, Option<usize>)>,
+}
+
+struct StopTargets<'a> {
+    static_targets: &'a [String],
+    test_targets: &'a [String],
+    mutant_targets: &'a [String],
+    mutation_skip: Option<&'a hookah_domain::light::Skip>,
+}
+
+impl<'a> StopTargets<'a> {
+    fn for_kind(&self, kind: CheckKind) -> &'a [String] {
+        match kind {
+            CheckKind::Test => self.test_targets,
+            CheckKind::Mutation => self.mutant_targets,
+            _ => self.static_targets,
+        }
+    }
 }
 
 /// Runs the static checks, related tests, and mutation testing for everything changed in the
@@ -120,10 +147,15 @@ impl<'a> CheckSession<'a> {
 
     /// Runs the stop phase. Never panics and never fails on a port error.
     pub fn run(&self, request: &StopRequest) -> Outcome {
+        self.run_detailed(request).outcome
+    }
+
+    /// Runs the stop phase and returns per-check records alongside the verdict.
+    pub fn run_detailed(&self, request: &StopRequest) -> CheckRun {
         let found = match self.collect_changed_files(&request.root) {
             Ok(found) => found,
-            Err(_) if !self.allows(&request.root) => return Outcome::pass(),
-            Err(e) => return Outcome::degraded(format!("reading changes: {e}")),
+            Err(_) if !self.allows(&request.root) => return CheckRun::pass(),
+            Err(e) => return CheckRun::degraded(format!("reading changes: {e}")),
         };
         let mut total = RunLog::default();
         for err in found.errors {
@@ -137,170 +169,244 @@ impl<'a> CheckSession<'a> {
         }
 
         for group in set.groups() {
-            let project = &group.project;
-            let toolchain = match self.ports.detector.detect(project) {
-                Ok(t) => t,
-                Err(e) => {
-                    total.fail(format!("detecting toolchain: {e}"));
-                    continue;
-                }
+            self.run_project(group, request, &mut total);
+        }
+        self.record_clean(&request.root, &found.located);
+        total.finish_detailed(self.report_limit)
+    }
+
+    fn run_project(
+        &self,
+        group: &hookah_domain::session::ProjectChanges,
+        request: &StopRequest,
+        total: &mut RunLog,
+    ) {
+        let project = &group.project;
+        let toolchain = match self.ports.detector.detect(project) {
+            Ok(t) => t,
+            Err(e) => {
+                total.fail(format!("detecting toolchain: {e}"));
+                return;
+            }
+        };
+        let mut log = RunLog::default();
+        let prep = self.prepare_project(project, &group.files, request.session.as_deref());
+        let test_targets = self.select_test_targets(project, &group.files, &mut log);
+        let (mutation, mutant_targets, mutation_skip) =
+            self.select_mutation_targets(project, &toolchain, &prep);
+        let slop_config = self.ports.slop.config_for(project);
+        log.report_missing(&toolchain, |k| match k {
+            CheckKind::Format => false,
+            CheckKind::Test => !test_targets.is_empty(),
+            CheckKind::Mutation => mutation,
+            CheckKind::Slop => {
+                slop_config.mode != SlopMode::Off && slop_config.external.runs_in(Phase::Stop)
+            }
+            _ => true,
+        });
+        let targets = StopTargets {
+            static_targets: &prep.static_targets,
+            test_targets: &test_targets,
+            mutant_targets: &mutant_targets,
+            mutation_skip: mutation_skip.as_ref(),
+        };
+        self.run_stop_tools(project, &toolchain, &targets, &mut log);
+        log.filter(&prep.filter, &project.root, &request.display_root);
+        let slop_index = self.check_slop(
+            project,
+            &slop_config,
+            &prep.touched,
+            &prep.filter,
+            &request.display_root,
+            &mut log,
+        );
+        if slop_config.mode != SlopMode::Off {
+            let ctx = ExternalSlopContext {
+                ports: &self.ports,
+                project,
+                phase: Phase::Stop,
+                targets: &prep.static_targets,
+                filter: &prep.filter,
+                mode: slop_config.mode,
+                display_root: &request.display_root,
+                limit: self.report_limit,
             };
-            let mut log = RunLog::default();
+            log.run_external_slop_tools(&ctx, &toolchain, &slop_config.external);
+        }
+        let project_outcome = log.clone().finish(self.report_limit);
+        record(
+            &self.ports,
+            &project.root,
+            Phase::Stop,
+            &project_outcome.verdict,
+            slop_index,
+        );
+        total.absorb(log);
+    }
 
-            // Changed lines drive both the reporting filter and the file roles.
-            let mut filter = ReportingFilter::new();
-            if let Some(baseline) = lookup(&self.ports, project, request.session.as_deref(), false)
-            {
-                filter = filter.with_baseline(baseline);
+    fn prepare_project(
+        &self,
+        project: &Project,
+        files: &BTreeSet<PathBuf>,
+        session: Option<&str>,
+    ) -> PreparedProject {
+        let mut filter = ReportingFilter::new();
+        if let Some(baseline) = lookup(&self.ports, project, session, false) {
+            filter = filter.with_baseline(baseline);
+        }
+        let mut prep = PreparedProject {
+            filter,
+            static_targets: Vec::new(),
+            touched: BTreeSet::new(),
+            tests: Vec::new(),
+            sources: Vec::new(),
+            line_counts: Vec::new(),
+        };
+        for file in files {
+            let Ok(rel) = project.relative(file) else {
+                continue;
+            };
+            prep.static_targets.push(rel.to_string_lossy().into_owned());
+            let lines = self.ports.changes.changed_lines(&project.root, file).ok();
+            let fallback = ChangedLines::All;
+            let role =
+                self.ports
+                    .detector
+                    .classify(project, file, lines.as_ref().unwrap_or(&fallback));
+            match role {
+                FileRole::Test => prep.tests.push(file.clone()),
+                FileRole::Source => prep.sources.push(file.clone()),
             }
-            let mut static_targets = Vec::new();
-            let mut touched = BTreeSet::new();
-            let (mut tests, mut sources) = (Vec::new(), Vec::new());
-            let mut line_counts = Vec::new();
-            for file in &group.files {
-                let Ok(rel) = project.relative(file) else {
-                    continue;
-                };
-                static_targets.push(rel.to_string_lossy().into_owned());
-                let lines = self.ports.changes.changed_lines(&project.root, file).ok();
-                let fallback = ChangedLines::All;
-                let role = self.ports.detector.classify(
-                    project,
-                    file,
-                    lines.as_ref().unwrap_or(&fallback),
-                );
-                match role {
-                    FileRole::Test => tests.push(file.clone()),
-                    FileRole::Source => sources.push(file.clone()),
-                }
-                line_counts.push((file.clone(), lines.as_ref().and_then(ChangedLines::count)));
-                if let Some(lines) = lines {
-                    filter.track(&rel, lines);
-                }
-                touched.insert(rel);
+            prep.line_counts
+                .push((file.clone(), lines.as_ref().and_then(ChangedLines::count)));
+            if let Some(lines) = lines {
+                prep.filter.track(&rel, lines);
             }
+            prep.touched.insert(rel);
+        }
+        prep
+    }
 
-            let changed: Vec<_> = group.files.iter().cloned().collect();
-            let test_targets = match self.ports.detector.select_tests(project, &changed) {
-                Ok(TestSelection::Targets(t)) => match self.budgets.admit_tests(t.len()) {
-                    Admission::Run => t,
-                    Admission::Off => vec![],
-                    Admission::Skip(skip) => {
-                        log.skipped(&skip);
-                        vec![]
-                    }
-                },
-                Ok(TestSelection::None) => vec![],
-                Err(e) => {
-                    log.fail(format!("selecting tests: {e}"));
+    fn select_test_targets(
+        &self,
+        project: &Project,
+        files: &BTreeSet<PathBuf>,
+        log: &mut RunLog,
+    ) -> Vec<String> {
+        let changed: Vec<_> = files.iter().cloned().collect();
+        match self.ports.detector.select_tests(project, &changed) {
+            Ok(TestSelection::Targets(t)) => match self.budgets.admit_tests(t.len()) {
+                Admission::Run => t,
+                Admission::Off => vec![],
+                Admission::Skip(skip) => {
+                    log.skipped(&skip);
                     vec![]
                 }
-            };
-
-            let mutation = mutation_applies(
-                std::iter::repeat_n(FileRole::Test, tests.len())
-                    .chain(std::iter::repeat_n(FileRole::Source, sources.len())),
-            );
-            let mut mutant_targets = if mutation {
-                match self
-                    .ports
-                    .detector
-                    .select_mutants(project, &tests, &sources)
-                {
-                    MutationSelection::Targets(t) => t,
-                    MutationSelection::None => vec![],
-                }
-            } else {
+            },
+            Ok(TestSelection::None) => vec![],
+            Err(e) => {
+                log.fail(format!("selecting tests: {e}"));
                 vec![]
-            };
+            }
+        }
+    }
 
-            // Mutation is skipped, with a notice once it would have run, for a large change.
-            let mut mutation_skip = None;
-            if !mutant_targets.is_empty() && toolchain.of_kind(CheckKind::Mutation).next().is_some()
+    fn select_mutation_targets(
+        &self,
+        project: &Project,
+        toolchain: &hookah_domain::toolchain::Toolchain,
+        prep: &PreparedProject,
+    ) -> (bool, Vec<String>, Option<hookah_domain::light::Skip>) {
+        let mutation = mutation_applies(
+            std::iter::repeat_n(FileRole::Test, prep.tests.len())
+                .chain(std::iter::repeat_n(FileRole::Source, prep.sources.len())),
+        );
+        let mut targets = if mutation {
+            match self
+                .ports
+                .detector
+                .select_mutants(project, &prep.tests, &prep.sources)
             {
-                let lines = self.changed_line_total(&line_counts);
-                match self.budgets.admit_mutation(line_counts.len(), lines) {
-                    Admission::Run => {}
-                    Admission::Off => mutant_targets.clear(),
-                    Admission::Skip(skip) => {
-                        mutant_targets.clear();
-                        mutation_skip = Some(skip);
-                    }
+                MutationSelection::Targets(t) => t,
+                MutationSelection::None => vec![],
+            }
+        } else {
+            vec![]
+        };
+        let mut skip_notice = None;
+        if !targets.is_empty() && toolchain.of_kind(CheckKind::Mutation).next().is_some() {
+            let lines = self.changed_line_total(&prep.line_counts);
+            match self.budgets.admit_mutation(prep.line_counts.len(), lines) {
+                Admission::Run => {}
+                Admission::Off => targets.clear(),
+                Admission::Skip(skip) => {
+                    targets.clear();
+                    skip_notice = Some(skip);
                 }
             }
+        }
+        (mutation, targets, skip_notice)
+    }
 
-            log.report_missing(&toolchain, |k| match k {
-                CheckKind::Format => false,
-                CheckKind::Test => !test_targets.is_empty(),
-                CheckKind::Mutation => mutation,
-                _ => true,
-            });
-            let mut test_run = TestRun::NotRun;
-            for &kind in Phase::Stop.check_kinds() {
-                if kind == CheckKind::Mutation && !test_run.allows_mutation() {
+    fn run_stop_tools(
+        &self,
+        project: &Project,
+        toolchain: &hookah_domain::toolchain::Toolchain,
+        targets: &StopTargets<'_>,
+        log: &mut RunLog,
+    ) {
+        let mut test_run = TestRun::NotRun;
+        for &kind in Phase::Stop.check_kinds() {
+            if kind == CheckKind::Mutation {
+                if !test_run.allows_mutation() {
                     continue;
                 }
-                if kind == CheckKind::Mutation
-                    && let Some(skip) = &mutation_skip
-                {
+                if let Some(skip) = targets.mutation_skip {
                     log.skipped(skip);
                     continue;
                 }
-                let targets = match kind {
-                    CheckKind::Test => &test_targets,
-                    CheckKind::Mutation => &mutant_targets,
-                    _ => &static_targets,
-                };
-                if targets.is_empty() {
-                    continue;
-                }
-                let (found_before, failed_before) = (log.findings.len(), log.failure_count());
-                let mut ran = false;
-                for tool in toolchain.of_kind(kind) {
-                    ran = true;
-                    log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
-                }
-                if kind == CheckKind::Test {
-                    let errors = log.findings[found_before..]
-                        .iter()
-                        .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
-                    test_run = TestRun::observe(ran, errors, log.failure_count() > failed_before);
-                }
             }
-
-            log.filter(&filter, &project.root, &request.display_root);
-            let slop_index =
-                self.check_slop(project, &touched, &filter, &request.display_root, &mut log);
-            let project_outcome = log.clone().finish(self.report_limit);
-            record(
-                &self.ports,
-                &project.root,
-                Phase::Stop,
-                &project_outcome.verdict,
-                slop_index,
-            );
-            total.absorb(log);
+            let kind_targets = targets.for_kind(kind);
+            if kind_targets.is_empty() {
+                continue;
+            }
+            let (found_before, failed_before) = (log.findings.len(), log.failure_count());
+            let mut ran = false;
+            for tool in toolchain.of_kind(kind) {
+                ran = true;
+                log.run_tool(&self.ports, project, Phase::Stop, tool, kind_targets);
+            }
+            if kind == CheckKind::Test {
+                let errors = log.findings[found_before..]
+                    .iter()
+                    .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
+                test_run = TestRun::observe(ran, errors, log.failure_count() > failed_before);
+            }
         }
-        self.record_clean(&request.root, &found.located);
-        total.finish(self.report_limit)
     }
 
     fn check_slop(
         &self,
         project: &Project,
+        config: &SlopConfig,
         touched: &BTreeSet<PathBuf>,
         filter: &ReportingFilter,
         display_root: &Path,
         log: &mut RunLog,
     ) -> Option<u8> {
-        let config = self.ports.slop.config_for(project);
         if config.mode == SlopMode::Off {
             return None;
         }
-        let project_slop = match self.ports.slop.analyze_project(project, &config) {
+        let project_slop = match self.ports.slop.analyze_project(project, config) {
             Ok(project_slop) => project_slop,
             Err(e) => {
-                log.fail(format!("slop: {e}"));
+                let detail = format!("slop: {e}");
+                log.checks.push(CheckRecord::error(
+                    "hookah-slop",
+                    CheckKind::Slop,
+                    detail.clone(),
+                ));
+                log.fail(detail);
                 return None;
             }
         };
@@ -331,6 +437,15 @@ impl<'a> CheckSession<'a> {
         }
         let mut findings = filter.apply(discrete);
         findings.extend(hotspots);
+        let regression =
+            snapshot.and_then(|before| regression_notice(before, &score, &config.thresholds));
+        let count = findings.len() + usize::from(regression.is_some());
+        let record = if count == 0 {
+            CheckRecord::pass("hookah-slop", CheckKind::Slop)
+        } else {
+            CheckRecord::fail("hookah-slop", CheckKind::Slop, count)
+        };
+        log.checks.push(record);
         log.report_slop(
             config.mode,
             findings,
@@ -338,22 +453,8 @@ impl<'a> CheckSession<'a> {
             display_root,
             self.report_limit,
         );
-        if let Some(message) =
-            snapshot.and_then(|before| regression_notice(before, &score, &config.thresholds))
-        {
-            match config.mode {
-                SlopMode::Off => {}
-                SlopMode::Warn => log.notices.push(Notice::Advisory(message)),
-                SlopMode::Block => log.findings.push(
-                    Finding::new(
-                        CheckKind::Slop,
-                        Severity::Warning,
-                        Location::file(display_path(&project.root, display_root)),
-                        message,
-                    )
-                    .with_rule("slop/regression"),
-                ),
-            }
+        if let Some(message) = regression {
+            report_regression(config.mode, message, &project.root, display_root, log);
         }
         Some(score.index)
     }
@@ -404,6 +505,28 @@ impl<'a> CheckSession<'a> {
                 );
             }
         }
+    }
+}
+
+fn report_regression(
+    mode: SlopMode,
+    message: String,
+    project_root: &Path,
+    display_root: &Path,
+    log: &mut RunLog,
+) {
+    match mode {
+        SlopMode::Off => {}
+        SlopMode::Warn => log.notices.push(Notice::Advisory(message)),
+        SlopMode::Block => log.findings.push(
+            Finding::new(
+                CheckKind::Slop,
+                Severity::Warning,
+                Location::file(display_path(project_root, display_root)),
+                message,
+            )
+            .with_rule("slop/regression"),
+        ),
     }
 }
 
@@ -1512,6 +1635,119 @@ mod tests {
         assert_eq!(
             w.expanded_calls.borrow().as_slice(),
             [("ty".into(), vec!["check".into()])]
+        );
+    }
+
+    #[test]
+    fn stop_phase_runs_builtin_and_external_slop_with_baseline_filtering() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.files = vec!["/r/src/a.py".into()];
+        w.slop_config.mode = SlopMode::Block;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.py".into(),
+            ..Default::default()
+        }];
+        let old = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("src/a.py", 3),
+            "legacy has high complexity (21)",
+        )
+        .with_rule("pyscn/complexity");
+        let fresh = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("src/a.py", 45),
+            "dead code in dispatch: unreachable_after_return",
+        )
+        .with_rule("pyscn/dead-code");
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::from_findings(std::slice::from_ref(&old))),
+        );
+        w.findings.insert("pyscn".into(), vec![old, fresh]);
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request);
+
+        assert_eq!(w.calls(), ["pyscn src/a.py"]);
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[1].findings_count, 1);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(r) if r.lines() == ["src/a.py:45: [slop] dead code in dispatch: unreachable_after_return [pyscn/dead-code]"]
+        ));
+    }
+
+    #[test]
+    fn stop_phase_external_slop_warn_mode_is_advisory_and_errors_degrade_open() {
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut warn_world = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        warn_world.files = vec!["/r/src/a.rs".into()];
+        warn_world.slop_config.mode = SlopMode::Warn;
+        warn_world.findings.insert(
+            "polyscan".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("src/a.rs", 9),
+                    "run has high complexity (24)",
+                )
+                .with_rule("polyscan/complexity"),
+            ],
+        );
+
+        let warn_run =
+            CheckSession::new(warn_world.ports(), 20).run_detailed(&StopRequest::new("/r"));
+
+        assert_eq!(warn_run.outcome.verdict, Verdict::Pass);
+        assert_eq!(warn_run.checks[1].status, CheckStatus::Fail);
+        assert_eq!(
+            warn_run.outcome.notices,
+            [Notice::Advisory(
+                "src/a.rs:9: [slop] run has high complexity (24) [polyscan/complexity]".into()
+            )]
+        );
+
+        let mut err_world = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        err_world.files = vec!["/r/src/a.rs".into()];
+        err_world.slop_config.mode = SlopMode::Block;
+        err_world.parse_fails.insert(
+            "polyscan".into(),
+            "polyscan analysis error (exit 2): bad config".into(),
+        );
+
+        let err_run =
+            CheckSession::new(err_world.ports(), 20).run_detailed(&StopRequest::new("/r"));
+
+        assert_eq!(err_run.checks[1].status, CheckStatus::Error);
+        assert!(
+            matches!(err_run.outcome.verdict, Verdict::Degraded(ref msg) if msg.contains("exit 2"))
+        );
+
+        let mut timeout_world =
+            World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        timeout_world.files = vec!["/r/src/a.rs".into()];
+        timeout_world.slop_config.mode = SlopMode::Block;
+        timeout_world.timeouts.push("polyscan".into());
+
+        let timeout_run =
+            CheckSession::new(timeout_world.ports(), 20).run_detailed(&StopRequest::new("/r"));
+
+        assert_eq!(timeout_run.checks[1].status, CheckStatus::Timeout);
+        assert!(
+            matches!(timeout_run.outcome.verdict, Verdict::Degraded(ref msg) if msg.contains("timed out"))
         );
     }
 }

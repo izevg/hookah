@@ -322,6 +322,28 @@ overrides.
 `slop: warn (default)`. It also shows the highest-precedence source that supplied a slop
 setting, when present.
 
+### External analyzers (`[slop.external]`)
+
+Configure external sloppiness analyzers (`pyscn` for Python; `polyscan` for Node, Rust, and Java)
+under `[slop.external]` in `.hookah.toml`, `.hookah.local.toml`, or the user config, or under
+`[project.slop.external]` in a matching `[[project]]` section:
+
+```toml
+[slop.external]
+enabled = true
+engines = ["pyscn", "polyscan"]
+phase = "stop"
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Auto-detect installed external engines configured by the project. Set `false` to disable all external sloppiness engines. |
+| `engines` | unset | Optional allowlist (`["pyscn"]`, `["polyscan"]`, or both). When set, an installed matching engine activates even without `.pyscn.toml` or `polyscan.toml`. An empty list `[]` disables all external engines. |
+| `phase` | `"stop"` | `"stop"` runs external engines only in the stop phase (keeping edit hooks fast). `"both"` runs them in both edit and stop phases. |
+
+`[slop.external]` follows the same layering precedence as `[slop]`. Setting `[slop].profile`
+resets built-in rules and thresholds without clearing `[slop.external]` settings.
+
 ## The `[update]` table: self-update
 
 hookah checks for a newer official release at a session start and installs it by itself (see

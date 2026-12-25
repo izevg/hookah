@@ -73,6 +73,78 @@ pub struct SlopSection {
     pub profile: Option<String>,
     pub thresholds: Option<SlopThresholdsSection>,
     pub rules: Option<SlopRulesSection>,
+    pub external: Option<SlopExternalSection>,
+}
+
+/// External sloppiness analyzer settings provided by a single config layer.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SlopExternalSection {
+    pub enabled: Option<bool>,
+    pub engines: Option<Vec<String>>,
+    pub phase: Option<String>,
+}
+
+impl SlopExternalSection {
+    pub(super) fn apply(
+        self,
+        target: &mut hookah_domain::slop::ExternalSlopConfig,
+        source: &str,
+        warnings: &mut Vec<String>,
+    ) -> bool {
+        let mut applied = false;
+        if let Some(enabled) = self.enabled {
+            target.enabled = enabled;
+            applied = true;
+        }
+        if let Some(raw_engines) = self.engines {
+            applied |= apply_engines(target, raw_engines, source, warnings);
+        }
+        if let Some(phase) = self.phase {
+            applied |= apply_phase(target, &phase, source, warnings);
+        }
+        applied
+    }
+}
+
+fn apply_engines(
+    target: &mut hookah_domain::slop::ExternalSlopConfig,
+    raw_engines: Vec<String>,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let had_entries = !raw_engines.is_empty();
+    let mut parsed = Vec::new();
+    for raw in raw_engines {
+        match hookah_domain::slop::ExternalSlopEngine::from_name(raw.trim()) {
+            Some(engine) if !parsed.contains(&engine) => parsed.push(engine),
+            Some(_) => {}
+            None => warnings.push(format!(
+                "{source}: invalid slop.external.engines entry {raw:?}; ignoring it"
+            )),
+        }
+    }
+    if !had_entries || !parsed.is_empty() {
+        target.engines = Some(parsed);
+        return true;
+    }
+    false
+}
+
+fn apply_phase(
+    target: &mut hookah_domain::slop::ExternalSlopConfig,
+    raw: &str,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if let Some(phase) = hookah_domain::slop::ExternalSlopPhase::from_name(raw.trim()) {
+        target.phase = phase;
+        return true;
+    }
+    warnings.push(format!(
+        "{source}: invalid slop.external.phase {raw:?}; ignoring it"
+    ));
+    false
 }
 
 macro_rules! slop_overrides {

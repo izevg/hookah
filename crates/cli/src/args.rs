@@ -57,6 +57,10 @@ pub enum Command {
         /// directory.
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+
+        /// Print one JSON report with per-check records instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Audit source sloppiness and optionally enforce score limits.
     Slop(SlopArgs),
@@ -637,12 +641,22 @@ mod tests {
                 paths,
                 changed,
                 root,
+                json,
             } => {
-                assert!(paths.is_empty() && changed);
+                assert!(paths.is_empty() && changed && !json);
                 assert_eq!(root, Some(PathBuf::from("d")));
             }
             other => panic!("expected check, got {other:?}"),
         }
+        let cli = Cli::try_parse_from(["hookah", "check", "--changed", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Check {
+                changed: true,
+                json: true,
+                ..
+            }
+        ));
     }
 
     #[test]

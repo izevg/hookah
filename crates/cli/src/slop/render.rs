@@ -15,7 +15,7 @@ pub(super) fn report(
     let findings = Report::new(audit.findings.clone(), limit).map_or_else(Vec::new, |r| r.lines());
     if json {
         let row_count = top.unwrap_or(audit.files.len()).min(audit.files.len());
-        render_json(audit, &audit.files[..row_count], findings)
+        render_json(audit, &audit.files[..row_count], findings, limit)
     } else {
         let show_tests = include_tests || audit.files.iter().all(|file| file.is_test);
         let files: Vec<_> = audit
@@ -24,11 +24,16 @@ pub(super) fn report(
             .filter(|file| show_tests || !file.is_test)
             .take(top.unwrap_or(10))
             .collect();
-        render_text(audit, &files, findings)
+        render_text(audit, &files, findings, limit)
     }
 }
 
-fn render_json(audit: &SlopAudit, files: &[FileAudit], findings: Vec<String>) -> String {
+fn render_json(
+    audit: &SlopAudit,
+    files: &[FileAudit],
+    findings: Vec<String>,
+    limit: usize,
+) -> String {
     let dimensions: Vec<_> = audit
         .score
         .dimensions
@@ -56,7 +61,7 @@ fn render_json(audit: &SlopAudit, files: &[FileAudit], findings: Vec<String>) ->
             })
         })
         .collect();
-    let doc = json!({
+    let mut doc = json!({
         "v": 1,
         "root": slashed(&audit.root),
         "scoring_version": audit.score.scoring_version,
@@ -68,10 +73,34 @@ fn render_json(audit: &SlopAudit, files: &[FileAudit], findings: Vec<String>) ->
         "files": files,
         "findings": findings,
     });
+    if !audit.external.is_empty() {
+        let external: Vec<_> = audit
+            .external
+            .iter()
+            .map(|entry| {
+                let rendered =
+                    Report::new(entry.findings.clone(), limit).map_or_else(Vec::new, |r| r.lines());
+                json!({
+                    "engine": entry.engine,
+                    "status": entry.status.name(),
+                    "health_score": entry.health_score,
+                    "findings_count": entry.findings_count,
+                    "findings": rendered,
+                    "detail": entry.detail,
+                })
+            })
+            .collect();
+        doc["external"] = json!(external);
+    }
     format!("{doc}\n")
 }
 
-fn render_text(audit: &SlopAudit, files: &[&FileAudit], findings: Vec<String>) -> String {
+fn render_text(
+    audit: &SlopAudit,
+    files: &[&FileAudit],
+    findings: Vec<String>,
+    limit: usize,
+) -> String {
     let partial = if audit.score.partial {
         " [partial]"
     } else {
@@ -120,7 +149,40 @@ fn render_text(audit: &SlopAudit, files: &[&FileAudit], findings: Vec<String>) -
             let _ = writeln!(output, "{finding}");
         }
     }
+    render_external_text(&audit.external, limit, &mut output);
     output
+}
+
+fn render_external_text(
+    external: &[hookah_domain::slop::ExternalSlopReport],
+    limit: usize,
+    output: &mut String,
+) {
+    if external.is_empty() {
+        return;
+    }
+    output.push_str("\nExternal analyzers:\n");
+    for entry in external {
+        let score = entry
+            .health_score
+            .map_or_else(String::new, |s| format!(", health {s}/100"));
+        let detail = entry
+            .detail
+            .as_deref()
+            .map_or_else(String::new, |d| format!(" ({d})"));
+        let _ = writeln!(
+            output,
+            "  {}: {}{score}, {} findings{detail}",
+            entry.engine,
+            entry.status.name(),
+            entry.findings_count
+        );
+        if let Some(report) = Report::new(entry.findings.clone(), limit) {
+            for line in report.lines() {
+                let _ = writeln!(output, "    {line}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +220,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            external: Vec::new(),
             previous_index: None,
             gate_failures: Vec::new(),
         }
@@ -220,5 +283,49 @@ mod tests {
             }])
         );
         assert_eq!(capped["findings"], doc["findings"]);
+        assert!(doc.get("external").is_none());
+    }
+
+    #[test]
+    fn external_breakdown_renders_in_json_and_text_when_present() {
+        use hookah_domain::finding::{Finding, Location, Severity};
+        use hookah_domain::slop::ExternalSlopReport;
+        use hookah_domain::toolchain::CheckKind;
+        use hookah_domain::verdict::CheckStatus;
+
+        let mut audit = audit();
+        audit.external = vec![ExternalSlopReport {
+            engine: "pyscn".into(),
+            status: CheckStatus::Fail,
+            health_score: Some(68),
+            findings_count: 1,
+            findings: vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("pkg/a.py", 3),
+                    "dispatch has high complexity (21)",
+                )
+                .with_rule("pyscn/complexity"),
+            ],
+            detail: None,
+        }];
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&report(&audit, true, None, false, 10)).unwrap();
+        let text = report(&audit, false, Some(0), false, 10);
+
+        assert_eq!(doc["v"], 1);
+        assert_eq!(doc["external"][0]["engine"], "pyscn");
+        assert_eq!(doc["external"][0]["status"], "fail");
+        assert_eq!(doc["external"][0]["health_score"], 68);
+        assert_eq!(doc["external"][0]["findings_count"], 1);
+        assert_eq!(
+            doc["external"][0]["findings"][0],
+            "pkg/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]"
+        );
+        assert!(text.contains("External analyzers:\n"));
+        assert!(text.contains("pyscn: fail, health 68/100, 1 findings"));
+        assert!(text.contains("[pyscn/complexity]"));
     }
 }

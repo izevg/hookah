@@ -75,26 +75,7 @@ impl<'a> ComputeBaseline<'a> {
                 log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
             }
         }
-        let slop_config = self.ports.slop.config_for(&project);
-        let mut slop_snapshot = None;
-        if slop_config.mode != SlopMode::Off {
-            match self.ports.slop.analyze_project(&project, &slop_config) {
-                Ok(project_slop) => {
-                    ran = true;
-                    slop_snapshot = Some(snapshot_from_project(
-                        &project_slop,
-                        &slop_config.thresholds,
-                    ));
-                    log.findings
-                        .extend(project_slop.files.into_iter().flat_map(|file| {
-                            file.findings
-                                .into_iter()
-                                .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
-                        }));
-                }
-                Err(e) => log.fail(format!("slop: {e}")),
-            }
-        }
+        let slop_snapshot = self.collect_slop(&project, &toolchain, &mut log, &mut ran);
         // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
@@ -107,6 +88,44 @@ impl<'a> ComputeBaseline<'a> {
             Some(snapshot) => baseline.with_slop(snapshot),
             None => baseline,
         })
+    }
+
+    fn collect_slop(
+        &self,
+        project: &hookah_domain::project::Project,
+        toolchain: &hookah_domain::toolchain::Toolchain,
+        log: &mut RunLog,
+        ran: &mut bool,
+    ) -> Option<hookah_domain::slop::SlopSnapshot> {
+        let slop_config = self.ports.slop.config_for(project);
+        if slop_config.mode == SlopMode::Off {
+            return None;
+        }
+        let mut slop_snapshot = None;
+        match self.ports.slop.analyze_project(project, &slop_config) {
+            Ok(project_slop) => {
+                *ran = true;
+                slop_snapshot = Some(snapshot_from_project(
+                    &project_slop,
+                    &slop_config.thresholds,
+                ));
+                log.findings
+                    .extend(project_slop.files.into_iter().flat_map(|file| {
+                        file.findings
+                            .into_iter()
+                            .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
+                    }));
+            }
+            Err(e) => log.fail(format!("slop: {e}")),
+        }
+        if slop_config.external.enabled {
+            for tool in toolchain.of_kind(CheckKind::Slop) {
+                *ran = true;
+                let targets = self.ports.detector.baseline_targets(project, tool);
+                log.run_tool(&self.ports, project, Phase::Stop, tool, &targets);
+            }
+        }
+        slop_snapshot
     }
 }
 
@@ -270,5 +289,29 @@ mod tests {
             w.expanded_calls.borrow().as_slice(),
             [("ty".into(), vec!["check".into()])]
         );
+    }
+
+    #[test]
+    fn baseline_captures_external_slop_findings_alongside_native_slop() {
+        use hookah_domain::slop::SlopMode;
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Warn;
+        let existing = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("src/a.py", 3),
+            "legacy has high complexity (21)",
+        )
+        .with_rule("pyscn/complexity");
+        w.findings.insert("pyscn".into(), vec![existing.clone()]);
+
+        run(&w).unwrap();
+
+        let BaselineState::Ready(base) = w.baseline_state("s") else {
+            panic!("expected ready baseline");
+        };
+        assert_eq!(w.calls(), ["pyscn ."]);
+        assert_eq!(base.count(&Fingerprint::of(&existing)), 1);
     }
 }

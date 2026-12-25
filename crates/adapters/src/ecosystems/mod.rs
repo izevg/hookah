@@ -9,6 +9,7 @@
 
 mod baseline;
 pub mod cache;
+pub mod external_slop;
 pub mod java;
 pub mod node;
 mod output;
@@ -18,6 +19,7 @@ pub mod rust;
 #[cfg(test)]
 mod testing;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
@@ -25,8 +27,9 @@ use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
 
+use crate::config::env::{self, Host};
 use cache::{CacheConfig, Origin, detect_cached};
 use java::JavaEcosystem;
 use node::NodeEcosystem;
@@ -35,7 +38,6 @@ use python::PythonEcosystem;
 use rust::RustEcosystem;
 
 /// Registry of all ecosystem detectors.
-#[derive(Debug)]
 pub struct Ecosystems {
     java: JavaEcosystem,
     node: NodeEcosystem,
@@ -43,6 +45,15 @@ pub struct Ecosystems {
     php: PhpEcosystem,
     rust: RustEcosystem,
     cache: CacheConfig,
+    host: Host,
+}
+
+impl fmt::Debug for Ecosystems {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ecosystems")
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ecosystems {
@@ -53,6 +64,11 @@ impl Ecosystems {
 
     /// Creates the registry with an explicit cache configuration.
     pub fn with_cache(cache: CacheConfig) -> Self {
+        Self::with_cache_and_host(cache, Host::from_process())
+    }
+
+    /// Creates the registry with explicit cache and host environment lookup.
+    pub fn with_cache_and_host(cache: CacheConfig, host: Host) -> Self {
         Self {
             java: JavaEcosystem::new(),
             node: NodeEcosystem::new(),
@@ -60,6 +76,7 @@ impl Ecosystems {
             php: PhpEcosystem,
             rust: RustEcosystem::with_cache(cache.clone()),
             cache,
+            host,
         }
     }
 
@@ -70,18 +87,30 @@ impl Ecosystems {
     /// another ecosystem, give it a `detection_inputs` and `derived_inputs` like Rust's and add an
     /// arm here.
     pub fn detect_traced(&self, project: &Project) -> Result<(Toolchain, Origin), PortError> {
-        if project.ecosystem != Ecosystem::Rust || !self.cache.enabled() {
-            return Ok((self.detect_uncached(project)?, Origin::Off));
-        }
-        detect_cached(
-            &self.cache,
-            project,
-            &self.rust.detection_inputs(project),
-            || {
-                let toolchain = self.detect_uncached(project)?;
-                Ok((toolchain, self.rust.derived_inputs(project)))
-            },
-        )
+        let (mut toolchain, origin) =
+            if project.ecosystem != Ecosystem::Rust || !self.cache.enabled() {
+                (self.detect_uncached(project)?, Origin::Off)
+            } else {
+                detect_cached(
+                    &self.cache,
+                    project,
+                    &self.rust.detection_inputs(project),
+                    || {
+                        let toolchain = self.detect_uncached(project)?;
+                        Ok((toolchain, self.rust.derived_inputs(project)))
+                    },
+                )?
+            };
+        let external_config = env::resolve(&project.root, &self.host).slop.config.external;
+        let path_dirs = (self.host.var)("PATH")
+            .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let uv_env = (self.host.var)("UV_PROJECT_ENVIRONMENT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let extra = external_slop::detect(project, &external_config, &path_dirs, uv_env.as_deref());
+        toolchain.extend(extra.tools, extra.missing);
+        Ok((toolchain, origin))
     }
 
     fn detect_uncached(&self, project: &Project) -> Result<Toolchain, PortError> {
@@ -168,6 +197,9 @@ impl ToolchainDetector for Ecosystems {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
+        if tool.kind == CheckKind::Slop && external_slop::is_external_tool(&tool.name) {
+            return external_slop::parse(project, tool, output);
+        }
         match project.ecosystem {
             Ecosystem::Java => self.java.parse(project, tool, output),
             Ecosystem::Rust => self.rust.parse(project, tool, output),

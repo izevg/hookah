@@ -41,6 +41,12 @@ impl Toolchain {
         self
     }
 
+    /// Appends additional tools and missing-tool notices to this toolchain.
+    pub fn extend(&mut self, tools: Vec<Tool>, missing: Vec<MissingTool>) {
+        self.tools.extend(tools);
+        self.missing.extend(missing);
+    }
+
     /// Heads-ups about how the tools run. Use cases turn each into a non-blocking notice.
     pub fn notes(&self) -> &[ToolNote] {
         &self.notes

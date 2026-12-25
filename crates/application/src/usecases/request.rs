@@ -17,9 +17,9 @@ use hookah_domain::light::Skip;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
-use hookah_domain::slop::SlopMode;
+use hookah_domain::slop::{ExternalSlopConfig, SlopMode};
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
-use hookah_domain::verdict::{Notice, Report, ReportingFilter, Verdict};
+use hookah_domain::verdict::{CheckRecord, Notice, Report, ReportingFilter, Verdict};
 
 use crate::ports::Ports;
 
@@ -139,11 +139,51 @@ impl Outcome {
     }
 }
 
-/// Collects findings, notices, and failures while tools run.
+/// Detailed execution result pairing the verdict [`Outcome`] with per-check records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    /// The verdict and agent notices.
+    pub outcome: Outcome,
+    /// Per-tool and built-in analyzer execution records.
+    pub checks: Vec<CheckRecord>,
+}
+
+impl CheckRun {
+    /// Clean pass with no checks recorded.
+    pub fn pass() -> Self {
+        Self {
+            outcome: Outcome::pass(),
+            checks: vec![],
+        }
+    }
+
+    /// Degraded run with no checks recorded.
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self {
+            outcome: Outcome::degraded(reason),
+            checks: vec![],
+        }
+    }
+}
+
+/// Shared inputs for running an external sloppiness tool in a hook phase.
+pub(crate) struct ExternalSlopContext<'a> {
+    pub ports: &'a Ports<'a>,
+    pub project: &'a Project,
+    pub phase: Phase,
+    pub targets: &'a [String],
+    pub filter: &'a ReportingFilter,
+    pub mode: SlopMode,
+    pub display_root: &'a Path,
+    pub limit: usize,
+}
+
+/// Collects findings, notices, check records, and failures while tools run.
 #[derive(Default, Clone)]
 pub(crate) struct RunLog {
     pub findings: Vec<Finding>,
     pub notices: Vec<Notice>,
+    pub checks: Vec<CheckRecord>,
     failures: Vec<String>,
 }
 
@@ -185,18 +225,103 @@ impl RunLog {
     ) {
         let scoped = tool.for_phase(phase);
         for tool in &ports.detector.specialize(project, &scoped, targets) {
-            match ports.runner.run(&tool.command, targets) {
-                Err(e) => self.fail(format!("{}: {e}", tool.name)),
-                Ok(out) if out.timed_out => self.fail(format!(
+            if let Some(found) = self.execute_tool(ports, project, tool, targets) {
+                let record = if found.is_empty() {
+                    CheckRecord::pass(&tool.name, tool.kind)
+                } else {
+                    CheckRecord::fail(&tool.name, tool.kind, found.len())
+                };
+                self.checks.push(record);
+                self.findings.extend(found);
+            }
+        }
+    }
+
+    /// Runs external sloppiness tools for `ctx.phase` when enabled by `config`.
+    pub fn run_external_slop_tools(
+        &mut self,
+        ctx: &ExternalSlopContext<'_>,
+        toolchain: &Toolchain,
+        config: &ExternalSlopConfig,
+    ) {
+        if !config.runs_in(ctx.phase) {
+            if config.enabled {
+                for tool in toolchain.of_kind(CheckKind::Slop) {
+                    self.checks.push(CheckRecord::skipped(
+                        &tool.name,
+                        CheckKind::Slop,
+                        "configured for stop phase only",
+                    ));
+                }
+            }
+            return;
+        }
+        if ctx.targets.is_empty() {
+            return;
+        }
+        for tool in toolchain.of_kind(CheckKind::Slop) {
+            let scoped = tool.for_phase(ctx.phase);
+            for tool in &ctx
+                .ports
+                .detector
+                .specialize(ctx.project, &scoped, ctx.targets)
+            {
+                if let Some(found) = self.execute_tool(ctx.ports, ctx.project, tool, ctx.targets) {
+                    let filtered = ctx.filter.apply(found);
+                    let record = if filtered.is_empty() {
+                        CheckRecord::pass(&tool.name, CheckKind::Slop)
+                    } else {
+                        CheckRecord::fail(&tool.name, CheckKind::Slop, filtered.len())
+                    };
+                    self.checks.push(record);
+                    self.report_slop(
+                        ctx.mode,
+                        filtered,
+                        &ctx.project.root,
+                        ctx.display_root,
+                        ctx.limit,
+                    );
+                }
+            }
+        }
+    }
+
+    fn execute_tool(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Option<Vec<Finding>> {
+        match ports.runner.run(&tool.command, targets) {
+            Err(e) => {
+                let detail = format!("{}: {e}", tool.name);
+                self.checks
+                    .push(CheckRecord::error(&tool.name, tool.kind, detail.clone()));
+                self.fail(detail);
+                None
+            }
+            Ok(out) if out.timed_out => {
+                let detail = format!(
                     "{} timed out after {}s",
                     tool.name,
                     tool.command.timeout.as_secs()
-                )),
-                Ok(out) => match ports.detector.parse(project, tool, &out) {
-                    Ok(found) => self.findings.extend(found),
-                    Err(e) => self.fail(format!("{}: {e}", tool.name)),
-                },
+                );
+                self.checks
+                    .push(CheckRecord::timeout(&tool.name, tool.kind, detail.clone()));
+                self.fail(detail);
+                None
             }
+            Ok(out) => match ports.detector.parse(project, tool, &out) {
+                Ok(found) => Some(found),
+                Err(e) => {
+                    let detail = format!("{}: {e}", tool.name);
+                    self.checks
+                        .push(CheckRecord::error(&tool.name, tool.kind, detail.clone()));
+                    self.fail(detail);
+                    None
+                }
+            },
         }
     }
 
@@ -249,6 +374,7 @@ impl RunLog {
     /// Moves everything from `other` into `self`.
     pub fn absorb(&mut self, other: RunLog) {
         self.findings.extend(other.findings);
+        self.checks.extend(other.checks);
         for n in other.notices {
             if !self.notices.contains(&n) {
                 self.notices.push(n);
@@ -261,7 +387,13 @@ impl RunLog {
 
     /// Decides the verdict: findings make `Fail`; failures alone make `Degraded`.
     pub fn finish(self, limit: usize) -> Outcome {
+        self.finish_detailed(limit).outcome
+    }
+
+    /// Decides the verdict and preserves per-check records for structured output.
+    pub fn finish_detailed(self, limit: usize) -> CheckRun {
         let mut notices = self.notices;
+        let checks = self.checks;
         let verdict = match Report::new(self.findings, limit) {
             Some(report) => {
                 notices.extend(self.failures.into_iter().map(Notice::Degraded));
@@ -270,7 +402,10 @@ impl RunLog {
             None if self.failures.is_empty() => Verdict::Pass,
             None => Verdict::Degraded(self.failures.join("; ")),
         };
-        Outcome { verdict, notices }
+        CheckRun {
+            outcome: Outcome { verdict, notices },
+            checks,
+        }
     }
 }
 

@@ -6,10 +6,12 @@
 
 pub mod filter;
 pub mod notice;
+pub mod record;
 pub mod report;
 
 pub use filter::ReportingFilter;
 pub use notice::Notice;
+pub use record::{CheckRecord, CheckStatus};
 pub use report::{DEFAULT_LIMIT, Report};
 
 /// The decision about a check run.

@@ -64,9 +64,10 @@ fn main() -> ExitCode {
         Command::Check {
             changed: true,
             root,
+            json,
             ..
-        } => exit(check_changed(root.as_deref(), limit)),
-        Command::Check { paths, .. } => exit(check(&paths, limit)),
+        } => exit(check_changed(root.as_deref(), json, limit)),
+        Command::Check { paths, json, .. } => exit(check(&paths, json, limit)),
         Command::Slop(args) => exit(slop::run(args, limit)),
         Command::Ui(args) => exit(ui::run(args, limit)),
         Command::Status { root, json } => exit(status(root.as_deref(), json)),
@@ -86,11 +87,12 @@ fn exit(code: i32) -> ExitCode {
 }
 
 /// `hookah check`: exit 1 if any file fails.
-fn check(paths: &[PathBuf], limit: usize) -> i32 {
+fn check(paths: &[PathBuf], json: bool, limit: usize) -> i32 {
     let adapters = wiring::build();
     let use_case = CheckEdit::new(adapters.ports(), limit);
     let style = Style::for_stdout();
     let mut failed = false;
+    let mut runs = Vec::new();
     for path in paths {
         let file = std::path::absolute(path).unwrap_or_else(|_| path.clone());
         let display_root = std::env::current_dir()
@@ -99,10 +101,20 @@ fn check(paths: &[PathBuf], limit: usize) -> i32 {
             Invocation::Edit(request) => request,
             _ => continue,
         };
-        let outcome = use_case.run(&request);
-        failed |= matches!(outcome.verdict, hookah_domain::verdict::Verdict::Fail(_));
+        let run = use_case.run_detailed(&request);
+        failed |= matches!(
+            run.outcome.verdict,
+            hookah_domain::verdict::Verdict::Fail(_)
+        );
         let shown = display_path(&request.file, &request.display_root);
-        print_out(&render::outcome(style, &shown, &outcome));
+        if json {
+            runs.push((shown, run));
+        } else {
+            print_out(&render::outcome(style, &shown, &run.outcome));
+        }
+    }
+    if json {
+        print_out(&render::check_edit_json(&runs));
     }
     i32::from(failed)
 }
@@ -117,20 +129,27 @@ fn baseline(root: &Path, session: &str) -> i32 {
 
 /// `hookah check --changed`: the stop phase over everything changed under `root`; exit 1 if it
 /// fails.
-fn check_changed(root: Option<&Path>, limit: usize) -> i32 {
+fn check_changed(root: Option<&Path>, json: bool, limit: usize) -> i32 {
     let request = StopRequest::new(canonical_dir(&absolute_dir(root)));
     let adapters = wiring::build();
-    let outcome = CheckSession::new(adapters.ports(), limit)
+    let run = CheckSession::new(adapters.ports(), limit)
         .with_budgets(wiring::budgets())
-        .run(&request);
-    let failed = matches!(outcome.verdict, hookah_domain::verdict::Verdict::Fail(_));
+        .run_detailed(&request);
+    let failed = matches!(
+        run.outcome.verdict,
+        hookah_domain::verdict::Verdict::Fail(_)
+    );
+    if json {
+        print_out(&render::check_json(&request.root, &run));
+        return i32::from(failed);
+    }
     let shown = display_path(&request.root, &request.display_root);
     let shown = if shown.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         shown
     };
-    print_out(&render::outcome(Style::for_stdout(), &shown, &outcome));
+    print_out(&render::outcome(Style::for_stdout(), &shown, &run.outcome));
     i32::from(failed)
 }
 

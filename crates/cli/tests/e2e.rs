@@ -2809,3 +2809,67 @@ fn skipped_edit_emits_config_warning_once_to_stderr() {
         "excluded model must not format the file"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn external_slop_detect_check_json_and_slop_json_work_side_by_side() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new("ext-slop-e2e", CLEAN_LIB);
+    f.write("polyscan.toml", "");
+    f.write(".hookah.toml", "[slop]\nmode = \"block\"\n");
+    let bin_dir = f.cache().join("ext-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let script = bin_dir.join("polyscan");
+    fs::write(
+        &script,
+        "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":77,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[{\"name\":\"answer\",\"file_path\":\"src/lib.rs\",\"start_line\":1,\"risk_level\":\"high\",\"metrics\":{\"complexity\":22}}]}}\nEOF\nexit 1\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = [("PATH", path_env.as_str())];
+
+    let detected = f.hookah_with(&["detect", "src/lib.rs"], "", &env);
+    assert!(detected.status.success(), "{}", stderr(&detected));
+    assert!(
+        stdout(&detected).contains("slop polyscan:"),
+        "{}",
+        stdout(&detected)
+    );
+
+    f.write("src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
+
+    let checked = f.hookah_with(&["check", "--changed", "--json"], "", &env);
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    let check_doc: serde_json::Value = serde_json::from_str(&stdout(&checked)).unwrap();
+    assert_eq!(check_doc["v"], 1);
+    assert_eq!(check_doc["verdict"], "fail");
+    assert!(
+        check_doc["checks"].as_array().unwrap().iter().any(|c| {
+            c["tool"] == "hookah-slop" && c["kind"] == "slop" && c["status"] == "pass"
+        })
+    );
+    assert!(check_doc["checks"].as_array().unwrap().iter().any(|c| {
+        c["tool"] == "polyscan"
+            && c["kind"] == "slop"
+            && c["status"] == "fail"
+            && c["findings_count"] == 1
+    }));
+
+    let slop = f.hookah_with(&["slop", "--changed", "--json"], "", &env);
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    let slop_doc: serde_json::Value = serde_json::from_str(&stdout(&slop)).unwrap();
+    assert_eq!(slop_doc["v"], 1);
+    assert_eq!(slop_doc["index"], 0);
+    assert_eq!(slop_doc["external"][0]["engine"], "polyscan");
+    assert_eq!(slop_doc["external"][0]["status"], "fail");
+    assert_eq!(slop_doc["external"][0]["health_score"], 77);
+    assert_eq!(slop_doc["external"][0]["findings_count"], 1);
+}

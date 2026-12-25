@@ -664,3 +664,189 @@ fn display_findings(findings: &mut [Finding], project_root: &Path, display_root:
             display_path(&project_root.join(&finding.location.path), display_root);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    use hookah_domain::finding::{Location, Severity};
+    use hookah_domain::project::Ecosystem;
+
+    use super::*;
+    use crate::PortError;
+    use crate::ports::fakes::{World, tool};
+
+    fn project() -> Project {
+        Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Rust,
+            manifests: vec![],
+        }
+    }
+
+    #[test]
+    fn run_tool_records_pass_status_when_no_findings_are_reported() {
+        let w = World::new("/r/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        let mut log = RunLog::for_project(PathBuf::from("."));
+
+        log.run_tool(
+            &w.ports(),
+            &project(),
+            Phase::Edit,
+            &tool("lint", CheckKind::Lint),
+            &["src/a.rs".into()],
+        );
+
+        assert_eq!(log.checks.len(), 1);
+        assert_eq!(log.checks[0].status, CheckStatus::Pass);
+        assert_eq!(log.checks[0].findings_count, 0);
+    }
+
+    #[test]
+    fn run_tool_records_fail_status_when_findings_are_reported() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        w.findings.insert(
+            "lint".into(),
+            vec![Finding::new(
+                CheckKind::Lint,
+                Severity::Error,
+                Location::line("src/a.rs", 3),
+                "bad",
+            )],
+        );
+        let mut log = RunLog::for_project(PathBuf::from("."));
+
+        log.run_tool(
+            &w.ports(),
+            &project(),
+            Phase::Edit,
+            &tool("lint", CheckKind::Lint),
+            &["src/a.rs".into()],
+        );
+
+        assert_eq!(log.checks.len(), 1);
+        assert_eq!(log.checks[0].status, CheckStatus::Fail);
+        assert_eq!(log.checks[0].findings_count, 1);
+    }
+
+    #[test]
+    fn absorb_preserves_finding_check_indices_across_filter() {
+        let mut base = RunLog::for_project(PathBuf::from("a"));
+        base.push_check(CheckRecord::new(
+            "a",
+            CheckKind::Lint,
+            "a1",
+            CheckStatus::Pass,
+        ));
+        base.push_check(CheckRecord::new(
+            "a",
+            CheckKind::Lint,
+            "a2",
+            CheckStatus::Pass,
+        ));
+        let mut other = RunLog::for_project(PathBuf::from("b"));
+        other.push_check(CheckRecord::new(
+            "b",
+            CheckKind::Lint,
+            "b1",
+            CheckStatus::Pass,
+        ));
+        let idx = other.push_check(CheckRecord::new(
+            "b",
+            CheckKind::Lint,
+            "b2",
+            CheckStatus::Fail,
+        ));
+        other.push_findings(
+            vec![Finding::new(
+                CheckKind::Lint,
+                Severity::Error,
+                Location::line("src/b.rs", 5),
+                "err",
+            )],
+            Some(idx),
+        );
+
+        base.absorb(other);
+        base.filter(
+            &ReportingFilter::new(),
+            &CheckPolicy::assist(),
+            Path::new("/r"),
+            Path::new("/r"),
+        );
+
+        assert_eq!(base.checks[2].status, CheckStatus::Pass);
+        assert_eq!(base.checks[2].findings_count, 0);
+        assert_eq!(base.checks[3].status, CheckStatus::Fail);
+        assert_eq!(base.checks[3].findings_count, 1);
+    }
+
+    #[test]
+    fn elapsed_ms_reports_elapsed_milliseconds_for_past_instant() {
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(25))
+            .unwrap();
+
+        let ms = elapsed_ms(started);
+
+        assert!(ms >= 25);
+    }
+
+    #[test]
+    fn run_tool_preserves_error_already_prefixed_with_tool_name_and_space() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.parse_results.insert(
+            "polyscan".into(),
+            Err(PortError::new("polyscan analysis failed")),
+        );
+        let mut log = RunLog::for_project(PathBuf::from("."));
+
+        log.run_tool(
+            &w.ports(),
+            &project(),
+            Phase::Stop,
+            &tool("polyscan", CheckKind::Slop),
+            &[".".into()],
+        );
+
+        assert_eq!(log.failures(), ["polyscan analysis failed"]);
+    }
+
+    #[test]
+    fn run_tool_preserves_error_already_prefixed_with_tool_name_and_colon() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.parse_results.insert(
+            "polyscan".into(),
+            Err(PortError::new("polyscan: invalid config")),
+        );
+        let mut log = RunLog::for_project(PathBuf::from("."));
+
+        log.run_tool(
+            &w.ports(),
+            &project(),
+            Phase::Stop,
+            &tool("polyscan", CheckKind::Slop),
+            &[".".into()],
+        );
+
+        assert_eq!(log.failures(), ["polyscan: invalid config"]);
+    }
+
+    #[test]
+    fn run_tool_prefixes_unprefixed_error_with_tool_name() {
+        let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
+        w.run_fails.push("polyscan".into());
+        let mut log = RunLog::for_project(PathBuf::from("."));
+
+        log.run_tool(
+            &w.ports(),
+            &project(),
+            Phase::Stop,
+            &tool("polyscan", CheckKind::Slop),
+            &[".".into()],
+        );
+
+        assert_eq!(log.failures(), ["polyscan: not found"]);
+    }
+}

@@ -11,7 +11,7 @@ use hookah_domain::finding::Severity;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::{CheckKind, CommandSpec, Tool};
 
-fn project_at(root: &str, ecosystem: Ecosystem) -> Project {
+pub(crate) fn project_at(root: &str, ecosystem: Ecosystem) -> Project {
     Project {
         root: root.into(),
         ecosystem,
@@ -19,7 +19,7 @@ fn project_at(root: &str, ecosystem: Ecosystem) -> Project {
     }
 }
 
-fn tool(name: &str) -> Tool {
+pub(crate) fn tool(name: &str) -> Tool {
     Tool {
         name: name.into(),
         kind: CheckKind::Slop,
@@ -27,7 +27,7 @@ fn tool(name: &str) -> Tool {
     }
 }
 
-fn output(code: i32, stdout: &str, stderr: &str) -> ProcessOutput {
+pub(crate) fn output(code: i32, stdout: &str, stderr: &str) -> ProcessOutput {
     ProcessOutput {
         exit_code: Some(code),
         stdout: stdout.into(),

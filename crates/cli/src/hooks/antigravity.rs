@@ -67,6 +67,7 @@ impl TraceOutcome {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum TraceTarget {
     Stderr,
     File(PathBuf),
@@ -227,7 +228,6 @@ fn handle_stop(
     if !eligible {
         return TraceOutcome::ok(antigravity::stop(None), "stop:allow");
     }
-    let already_continuing = continuation_active == Some(true);
     let outcomes = ctx
         .roots
         .iter()
@@ -235,7 +235,7 @@ fn handle_stop(
             let request = StopRequest::new(root).with_session(Some(ctx.session.to_owned()));
             let invocation = Invocation::Stop {
                 request,
-                already_continuing,
+                already_continuing: false,
             };
             run_invocation(&invocation, limit, ctx.gate)
         })
@@ -807,5 +807,93 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn scan_deadline_bounds_workspace_scan_within_antigravity_budget() {
+        let before = Instant::now();
+
+        let deadline = scan_deadline();
+        let after = Instant::now();
+
+        assert!(deadline.is_some_and(|at| {
+            at >= before + ANTIGRAVITY_SCAN_BUDGET && at <= after + ANTIGRAVITY_SCAN_BUDGET
+        }));
+    }
+
+    #[test]
+    fn trace_target_disables_tracing_for_blank_zero_and_false_values() {
+        let blank = trace_target(Some("   "));
+        let zero = trace_target(Some("0"));
+        let false_upper = trace_target(Some("FALSE"));
+
+        assert_eq!(blank, None);
+        assert_eq!(zero, None);
+        assert_eq!(false_upper, None);
+    }
+
+    #[test]
+    fn trace_target_maps_one_stderr_and_file_paths() {
+        let one = trace_target(Some("1"));
+        let stderr_upper = trace_target(Some("STDERR"));
+        let file = trace_target(Some(" /tmp/hookah.jsonl "));
+
+        assert_eq!(one, Some(TraceTarget::Stderr));
+        assert_eq!(stderr_upper, Some(TraceTarget::Stderr));
+        assert_eq!(
+            file,
+            Some(TraceTarget::File(PathBuf::from("/tmp/hookah.jsonl")))
+        );
+    }
+
+    #[test]
+    fn is_special_mount_matches_dev_and_proc_only() {
+        let dev = is_special_mount(Path::new("/dev/fd/1"));
+        let proc = is_special_mount(Path::new("/proc/self/fd/1"));
+        let regular = is_special_mount(Path::new("/tmp/hook-trace.jsonl"));
+
+        assert!(dev);
+        assert!(proc);
+        assert!(!regular);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_device_trace_path_rejects_absolute_dev_and_proc_paths() {
+        let dev = is_device_trace_path(Path::new("/dev/fd/1"));
+        let proc = is_device_trace_path(Path::new("/proc/self/fd/1"));
+        let regular = is_device_trace_path(Path::new("/tmp/hook-trace.jsonl"));
+
+        assert!(dev);
+        assert!(proc);
+        assert!(!regular);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_device_trace_path_rejects_relative_traversal_into_special_mount() {
+        let depth = std::env::current_dir().unwrap().components().count();
+        let relative =
+            PathBuf::from("../".repeat(depth)).join("dev/nonexistent-hookah-trace/out.jsonl");
+
+        let rejected = is_device_trace_path(&relative);
+
+        assert!(rejected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_device_trace_path_rejects_file_under_symlink_to_dev() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("trace-dev-parent-link");
+        let dev_link = dir.join("dev-link");
+        symlink("/dev", &dev_link).unwrap();
+        let target = dev_link.join("stdout");
+
+        let rejected = is_device_trace_path(&target);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(rejected);
     }
 }

@@ -303,3 +303,163 @@ fn full_audit_skips_external_slop_when_zero_supported_source_files_exist() {
     assert!(w.calls().is_empty());
     assert!(audit.external.is_empty());
 }
+
+#[test]
+fn audit_skips_external_slop_when_disabled_in_config() {
+    let mut w = World::new("/r/pyproject.toml", vec![]);
+    w.slop_config.external.enabled = false;
+    w.slop_project.files = vec![file("a.py", 12)];
+    register_engine(&mut w, "/r", Ecosystem::Python, "pyscn");
+
+    let audit = run_paths(&w, &[]);
+
+    assert!(w.calls().is_empty());
+    assert!(audit.external.is_empty());
+}
+
+#[test]
+fn audit_does_not_probe_external_slop_when_project_has_no_supported_target() {
+    let mut w = World::new("/r/pyproject.toml", vec![]);
+    add_file_target(&mut w, "README.md");
+    w.slop_files
+        .insert("README.md".into(), file("README.md", 5));
+    w.external_slop_by_project.insert(
+        ("/r".into(), Ecosystem::Python),
+        Err(PortError::new("should not probe")),
+    );
+
+    let audit = run_paths(&w, &["README.md"]);
+
+    assert!(w.calls().is_empty());
+    assert!(audit.external.is_empty());
+}
+
+#[test]
+fn audit_reports_missing_slop_tool_as_skipped_ignoring_non_slop_missing() {
+    use hookah_domain::toolchain::MissingTool;
+
+    let mut w = World::new("/r/pyproject.toml", vec![]);
+    w.slop_project.files = vec![file("a.py", 12)];
+    w.external_slop_by_project.insert(
+        ("/r".into(), Ecosystem::Python),
+        Ok(Toolchain::new(vec![]).with_missing(vec![
+            MissingTool::new("pyscn", CheckKind::Slop, "pip install pyscn"),
+            MissingTool::new("ruff", CheckKind::Lint, "pip install ruff"),
+        ])),
+    );
+
+    let audit = run_paths(&w, &[]);
+
+    assert_single_external(&audit, "pyscn", CheckStatus::Skipped);
+    assert_eq!(
+        audit.external[0].detail.as_deref(),
+        Some("pip install pyscn")
+    );
+}
+
+#[test]
+fn audit_deduplicates_missing_external_slop_tool_across_shared_root() {
+    use hookah_domain::toolchain::MissingTool;
+
+    let mut w = World::new("/r/package.json", vec![]);
+    add_manifest(&mut w, "/r/Cargo.toml");
+    w.slop_project.files = vec![file("src/app.ts", 10), file("src/lib.rs", 10)];
+    let missing = Toolchain::new(vec![]).with_missing(vec![MissingTool::new(
+        "polyscan",
+        CheckKind::Slop,
+        "install polyscan",
+    )]);
+    w.external_slop_by_project
+        .insert(("/r".into(), Ecosystem::Node), Ok(missing.clone()));
+    w.external_slop_by_project
+        .insert(("/r".into(), Ecosystem::Rust), Ok(missing));
+
+    let audit = run_paths(&w, &[]);
+
+    assert_single_external(&audit, "polyscan", CheckStatus::Skipped);
+}
+
+#[test]
+fn audit_scoped_subdirectory_skips_engine_with_only_outside_supported_files() {
+    let mut w = World::new("/r/Cargo.toml", vec![]);
+    add_manifest(&mut w, "/r/pyproject.toml");
+    w.slop_project.files = vec![file("other/a.py", 10), file("sub/b.rs", 10)];
+    add_dir_target(&mut w, "sub", "sub");
+    w.external_slop_by_project.insert(
+        ("/r".into(), Ecosystem::Rust),
+        Ok(Toolchain::new(vec![
+            tool("polyscan", CheckKind::Slop),
+            tool("pyscn", CheckKind::Slop),
+        ])),
+    );
+
+    let audit = run_paths(&w, &["sub"]);
+
+    assert_eq!(w.calls(), ["polyscan sub"]);
+    assert_single_external(&audit, "polyscan", CheckStatus::Pass);
+}
+
+#[test]
+fn audit_records_timeout_status_when_external_slop_times_out() {
+    let mut w = World::new("/r/pyproject.toml", vec![]);
+    w.slop_project.files = vec![file("a.py", 12)];
+    register_engine(&mut w, "/r", Ecosystem::Python, "pyscn");
+    w.timeouts.push("pyscn".into());
+
+    let audit = run_paths(&w, &[]);
+
+    assert_single_external(&audit, "pyscn", CheckStatus::Timeout);
+    assert_eq!(
+        audit.external[0].detail.as_deref(),
+        Some("pyscn timed out after 5s")
+    );
+}
+
+#[test]
+fn audit_inferred_subproject_discovery_never_escapes_audit_root() {
+    let mut w = World::new("/parent/r/package.json", vec![]);
+    w.slop_project.files = vec![file("sub/old.py", 12)];
+    add_dir_target(&mut w, "sub", "sub");
+    register_empty(&mut w, "/parent/r", Ecosystem::Node);
+    register_empty(&mut w, "/parent/r", Ecosystem::Python);
+    register_empty(&mut w, "/parent/r/sub", Ecosystem::Python);
+    register_engine(&mut w, "/parent", Ecosystem::Python, "pyscn");
+    let req = SlopRequest {
+        root: "/parent/r".into(),
+        paths: vec!["sub".into()],
+        ..SlopRequest::default()
+    };
+
+    let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+    assert!(w.calls().is_empty());
+    assert!(audit.external.is_empty());
+}
+
+#[test]
+fn audit_falls_back_to_root_external_config_when_subdirectory_has_no_local_config() {
+    let mut w = World::new("/r/package.json", vec![]);
+    w.slop_project.files = vec![file("sub/old.py", 12)];
+    register_empty(&mut w, "/r", Ecosystem::Node);
+    register_empty(&mut w, "/r/sub", Ecosystem::Python);
+    register_engine(&mut w, "/r", Ecosystem::Python, "pyscn");
+
+    let audit = run_paths(&w, &[]);
+
+    assert_eq!(w.calls(), ["pyscn ."]);
+    assert_single_external(&audit, "pyscn", CheckStatus::Pass);
+}
+
+#[test]
+fn audit_respects_nearest_nested_manifest_over_root_external_config() {
+    let mut w = World::new("/r/Cargo.toml", vec![]);
+    add_manifest(&mut w, "/r/sub/Cargo.toml");
+    w.slop_project.files = vec![file("sub/lib.rs", 10)];
+    register_engine(&mut w, "/r", Ecosystem::Rust, "polyscan");
+    register_empty(&mut w, "/r/sub", Ecosystem::Rust);
+
+    let audit = run_paths(&w, &[]);
+
+    assert!(w.calls().is_empty());
+    assert!(audit.external.is_empty());
+}

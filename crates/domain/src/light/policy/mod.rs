@@ -412,17 +412,29 @@ mod tests {
 
         let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
 
-        let found: Vec<(CheckKind, Option<&str>)> = findings
+        let found: Vec<(CheckKind, Option<&str>, &str)> = findings
             .iter()
-            .map(|f| (f.kind, f.rule.as_deref()))
+            .map(|f| (f.kind, f.rule.as_deref(), f.message.as_str()))
             .collect();
         let waived: Vec<bool> = checks.iter().map(|c| c.waived).collect();
         assert_eq!(
             found,
             vec![
-                (CheckKind::Typecheck, Some(POLICY_RULE_ID)),
-                (CheckKind::Test, Some(POLICY_RULE_ID)),
-                (CheckKind::Mutation, Some(POLICY_RULE_ID)),
+                (
+                    CheckKind::Typecheck,
+                    Some(POLICY_RULE_ID),
+                    "strict policy: typecheck (tsc) timed out: after 30s",
+                ),
+                (
+                    CheckKind::Test,
+                    Some(POLICY_RULE_ID),
+                    "strict policy: test (cargo-test) failed to run: not found",
+                ),
+                (
+                    CheckKind::Mutation,
+                    Some(POLICY_RULE_ID),
+                    "strict policy: mutation (mutation) was skipped: over budget",
+                ),
             ]
         );
         assert_eq!(waived, vec![false, false, false, false]);
@@ -546,5 +558,27 @@ mod tests {
         let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
 
         assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn strict_mode_enforces_incomplete_check_when_listed_in_required_checks() {
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Lint];
+        let mut checks = vec![record(
+            CheckKind::Lint,
+            "clippy",
+            CheckStatus::Timeout,
+            None,
+        )];
+
+        let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, CheckKind::Lint);
+        assert_eq!(findings[0].rule.as_deref(), Some(POLICY_RULE_ID));
+        assert_eq!(
+            findings[0].message,
+            "strict policy: lint (clippy) timed out"
+        );
     }
 }

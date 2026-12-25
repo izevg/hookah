@@ -43,3 +43,47 @@ pub trait SlopAnalyzer {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use hookah_domain::toolchain::{CheckKind, CommandSpec};
+
+    use super::*;
+
+    struct Plain;
+
+    impl SlopAnalyzer for Plain {
+        fn resolve_target(&self, _: &Path, path: &Path) -> Result<SlopTarget, PortError> {
+            Ok(SlopTarget::Directory(path.to_path_buf()))
+        }
+
+        fn analyze_file(
+            &self,
+            _: &Project,
+            _: &Path,
+            _: bool,
+            _: &SlopConfig,
+        ) -> Result<FileSlop, PortError> {
+            Ok(FileSlop::default())
+        }
+
+        fn analyze_project(&self, _: &Project, _: &SlopConfig) -> Result<ProjectSlop, PortError> {
+            Ok(ProjectSlop::default())
+        }
+    }
+
+    #[test]
+    fn external_health_score_defaults_to_none() {
+        let tool = Tool {
+            name: "polyscan".into(),
+            kind: CheckKind::Slop,
+            command: CommandSpec::new("polyscan", vec![], "/r", Duration::from_secs(1)),
+        };
+
+        let score = Plain.external_health_score(&tool, &ProcessOutput::default());
+
+        assert_eq!(score, None);
+    }
+}

@@ -246,3 +246,49 @@ fn disabled_external_config_suppresses_configured_engine_and_missing_hint() {
     assert!(found.tools.is_empty());
     assert!(found.missing.is_empty());
 }
+
+fn assert_node_bin_search_finds_workspace_root_bin(
+    label: &str,
+    marker_path: &str,
+    marker_body: &str,
+) {
+    let scratch = Scratch::new(label);
+    let bin = scratch.executable("ws/node_modules/.bin/polyscan", "#!/bin/sh\n");
+    scratch.write(marker_path, marker_body);
+    scratch.write("ws/packages/app/package.json", r#"{"name":"app"}"#);
+    scratch.write("ws/packages/app/polyscan.toml", "");
+    let proj = project(&scratch.root().join("ws/packages/app"), Ecosystem::Node);
+
+    let found = detect(&proj, &ExternalSlopConfig::default(), &[], None);
+
+    assert_eq!(found.tools.len(), 1);
+    assert_eq!(Path::new(&found.tools[0].command.program), bin);
+    assert!(found.missing.is_empty());
+}
+
+#[test]
+fn polyscan_node_bin_search_finds_bin_at_git_workspace_root() {
+    assert_node_bin_search_finds_workspace_root_bin(
+        "det-node-git-root",
+        "ws/.git",
+        "gitdir: .git\n",
+    );
+}
+
+#[test]
+fn polyscan_node_bin_search_finds_bin_at_pnpm_workspace_root() {
+    assert_node_bin_search_finds_workspace_root_bin(
+        "det-node-pnpm-root",
+        "ws/pnpm-workspace.yaml",
+        "packages:\n  - packages/*\n",
+    );
+}
+
+#[test]
+fn polyscan_node_bin_search_finds_bin_at_package_json_workspaces_root() {
+    assert_node_bin_search_finds_workspace_root_bin(
+        "det-node-pkg-ws-root",
+        "ws/package.json",
+        r#"{"workspaces":["packages/*"]}"#,
+    );
+}

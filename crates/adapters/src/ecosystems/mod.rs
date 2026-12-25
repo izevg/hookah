@@ -322,4 +322,91 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn debug_format_includes_ecosystems_type_and_cache() {
+        let reg = Ecosystems::with_cache(CacheConfig::from_lookup(|_| Some("1".into())));
+
+        let formatted = format!("{reg:?}");
+
+        assert!(formatted.contains("Ecosystems"));
+        assert!(formatted.contains("cache"));
+    }
+
+    #[test]
+    fn detect_traced_returns_primary_error_when_no_external_slop_is_configured() {
+        use crate::ecosystems::node::detect::package::scratch::Scratch;
+
+        let s = Scratch::new();
+        s.write("Cargo.toml", "[package\nbroken");
+        let reg = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            Host {
+                var: Box::new(|_| None),
+                windows: cfg!(windows),
+            },
+        );
+        let p = Project {
+            root: s.path(""),
+            ecosystem: Ecosystem::Rust,
+            manifests: vec![],
+        };
+
+        let result = reg.detect_traced(&p);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_routes_non_external_slop_tool_to_ecosystem_adapter() {
+        use hookah_domain::toolchain::{CheckKind, CommandSpec};
+        use std::time::Duration;
+
+        let reg = Ecosystems::from_env();
+        let proj = project(Ecosystem::Rust);
+        let tool = Tool {
+            name: "rustfmt".into(),
+            kind: CheckKind::Slop,
+            command: CommandSpec::new("rustfmt", vec![], "/r", Duration::from_secs(1)),
+        };
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+
+        let findings = reg.parse(&proj, &tool, &out).unwrap();
+
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn parse_routes_non_slop_tool_named_like_external_engine_to_ecosystem_adapter() {
+        use hookah_domain::toolchain::{CheckKind, CommandSpec};
+        use std::time::Duration;
+
+        let reg = Ecosystems::from_env();
+        let proj = project(Ecosystem::Rust);
+        let tool = Tool {
+            name: external_slop::POLYSCAN.into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new(
+                external_slop::POLYSCAN,
+                vec![],
+                "/r",
+                Duration::from_secs(1),
+            ),
+        };
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: r#"{"summary":{"health_score":100}}"#.into(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+
+        let result = reg.parse(&proj, &tool, &out);
+
+        assert!(result.is_err());
+    }
 }

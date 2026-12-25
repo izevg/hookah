@@ -209,6 +209,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       SHA: ${{ needs.preflight.outputs.sha }}
@@ -228,6 +230,13 @@ jobs:
         with:
           merge-multiple: true
           path: dist
+      # actions/attest-build-provenance v4.2.2
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            dist/hookah-*
+            dist/SHA256SUMS
       - name: Write the release notes
         run: |
           tag="v$VERSION"
@@ -244,7 +253,7 @@ jobs:
           {
             echo
             echo "---"
-            echo "Install: \`curl -fsSL https://izevg.github.io/hookah/install.sh | sh\` (Linux, macOS) or \`irm https://izevg.github.io/hookah/install.ps1 | iex\` (Windows). Verify downloads against \`SHA256SUMS\`."
+            echo "Install: \`curl -fsSL https://izevg.github.io/hookah/install.sh | sh\` (Linux, macOS) or \`irm https://izevg.github.io/hookah/install.ps1 | iex\` (Windows). Verify downloads with \`SHA256SUMS\` and \`gh attestation verify <archive> --repo $GITHUB_REPOSITORY\`, or see https://izevg.github.io/hookah/setup/update.html."
           } >> notes.md
           cat notes.md
       - name: Create the GitHub release

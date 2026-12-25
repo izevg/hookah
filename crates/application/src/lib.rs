@@ -12,6 +12,7 @@ pub mod usecases;
 
 pub use error::PortError;
 pub use ports::Ports;
+pub use usecases::request::CheckRun;
 pub use usecases::{
     AuditSlop, CheckEdit, CheckSession, ComputeBaseline, EditRequest, FileAudit, Outcome,
     ProjectStatus, ReadStatus, RunUpdate, ScheduleUpdate, SlopAudit, SlopRequest, StartRequest,

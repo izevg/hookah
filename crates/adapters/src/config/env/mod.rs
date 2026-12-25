@@ -18,6 +18,7 @@
 
 mod expand;
 pub(crate) mod file;
+mod policy;
 mod runner;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -29,6 +30,7 @@ use std::time::Instant;
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
 
+pub use policy::{POLICY_MODE_VAR, PolicySetting};
 pub use runner::ProjectEnvRunner;
 
 use expand::{
@@ -176,6 +178,8 @@ pub struct ProjectEnv {
     pub models: ModelSetting,
     /// The effective native sloppiness analysis settings.
     pub slop: SlopSetting,
+    /// The effective verification policy settings.
+    pub policy: PolicySetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
 }
@@ -229,52 +233,92 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         user_config: host.user_config(),
         ..ProjectEnv::default()
     };
-    let mut layers: Vec<(String, BTreeMap<String, String>)> = Vec::new();
-    let mut slop_layers = Vec::new();
-    let mut user_models: Option<ModelSetting> = None;
-    let mut models: Option<ModelSetting> = None;
+    let mut acc = LayerAccum::default();
     for name in [PROJECT_FILE, LOCAL_FILE] {
         let path = root.join(name);
         if let Some(parsed) = load(&path, &mut out) {
             let source = text(&path);
-            if let Some(list) = parsed.models {
-                models = Some(ModelSetting {
-                    filter: ModelFilter::from_patterns(list),
-                    source: Some(source.clone()),
-                });
-            }
-            slop_layers.push((source.clone(), parsed.slop));
-            layers.push((source, parsed.env));
+            acc.push_layer(
+                source,
+                parsed.models,
+                parsed.slop,
+                parsed.policy,
+                parsed.env,
+            );
         }
     }
     if let Some(user) = out.user_config.clone()
         && let Some(parsed) = load(&user, &mut out)
     {
+        let user_text = text(&user);
         if let Some(list) = parsed.models {
-            user_models = Some(ModelSetting {
+            acc.user_models = Some(ModelSetting {
                 filter: ModelFilter::from_patterns(list),
-                source: Some(text(&user)),
+                source: Some(user_text.clone()),
             });
         }
-        out.slop.apply(parsed.slop, &text(&user), &mut out.warnings);
+        out.slop.apply(parsed.slop, &user_text, &mut out.warnings);
+        out.policy
+            .apply(parsed.policy, &user_text, &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
-                let source = format!("{} [[project]] path = {:?}", text(&user), section.path);
-                if let Some(list) = section.models {
-                    models = Some(ModelSetting {
-                        filter: ModelFilter::from_patterns(list),
-                        source: Some(source.clone()),
-                    });
-                }
-                slop_layers.push((source.clone(), section.slop));
-                layers.push((source, section.env));
+                let source = format!("{user_text} [[project]] path = {:?}", section.path);
+                acc.push_layer(
+                    source,
+                    section.models,
+                    section.slop,
+                    section.policy,
+                    section.env,
+                );
             }
         }
     }
-    for (source, section) in slop_layers {
+    for (source, section) in acc.slop_layers {
         out.slop.apply(section, &source, &mut out.warnings);
     }
+    policy::finalize(
+        &mut out.policy,
+        acc.policy_layers,
+        &*host.var,
+        &mut out.warnings,
+    );
+    apply_env_overrides(&mut out, host, acc.models.or(acc.user_models));
+    out.entries = merge_env_entries(acc.env_layers, &ctx);
+    out
+}
+
+#[derive(Default)]
+struct LayerAccum {
+    env_layers: Vec<(String, BTreeMap<String, String>)>,
+    slop_layers: Vec<(String, file::SlopSection)>,
+    policy_layers: Vec<(String, file::PolicySection)>,
+    user_models: Option<ModelSetting>,
+    models: Option<ModelSetting>,
+}
+
+impl LayerAccum {
+    fn push_layer(
+        &mut self,
+        source: String,
+        models: Option<Vec<String>>,
+        slop: file::SlopSection,
+        policy: file::PolicySection,
+        env: BTreeMap<String, String>,
+    ) {
+        if let Some(list) = models {
+            self.models = Some(ModelSetting {
+                filter: ModelFilter::from_patterns(list),
+                source: Some(source.clone()),
+            });
+        }
+        self.slop_layers.push((source.clone(), slop));
+        self.policy_layers.push((source.clone(), policy));
+        self.env_layers.push((source, env));
+    }
+}
+
+fn apply_env_overrides(out: &mut ProjectEnv, host: &Host, resolved_models: Option<ModelSetting>) {
     if let Some(raw) = (host.var)(SLOP_MODE_VAR) {
         if let Some(mode) = SlopMode::from_name(raw.trim()) {
             out.slop.config.mode = mode;
@@ -285,7 +329,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
             ));
         }
     }
-    out.models = models.or(user_models).unwrap_or_default();
+    out.models = resolved_models.unwrap_or_default();
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
             .split(',')
@@ -300,20 +344,24 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
             };
         }
     }
+}
+
+fn merge_env_entries(
+    layers: Vec<(String, BTreeMap<String, String>)>,
+    ctx: &Context<'_>,
+) -> Vec<EnvEntry> {
     let mut merged: BTreeMap<String, EnvEntry> = BTreeMap::new();
     for (source, env) in layers {
         for (key, value) in env {
-            let value = expand(&value, &ctx);
             let entry = EnvEntry {
                 key: key.clone(),
-                value,
+                value: expand(&value, ctx),
                 source: source.clone(),
             };
             merged.insert(key, entry);
         }
     }
-    out.entries = merged.into_values().collect();
-    out
+    merged.into_values().collect()
 }
 
 /// True if global configuration (`HOOKAH_MODELS` or the user config file) currently defines any

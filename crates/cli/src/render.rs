@@ -152,6 +152,7 @@ pub fn config(found: &ProjectEnv, check_model: Option<&str>) -> String {
         out.push_str(&format!("  ({source})"));
     }
     out.push('\n');
+    out.push_str(&format_policy_line(found));
     if let Some(raw) = check_model {
         let trimmed = raw.trim();
         let candidate = (!trimmed.is_empty()).then_some(trimmed);
@@ -221,6 +222,28 @@ fn format_models_line(found: &ProjectEnv) -> String {
     match found.models.source.as_deref() {
         Some(source) => format!("models: {models}  ({source})\n"),
         None => format!("models: {models}\n"),
+    }
+}
+
+fn format_policy_line(found: &ProjectEnv) -> String {
+    let policy = &found.policy.policy;
+    let mut parts = Vec::new();
+    if !policy.required_checks.is_empty() {
+        let names: Vec<&str> = policy.required_checks.iter().map(|k| k.name()).collect();
+        parts.push(format!("required: {}", names.join(", ")));
+    }
+    if !policy.waivers.is_empty() {
+        let names: Vec<&str> = policy.waivers.iter().map(|w| w.check.name()).collect();
+        parts.push(format!("waivers: {}", names.join(", ")));
+    }
+    let detail = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("; "))
+    };
+    match found.policy.source.as_deref() {
+        Some(source) => format!("policy: {}{detail}  ({source})\n", policy.mode.name()),
+        None => format!("policy: {}{detail}\n", policy.mode.name()),
     }
 }
 

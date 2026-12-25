@@ -1,0 +1,4 @@
+command: hookah hook claude (Stop payload)
+exit: 0
+--- stdout
+--- stderr

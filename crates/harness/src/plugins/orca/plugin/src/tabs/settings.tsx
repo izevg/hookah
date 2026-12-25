@@ -1,7 +1,9 @@
 import {
-  atom, Badge, Button, Callout, Code, Heading, Input, List, ListItem, plugin, read, Row, Select, set, Spinner, Stack, Text
+  atom, Badge, Button, Callout, Code, Heading, Input, List, ListItem, plugin, read, Row, Select, set, Spinner, Stack, Text,
+  type Atom
 } from 'orca'
 import type { AgentHookRow, PluginSettings, WorktreeRow } from '../protocol'
+import { parseRemoteHostMapping } from '../remote/ssh'
 import { parseWslMapping } from '../wsl/bridge'
 
 type Feedback = { ok: boolean; message: string }
@@ -15,6 +17,8 @@ const timeoutDraft = atom<string | null>(null)
 const timeoutError = atom<string | null>(null)
 const wslDraft = atom<string | null>(null)
 const wslError = atom<string | null>(null)
+const remoteHostsDraft = atom<string | null>(null)
+const remoteHostsError = atom<string | null>(null)
 const settingUp = atom<string | null>(null)
 const setupFeedback = atom<(Feedback & { workspaceId: string }) | null>(null)
 let latestRead = 0
@@ -33,6 +37,7 @@ function clearSavedDrafts(patch: Partial<PluginSettings>): void {
   if (patch.hookahPath !== undefined) set(pathDraft, null)
   if (patch.checkTimeoutSeconds !== undefined) set(timeoutDraft, null)
   if (patch.wslDistro !== undefined) set(wslDraft, null)
+  if (patch.remoteHosts !== undefined) set(remoteHostsDraft, null)
 }
 
 export async function refreshSettings(): Promise<void> {
@@ -84,6 +89,16 @@ function saveWslDistro(raw: string): void {
   }
   set(wslError, null)
   void save({ wslDistro: raw.trim() })
+}
+
+function saveRemoteHosts(raw: string): void {
+  const parsed = parseRemoteHostMapping(raw)
+  if (parsed.error !== null) {
+    set(remoteHostsError, parsed.error)
+    return
+  }
+  set(remoteHostsError, null)
+  void save({ remoteHosts: raw.trim() })
 }
 
 async function setupHooks(workspaceId: string, refresh: () => Promise<void>): Promise<void> {
@@ -170,40 +185,32 @@ function AgentHooks({ worktree, unavailable, refresh }: {
   )
 }
 
-function WslDistroField({ saved, busy }: { saved: string; busy: boolean }) {
-  const wsl = read(wslDraft) ?? saved
-  const invalidWsl = read(wslError)
+function ValidatedTextField({ label, placeholder, buttonLabel, saved, busy, draftAtom, errorAtom, onSave, compareTrimmed = true }: {
+  label: string
+  placeholder?: string
+  buttonLabel: string
+  saved: string
+  busy: boolean
+  draftAtom: Atom<string | null>
+  errorAtom: Atom<string | null>
+  onSave: (value: string) => void
+  compareTrimmed?: boolean
+}) {
+  const value = read(draftAtom) ?? saved
+  const invalid = read(errorAtom)
+  const unchanged = compareTrimmed ? value.trim() === saved : value === saved
   return (
     <Stack gap="xs">
-      <Input label="WSL distribution (paired server)" value={wsl} disabled={busy}
-        placeholder="Ubuntu or hostId=Ubuntu" invalid={invalidWsl !== null} onChange={(value) => {
-          set(wslDraft, value)
-          set(wslError, null)
-        }} onSubmit={saveWslDistro} />
+      <Input label={label} value={value} disabled={busy} placeholder={placeholder}
+        invalid={invalid !== null} onChange={(next) => {
+          set(draftAtom, next)
+          set(errorAtom, null)
+        }} onSubmit={onSave} />
       <Row gap="xs">
-        <Button size="sm" variant="outline" disabled={busy || wsl.trim() === saved}
-          onPress={() => saveWslDistro(wsl)}>Save WSL distribution</Button>
+        <Button size="sm" variant="outline" disabled={busy || unchanged}
+          onPress={() => onSave(value)}>{buttonLabel}</Button>
       </Row>
-      {invalidWsl !== null && <Callout tone="warning">{invalidWsl}</Callout>}
-    </Stack>
-  )
-}
-
-function TimeoutField({ saved, busy }: { saved: number; busy: boolean }) {
-  const timeout = read(timeoutDraft) ?? String(saved)
-  const invalidTimeout = read(timeoutError)
-  return (
-    <Stack gap="xs">
-      <Input label="Check timeout (seconds)" value={timeout} disabled={busy}
-        invalid={invalidTimeout !== null} onChange={(value) => {
-          set(timeoutDraft, value)
-          set(timeoutError, null)
-        }} onSubmit={saveTimeout} />
-      <Row gap="xs">
-        <Button size="sm" variant="outline" disabled={busy || timeout === String(saved)}
-          onPress={() => saveTimeout(timeout)}>Save timeout</Button>
-      </Row>
-      {invalidTimeout !== null && <Callout tone="warning">{invalidTimeout}</Callout>}
+      {invalid !== null && <Callout tone="warning">{invalid}</Callout>}
     </Stack>
   )
 }
@@ -231,8 +238,15 @@ function PluginSettingsForm() {
             onPress={() => save({ hookahPath: path })}>Save command</Button>
         </Row>
       </Stack>
-      <TimeoutField saved={values.checkTimeoutSeconds} busy={busy} />
-      <WslDistroField saved={values.wslDistro} busy={busy} />
+      <ValidatedTextField label="Check timeout (seconds)" buttonLabel="Save timeout"
+        saved={String(values.checkTimeoutSeconds)} busy={busy} draftAtom={timeoutDraft}
+        errorAtom={timeoutError} onSave={saveTimeout} compareTrimmed={false} />
+      <ValidatedTextField label="WSL distribution (paired server)" placeholder="Ubuntu or hostId=Ubuntu"
+        buttonLabel="Save WSL distribution" saved={values.wslDistro} busy={busy}
+        draftAtom={wslDraft} errorAtom={wslError} onSave={saveWslDistro} />
+      <ValidatedTextField label="Remote hosts (SSH mapping)" placeholder="ssh:mybox=dev@mybox.internal"
+        buttonLabel="Save remote hosts" saved={values.remoteHosts} busy={busy}
+        draftAtom={remoteHostsDraft} errorAtom={remoteHostsError} onSave={saveRemoteHosts} />
       {feedback !== null && <Callout tone={feedback.ok ? 'success' : 'warning'}>{feedback.message}</Callout>}
     </Stack>
   )

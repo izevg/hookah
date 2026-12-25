@@ -105,12 +105,13 @@ export type PluginSettings = {
   setup: 'suggest' | 'auto' | 'off'
   checkTimeoutSeconds: number
   wslDistro: string
+  remoteHosts: string
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Local worktrees in the focused project, with dashboard details on the focused row. */
-    'hookah.list': { output: WorktreeList }
+    /** Worktrees in the focused project, with dashboard details on the focused row. */
+    'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }

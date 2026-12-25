@@ -19,6 +19,8 @@ minimum_test_timeout = 60
 # `is_driveless_root` is `false` on every Unix host, so "always false" is the same program there.
 # `SlopAnalyzer::config_for`'s trait default literally returns `SlopConfig::default()`, so replacing
 # it with `Default::default()` is identical.
+# `CheckPolicy::assist` literally returns `Self::default()`, so replacing it with
+# `Default::default()` is identical.
 # In `apportion_points`, IEEE 754 `f64` cannot satisfy `|sum - total| == 1e-9` for `total >= 0.5`
 # (by Sterbenz's Lemma), and for `|total| < 2^-29` both branches allocate zero points.
 # In `including_comments`, lexer token and comment byte ranges are strictly disjoint, and a zero-gap
@@ -28,6 +30,7 @@ exclude_re = [
     'process/tree\.rs:\d+:\d+: replace contain',
     'path\.rs:\d+:\d+: replace is_driveless_root -> bool with false',
     'ports/slop/mod\.rs:\d+:\d+: replace SlopAnalyzer::config_for -> SlopConfig with Default::default\(\)',
+    'light/policy/mod\.rs:\d+:\d+: replace CheckPolicy::assist -> Self with Default::default\(\)',
     'slop/score\.rs:\d+:\d+: replace < with <= in apportion_points',
     'structure/rust/mod\.rs:\d+:\d+: replace < with <= in including_comments',
 ]

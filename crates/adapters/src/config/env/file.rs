@@ -295,4 +295,102 @@ mod tests {
         assert!(parse("[[project]]\n").is_err(), "a section needs a path");
         assert!(!parse("[env]\nA = 1\n").unwrap_err().contains('\n'));
     }
+
+    #[test]
+    fn slop_external_engines_only_reports_applied() {
+        use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine};
+
+        let section = SlopExternalSection {
+            enabled: None,
+            engines: Some(vec!["pyscn".into()]),
+            phase: None,
+        };
+        let mut target = ExternalSlopConfig::default();
+        let mut warnings = Vec::new();
+
+        let applied = section.apply(&mut target, ".hookah.toml", &mut warnings);
+
+        assert!(applied);
+        assert_eq!(target.engines, Some(vec![ExternalSlopEngine::Pyscn]));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn slop_external_phase_only_reports_applied() {
+        use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopPhase};
+
+        let section = SlopExternalSection {
+            enabled: None,
+            engines: None,
+            phase: Some("both".into()),
+        };
+        let mut target = ExternalSlopConfig::default();
+        let mut warnings = Vec::new();
+
+        let applied = section.apply(&mut target, ".hookah.toml", &mut warnings);
+
+        assert!(applied);
+        assert_eq!(target.phase, ExternalSlopPhase::Both);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn slop_external_explicit_empty_engines_overrides_with_empty_list() {
+        use hookah_domain::slop::ExternalSlopConfig;
+
+        let section = SlopExternalSection {
+            enabled: None,
+            engines: Some(Vec::new()),
+            phase: None,
+        };
+        let mut target = ExternalSlopConfig::default();
+        let mut warnings = Vec::new();
+
+        let applied = section.apply(&mut target, ".hookah.toml", &mut warnings);
+
+        assert!(applied);
+        assert_eq!(target.engines, Some(Vec::new()));
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn slop_external_all_invalid_engines_preserves_existing_engines_and_warns() {
+        use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine};
+
+        let section = SlopExternalSection {
+            enabled: None,
+            engines: Some(vec!["bogus".into()]),
+            phase: None,
+        };
+        let mut target = ExternalSlopConfig {
+            engines: Some(vec![ExternalSlopEngine::Pyscn]),
+            ..ExternalSlopConfig::default()
+        };
+        let mut warnings = Vec::new();
+
+        let applied = section.apply(&mut target, ".hookah.toml", &mut warnings);
+
+        assert!(!applied);
+        assert_eq!(target.engines, Some(vec![ExternalSlopEngine::Pyscn]));
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn slop_external_duplicate_engines_are_deduplicated() {
+        use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine};
+
+        let section = SlopExternalSection {
+            enabled: None,
+            engines: Some(vec!["pyscn".into(), "pyscn".into()]),
+            phase: None,
+        };
+        let mut target = ExternalSlopConfig::default();
+        let mut warnings = Vec::new();
+
+        let applied = section.apply(&mut target, ".hookah.toml", &mut warnings);
+
+        assert!(applied);
+        assert_eq!(target.engines, Some(vec![ExternalSlopEngine::Pyscn]));
+        assert!(warnings.is_empty());
+    }
 }

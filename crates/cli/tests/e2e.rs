@@ -41,6 +41,7 @@ impl Fixture {
         fixture
     }
 
+    #[cfg(unix)]
     fn empty(name: &str) -> Self {
         static NEXT_EMPTY: AtomicUsize = AtomicUsize::new(0);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(

@@ -135,20 +135,31 @@ pub trait ChangeSource {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::time::Duration;
 
     use hookah_domain::project::Ecosystem;
-    use hookah_domain::toolchain::{CheckKind, CommandSpec};
+    use hookah_domain::toolchain::{CheckKind, CommandSpec, MissingTool, ToolNote};
 
     use super::*;
 
     /// A detector that overrides nothing optional.
-    struct Plain;
+    struct Plain {
+        toolchain: Toolchain,
+    }
+
+    impl Default for Plain {
+        fn default() -> Self {
+            Self {
+                toolchain: Toolchain::new(vec![]),
+            }
+        }
+    }
 
     impl ToolchainDetector for Plain {
         fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
-            Ok(Toolchain::new(vec![]))
+            Ok(self.toolchain.clone())
         }
 
         fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
@@ -177,6 +188,43 @@ mod tests {
             ecosystem: Ecosystem::Rust,
             manifests: vec![],
         };
-        assert_eq!(Plain.specialize(&project, &tool, &["a".into()]), [tool]);
+        assert_eq!(
+            Plain::default().specialize(&project, &tool, &["a".into()]),
+            [tool]
+        );
+    }
+
+    #[test]
+    fn detect_external_slop_retains_only_slop_tools_missing_and_notes() {
+        let lint_tool = Tool {
+            name: "clippy".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new("clippy", vec![], "/r", Duration::from_secs(1)),
+        };
+        let slop_tool = Tool {
+            name: "polyscan".into(),
+            kind: CheckKind::Slop,
+            command: CommandSpec::new("polyscan", vec![], "/r", Duration::from_secs(1)),
+        };
+        let lint_missing = MissingTool::new("clippy", CheckKind::Lint, "rustup component add");
+        let slop_missing = MissingTool::new("pyscn", CheckKind::Slop, "pip install pyscn");
+        let lint_note = ToolNote::new(CheckKind::Lint, "lint note");
+        let slop_note = ToolNote::new(CheckKind::Slop, "slop note");
+        let detector = Plain {
+            toolchain: Toolchain::new(vec![lint_tool, slop_tool.clone()])
+                .with_missing(vec![lint_missing, slop_missing.clone()])
+                .with_notes(vec![lint_note, slop_note.clone()]),
+        };
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Rust,
+            manifests: vec![],
+        };
+
+        let result = detector.detect_external_slop(&project).unwrap();
+
+        assert_eq!(result.tools(), &[slop_tool]);
+        assert_eq!(result.missing(), &[slop_missing]);
+        assert_eq!(result.notes(), &[slop_note]);
     }
 }

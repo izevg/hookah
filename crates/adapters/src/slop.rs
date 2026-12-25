@@ -148,4 +148,41 @@ mod tests {
         assert!(missing.to_string().contains("Could not read"));
         assert!(missing.to_string().contains("missing.ts"));
     }
+
+    fn polyscan_health_score(exit_code: i32, stdout: &str) -> Option<u8> {
+        use std::time::Duration;
+
+        use hookah_domain::toolchain::{CheckKind, CommandSpec};
+
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        });
+        let tool = Tool {
+            name: "polyscan".into(),
+            kind: CheckKind::Slop,
+            command: CommandSpec::new("polyscan", vec![], ".", Duration::from_secs(1)),
+        };
+        let output = ProcessOutput {
+            exit_code: Some(exit_code),
+            stdout: stdout.into(),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        analyzer.external_health_score(&tool, &output)
+    }
+
+    #[test]
+    fn configured_analyzer_extracts_external_health_score_from_valid_report() {
+        let score = polyscan_health_score(0, r#"{"summary":{"health_score":72}}"#);
+
+        assert_eq!(score, Some(72));
+    }
+
+    #[test]
+    fn configured_analyzer_returns_none_for_failed_external_health_score() {
+        let score = polyscan_health_score(2, r#"{"summary":{"health_score":72}}"#);
+
+        assert_eq!(score, None);
+    }
 }

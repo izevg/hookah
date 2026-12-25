@@ -1219,4 +1219,33 @@ mod tests {
         assert_eq!(run.outcome, Outcome::pass());
         assert!(run.checks.is_empty());
     }
+
+    #[test]
+    fn edit_phase_reports_only_slop_missing_tools_when_external_slop_runs_in_edit() {
+        use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
+
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.phase = ExternalSlopPhase::Both;
+        let missing_slop = MissingTool::new("pyscn", CheckKind::Slop, "pip install pyscn");
+        let missing_mut = MissingTool::new("mutmut", CheckKind::Mutation, "pip install mutmut");
+        w.toolchain = w
+            .toolchain
+            .clone()
+            .with_missing(vec![missing_slop.clone(), missing_mut]);
+
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.py", "/r"),
+            &CheckPolicy::assist(),
+        );
+
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert_eq!(
+            detailed.outcome.notices,
+            [Notice::MissingTool(missing_slop)]
+        );
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Skipped);
+        assert_eq!(detailed.checks.len(), 2);
+    }
 }

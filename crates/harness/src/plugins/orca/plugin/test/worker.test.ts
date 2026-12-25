@@ -299,6 +299,16 @@ test('hookah.check reports unbridged guidance without running check for an expli
   await worker.deactivate()
 })
 
+test('hookah.setup reports unbridged guidance without running setup for an explicit non-local focus', async () => {
+  const { worker, fake } = await setupWorker({}, 'w3')
+
+  const result = String(await worker.command('hookah.setup'))
+
+  assert.match(result, /unbridged paired or remote server/)
+  assert.equal(fake.calls.some((call) => call.startsWith('setup')), false)
+  await worker.deactivate()
+})
+
 test('a panel check that cannot launch exposes its error alongside the saved result', async () => {
   const { worker, fake } = await setupWorker()
   main.runner.exec = async (file, args, options) => {

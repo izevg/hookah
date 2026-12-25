@@ -49,13 +49,9 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 
 At stop, mutation testing catches a boundary condition that existing tests did not check:
 
-```text
-hookah: 9 problems. Fix before finishing.
-src/lib.rs:17: [mutation] mutant survived: replace < with <= in clamp
-src/lib.rs:17: [mutation] mutant survived: replace clamp -> i64 with 0
-src/lib.rs:19: [mutation] mutant survived: replace > with < in clamp
-...
-```
+<img src="docs/assets/demo-mutation-loop.gif" width="960" height="540" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
+
+The animation above is rendered from real captured logs (`samples/demo/logs/`), including a real two-pass `agy 1.6.4` (`gemini-helium-high`) session. See the [reproducible demo walkthrough](docs/benchmarks/demo.md) and [`samples/demo/render-gif.py`](samples/demo/render-gif.py).
 
 ## Quick start
 

@@ -13,10 +13,13 @@ Because this directory does not contain `project/` and `scenarios/`, `samples/ru
   1. Adds a weak unit test covering only `(25_000, 24)` inside `#[cfg(test)]` and runs `cargo test`.
   2. Sends a Claude Code `Stop` payload to `hookah hook claude` against the same weak test.
   3. Adds boundary assertions `(10_000, 12)`, `(9_999, 12)`, and `(10_000, 11)` and re-runs the stop hook.
-- `logs/`: real captured output from running `run-demo.sh --save-logs`:
+- `logs/`: real captured output from running `run-demo.sh --save-logs` and the real local agent run:
   - `without-hookah.log`
   - `with-hookah-caught.log`
   - `with-hookah-fixed.log`
+  - `agent-session.log` (real two-pass `agy 1.6.4` / `gemini-helium-high` session transcript)
+- `render-gif.py`: reads `logs/*.log` directly (with zero hardcoded terminal output) and renders
+  `docs/assets/demo-mutation-loop.gif` at `960x540` using Pillow and `ffmpeg`.
 
 ## Run it
 
@@ -31,6 +34,12 @@ Refresh the checked-in logs:
 
 ```sh
 samples/demo/run-demo.sh --save-logs
+```
+
+Re-render the animated GIF from `logs/` (requires `uv` and `ffmpeg`):
+
+```sh
+uv run --with pillow python3 samples/demo/render-gif.py
 ```
 
 The runner sets `HOOKAH_BASELINE_FOREGROUND=1` and `HOOKAH_NO_UPDATE=1`, normalizes only the

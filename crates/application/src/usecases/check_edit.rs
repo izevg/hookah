@@ -16,7 +16,7 @@ use hookah_domain::project::locate_project;
 use hookah_domain::session::{ChangedLines, FileRole, Phase};
 use hookah_domain::slop::{SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
 use hookah_domain::toolchain::CheckKind;
-use hookah_domain::verdict::{CheckRecord, Notice, ReportingFilter};
+use hookah_domain::verdict::{CheckPolicy, CheckRecord, Notice, ReportingFilter};
 
 use super::baseline::lookup;
 use super::request::{CheckRun, EditRequest, ExternalSlopContext, Outcome, RunLog};
@@ -73,17 +73,29 @@ impl<'a> CheckEdit<'a> {
         log.report_missing(&toolchain, |k| Phase::Edit.check_kinds().contains(&k));
         self.run_edit_tools(&project, &toolchain, request, &targets, &mut log);
 
+        let policy = self.ports.slop.policy_for(&project);
         let (filter, edit_lines) = self.build_filter(&project, file, rel, baseline, &mut log);
-        log.filter(&filter, &project.root, &request.display_root);
-        let slop_config = self.check_slop(&project, request, &edit_lines, &filter, &mut log);
-        self.run_external_slop(
-            &project,
-            &toolchain,
-            &slop_config,
-            &targets,
-            (&filter, &request.display_root),
-            &mut log,
-        );
+        log.filter(&filter, &policy, &project.root, &request.display_root);
+        let slop_config =
+            self.check_slop(&project, request, &edit_lines, &filter, &policy, &mut log);
+        if slop_config.mode != SlopMode::Off {
+            if slop_config.external.runs_in(Phase::Edit) {
+                log.report_missing(&toolchain, |k| k == CheckKind::Slop);
+            }
+            let ctx = ExternalSlopContext {
+                ports: &self.ports,
+                project: &project,
+                phase: Phase::Edit,
+                targets: &targets,
+                filter: &filter,
+                mode: slop_config.mode,
+                policy: &policy,
+                display_root: &request.display_root,
+                limit: self.report_limit,
+            };
+            log.run_external_slop_tools(&ctx, &toolchain, &slop_config.external);
+        }
+        log.enforce_policy(policy.mode, &project.root, &request.display_root);
         let run = log.finish_detailed(self.report_limit);
         record(
             &self.ports,
@@ -143,40 +155,13 @@ impl<'a> CheckEdit<'a> {
         }
     }
 
-    fn run_external_slop(
-        &self,
-        project: &Project,
-        toolchain: &hookah_domain::toolchain::Toolchain,
-        slop_config: &SlopConfig,
-        targets: &[String],
-        display: (&ReportingFilter, &std::path::Path),
-        log: &mut RunLog,
-    ) {
-        if slop_config.mode == SlopMode::Off {
-            return;
-        }
-        if slop_config.external.runs_in(Phase::Edit) {
-            log.report_missing(toolchain, |k| k == CheckKind::Slop);
-        }
-        let ctx = ExternalSlopContext {
-            ports: &self.ports,
-            project,
-            phase: Phase::Edit,
-            targets,
-            filter: display.0,
-            mode: slop_config.mode,
-            display_root: display.1,
-            limit: self.report_limit,
-        };
-        log.run_external_slop_tools(&ctx, toolchain, &slop_config.external);
-    }
-
     fn check_slop(
         &self,
         project: &Project,
         request: &EditRequest,
         edit_lines: &ChangedLines,
         filter: &ReportingFilter,
+        policy: &CheckPolicy,
         log: &mut RunLog,
     ) -> SlopConfig {
         let config = self.ports.slop.config_for(project);
@@ -221,6 +206,7 @@ impl<'a> CheckEdit<'a> {
                 .collect(),
         );
         findings.extend(hotspots);
+        let findings = policy.apply_waivers(Some("hookah-slop"), findings);
         let record = if findings.is_empty() {
             CheckRecord::pass("hookah-slop", CheckKind::Slop)
         } else {
@@ -228,7 +214,7 @@ impl<'a> CheckEdit<'a> {
         };
         log.checks.push(record);
         log.report_slop(
-            config.mode,
+            policy.effective_slop_mode(config.mode),
             findings,
             &project.root,
             &request.display_root,

@@ -27,7 +27,9 @@ use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{
+    CheckKind, MutationSelection, TestSelection, Tool, ToolNote, Toolchain,
+};
 
 use crate::config::env::{self, Host};
 use cache::{CacheConfig, Origin, detect_cached};
@@ -87,20 +89,41 @@ impl Ecosystems {
     /// another ecosystem, give it a `detection_inputs` and `derived_inputs` like Rust's and add an
     /// arm here.
     pub fn detect_traced(&self, project: &Project) -> Result<(Toolchain, Origin), PortError> {
-        let (mut toolchain, origin) =
-            if project.ecosystem != Ecosystem::Rust || !self.cache.enabled() {
-                (self.detect_uncached(project)?, Origin::Off)
-            } else {
-                detect_cached(
-                    &self.cache,
-                    project,
-                    &self.rust.detection_inputs(project),
-                    || {
-                        let toolchain = self.detect_uncached(project)?;
-                        Ok((toolchain, self.rust.derived_inputs(project)))
-                    },
-                )?
-            };
+        let extra = self.detect_external_slop_for(project);
+        let primary = if project.ecosystem != Ecosystem::Rust || !self.cache.enabled() {
+            self.detect_uncached(project)
+                .map(|toolchain| (toolchain, Origin::Off))
+        } else {
+            detect_cached(
+                &self.cache,
+                project,
+                &self.rust.detection_inputs(project),
+                || {
+                    let toolchain = self.detect_uncached(project)?;
+                    Ok((toolchain, self.rust.derived_inputs(project)))
+                },
+            )
+        };
+        match primary {
+            Ok((mut toolchain, origin)) => {
+                toolchain.extend(extra.tools, extra.missing);
+                Ok((toolchain, origin))
+            }
+            Err(err) if extra.tools.is_empty() && extra.missing.is_empty() => Err(err),
+            Err(err) => {
+                let note = ToolNote::new(
+                    CheckKind::Lint,
+                    format!("primary toolchain detection failed: {err}"),
+                );
+                let toolchain = Toolchain::new(extra.tools)
+                    .with_missing(extra.missing)
+                    .with_notes(vec![note]);
+                Ok((toolchain, Origin::Off))
+            }
+        }
+    }
+
+    fn detect_external_slop_for(&self, project: &Project) -> external_slop::DetectedExternal {
         let external_config = env::resolve(&project.root, &self.host).slop.config.external;
         let path_dirs = (self.host.var)("PATH")
             .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
@@ -108,9 +131,7 @@ impl Ecosystems {
         let uv_env = (self.host.var)("UV_PROJECT_ENVIRONMENT")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
-        let extra = external_slop::detect(project, &external_config, &path_dirs, uv_env.as_deref());
-        toolchain.extend(extra.tools, extra.missing);
-        Ok((toolchain, origin))
+        external_slop::detect(project, &external_config, &path_dirs, uv_env.as_deref())
     }
 
     fn detect_uncached(&self, project: &Project) -> Result<Toolchain, PortError> {
@@ -127,6 +148,11 @@ impl Ecosystems {
 impl ToolchainDetector for Ecosystems {
     fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
         self.detect_traced(project).map(|(toolchain, _)| toolchain)
+    }
+
+    fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
+        let extra = self.detect_external_slop_for(project);
+        Ok(Toolchain::new(extra.tools).with_missing(extra.missing))
     }
 
     fn classify(&self, project: &Project, file: &Path, changed: &ChangedLines) -> FileRole {

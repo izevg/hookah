@@ -632,23 +632,38 @@ mod tests {
     }
 
     #[test]
-    fn check_needs_a_path_or_changed() {
-        assert!(Cli::try_parse_from(["hookah", "check"]).is_err());
-        assert!(Cli::try_parse_from(["hookah", "check", "a.rs", "--changed"]).is_err());
+    fn check_rejects_missing_target_and_changed_flag() {
+        let parsed = Cli::try_parse_from(["hookah", "check"]);
+
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn check_rejects_path_combined_with_changed_flag() {
+        let parsed = Cli::try_parse_from(["hookah", "check", "a.rs", "--changed"]);
+
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn check_parses_changed_with_root_and_defaults_json_off() {
         let cli = Cli::try_parse_from(["hookah", "check", "--changed", "--root", "d"]).unwrap();
-        match cli.command {
+
+        assert!(matches!(
+            cli.command,
             Command::Check {
-                paths,
-                changed,
-                root,
-                json,
-            } => {
-                assert!(paths.is_empty() && changed && !json);
-                assert_eq!(root, Some(PathBuf::from("d")));
-            }
-            other => panic!("expected check, got {other:?}"),
-        }
+                ref paths,
+                changed: true,
+                ref root,
+                json: false,
+            } if paths.is_empty() && *root == Some(PathBuf::from("d"))
+        ));
+    }
+
+    #[test]
+    fn check_parses_changed_with_json_enabled() {
         let cli = Cli::try_parse_from(["hookah", "check", "--changed", "--json"]).unwrap();
+
         assert!(matches!(
             cli.command,
             Command::Check {

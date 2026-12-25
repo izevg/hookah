@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
+use hookah_domain::verdict::CheckPolicy;
 
 pub use runner::ProjectEnvRunner;
 
@@ -163,6 +164,21 @@ impl SlopSetting {
     }
 }
 
+/// The effective check policy settings and the highest precedence source that set a value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolicySetting {
+    pub config: CheckPolicy,
+    pub source: Option<String>,
+}
+
+impl PolicySetting {
+    fn apply(&mut self, section: file::PolicySection, source: &str, warnings: &mut Vec<String>) {
+        if section.apply(&mut self.config, source, warnings) {
+            self.source = Some(source.to_owned());
+        }
+    }
+}
+
 /// What config says about one project.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectEnv {
@@ -180,6 +196,8 @@ pub struct ProjectEnv {
     pub models: ModelSetting,
     /// The effective native sloppiness analysis settings.
     pub slop: SlopSetting,
+    /// The effective check policy (`assist` / `strict` and waivers).
+    pub policy: PolicySetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
 }
@@ -234,7 +252,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         ..ProjectEnv::default()
     };
     let mut layers: Vec<(String, BTreeMap<String, String>)> = Vec::new();
-    let mut slop_layers = Vec::new();
+    let mut section_layers = Vec::new();
     let mut user_models: Option<ModelSetting> = None;
     let mut models: Option<ModelSetting> = None;
     for name in [PROJECT_FILE, LOCAL_FILE] {
@@ -247,7 +265,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                     source: Some(source.clone()),
                 });
             }
-            slop_layers.push((source.clone(), parsed.slop));
+            section_layers.push((source.clone(), parsed.slop, parsed.policy));
             layers.push((source, parsed.env));
         }
     }
@@ -261,6 +279,8 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
             });
         }
         out.slop.apply(parsed.slop, &text(&user), &mut out.warnings);
+        out.policy
+            .apply(parsed.policy, &text(&user), &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
@@ -271,14 +291,22 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                         source: Some(source.clone()),
                     });
                 }
-                slop_layers.push((source.clone(), section.slop));
+                section_layers.push((source.clone(), section.slop, section.policy));
                 layers.push((source, section.env));
             }
         }
     }
-    for (source, section) in slop_layers {
-        out.slop.apply(section, &source, &mut out.warnings);
+    for (source, slop, policy) in section_layers {
+        out.slop.apply(slop, &source, &mut out.warnings);
+        out.policy.apply(policy, &source, &mut out.warnings);
     }
+    out.models = models.or(user_models).unwrap_or_default();
+    apply_env_overrides(host, &mut out);
+    out.entries = merge_env_entries(layers, &ctx);
+    out
+}
+
+fn apply_env_overrides(host: &Host, out: &mut ProjectEnv) {
     if let Some(raw) = (host.var)(SLOP_MODE_VAR) {
         if let Some(mode) = SlopMode::from_name(raw.trim()) {
             out.slop.config.mode = mode;
@@ -289,7 +317,6 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
             ));
         }
     }
-    out.models = models.or(user_models).unwrap_or_default();
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
             .split(',')
@@ -304,20 +331,24 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
             };
         }
     }
+}
+
+fn merge_env_entries(
+    layers: Vec<(String, BTreeMap<String, String>)>,
+    ctx: &Context<'_>,
+) -> Vec<EnvEntry> {
     let mut merged: BTreeMap<String, EnvEntry> = BTreeMap::new();
     for (source, env) in layers {
         for (key, value) in env {
-            let value = expand(&value, &ctx);
             let entry = EnvEntry {
                 key: key.clone(),
-                value,
+                value: expand(&value, ctx),
                 source: source.clone(),
             };
             merged.insert(key, entry);
         }
     }
-    out.entries = merged.into_values().collect();
-    out
+    merged.into_values().collect()
 }
 
 /// True if global configuration (`HOOKAH_MODELS` or the user config file) currently defines any

@@ -66,18 +66,13 @@ fn pyproject_has_pyscn(root: &Path) -> bool {
     let Ok(text) = fs::read_to_string(root.join("pyproject.toml")) else {
         return false;
     };
-    text.lines().any(|line| {
-        let trimmed = line.trim();
-        let Some(inner) = trimmed.strip_prefix('[') else {
-            return false;
-        };
-        let inner = inner.strip_prefix('[').unwrap_or(inner);
-        let Some(end) = inner.find(']') else {
-            return false;
-        };
-        let table = inner[..end].trim();
-        table == "tool.pyscn" || table.starts_with("tool.pyscn.")
-    })
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    doc.get("tool")
+        .and_then(|tool| tool.as_table_like())
+        .and_then(|tool| tool.get("pyscn"))
+        .is_some_and(|pyscn| pyscn.as_table_like().is_some())
 }
 
 fn find_binary(
@@ -189,12 +184,21 @@ fn build_tool(engine: ExternalSlopEngine, program: &Path, root: &Path) -> Tool {
             Arg::Literal("-".into()),
             Arg::Targets,
         ],
-        ExternalSlopEngine::Polyscan => vec![
-            Arg::Literal("analyze".into()),
-            Arg::Literal("--format".into()),
-            Arg::Literal("json".into()),
-            Arg::Targets,
-        ],
+        ExternalSlopEngine::Polyscan => {
+            let mut args = vec![
+                Arg::Literal("analyze".into()),
+                Arg::Literal("--format".into()),
+                Arg::Literal("json".into()),
+            ];
+            let has_hidden = root.join(".polyscan.toml").is_file();
+            let has_visible = root.join("polyscan.toml").is_file();
+            if has_visible && !has_hidden {
+                args.push(Arg::Literal("--config".into()));
+                args.push(Arg::Literal("polyscan.toml".into()));
+            }
+            args.push(Arg::Targets);
+            args
+        }
     };
     Tool {
         name: engine.name().into(),

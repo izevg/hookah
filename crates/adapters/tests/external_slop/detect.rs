@@ -71,6 +71,21 @@ fn pyscn_without_config_or_allowlist_stays_inactive() {
 }
 
 #[test]
+fn pyscn_does_not_activate_from_table_header_inside_pyproject_multiline_string() {
+    let scratch = Scratch::new("det-pyscn-toml-string");
+    scratch.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\ndescription = \"\"\"\nExample:\n[tool.pyscn]\n\"\"\"\n",
+    );
+    scratch.executable("bin/pyscn", "#!/bin/sh\n");
+
+    let found = detect_with_bin(&scratch, Ecosystem::Python, &ExternalSlopConfig::default());
+
+    assert!(found.tools.is_empty());
+    assert!(found.missing.is_empty());
+}
+
+#[test]
 fn pyscn_explicit_allowlist_enables_installed_binary_without_pyscn_toml() {
     let scratch = Scratch::new("det-pyscn-explicit");
     scratch.write("pyproject.toml", "[project]\nname = \"demo\"\n");
@@ -127,7 +142,7 @@ fn pyscn_configured_but_missing_records_missing_hint_without_using_uvx() {
 }
 
 #[test]
-fn polyscan_is_detected_in_node_modules_before_path() {
+fn polyscan_is_detected_in_node_modules_before_path_and_forwards_visible_config() {
     let scratch = Scratch::new("det-polyscan-node");
     scratch.write("package.json", "{}");
     scratch.write("polyscan.toml", "");
@@ -141,7 +156,30 @@ fn polyscan_is_detected_in_node_modules_before_path() {
     assert_eq!(Path::new(&found.tools[0].command.program), local);
     assert_eq!(
         found.tools[0].command.expand_args(&["src/a.ts".into()]),
-        ["analyze", "--format", "json", "src/a.ts"]
+        [
+            "analyze",
+            "--format",
+            "json",
+            "--config",
+            "polyscan.toml",
+            "src/a.ts",
+        ]
+    );
+}
+
+#[test]
+fn polyscan_omits_config_flag_when_hidden_dot_polyscan_toml_exists() {
+    let scratch = Scratch::new("det-polyscan-hidden-cfg");
+    scratch.write(".polyscan.toml", "");
+    scratch.write("polyscan.toml", "");
+    scratch.executable("bin/polyscan", "#!/bin/sh\n");
+
+    let found = detect_with_bin(&scratch, Ecosystem::Rust, &ExternalSlopConfig::default());
+
+    assert_eq!(found.tools.len(), 1);
+    assert_eq!(
+        found.tools[0].command.expand_args(&["src/lib.rs".into()]),
+        ["analyze", "--format", "json", "src/lib.rs"]
     );
 }
 

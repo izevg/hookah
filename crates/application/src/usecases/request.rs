@@ -12,14 +12,16 @@
 
 use std::path::{Path, PathBuf};
 
-use hookah_domain::finding::Finding;
+use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::light::Skip;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{ExternalSlopConfig, SlopMode};
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
-use hookah_domain::verdict::{CheckRecord, Notice, Report, ReportingFilter, Verdict};
+use hookah_domain::verdict::{
+    CheckPolicy, CheckRecord, Notice, PolicyMode, Report, ReportingFilter, Verdict,
+};
 
 use crate::ports::Ports;
 
@@ -174,6 +176,7 @@ pub(crate) struct ExternalSlopContext<'a> {
     pub targets: &'a [String],
     pub filter: &'a ReportingFilter,
     pub mode: SlopMode,
+    pub policy: &'a CheckPolicy,
     pub display_root: &'a Path,
     pub limit: usize,
 }
@@ -185,6 +188,8 @@ pub(crate) struct RunLog {
     pub notices: Vec<Notice>,
     pub checks: Vec<CheckRecord>,
     failures: Vec<String>,
+    finding_owners: Vec<Option<usize>>,
+    pending_checks: Vec<usize>,
 }
 
 impl RunLog {
@@ -226,12 +231,17 @@ impl RunLog {
         let scoped = tool.for_phase(phase);
         for tool in &ports.detector.specialize(project, &scoped, targets) {
             if let Some(found) = self.execute_tool(ports, project, tool, targets) {
+                let check_idx = self.checks.len();
                 let record = if found.is_empty() {
                     CheckRecord::pass(&tool.name, tool.kind)
                 } else {
                     CheckRecord::fail(&tool.name, tool.kind, found.len())
                 };
                 self.checks.push(record);
+                self.pending_checks.push(check_idx);
+                self.finding_owners.resize(self.findings.len(), None);
+                self.finding_owners
+                    .extend(std::iter::repeat_n(Some(check_idx), found.len()));
                 self.findings.extend(found);
             }
         }
@@ -259,6 +269,7 @@ impl RunLog {
         if ctx.targets.is_empty() {
             return;
         }
+        let effective_mode = ctx.policy.effective_slop_mode(ctx.mode);
         for tool in toolchain.of_kind(CheckKind::Slop) {
             let scoped = tool.for_phase(ctx.phase);
             for tool in &ctx
@@ -267,7 +278,9 @@ impl RunLog {
                 .specialize(ctx.project, &scoped, ctx.targets)
             {
                 if let Some(found) = self.execute_tool(ctx.ports, ctx.project, tool, ctx.targets) {
-                    let filtered = ctx.filter.apply(found);
+                    let filtered = ctx
+                        .policy
+                        .apply_waivers(Some(&tool.name), ctx.filter.apply(found));
                     let record = if filtered.is_empty() {
                         CheckRecord::pass(&tool.name, CheckKind::Slop)
                     } else {
@@ -275,7 +288,7 @@ impl RunLog {
                     };
                     self.checks.push(record);
                     self.report_slop(
-                        ctx.mode,
+                        effective_mode,
                         filtered,
                         &ctx.project.root,
                         ctx.display_root,
@@ -295,7 +308,7 @@ impl RunLog {
     ) -> Option<Vec<Finding>> {
         match ports.runner.run(&tool.command, targets) {
             Err(e) => {
-                let detail = format!("{}: {e}", tool.name);
+                let detail = prefixed_error(&tool.name, &e.to_string());
                 self.checks
                     .push(CheckRecord::error(&tool.name, tool.kind, detail.clone()));
                 self.fail(detail);
@@ -315,7 +328,7 @@ impl RunLog {
             Ok(out) => match ports.detector.parse(project, tool, &out) {
                 Ok(found) => Some(found),
                 Err(e) => {
-                    let detail = format!("{}: {e}", tool.name);
+                    let detail = prefixed_error(&tool.name, &e.to_string());
                     self.checks
                         .push(CheckRecord::error(&tool.name, tool.kind, detail.clone()));
                     self.fail(detail);
@@ -325,11 +338,64 @@ impl RunLog {
         }
     }
 
-    /// Keeps reportable findings (by project-relative path), then renders their paths relative to
-    /// `display_root`, or absolute when they lie outside it.
-    pub fn filter(&mut self, filter: &ReportingFilter, project_root: &Path, display_root: &Path) {
-        self.findings = filter.apply(std::mem::take(&mut self.findings));
-        display_findings(&mut self.findings, project_root, display_root);
+    /// Keeps reportable findings (by project-relative path), drops waived findings, updates
+    /// per-tool [`CheckRecord`] counts to match the kept findings, and renders paths relative to
+    /// `display_root`.
+    pub fn filter(
+        &mut self,
+        filter: &ReportingFilter,
+        policy: &CheckPolicy,
+        project_root: &Path,
+        display_root: &Path,
+    ) {
+        let findings = std::mem::take(&mut self.findings);
+        let mut owners = std::mem::take(&mut self.finding_owners);
+        owners.resize(findings.len(), None);
+        let mask = filter.keep_mask(&findings);
+        let mut counts = vec![0usize; self.checks.len()];
+        let mut kept = Vec::new();
+        for ((finding, owner), pass_filter) in findings.into_iter().zip(owners).zip(mask) {
+            if !pass_filter {
+                continue;
+            }
+            let tool_name = owner
+                .and_then(|idx| self.checks.get(idx))
+                .map(|record| record.tool.as_str());
+            if policy.is_waived(&finding, tool_name) {
+                continue;
+            }
+            if let Some(idx) = owner {
+                counts[idx] += 1;
+            }
+            kept.push(finding);
+        }
+        for idx in self.pending_checks.drain(..) {
+            if let Some(record) = self.checks.get_mut(idx) {
+                let count = counts[idx];
+                *record = if count == 0 {
+                    CheckRecord::pass(record.tool.clone(), record.kind)
+                } else {
+                    CheckRecord::fail(record.tool.clone(), record.kind, count)
+                };
+            }
+        }
+        display_findings(&mut kept, project_root, display_root);
+        self.findings = kept;
+    }
+
+    /// Promotes recorded execution/parse errors and timeouts to blocking findings when `mode` is
+    /// [`PolicyMode::Strict`]. No-op in [`PolicyMode::Assist`] (fail-open).
+    pub fn enforce_policy(&mut self, mode: PolicyMode, project_root: &Path, display_root: &Path) {
+        if mode != PolicyMode::Strict || self.failures.is_empty() {
+            return;
+        }
+        let location = Location::file(display_path(project_root, display_root));
+        for reason in self.failures.drain(..) {
+            self.findings.push(
+                Finding::new(CheckKind::Slop, Severity::Error, location.clone(), reason)
+                    .with_rule("policy/strict-error"),
+            );
+        }
     }
 
     /// Renders selected sloppiness findings in the requested mode.
@@ -406,6 +472,16 @@ impl RunLog {
             outcome: Outcome { verdict, notices },
             checks,
         }
+    }
+}
+
+fn prefixed_error(tool_name: &str, message: &str) -> String {
+    if message.starts_with(&format!("{tool_name} "))
+        || message.starts_with(&format!("{tool_name}:"))
+    {
+        message.to_owned()
+    } else {
+        format!("{tool_name}: {message}")
     }
 }
 

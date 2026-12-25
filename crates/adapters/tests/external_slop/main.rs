@@ -18,6 +18,7 @@ use hookah_application::ports::{CheckRunner, ToolchainDetector};
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::slop::{ExternalSlopEngine, ExternalSlopPhase};
 use hookah_domain::toolchain::CheckKind;
+use hookah_domain::verdict::{PolicyMode, Waiver};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -205,10 +206,77 @@ fn fake_polyscan_executable_runs_and_parses_through_ecosystems() {
 }
 
 #[test]
-fn live_pyscn_smoke_parses_real_json_when_installed() {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return;
-    };
+fn config_parses_policy_mode_and_waivers_from_project_toml() {
+    let scratch = Scratch::new("cfg-policy");
+    scratch.write(
+        ".hookah.toml",
+        "[policy]\nmode = \"strict\"\n[[policy.waivers]]\nrule = \"polyscan/complexity\"\npath = \"src/legacy/**\"\nreason = \"tracked\"\n",
+    );
+
+    let resolved = resolve(scratch.root(), &host_with(vec![]));
+
+    assert_eq!(resolved.policy.config.mode, PolicyMode::Strict);
+    assert_eq!(
+        resolved.policy.config.waivers,
+        vec![Waiver {
+            rule: Some("polyscan/complexity".into()),
+            tool: None,
+            path: Some("src/legacy/**".into()),
+            reason: Some("tracked".into()),
+        }]
+    );
+    assert!(resolved.warnings.is_empty());
+}
+
+#[test]
+fn config_parses_short_string_policy_waivers_and_warns_on_invalid_mode() {
+    let scratch = Scratch::new("cfg-policy-short");
+    scratch.write(
+        ".hookah.toml",
+        "[policy]\nmode = \"bogus\"\nwaivers = [\"pyscn/dead-code\"]\n",
+    );
+
+    let resolved = resolve(scratch.root(), &host_with(vec![]));
+
+    assert_eq!(resolved.policy.config.mode, PolicyMode::Assist);
+    assert_eq!(
+        resolved.policy.config.waivers,
+        vec![Waiver::rule("pyscn/dead-code")]
+    );
+    assert_eq!(resolved.warnings.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn rust_project_discovers_polyscan_even_when_cargo_metadata_fails() {
+    let scratch = Scratch::new("rust-no-cargo-polyscan");
+    scratch.write("Cargo.toml", "[package\nbroken");
+    scratch.write("polyscan.toml", "");
+    scratch.write("src/lib.rs", "pub fn answer() -> i32 { 42 }\n");
+    let bin = scratch.executable("bin/polyscan", "#!/bin/sh\n");
+    let bin_dir = scratch.root().join("bin").to_string_lossy().into_owned();
+    let eco = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        host_with(vec![("PATH".into(), bin_dir)]),
+    );
+    let proj = project(scratch.root(), Ecosystem::Rust);
+
+    let external_only = eco.detect_external_slop(&proj).unwrap();
+    let (full, _) = eco.detect_traced(&proj).unwrap();
+
+    assert_eq!(Path::new(&external_only.tools()[0].command.program), bin);
+    assert_eq!(Path::new(&full.tools()[0].command.program), bin);
+    assert!(
+        full.notes()
+            .iter()
+            .any(|note| note.text.contains("primary toolchain detection failed"))
+    );
+}
+
+#[test]
+#[ignore = "live smoke test requiring pyscn binary on PATH"]
+fn live_pyscn_smoke_parses_real_json() {
+    let path_var = std::env::var_os("PATH").expect("PATH must be set");
     let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
     let scratch = Scratch::new("live-pyscn");
     scratch.write(
@@ -221,9 +289,10 @@ fn live_pyscn_smoke_parses_real_json_when_installed() {
     );
     let proj = project(scratch.root(), Ecosystem::Python);
     let detected = external_slop::detect(&proj, &Default::default(), &path_dirs, None);
-    let Some(tool) = detected.tools.first() else {
-        return;
-    };
+    let tool = detected
+        .tools
+        .first()
+        .expect("pyscn must be detected when present on PATH");
 
     let output = ProcessRunner
         .run(&tool.command, &["pkg/mod.py".into()])

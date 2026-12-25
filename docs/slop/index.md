@@ -261,8 +261,9 @@ analyzer without changing the built-in 0-100 Sloppiness Index or `scoring_versio
   the project virtual environment (`.venv/bin/pyscn`, `venv/bin/pyscn`, or `$UV_PROJECT_ENVIRONMENT`)
   and then `PATH`.
 - **`polyscan`** for Node (TypeScript/JavaScript), Rust, and Java projects
-  (`polyscan analyze --format json <targets>`). Detected from `node_modules/.bin/polyscan`
-  (Node) and then `PATH`.
+  (`polyscan analyze --format json [--config polyscan.toml] <targets>`). Detected from
+  `node_modules/.bin/polyscan` (Node) and then `PATH`. When `polyscan.toml` is present without
+  `.polyscan.toml`, Hookah forwards `--config polyscan.toml` so project thresholds apply.
 
 Hookah never installs `pyscn` or `polyscan`, and never invokes `uvx` or `npx` to download them.
 By default, an external analyzer activates only when the project configures it (`.pyscn.toml`,

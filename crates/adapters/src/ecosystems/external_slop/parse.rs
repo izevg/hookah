@@ -8,8 +8,7 @@ use hookah_domain::toolchain::{CheckKind, Tool};
 use serde_json::Value;
 
 use super::sections;
-use crate::ecosystems::output::{cap, json_in, strip_ansi};
-use crate::ecosystems::rust::parse::tail;
+use crate::ecosystems::output::{cap, strip_ansi};
 
 /// Parsed result from one external sloppiness analyzer run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +32,7 @@ pub fn health_score(tool: &Tool, output: &ProcessOutput) -> Option<u8> {
     if output.timed_out || !matches!(output.exit_code, Some(0 | 1)) {
         return None;
     }
-    let doc = json_in(&output.stdout)?;
+    let doc = parse_top_level_json(&output.stdout)?;
     extract_health_score(&doc)
 }
 
@@ -59,7 +58,7 @@ pub fn parse_report(
         }
         None => return Err(analysis_error(engine, output, "was killed")),
     };
-    let Some(doc) = json_in(&output.stdout).filter(Value::is_object) else {
+    let Some(doc) = parse_top_level_json(&output.stdout) else {
         return Err(analysis_error(
             engine,
             output,
@@ -83,13 +82,84 @@ pub fn parse_report(
     })
 }
 
+fn parse_top_level_json(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return value.is_object().then_some(value);
+    }
+    let start = first_json_object_offset(text)?;
+    let rest = &text[start..];
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let trailing = rest[stream.byte_offset()..].trim();
+    if !trailing.is_empty() && looks_like_json_fragment(trailing) {
+        return None;
+    }
+    Some(value)
+}
+
+fn first_json_object_offset(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('{') {
+            return Some(offset + (line.len() - trimmed.len()));
+        }
+        if looks_like_json_fragment(trimmed) {
+            return None;
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn looks_like_json_fragment(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with(['{', '}', '[', ']', '"', ',']) || trimmed.contains(['{', '}', '[', ']'])
+}
+
 fn analysis_error(engine: &str, output: &ProcessOutput, label: &str) -> PortError {
-    let text = if output.stderr.trim().is_empty() {
-        &output.stdout
+    if let Some(detail) = compact_diagnostic(output) {
+        PortError::new(format!("{engine} {label}: {detail}"))
     } else {
-        &output.stderr
-    };
-    PortError::new(format!("{engine} {label}: {}", tail(&strip_ansi(text))))
+        PortError::new(format!("{engine} {label}"))
+    }
+}
+
+fn compact_diagnostic(output: &ProcessOutput) -> Option<String> {
+    if let Some(line) = short_non_json_line(&output.stderr) {
+        return Some(line);
+    }
+    if let Some(doc) = parse_top_level_json(&output.stdout) {
+        let json_msg = doc
+            .get("error")
+            .or_else(|| doc.get("message"))
+            .and_then(Value::as_str)
+            .map(|text| cap(text, 160))
+            .filter(|text| !text.is_empty())
+            .or_else(|| first_section_error(&doc));
+        if json_msg.is_some() {
+            return json_msg;
+        }
+        return None;
+    }
+    short_non_json_line(&output.stdout)
+}
+
+fn short_non_json_line(raw: &str) -> Option<String> {
+    let cleaned = strip_ansi(raw);
+    cleaned
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !looks_like_json_fragment(line))
+        .map(|line| cap(line, 160))
 }
 
 fn extract_health_score(doc: &Value) -> Option<u8> {
@@ -116,16 +186,23 @@ fn fatal_json_error(doc: &Value) -> Option<String> {
 }
 
 fn first_section_error(doc: &Value) -> Option<String> {
-    for section in ["complexity", "dead_code", "clone", "clones", "system"] {
-        let Some(errors) = doc
-            .get(section)
-            .and_then(|s| s.get("errors"))
-            .and_then(Value::as_array)
-        else {
+    for section in [
+        "complexity",
+        "dead_code",
+        "clone",
+        "clones",
+        "system",
+        "deps",
+    ] {
+        let Some(node) = doc.get(section) else {
             continue;
         };
-        if let Some(first) = errors.iter().find_map(Value::as_str) {
-            return Some(cap(first, 200));
+        let errors = node
+            .get("errors")
+            .or_else(|| node.get("analysis").and_then(|a| a.get("errors")))
+            .and_then(Value::as_array);
+        if let Some(first) = errors.and_then(|list| list.iter().find_map(Value::as_str)) {
+            return Some(cap(first, 160));
         }
     }
     None

@@ -2811,65 +2811,210 @@ fn skipped_edit_emits_config_warning_once_to_stderr() {
 }
 
 #[cfg(unix)]
-#[test]
-fn external_slop_detect_check_json_and_slop_json_work_side_by_side() {
+fn setup_polyscan_fixture(name: &str, hookah_toml: &str, script: &str) -> (Fixture, String) {
     use std::os::unix::fs::PermissionsExt;
 
-    let f = Fixture::new("ext-slop-e2e", CLEAN_LIB);
+    let f = Fixture::new(name, CLEAN_LIB);
     f.write("polyscan.toml", "");
-    f.write(".hookah.toml", "[slop]\nmode = \"block\"\n");
+    f.write(".hookah.toml", hookah_toml);
     let bin_dir = f.cache().join("ext-bin");
     fs::create_dir_all(&bin_dir).unwrap();
-    let script = bin_dir.join("polyscan");
-    fs::write(
-        &script,
-        "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":77,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[{\"name\":\"answer\",\"file_path\":\"src/lib.rs\",\"start_line\":1,\"risk_level\":\"high\",\"metrics\":{\"complexity\":22}}]}}\nEOF\nexit 1\n",
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
+    let bin = bin_dir.join("polyscan");
+    fs::write(&bin, script).unwrap();
+    let mut perms = fs::metadata(&bin).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
+    fs::set_permissions(&bin, perms).unwrap();
     let path_env = format!(
         "{}:{}",
         bin_dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    (f, path_env)
+}
+
+#[cfg(unix)]
+const POLYSCAN_FAILING_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":77,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[{\"name\":\"answer\",\"file_path\":\"src/lib.rs\",\"start_line\":1,\"risk_level\":\"high\",\"metrics\":{\"complexity\":22}}]}}\nEOF\nexit 1\n";
+
+#[cfg(unix)]
+const POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":100,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 2\n";
+
+#[cfg(unix)]
+const POLYSCAN_EXIT_ONE_UNLOCATED_SCRIPT: &str = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":55,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 1\n";
+
+#[cfg(unix)]
+#[test]
+fn external_slop_detect_lists_configured_polyscan_tool() {
+    let (f, path_env) = setup_polyscan_fixture(
+        "ext-slop-detect",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+    );
     let env = [("PATH", path_env.as_str())];
 
     let detected = f.hookah_with(&["detect", "src/lib.rs"], "", &env);
+
     assert!(detected.status.success(), "{}", stderr(&detected));
     assert!(
         stdout(&detected).contains("slop polyscan:"),
         "{}",
         stdout(&detected)
     );
-
-    f.write("src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
-
-    let checked = f.hookah_with(&["check", "--changed", "--json"], "", &env);
-    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
-    let check_doc: serde_json::Value = serde_json::from_str(&stdout(&checked)).unwrap();
-    assert_eq!(check_doc["v"], 1);
-    assert_eq!(check_doc["verdict"], "fail");
     assert!(
-        check_doc["checks"].as_array().unwrap().iter().any(|c| {
-            c["tool"] == "hookah-slop" && c["kind"] == "slop" && c["status"] == "pass"
-        })
+        stdout(&detected).contains("--config polyscan.toml"),
+        "{}",
+        stdout(&detected)
     );
-    assert!(check_doc["checks"].as_array().unwrap().iter().any(|c| {
+}
+
+#[cfg(unix)]
+fn run_polyscan_changed(
+    name: &str,
+    hookah_toml: &str,
+    script: &str,
+    args: &[&str],
+) -> (std::process::Output, serde_json::Value) {
+    let (f, path_env) = setup_polyscan_fixture(name, hookah_toml, script);
+    f.write("src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
+    let env = [("PATH", path_env.as_str())];
+    let out = f.hookah_with(args, "", &env);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    (out, doc)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_check_changed_json_reports_builtin_and_polyscan_checks() {
+    let (checked, doc) = run_polyscan_changed(
+        "ext-slop-check",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+        &["check", "--changed", "--json"],
+    );
+    let checks = doc["checks"].as_array().unwrap();
+
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["verdict"], "fail");
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["tool"] == "hookah-slop" && c["kind"] == "slop" && c["status"] == "pass")
+    );
+    assert!(checks.iter().any(|c| {
         c["tool"] == "polyscan"
             && c["kind"] == "slop"
             && c["status"] == "fail"
             && c["findings_count"] == 1
     }));
+}
 
-    let slop = f.hookah_with(&["slop", "--changed", "--json"], "", &env);
+#[cfg(unix)]
+#[test]
+fn external_slop_slop_changed_json_appends_polyscan_without_changing_native_index() {
+    let (slop, doc) = run_polyscan_changed(
+        "ext-slop-audit",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_FAILING_SCRIPT,
+        &["slop", "--changed", "--json"],
+    );
+
     assert!(slop.status.success(), "{}", stderr(&slop));
-    let slop_doc: serde_json::Value = serde_json::from_str(&stdout(&slop)).unwrap();
-    assert_eq!(slop_doc["v"], 1);
-    assert_eq!(slop_doc["index"], 0);
-    assert_eq!(slop_doc["external"][0]["engine"], "polyscan");
-    assert_eq!(slop_doc["external"][0]["status"], "fail");
-    assert_eq!(slop_doc["external"][0]["health_score"], 77);
-    assert_eq!(slop_doc["external"][0]["findings_count"], 1);
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["index"], 0);
+    assert_eq!(doc["external"][0]["engine"], "polyscan");
+    assert_eq!(doc["external"][0]["status"], "fail");
+    assert_eq!(doc["external"][0]["health_score"], 77);
+    assert_eq!(doc["external"][0]["findings_count"], 1);
+}
+
+#[cfg(unix)]
+fn check_entry<'a>(doc: &'a serde_json::Value, tool: &str) -> &'a serde_json::Value {
+    doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["tool"] == tool)
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn check_polyscan_changed(
+    name: &str,
+    hookah_toml: &str,
+    script: &str,
+) -> (Option<i32>, serde_json::Value) {
+    let (out, doc) =
+        run_polyscan_changed(name, hookah_toml, script, &["check", "--changed", "--json"]);
+    (out.status.code(), doc)
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_two_with_valid_json_reports_compact_error_in_check() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-exit2-check",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+    );
+    let polyscan = check_entry(&doc, "polyscan");
+
+    assert_eq!(code, Some(0));
+    assert_eq!(doc["verdict"], "degraded");
+    assert_eq!(polyscan["status"], "error");
+    assert_eq!(polyscan["detail"], "polyscan analysis error (exit 2)");
+    assert!(
+        !doc["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("health_score")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_two_with_valid_json_reports_compact_error_in_slop() {
+    let (slop, doc) = run_polyscan_changed(
+        "ext-slop-exit2-slop",
+        "[slop]\nmode = \"warn\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+        &["slop", "--changed", "--json"],
+    );
+
+    assert!(slop.status.success(), "{}", stderr(&slop));
+    assert_eq!(doc["external"][0]["engine"], "polyscan");
+    assert_eq!(doc["external"][0]["status"], "error");
+    assert_eq!(doc["external"][0]["health_score"], serde_json::Value::Null);
+    assert_eq!(
+        doc["external"][0]["detail"],
+        "polyscan analysis error (exit 2)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_exit_one_unlocated_failure_fails_consistently_in_check() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-exit1-unlocated",
+        "[slop]\nmode = \"block\"\n",
+        POLYSCAN_EXIT_ONE_UNLOCATED_SCRIPT,
+    );
+    let polyscan = check_entry(&doc, "polyscan");
+
+    assert_eq!(code, Some(1));
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(polyscan["status"], "fail");
+    assert_eq!(polyscan["findings_count"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn external_slop_strict_policy_fails_closed_on_exit_two_error() {
+    let (code, doc) = check_polyscan_changed(
+        "ext-slop-strict-exit2",
+        "[slop]\nmode = \"warn\"\n[policy]\nmode = \"strict\"\n",
+        POLYSCAN_EXIT_TWO_VALID_JSON_SCRIPT,
+    );
+
+    assert_eq!(code, Some(1));
+    assert_eq!(doc["verdict"], "fail");
 }

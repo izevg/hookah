@@ -1,6 +1,7 @@
 //! Section-level finding extractors for `pyscn` and `polyscan` JSON reports.
 
-use std::collections::HashSet;
+mod system;
+
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::{Finding, Location, Severity};
@@ -14,8 +15,8 @@ pub(super) fn collect_all(root: &Path, engine: &str, doc: &Value) -> Vec<Finding
     collect_complexity(root, engine, doc, &mut findings);
     collect_dead_code(root, engine, doc, &mut findings);
     collect_clones(root, engine, doc, &mut findings);
-    collect_cycles(root, engine, doc, &mut findings);
-    collect_architecture(root, engine, doc, &mut findings);
+    system::collect_cycles(root, engine, doc, &mut findings);
+    system::collect_architecture(root, engine, doc, &mut findings);
     findings
 }
 
@@ -69,8 +70,10 @@ fn collect_dead_code(root: &Path, engine: &str, doc: &Value, out: &mut Vec<Findi
                 push_dead_code_finding(root, &rule, fallback_path, finding, out);
             }
         }
-        for finding in array_at(file, "findings") {
-            push_dead_code_finding(root, &rule, fallback_path, finding, out);
+        for key in ["findings", "file_level_findings"] {
+            for finding in array_at(file, key) {
+                push_dead_code_finding(root, &rule, fallback_path, finding, out);
+            }
         }
     }
     for key in ["findings", "issues"] {
@@ -102,7 +105,7 @@ fn push_dead_code_finding(
         .and_then(|l| line_field(l, &["start_line", "line"]))
         .or_else(|| line_field(item, &["start_line", "line"]));
     let reason = string_field(item, &["reason", "description", "message"]).unwrap_or("dead code");
-    let message = match string_field(item, &["function_name", "name"]) {
+    let message = match string_field(item, &["function_name", "name", "symbol"]) {
         Some(name) => format!("dead code in {name}: {}", cap(reason, 160)),
         None => format!("dead code: {}", cap(reason, 160)),
     };
@@ -231,121 +234,6 @@ fn clone_location(root: &Path, clone: &Value) -> Option<(PathBuf, Option<u32>)> 
     Some((relative(root, file_path), line))
 }
 
-fn collect_cycles(root: &Path, engine: &str, doc: &Value, out: &mut Vec<Finding>) {
-    let dep_analysis = doc
-        .get("system")
-        .and_then(|system| system.get("dependency_analysis"))
-        .or_else(|| doc.get("dependencies"));
-    let Some(dep_analysis) = dep_analysis else {
-        return;
-    };
-    let module_metrics = dep_analysis.get("module_metrics");
-    let cycles = dep_analysis
-        .get("circular_dependencies")
-        .and_then(|node| {
-            node.as_array()
-                .or_else(|| node.get("circular_dependencies").and_then(Value::as_array))
-                .or_else(|| node.get("cycles").and_then(Value::as_array))
-        })
-        .or_else(|| dep_analysis.get("cycles").and_then(Value::as_array));
-    let Some(cycles) = cycles else {
-        return;
-    };
-    let rule = format!("{engine}/circular-dependency");
-    for cycle in cycles {
-        let modules: Vec<&str> = array_at(cycle, "modules")
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let file_path = cycle_file_path(cycle, &modules, module_metrics);
-        let description = string_field(cycle, &["description", "message"])
-            .map(|text| cap(text, 180))
-            .unwrap_or_else(|| format!("circular dependency: {}", modules.join(" -> ")));
-        let location = make_location(root, file_path, line_field(cycle, &["line", "start_line"]));
-        out.push(
-            Finding::new(CheckKind::Slop, Severity::Error, location, description)
-                .with_rule(rule.clone()),
-        );
-    }
-}
-
-fn cycle_file_path<'a>(
-    cycle: &'a Value,
-    modules: &[&'a str],
-    module_metrics: Option<&'a Value>,
-) -> &'a str {
-    string_field(cycle, &["file_path", "file", "path"])
-        .or_else(|| {
-            modules.first().and_then(|module| {
-                module_metrics
-                    .and_then(|metrics| metrics.get(*module))
-                    .and_then(|entry| string_field(entry, &["file_path", "file", "path"]))
-            })
-        })
-        .or_else(|| modules.first().copied())
-        .unwrap_or(".")
-}
-
-fn collect_architecture(root: &Path, engine: &str, doc: &Value, out: &mut Vec<Finding>) {
-    let arch = doc
-        .get("system")
-        .and_then(|system| system.get("architecture_analysis"))
-        .or_else(|| doc.get("architecture"));
-    let Some(arch) = arch else {
-        return;
-    };
-    let rule = format!("{engine}/architecture");
-    let mut seen = HashSet::new();
-    let lists = [
-        arch.get("layer_analysis")
-            .and_then(|l| l.get("layer_violations"))
-            .and_then(Value::as_array),
-        arch.get("layer_violations").and_then(Value::as_array),
-        arch.get("violations").and_then(Value::as_array),
-    ];
-    for violation in lists.into_iter().flatten().flatten() {
-        let file_path = string_field(
-            violation,
-            &["file_path", "from_file", "file", "from", "module"],
-        )
-        .unwrap_or(".");
-        let line = line_field(violation, &["line", "start_line"]);
-        let message = architecture_message(violation);
-        let severity = architecture_severity(violation);
-        let location = make_location(root, file_path, line);
-        if seen.insert((location.path.clone(), location.line, message.clone())) {
-            out.push(
-                Finding::new(CheckKind::Slop, severity, location, message).with_rule(rule.clone()),
-            );
-        }
-    }
-}
-
-fn architecture_severity(violation: &Value) -> Severity {
-    match violation
-        .get("severity")
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("warning" | "medium" | "low") => Severity::Warning,
-        _ => Severity::Error,
-    }
-}
-
-fn architecture_message(violation: &Value) -> String {
-    if let Some(text) = string_field(violation, &["description", "message"]) {
-        return cap(text, 180);
-    }
-    match (
-        string_field(violation, &["from", "from_layer", "source"]),
-        string_field(violation, &["to", "to_layer", "target"]),
-    ) {
-        (Some(from), Some(to)) => format!("architecture violation: {from} -> {to}"),
-        _ => "architecture violation".into(),
-    }
-}
-
 fn risk_severity(level: Option<&str>) -> Option<Severity> {
     match level?.to_ascii_lowercase().as_str() {
         "high" | "critical" | "error" => Some(Severity::Error),
@@ -377,7 +265,7 @@ fn format_peer(path: &Path, line: Option<u32>) -> String {
     }
 }
 
-fn make_location(root: &Path, file_path: &str, line: Option<u32>) -> Location {
+pub(super) fn make_location(root: &Path, file_path: &str, line: Option<u32>) -> Location {
     let rel = relative(root, file_path);
     match line {
         Some(line) => Location::line(rel, line),
@@ -385,21 +273,21 @@ fn make_location(root: &Path, file_path: &str, line: Option<u32>) -> Location {
     }
 }
 
-fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(super) fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(Value::as_str))
         .map(str::trim)
         .filter(|text| !text.is_empty())
 }
 
-fn line_field(value: &Value, keys: &[&str]) -> Option<u32> {
+pub(super) fn line_field(value: &Value, keys: &[&str]) -> Option<u32> {
     keys.iter()
         .find_map(|key| value.get(*key).and_then(Value::as_u64))
         .and_then(|line| u32::try_from(line).ok())
         .filter(|line| *line > 0)
 }
 
-fn array_at<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+pub(super) fn array_at<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
         .get(key)
         .and_then(Value::as_array)

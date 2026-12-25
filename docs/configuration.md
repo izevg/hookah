@@ -344,6 +344,25 @@ phase = "stop"
 `[slop.external]` follows the same layering precedence as `[slop]`. Setting `[slop].profile`
 resets built-in rules and thresholds without clearing `[slop.external]` settings.
 
+## The `[policy]` table: assist, strict, and waivers
+
+Configure check enforcement mode and rule/path waivers under `[policy]` in `.hookah.toml`,
+`.hookah.local.toml`, or the user config (or `[project.policy]` under `[[project]]`):
+
+```toml
+[policy]
+mode = "assist" # default: fail open on tool errors and timeouts; "strict" fails closed
+
+[[policy.waivers]]
+rule = "polyscan/complexity"
+path = "src/legacy/**"
+reason = "tracked refactoring"
+```
+
+Short string entries (`waivers = ["pyscn/dead-code"]`) are also accepted when waiving a rule
+across the whole project. In `strict` mode, tool errors, timeouts, and non-waived slop findings
+fail closed (`Verdict::Fail`) instead of degrading open.
+
 ## The `[update]` table: self-update
 
 hookah checks for a newer official release at a session start and installs it by itself (see

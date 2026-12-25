@@ -1,5 +1,7 @@
 //! On-demand sloppiness analysis and optional score gates.
 
+mod external;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -7,15 +9,13 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::Finding;
 use hookah_domain::path::normalize;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
-use hookah_domain::session::Phase;
 use hookah_domain::slop::{
     ExternalSlopReport, FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopScore, SlopThresholds,
     clone_findings, hotspot_findings, index_regression_notice, is_hotspot_rule, score_file,
     score_project,
 };
-use hookah_domain::toolchain::CheckKind;
-use hookah_domain::verdict::CheckStatus;
 
+use self::external::ExternalTarget;
 use crate::ports::SlopTarget;
 use crate::{PortError, Ports};
 
@@ -79,7 +79,7 @@ impl<'a> AuditSlop<'a> {
         } else {
             self.selected(&project, &request.paths, &config)?
         };
-        let external = self.run_external(&project, &config, &external_targets);
+        let external = external::run_external(&self.ports, &project, &external_targets);
         files.sort_by(|a, b| {
             (Reverse(a.score), Reverse(a.sloc), &a.path).cmp(&(
                 Reverse(b.score),
@@ -112,94 +112,6 @@ impl<'a> AuditSlop<'a> {
         })
     }
 
-    fn run_external(
-        &self,
-        project: &Project,
-        config: &SlopConfig,
-        targets: &[String],
-    ) -> Vec<ExternalSlopReport> {
-        if !config.external.enabled || targets.is_empty() {
-            return Vec::new();
-        }
-        let Ok(toolchain) = self.ports.detector.detect(project) else {
-            return Vec::new();
-        };
-        let mut reports = Vec::new();
-        for tool in toolchain.of_kind(CheckKind::Slop) {
-            let scoped = tool.for_phase(Phase::Stop);
-            for tool in &self.ports.detector.specialize(project, &scoped, targets) {
-                reports.push(self.run_one_external(project, tool, targets));
-            }
-        }
-        reports
-    }
-
-    fn run_one_external(
-        &self,
-        project: &Project,
-        tool: &hookah_domain::toolchain::Tool,
-        targets: &[String],
-    ) -> ExternalSlopReport {
-        match self.ports.runner.run(&tool.command, targets) {
-            Err(e) => ExternalSlopReport {
-                engine: tool.name.clone(),
-                status: CheckStatus::Error,
-                health_score: None,
-                findings_count: 0,
-                findings: Vec::new(),
-                detail: Some(e.to_string()),
-            },
-            Ok(out) if out.timed_out => ExternalSlopReport {
-                engine: tool.name.clone(),
-                status: CheckStatus::Timeout,
-                health_score: None,
-                findings_count: 0,
-                findings: Vec::new(),
-                detail: Some(format!(
-                    "{} timed out after {}s",
-                    tool.name,
-                    tool.command.timeout.as_secs()
-                )),
-            },
-            Ok(out) => {
-                let health_score = self.ports.slop.external_health_score(tool, &out);
-                match self.ports.detector.parse(project, tool, &out) {
-                    Ok(mut findings) => {
-                        findings.sort_by(|a, b| {
-                            (&a.location.path, a.location.line, &a.rule).cmp(&(
-                                &b.location.path,
-                                b.location.line,
-                                &b.rule,
-                            ))
-                        });
-                        let findings_count = findings.len();
-                        let status = if findings_count == 0 {
-                            CheckStatus::Pass
-                        } else {
-                            CheckStatus::Fail
-                        };
-                        ExternalSlopReport {
-                            engine: tool.name.clone(),
-                            status,
-                            health_score,
-                            findings_count,
-                            findings,
-                            detail: None,
-                        }
-                    }
-                    Err(e) => ExternalSlopReport {
-                        engine: tool.name.clone(),
-                        status: CheckStatus::Error,
-                        health_score,
-                        findings_count: 0,
-                        findings: Vec::new(),
-                        detail: Some(e.to_string()),
-                    },
-                }
-            }
-        }
-    }
-
     fn changed(&self, project: &Project, config: &SlopConfig) -> Result<Measurement, PortError> {
         let touched: BTreeSet<_> = self
             .ports
@@ -218,10 +130,7 @@ impl<'a> AuditSlop<'a> {
         } else {
             self.ports.slop.analyze_project(project, config)?
         };
-        let external_targets = touched
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
+        let external_targets = touched.iter().cloned().map(ExternalTarget::File).collect();
         let (score, files, findings) = measure_project(measured, Some(&touched), config);
         Ok((score, files, findings, external_targets))
     }
@@ -237,14 +146,13 @@ impl<'a> AuditSlop<'a> {
             .map(|path| self.ports.slop.resolve_target(&project.root, path))
             .collect::<Result<Vec<_>, _>>()?;
         let external_targets = if targets.is_empty() {
-            vec![".".to_string()]
+            vec![ExternalTarget::Dir(PathBuf::from("."))]
         } else {
             targets
                 .iter()
                 .map(|target| match target {
-                    SlopTarget::File { path, .. } | SlopTarget::Directory(path) => {
-                        path.to_string_lossy().into_owned()
-                    }
+                    SlopTarget::File { path, .. } => ExternalTarget::File(path.clone()),
+                    SlopTarget::Directory(path) => ExternalTarget::Dir(path.clone()),
                 })
                 .collect()
         };
@@ -276,7 +184,7 @@ impl<'a> AuditSlop<'a> {
     }
 }
 
-type Measurement = (SlopScore, Vec<FileAudit>, Vec<Finding>, Vec<String>);
+type Measurement = (SlopScore, Vec<FileAudit>, Vec<Finding>, Vec<ExternalTarget>);
 
 fn measure_project(
     mut measured: ProjectSlop,
@@ -376,7 +284,7 @@ mod tests {
     use hookah_domain::session::Phase;
     use hookah_domain::slop::{CloneGroup, CloneMember, FunctionMetrics, SlopProfile, warning};
     use hookah_domain::status::Status;
-    use hookah_domain::verdict::Verdict;
+    use hookah_domain::verdict::{CheckStatus, Verdict};
 
     fn request() -> SlopRequest {
         SlopRequest {
@@ -742,7 +650,7 @@ mod tests {
     fn audit_runs_external_slop_side_by_side_without_changing_native_score() {
         use crate::ports::fakes::tool;
         use hookah_domain::finding::{Location, Severity};
-        use hookah_domain::toolchain::Toolchain;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
 
         let mut w = world();
         let baseline_score = score_project(&w.slop_project, &w.slop_config.thresholds);
@@ -769,5 +677,61 @@ mod tests {
         assert_eq!(audit.external[0].status, CheckStatus::Fail);
         assert_eq!(audit.external[0].health_score, Some(78));
         assert_eq!(audit.external[0].findings_count, 1);
+    }
+
+    #[test]
+    fn audit_routes_python_file_in_mixed_node_python_directory_to_pyscn() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::project::Manifest;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/pyproject.toml")).unwrap());
+        w.slop_targets.insert(
+            "a.py".into(),
+            SlopTarget::File {
+                path: "a.py".into(),
+                is_test: false,
+            },
+        );
+        w.slop_files.insert("a.py".into(), file("a.py", 12));
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Node),
+            Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])),
+        );
+        let req = SlopRequest {
+            paths: vec!["a.py".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+        assert_eq!(w.calls(), ["pyscn a.py"]);
+        assert_eq!(audit.external.len(), 1);
+        assert_eq!(audit.external[0].engine, "pyscn");
+        assert_eq!(audit.external[0].status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn audit_surfaces_external_slop_discovery_error_explicitly() {
+        let mut w = world();
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Rust),
+            Err(PortError::new("external discovery failed")),
+        );
+
+        let audit = AuditSlop::new(w.ports()).run(&request()).unwrap();
+
+        assert_eq!(audit.external.len(), 1);
+        assert_eq!(audit.external[0].status, CheckStatus::Error);
+        assert_eq!(
+            audit.external[0].detail.as_deref(),
+            Some("external discovery failed")
+        );
     }
 }

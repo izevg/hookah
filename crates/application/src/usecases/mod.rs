@@ -6,6 +6,7 @@ pub mod check_session;
 pub mod request;
 pub mod slop;
 pub mod status;
+mod stop;
 pub mod update;
 
 pub use baseline::{ComputeBaseline, StartSession};

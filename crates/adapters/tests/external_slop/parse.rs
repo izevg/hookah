@@ -3,7 +3,9 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hookah_adapters::ecosystems::external_slop::{POLYSCAN, PYSCN, parse, parse_report};
+use hookah_adapters::ecosystems::external_slop::{
+    POLYSCAN, PYSCN, health_score, parse, parse_report,
+};
 use hookah_application::ports::ProcessOutput;
 use hookah_domain::finding::Severity;
 use hookah_domain::project::{Ecosystem, Project};
@@ -32,6 +34,73 @@ fn output(code: i32, stdout: &str, stderr: &str) -> ProcessOutput {
         stderr: stderr.into(),
         timed_out: false,
     }
+}
+
+const VALID_CLEAN_JSON: &str =
+    r#"{"summary": {"health_score": 100}, "complexity": {"functions": []}}"#;
+
+const UPSTREAM_POLYSCAN_JSON: &str = r#"{
+    "summary": {"health_score": 71, "total_files": 3, "analyzed_files": 3, "skipped_files": 0},
+    "complexity": {
+        "functions": [
+            {
+                "name": "route",
+                "file_path": "/proj/src/router.ts",
+                "start_line": 12,
+                "risk_level": "high",
+                "metrics": {"complexity": 22}
+            }
+        ]
+    },
+    "dead_code": {
+        "files": [{
+            "file_path": "/proj/src/legacy.ts",
+            "functions": [],
+            "file_level_findings": [{
+                "location": {"file_path": "/proj/src/legacy.ts", "start_line": 8},
+                "symbol": "unusedHelper",
+                "reason": "unused_export",
+                "severity": "warning"
+            }]
+        }]
+    },
+    "clone": {
+        "clone_groups": [{
+            "similarity": 0.91,
+            "clones": [
+                {"location": {"file_path": "/proj/src/a.ts", "start_line": 10}},
+                {"location": {"file_path": "/proj/src/b.ts", "start_line": 20}}
+            ]
+        }]
+    },
+    "deps": {
+        "graph": {
+            "nodes": {
+                "mod_order": {"file_path": "/proj/src/domain/order.ts"},
+                "mod_billing": {"file_path": "/proj/src/domain/billing.ts"}
+            }
+        },
+        "analysis": {
+            "circular_dependencies": [{
+                "modules": ["mod_order", "mod_billing"],
+                "description": "Circular dependency: mod_order -> mod_billing"
+            }]
+        }
+    }
+}"#;
+
+fn assert_exit_two_valid_json_error(engine: &str, ecosystem: Ecosystem) {
+    let proj = project_at("/proj", ecosystem);
+    let analyzer = tool(engine);
+    let out = output(2, VALID_CLEAN_JSON, "");
+
+    let err = parse_report(&proj, &analyzer, &out).unwrap_err();
+    let score = health_score(&analyzer, &out);
+
+    assert_eq!(score, None);
+    assert_eq!(err.message(), format!("{engine} analysis error (exit 2)"));
+    assert!(!err.message().contains('{'));
+    assert!(!err.message().contains("health_score"));
 }
 
 #[test]
@@ -106,7 +175,7 @@ fn pyscn_exit_zero_parses_complexity_dead_code_clones_and_cycles() {
 }
 
 #[test]
-fn pyscn_exit_two_maps_to_analysis_error() {
+fn pyscn_exit_two_with_stderr_maps_to_analysis_error() {
     let proj = project_at("/proj", Ecosystem::Python);
     let out = output(2, "", "Error: invalid configuration in .pyscn.toml\n");
 
@@ -117,12 +186,31 @@ fn pyscn_exit_two_maps_to_analysis_error() {
 }
 
 #[test]
+fn pyscn_exit_two_with_valid_clean_json_maps_to_compact_error() {
+    assert_exit_two_valid_json_error(PYSCN, Ecosystem::Python);
+}
+
+#[test]
 fn pyscn_malformed_json_maps_to_error() {
     let proj = project_at("/proj", Ecosystem::Python);
     let out = output(0, "{not valid json", "");
 
     let err = parse(&proj, &tool(PYSCN), &out).unwrap_err();
 
+    assert!(err.message().contains("malformed JSON"));
+}
+
+#[test]
+fn pyscn_truncated_multiline_json_with_inner_object_maps_to_error() {
+    let truncated = "{\n  \"summary\": {\n    \"health_score\": 100\n  },\n  \"complexity\": {\n    \"functions\": [\n      {\"name\": \"inner\"}\n";
+    let proj = project_at("/proj", Ecosystem::Python);
+    let pyscn = tool(PYSCN);
+    let out = output(0, truncated, "");
+
+    let err = parse_report(&proj, &pyscn, &out).unwrap_err();
+    let score = health_score(&pyscn, &out);
+
+    assert_eq!(score, None);
     assert!(err.message().contains("malformed JSON"));
 }
 
@@ -155,95 +243,127 @@ fn pyscn_unparseable_files_in_json_summary_map_to_analysis_error() {
 }
 
 #[test]
-fn polyscan_exit_one_parses_complexity_dead_code_clones_and_architecture() {
-    let json = r#"{
-        "summary": {"health_score": 74},
-        "complexity": {
-            "functions": [
-                {"name": "route", "file": "src/router.ts", "line": 12, "risk_level": "high", "complexity": 22}
-            ]
-        },
-        "dead_code": {
-            "issues": [
-                {"file": "src/legacy.ts", "line": 8, "severity": "warning", "message": "unreachable branch"}
-            ]
-        },
-        "clones": {
-            "pairs": [{
-                "similarity": 0.91,
-                "clone1": {"file": "src/a.ts", "start_line": 10},
-                "clone2": {"file": "src/b.ts", "start_line": 20}
-            }]
-        },
-        "architecture": {
-            "layer_violations": [{
-                "from_file": "src/domain/order.ts",
-                "line": 2,
-                "from": "domain",
-                "to": "infra"
-            }]
-        }
-    }"#;
+fn polyscan_upstream_schema_parses_complexity_file_level_dead_code_clones_and_deps_cycles() {
     let proj = project_at("/proj", Ecosystem::Node);
 
-    let parsed = parse_report(&proj, &tool(POLYSCAN), &output(1, json, "")).unwrap();
+    let parsed = parse_report(
+        &proj,
+        &tool(POLYSCAN),
+        &output(1, UPSTREAM_POLYSCAN_JSON, ""),
+    )
+    .unwrap();
     let summary: Vec<_> = parsed
         .findings
         .iter()
-        .map(|f| (f.rule.as_deref(), f.severity, f.location.path.as_path()))
+        .map(|f| {
+            (
+                f.rule.as_deref(),
+                f.severity,
+                f.location.path.as_path(),
+                f.location.line,
+            )
+        })
         .collect();
 
-    assert_eq!(parsed.health_score, Some(74));
+    assert_eq!(parsed.health_score, Some(71));
     assert_eq!(
         summary,
         [
             (
                 Some("polyscan/complexity"),
                 Severity::Error,
-                Path::new("src/router.ts")
+                Path::new("src/router.ts"),
+                Some(12),
             ),
             (
                 Some("polyscan/dead-code"),
                 Severity::Warning,
-                Path::new("src/legacy.ts")
+                Path::new("src/legacy.ts"),
+                Some(8),
             ),
             (
                 Some("polyscan/clone"),
                 Severity::Warning,
-                Path::new("src/a.ts")
+                Path::new("src/a.ts"),
+                Some(10),
             ),
             (
                 Some("polyscan/clone"),
                 Severity::Warning,
-                Path::new("src/b.ts")
+                Path::new("src/b.ts"),
+                Some(20),
             ),
             (
-                Some("polyscan/architecture"),
+                Some("polyscan/circular-dependency"),
                 Severity::Error,
-                Path::new("src/domain/order.ts")
+                Path::new("src/domain/order.ts"),
+                None,
             ),
         ]
     );
 }
 
 #[test]
-fn polyscan_exit_zero_clean_report_returns_zero_findings() {
-    let json = r#"{"summary": {"health_score": 100}, "complexity": {"functions": []}}"#;
+fn polyscan_deps_cycles_fall_back_cleanly_when_graph_nodes_absent() {
+    let json = r#"{
+        "summary": {"health_score": 80},
+        "deps": {
+            "analysis": {
+                "circular_dependencies": [{
+                    "modules": ["mod_alpha", "mod_beta"]
+                }]
+            }
+        }
+    }"#;
     let proj = project_at("/proj", Ecosystem::Rust);
 
-    let parsed = parse_report(&proj, &tool(POLYSCAN), &output(0, json, "")).unwrap();
+    let parsed = parse_report(&proj, &tool(POLYSCAN), &output(1, json, "")).unwrap();
+
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(
+        parsed.findings[0].rule.as_deref(),
+        Some("polyscan/circular-dependency")
+    );
+    assert_eq!(parsed.findings[0].location.path, Path::new("mod_alpha"));
+    assert_eq!(
+        parsed.findings[0].message,
+        "circular dependency: mod_alpha -> mod_beta"
+    );
+}
+
+#[test]
+fn polyscan_exit_zero_clean_report_returns_zero_findings() {
+    let proj = project_at("/proj", Ecosystem::Rust);
+
+    let parsed = parse_report(&proj, &tool(POLYSCAN), &output(0, VALID_CLEAN_JSON, "")).unwrap();
 
     assert_eq!(parsed.health_score, Some(100));
     assert!(parsed.findings.is_empty());
 }
 
 #[test]
-fn polyscan_exit_two_and_malformed_json_map_to_error() {
+fn polyscan_exit_one_without_locations_emits_project_level_finding() {
+    let json = r#"{"summary": {"health_score": 55}, "complexity": {"functions": []}}"#;
     let proj = project_at("/proj", Ecosystem::Rust);
 
-    let exit_two = parse(&proj, &tool(POLYSCAN), &output(2, "", "config error")).unwrap_err();
-    let bad_json = parse(&proj, &tool(POLYSCAN), &output(1, "not json", "")).unwrap_err();
+    let parsed = parse_report(&proj, &tool(POLYSCAN), &output(1, json, "")).unwrap();
 
-    assert!(exit_two.message().contains("analysis error (exit 2)"));
-    assert!(bad_json.message().contains("malformed JSON"));
+    assert_eq!(parsed.findings.len(), 1);
+    assert_eq!(parsed.findings[0].location.path, Path::new("."));
+    assert_eq!(parsed.findings[0].location.line, None);
+    assert_eq!(parsed.findings[0].rule.as_deref(), Some("polyscan/check"));
+}
+
+#[test]
+fn polyscan_exit_two_with_valid_clean_json_maps_to_compact_error() {
+    assert_exit_two_valid_json_error(POLYSCAN, Ecosystem::Rust);
+}
+
+#[test]
+fn polyscan_malformed_json_maps_to_error() {
+    let proj = project_at("/proj", Ecosystem::Rust);
+
+    let err = parse(&proj, &tool(POLYSCAN), &output(1, "not json", "")).unwrap_err();
+
+    assert!(err.message().contains("malformed JSON"));
 }

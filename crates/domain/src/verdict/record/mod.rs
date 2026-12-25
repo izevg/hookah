@@ -108,26 +108,54 @@ mod tests {
 
     #[test]
     fn check_status_names_are_stable() {
-        assert_eq!(CheckStatus::Pass.name(), "pass");
-        assert_eq!(CheckStatus::Fail.name(), "fail");
-        assert_eq!(CheckStatus::Skipped.name(), "skipped");
-        assert_eq!(CheckStatus::Timeout.name(), "timeout");
-        assert_eq!(CheckStatus::Error.name(), "error");
+        let names = (
+            CheckStatus::Pass.name(),
+            CheckStatus::Fail.name(),
+            CheckStatus::Skipped.name(),
+            CheckStatus::Timeout.name(),
+            CheckStatus::Error.name(),
+        );
+
+        assert_eq!(names, ("pass", "fail", "skipped", "timeout", "error"));
     }
 
     #[test]
-    fn check_record_constructors_populate_expected_fields() {
-        let pass = CheckRecord::pass("hookah-slop", CheckKind::Slop);
-        assert_eq!(pass.status, CheckStatus::Pass);
-        assert_eq!(pass.findings_count, 0);
-        assert_eq!(pass.detail, None);
+    fn check_record_pass_sets_pass_status_and_zero_findings() {
+        let record = CheckRecord::pass("hookah-slop", CheckKind::Slop);
 
-        let fail = CheckRecord::fail("pyscn", CheckKind::Slop, 3);
-        assert_eq!(fail.status, CheckStatus::Fail);
-        assert_eq!(fail.findings_count, 3);
+        assert_eq!(record.tool, "hookah-slop");
+        assert_eq!(record.kind, CheckKind::Slop);
+        assert_eq!(record.status, CheckStatus::Pass);
+        assert_eq!(record.findings_count, 0);
+        assert_eq!(record.detail, None);
+    }
 
-        let err = CheckRecord::error("polyscan", CheckKind::Slop, "exit 2");
-        assert_eq!(err.status, CheckStatus::Error);
-        assert_eq!(err.detail.as_deref(), Some("exit 2"));
+    #[test]
+    fn check_record_fail_sets_fail_status_and_findings_count() {
+        let record = CheckRecord::fail("pyscn", CheckKind::Slop, 3);
+
+        assert_eq!(record.tool, "pyscn");
+        assert_eq!(record.status, CheckStatus::Fail);
+        assert_eq!(record.findings_count, 3);
+        assert_eq!(record.detail, None);
+    }
+
+    #[test]
+    fn check_record_error_sets_error_status_and_detail() {
+        let record = CheckRecord::error("polyscan", CheckKind::Slop, "exit 2");
+
+        assert_eq!(record.tool, "polyscan");
+        assert_eq!(record.status, CheckStatus::Error);
+        assert_eq!(record.findings_count, 0);
+        assert_eq!(record.detail.as_deref(), Some("exit 2"));
+    }
+
+    #[test]
+    fn check_record_timeout_sets_timeout_status_and_detail() {
+        let record = CheckRecord::timeout("polyscan", CheckKind::Slop, "timed out after 60s");
+
+        assert_eq!(record.status, CheckStatus::Timeout);
+        assert_eq!(record.findings_count, 0);
+        assert_eq!(record.detail.as_deref(), Some("timed out after 60s"));
     }
 }

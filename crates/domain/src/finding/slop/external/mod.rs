@@ -150,64 +150,116 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_names_and_ecosystems_match_specification() {
-        assert_eq!(ExternalSlopEngine::Pyscn.name(), "pyscn");
-        assert_eq!(
-            ExternalSlopEngine::from_name("pyscn"),
-            Some(ExternalSlopEngine::Pyscn)
+    fn engine_names_round_trip_and_reject_unknown() {
+        let parsed = (
+            ExternalSlopEngine::from_name(ExternalSlopEngine::Pyscn.name()),
+            ExternalSlopEngine::from_name(ExternalSlopEngine::Polyscan.name()),
+            ExternalSlopEngine::from_name("unknown"),
         );
-        assert_eq!(ExternalSlopEngine::Polyscan.name(), "polyscan");
-        assert_eq!(
-            ExternalSlopEngine::from_name("polyscan"),
-            Some(ExternalSlopEngine::Polyscan)
-        );
-        assert_eq!(ExternalSlopEngine::from_name("unknown"), None);
 
-        assert!(ExternalSlopEngine::Pyscn.supports(Ecosystem::Python));
-        assert!(!ExternalSlopEngine::Pyscn.supports(Ecosystem::Rust));
-        assert!(ExternalSlopEngine::Polyscan.supports(Ecosystem::Node));
-        assert!(ExternalSlopEngine::Polyscan.supports(Ecosystem::Rust));
-        assert!(ExternalSlopEngine::Polyscan.supports(Ecosystem::Java));
-        assert!(!ExternalSlopEngine::Polyscan.supports(Ecosystem::Python));
-        assert_eq!(ExternalSlopEngine::for_ecosystem(Ecosystem::Php), None);
+        assert_eq!(
+            parsed,
+            (
+                Some(ExternalSlopEngine::Pyscn),
+                Some(ExternalSlopEngine::Polyscan),
+                None,
+            )
+        );
     }
 
     #[test]
-    fn phase_defaults_to_stop_only_and_both_includes_edit() {
+    fn engine_ecosystem_mapping_matches_supported_languages() {
+        let mapped = (
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Python),
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Node),
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Rust),
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Java),
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Php),
+        );
+
+        assert_eq!(
+            mapped,
+            (
+                Some(ExternalSlopEngine::Pyscn),
+                Some(ExternalSlopEngine::Polyscan),
+                Some(ExternalSlopEngine::Polyscan),
+                Some(ExternalSlopEngine::Polyscan),
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn engine_supports_reflects_target_ecosystems() {
+        let support = (
+            ExternalSlopEngine::Pyscn.supports(Ecosystem::Python),
+            ExternalSlopEngine::Pyscn.supports(Ecosystem::Rust),
+            ExternalSlopEngine::Polyscan.supports(Ecosystem::Node),
+            ExternalSlopEngine::Polyscan.supports(Ecosystem::Python),
+        );
+
+        assert_eq!(support, (true, false, true, false));
+    }
+
+    #[test]
+    fn default_config_runs_external_slop_in_stop_phase_only() {
         let cfg = ExternalSlopConfig::default();
-        assert!(cfg.enabled);
+
+        let runs = (
+            cfg.enabled,
+            cfg.runs_in(Phase::Edit),
+            cfg.runs_in(Phase::Stop),
+        );
+
+        assert_eq!(runs, (true, false, true));
         assert_eq!(cfg.engines, None);
         assert_eq!(cfg.phase, ExternalSlopPhase::Stop);
-        assert!(!cfg.runs_in(Phase::Edit));
-        assert!(cfg.runs_in(Phase::Stop));
+    }
 
-        let both = ExternalSlopConfig {
+    #[test]
+    fn both_phase_config_runs_external_slop_in_edit_and_stop() {
+        let cfg = ExternalSlopConfig {
             phase: ExternalSlopPhase::Both,
             ..Default::default()
         };
-        assert!(both.runs_in(Phase::Edit));
-        assert!(both.runs_in(Phase::Stop));
+
+        let runs = (cfg.runs_in(Phase::Edit), cfg.runs_in(Phase::Stop));
+
+        assert_eq!(runs, (true, true));
     }
 
     #[test]
-    fn allowlist_and_disabled_gate_engine_activation() {
-        let disabled = ExternalSlopConfig {
+    fn disabled_config_blocks_allowlisted_engine_and_phases() {
+        let cfg = ExternalSlopConfig {
             enabled: false,
             engines: Some(vec![ExternalSlopEngine::Pyscn]),
             phase: ExternalSlopPhase::Both,
         };
-        assert!(!disabled.allows(ExternalSlopEngine::Pyscn));
-        assert!(!disabled.explicitly_requested(ExternalSlopEngine::Pyscn));
-        assert!(!disabled.runs_in(Phase::Stop));
 
-        let allowlist = ExternalSlopConfig {
+        let gates = (
+            cfg.allows(ExternalSlopEngine::Pyscn),
+            cfg.explicitly_requested(ExternalSlopEngine::Pyscn),
+            cfg.runs_in(Phase::Stop),
+        );
+
+        assert_eq!(gates, (false, false, false));
+    }
+
+    #[test]
+    fn allowlist_enables_only_listed_engine() {
+        let cfg = ExternalSlopConfig {
             enabled: true,
             engines: Some(vec![ExternalSlopEngine::Pyscn]),
             phase: ExternalSlopPhase::Stop,
         };
-        assert!(allowlist.allows(ExternalSlopEngine::Pyscn));
-        assert!(allowlist.explicitly_requested(ExternalSlopEngine::Pyscn));
-        assert!(!allowlist.allows(ExternalSlopEngine::Polyscan));
-        assert!(!allowlist.explicitly_requested(ExternalSlopEngine::Polyscan));
+
+        let gates = (
+            cfg.allows(ExternalSlopEngine::Pyscn),
+            cfg.explicitly_requested(ExternalSlopEngine::Pyscn),
+            cfg.allows(ExternalSlopEngine::Polyscan),
+            cfg.explicitly_requested(ExternalSlopEngine::Polyscan),
+        );
+
+        assert_eq!(gates, (true, true, false, false));
     }
 }

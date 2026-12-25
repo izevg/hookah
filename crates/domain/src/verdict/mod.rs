@@ -6,11 +6,13 @@
 
 pub mod filter;
 pub mod notice;
+pub mod policy;
 pub mod record;
 pub mod report;
 
 pub use filter::ReportingFilter;
 pub use notice::Notice;
+pub use policy::{CheckPolicy, PolicyMode, Waiver};
 pub use record::{CheckRecord, CheckStatus};
 pub use report::{DEFAULT_LIMIT, Report};
 

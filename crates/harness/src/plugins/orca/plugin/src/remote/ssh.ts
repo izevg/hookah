@@ -7,20 +7,36 @@ export type RemoteHostMapping = {
   error: string | null
 }
 
+type ParsedSshTarget = {
+  destination: string
+  port: string | null
+}
+
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/
-const SSH_TARGET = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const SSH_DESTINATION = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const PORT_DIGITS = /^[1-9][0-9]{0,4}$/
 const WINDOWS_PATH = /^[A-Za-z]:[\\/]|^\\\\|\.exe$/i
 
 const INVALID_TARGET_ERROR =
-  'Invalid SSH target: use host or user@host with letters, digits, dots, underscores, hyphens, or colons.'
+  'Invalid SSH target: use host, user@host, or host:port (port 1-65535) with letters, digits, dots, underscores, or hyphens.'
 
 function invalidMapping(error: string): RemoteHostMapping {
   return { byHost: {}, error }
 }
 
-/** Validates an SSH target against option injection, whitespace, and shell metacharacters. */
+function parseSshTarget(target: string): ParsedSshTarget | null {
+  const colon = target.indexOf(':')
+  if (colon === -1) return SSH_DESTINATION.test(target) ? { destination: target, port: null } : null
+  const destination = target.slice(0, colon)
+  const port = target.slice(colon + 1)
+  if (!SSH_DESTINATION.test(destination) || !PORT_DIGITS.test(port)) return null
+  const portNumber = Number(port)
+  return portNumber >= 1 && portNumber <= 65535 ? { destination, port: String(portNumber) } : null
+}
+
+/** Validates an SSH target against option injection, invalid ports, whitespace, and shell metacharacters. */
 export function isValidSshTarget(target: string): boolean {
-  return SSH_TARGET.test(target)
+  return parseSshTarget(target) !== null
 }
 
 function parseEntry(entry: string, byHost: Record<string, string>): string | null {
@@ -83,10 +99,12 @@ export function buildRemoteCommand(cwd: string, file: string, args: readonly str
 
 /** Adapts an Exec runner to run commands over non-interactive SSH on `target`. */
 export function sshExec(exec: Exec, target: string): Exec {
-  if (!isValidSshTarget(target)) throw new Error(`${INVALID_TARGET_ERROR} Got: ${target}`)
+  const parsed = parseSshTarget(target)
+  if (parsed === null) throw new Error(`${INVALID_TARGET_ERROR} Got: ${target}`)
+  const portArgs = parsed.port !== null ? ['-p', parsed.port] : []
   return (file, args, { cwd, timeoutMs }) => exec(
     'ssh',
-    ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', target, buildRemoteCommand(cwd, file, args)],
+    ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', ...portArgs, '--', parsed.destination, buildRemoteCommand(cwd, file, args)],
     { cwd: '.', timeoutMs }
   )
 }

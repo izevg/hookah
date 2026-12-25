@@ -1,5 +1,8 @@
-// Shared deterministic test fixtures for WSL and remote SSH worker/router test suites.
+// Shared deterministic test fixtures for worker, WSL, and remote SSH test suites.
+import { mockHost, mountWorker } from 'orca/testing'
 import type { Exec, ExecResult } from '../../src/hookah'
+import { buildRemoteCommand } from '../../src/remote/ssh'
+import * as main from '../../src/worker'
 
 export type TestContext = {
   workspaceId: string
@@ -37,6 +40,25 @@ export const okResult = (stdout: string): ExecResult => ({ code: 0, stdout, stde
 export const workspaceCtx = (workspaceId: string, branch = 'main', displayName = branch): TestContext => ({
   workspaceId, branch, displayName, terminals: []
 })
+
+export const sshKey = (target: string, cwd: string, file: string, ...args: string[]) =>
+  ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
+
+export function localHookahEntries(
+  path: string,
+  standing: 'pass' | 'fail' = 'pass',
+  problems = 0,
+  changedIndex = 4
+): [string, ExecResult][] {
+  return [
+    ['hookah --version', okResult('hookah 0.7.2\n')],
+    [`hookah status --json --root ${path}`, okResult(statusJson(path, standing, problems, []))],
+    [`hookah slop --changed --json --root ${path}`, okResult(slopJson(path, changedIndex))],
+    [`hookah slop --json --root ${path}`, okResult(slopJson(path, 10))],
+    ['hookah setup --detect', okResult('')],
+    [`hookah detect ${path}`, okResult(`project: ${path}\necosystem: node\ncache: hit\ntools: none detected\n`)]
+  ]
+}
 
 export function statusJson(root: string, standing: 'pass' | 'fail', problems: number, lines: string[]): string {
   return JSON.stringify({
@@ -82,6 +104,33 @@ export function hookahStubEntries(
     [keyFor(path, 'hookah', 'detect', path), okResult(detectOut)],
     ...extra
   ]
+}
+
+export async function mountHookahWorker(options: {
+  exec: Exec
+  listing: { workspaces: unknown[]; truncated: boolean }
+  readContext: TestContext | null | (() => TestContext | null)
+  settings?: Record<string, string | number>
+}) {
+  main.runner.exec = options.exec
+  const host = mockHost({
+    settings: options.settings ?? {},
+    results: {
+      'workspace.list': options.listing,
+      'workspace.readContext': options.readContext,
+      'statusBar.update': { ok: true },
+      'notifications.show': { delivered: true }
+    }
+  })
+  let writeSetting!: (key: string, value: string | number) => Promise<void>
+  const worker = await mountWorker({
+    default(orca) {
+      writeSetting = (key, value) => orca.settings.set(key, value)
+      main.default(orca)
+    }
+  }, { host })
+  await tick()
+  return { worker, host, writeSetting }
 }
 
 export async function rejectionMessage(promise: Promise<unknown>): Promise<string | null> {

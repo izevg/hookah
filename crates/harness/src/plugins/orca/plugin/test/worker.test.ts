@@ -1,7 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host and a fake hookah.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { Exec } from '../src/hookah'
+import { assert, test } from 'orca/testing'
+import type { Exec, ExecResult } from '../src/hookah'
 import * as main from '../src/worker'
+import { mountHookahWorker, okResult, tick, workspaceCtx } from './fixtures/hookah'
 
 const WORKTREES = {
   workspaces: [
@@ -34,28 +35,40 @@ const DETECT_MISSING =
   'kimi: installed (binary /bin/kimi); project: no project config; user: not configured\n' +
   'codex: installed (binary /bin/codex); project: not configured; user: configured\n'
 
-/** Records every hookah call and answers like hookah would. */
+const EXACT_ORCA_HANDLERS = new Map<string, (cwd: string) => { call: string; result: ExecResult }>([
+  ['orca host list --json', (cwd) => ({
+    call: `orca host list --json ${cwd}`,
+    result: okResult(JSON.stringify({ ok: true, result: { hosts: [] } }))
+  })]
+])
+
+/** Records every hookah or exact Orca CLI call and answers deterministically via keyed dispatch. */
 function fakeHookah(detection: string): { calls: string[]; exec: Exec } {
   const calls: string[] = []
-  const exec: Exec = async (_file, args, options) => {
-    calls.push([...args, options.cwd].join(' '))
-    const ok = (stdout: string) => ({ code: 0, stdout, stderr: '', failed: null })
-    if (args[0] === '--version') return ok('hookah 0.2.0\n')
-    if (args[0] === 'status') {
-      return ok(JSON.stringify(options.cwd.startsWith('/orphan') ? { v: 1, projects: [] } : options.cwd === '/repo/feat' ? FAILING : NEVER))
+  const statusFor = (cwd: string) =>
+    cwd.startsWith('/orphan') ? { v: 1, projects: [] } : cwd === '/repo/feat' ? FAILING : NEVER
+  const slopFor = (args: string[]) => JSON.stringify({
+    v: 1, index: args.includes('--changed') ? 18 : 36, partial: false, scoring_version: '1', dimensions: [],
+    files: [{ path: 'src/a.rs', score: 18, sloc: 30, max_cc: 3, findings: 0, is_test: false }], findings: []
+  })
+  const handlers: Record<string, (args: string[], cwd: string) => ExecResult> = {
+    '--version': () => okResult('hookah 0.2.0\n'),
+    status: (_args, cwd) => okResult(JSON.stringify(statusFor(cwd))),
+    detect: (_args, cwd) => okResult(`project: ${cwd}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`),
+    slop: (args) => okResult(slopFor(args)),
+    'setup --detect': () => okResult(detection),
+    setup: () => okResult('created settings\n'),
+    check: () => ({ code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null })
+  }
+  const exec: Exec = async (file, args, options) => {
+    const exactKey = [file, ...args].join(' ')
+    const entry = EXACT_ORCA_HANDLERS.get(exactKey)?.(options.cwd) ?? {
+      call: [...args, options.cwd].join(' '),
+      result: (handlers[`${args[0]} ${args[1]}`] ?? handlers[args[0]])?.(args, options.cwd)
+        ?? { code: 2, stdout: '', stderr: 'unexpected\n', failed: null }
     }
-    if (args[0] === 'detect') {
-      return ok(`project: ${options.cwd}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`)
-    }
-    if (args[0] === 'slop') {
-      return ok(JSON.stringify({ v: 1, index: args.includes('--changed') ? 18 : 36,
-        partial: false, scoring_version: '1', dimensions: [],
-        files: [{ path: 'src/a.rs', score: 18, sloc: 30, max_cc: 3, findings: 0, is_test: false }], findings: [] }))
-    }
-    if (args[0] === 'setup' && args[1] === '--detect') return ok(detection)
-    if (args[0] === 'setup') return ok('created settings\n')
-    if (args[0] === 'check') return { code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null }
-    return { code: 2, stdout: '', stderr: 'unexpected\n', failed: null }
+    calls.push(entry.call)
+    return entry.result
   }
   return { calls, exec }
 }
@@ -65,33 +78,14 @@ async function setupWorker(
   listing = WORKTREES
 ) {
   const fake = fakeHookah(detection)
-  main.runner.exec = async (file, args, options) => {
-    if (file === 'orca' && args[0] === 'host') {
-      return { code: 0, stdout: JSON.stringify({ ok: true, result: { hosts: [] } }), stderr: '', failed: null }
-    }
-    return fake.exec(file, args, options)
-  }
-  const host = mockHost({
-    settings,
-    results: {
-      'workspace.list': listing,
-      'workspace.readContext': focused === null ? null : { workspaceId: focused, branch: 'feat', displayName: 'feat', terminals: [] },
-      'statusBar.update': { ok: true },
-      'notifications.show': { delivered: true }
-    }
+  const mounted = await mountHookahWorker({
+    exec: fake.exec,
+    listing,
+    readContext: focused === null ? null : workspaceCtx(focused, 'feat', 'feat'),
+    settings
   })
-  let writeSetting!: (key: string, value: string | number) => Promise<void>
-  const worker = await mountWorker({
-    default(orca) {
-      writeSetting = (key, value) => orca.settings.set(key, value)
-      main.default(orca)
-    }
-  }, { host })
-  await tick()
-  return { worker, host, fake, writeSetting }
+  return { ...mounted, fake }
 }
-
-const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 function launch(agent: string, overrides: Record<string, unknown> = {}) {
   return { agent, workspaceId: 'w1', workspaceKind: 'worktree' as const, command: agent, env: {}, ...overrides }

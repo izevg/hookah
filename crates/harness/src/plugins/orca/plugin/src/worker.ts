@@ -238,6 +238,25 @@ function remoteListForRow(
   return { kind: 'remote', target, hostKey, focus: list[0], list }
 }
 
+function unsupportedFallback(
+  info: WorkspaceInfo,
+  fallbackWorkspace: UnsupportedWorkspace | null,
+  discoveryError: string | null
+): FocusResult {
+  if (fallbackWorkspace !== null && discoveryError !== null) {
+    return {
+      kind: 'unsupported',
+      workspace: {
+        ...info,
+        reason: `${fallbackWorkspace.reason} Remote host discovery also failed: ${discoveryError}`
+      }
+    }
+  }
+  if (discoveryError !== null) return { kind: 'unsupported', workspace: { ...info, reason: discoveryError } }
+  if (fallbackWorkspace !== null) return { kind: 'unsupported', workspace: fallbackWorkspace }
+  return { kind: 'unsupported', workspace: { ...info, reason: UNBRIDGED_REASON } }
+}
+
 async function resolveRemoteRow(
   remoteWorktrees: Worktree[],
   remoteRow: Worktree,
@@ -251,9 +270,7 @@ async function resolveRemoteRow(
     return remoteListForRow(remoteWorktrees, remoteRow, resolved.target, resolved.hostKey, resolved.hostLabel)
   }
   if (resolved.kind === 'disconnected') return { kind: 'unsupported', workspace: { ...info, reason: resolved.reason } }
-  if (fallbackWorkspace !== null) return { kind: 'unsupported', workspace: fallbackWorkspace }
-  const reason = resolved.kind === 'error' ? resolved.reason : UNBRIDGED_REASON
-  return { kind: 'unsupported', workspace: { ...info, reason } }
+  return unsupportedFallback(info, fallbackWorkspace, resolved.kind === 'error' ? resolved.reason : null)
 }
 
 async function resolvePairedFocus(
@@ -270,9 +287,7 @@ async function resolvePairedFocus(
     return { kind: 'remote', target, hostKey, focus, list: [focus, ...rest] }
   }
   if (paired.kind === 'diagnostic') return { kind: 'unsupported', workspace: { ...info, reason: paired.reason } }
-  if (fallbackWorkspace !== null) return { kind: 'unsupported', workspace: fallbackWorkspace }
-  const reason = paired.kind === 'discovery_error' ? paired.reason : UNBRIDGED_REASON
-  return { kind: 'unsupported', workspace: { ...info, reason } }
+  return unsupportedFallback(info, fallbackWorkspace, paired.kind === 'discovery_error' ? paired.reason : null)
 }
 
 async function resolveNonLocalFocus(

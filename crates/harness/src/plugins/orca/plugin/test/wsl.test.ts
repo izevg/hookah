@@ -1,13 +1,12 @@
 // Unit and worker integration tests for the opt-in WSL paired-server bridge.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, test } from 'orca/testing'
 import type { Exec, ExecResult } from '../src/hookah'
-import * as main from '../src/worker'
 import {
   listWslWorktrees, matchWslWorktree, normalizePosixRoot, parseServerWorktrees, parseWslMapping,
   resolveWslDistro, verifyRootMatch, wslCandidates, wslExec, type ServerWorktree
 } from '../src/wsl/bridge'
 import {
-  hookahStubEntries, keyedExec, okResult, slopJson, statusJson, tick, workspaceCtx,
+  hookahStubEntries, keyedExec, mountHookahWorker, okResult, slopJson, statusJson, tick, workspaceCtx,
   type SlopFileStub, type TestContext, type WorktreeStub
 } from './fixtures/hookah'
 
@@ -69,17 +68,13 @@ async function mountWslWorker(options: {
   workspaces?: unknown[]; settings?: Record<string, string | number>
 }) {
   const calls: string[] = []
-  main.runner.exec = keyedExec(options.table, calls, formatWslCall)
-  const host = mockHost({
-    settings: { ...options.settings, wslDistro: options.wslDistro },
-    results: {
-      'workspace.list': { workspaces: options.workspaces ?? [], truncated: false }, 'workspace.readContext': options.readContext,
-      'statusBar.update': { ok: true }, 'notifications.show': { delivered: true }
-    }
+  const mounted = await mountHookahWorker({
+    exec: keyedExec(options.table, calls, formatWslCall),
+    listing: { workspaces: options.workspaces ?? [], truncated: false },
+    readContext: options.readContext,
+    settings: { ...options.settings, wslDistro: options.wslDistro }
   })
-  const worker = await mountWorker(main, { host })
-  await tick()
-  return { worker, host, calls }
+  return { ...mounted, calls }
 }
 
 async function mountRepoASetup(settings?: Record<string, string | number>) {

@@ -1,11 +1,9 @@
 // Mounted worker integration tests for remote SSH hosts and paired Orca environments.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, test } from 'orca/testing'
 import type { ExecResult } from '../../src/hookah'
-import { buildRemoteCommand } from '../../src/remote/ssh'
-import * as main from '../../src/worker'
 import {
-  hookahStubEntries, keyedExec, okResult, slopJson, statusJson, tick, workspaceCtx,
-  type TestContext, type WorktreeStub
+  hookahStubEntries, keyedExec, localHookahEntries, mountHookahWorker, okResult, sshKey, statusJson, tick,
+  workspaceCtx, type TestContext, type WorktreeStub
 } from '../fixtures/hookah'
 
 const SSH_HOST_ID = 'ssh:ssh-1792757253897-nn6cdx'
@@ -18,20 +16,21 @@ const SSH_MAIN_WS = { id: 'rem-1', kind: 'worktree', name: 'main', projectId: 'r
 const SSH_FIX_WS = { id: 'rem-2', kind: 'worktree', name: 'fix', projectId: 'repo-a', path: REMOTE_FIX, branch: 'fix', hostId: SSH_HOST_ID }
 const OTHER_HOST_WS = { id: 'other-rem', kind: 'worktree', name: 'other-host', projectId: 'repo-a', path: '/other/repo-a', branch: 'other', hostId: OFFLINE_HOST_ID }
 const OFFLINE_WS = { id: 'off-1', kind: 'worktree', name: 'offline-wt', projectId: 'repo-o', path: '/srv/off', branch: 'main', hostId: OFFLINE_HOST_ID }
+const RUNTIME_WS = { id: 'rt-1', kind: 'worktree', name: 'rt', projectId: 'repo-r', path: '/srv/rt', branch: 'main', hostId: 'runtime:other' }
 const CLAUDE_MISSING = 'claude: installed (binary /usr/bin/claude); project: not configured; user: not configured\n'
 const WSL_SH = 'PATH="$HOME/.local/bin:$PATH"; exec "$@"'
+const WSL_LIST_KEY = ['wsl.exe', '-d', 'Ubuntu', '--exec', 'sh', '-lc', WSL_SH, '_', 'orca', 'worktree', 'list', '--json'].join(' ')
+const EMPTY_WSL_JSON = JSON.stringify({ ok: true, result: { worktrees: [] } })
+const EMPTY_HOSTS_JSON = JSON.stringify({ ok: true, result: { hosts: [] } })
+const DAEMON_OFFLINE: ExecResult = { code: 1, stdout: '', stderr: 'daemon offline\n', failed: null }
 
-const HOSTS_JSON = JSON.stringify({
-  ok: true,
-  result: {
-    hosts: [
-      { kind: 'ssh', name: 'strana-immers', id: 'ssh-1792757253897-nn6cdx', selector: '--host ssh:ssh-1792757253897-nn6cdx', connected: true, connectionStatus: 'connected' },
-      { kind: 'ssh', name: 'offline-box', id: 'ssh-offline-1', selector: '--host ssh:ssh-offline-1', connected: false, connectionStatus: 'disconnected' },
-      { kind: 'environment', name: 'strana-immers', id: 'env-1', platform: 'linux', selector: '--environment strana-immers' }
-    ]
-  }
-})
-
+const hostsJson = (hosts: unknown[]) => JSON.stringify({ ok: true, result: { hosts } })
+const SSH_ONLINE_HOST = { kind: 'ssh', name: 'strana-immers', id: 'ssh-1792757253897-nn6cdx', selector: '--host ssh:ssh-1792757253897-nn6cdx', connected: true, connectionStatus: 'connected' }
+const SSH_OFFLINE_HOST = { kind: 'ssh', name: 'offline-box', id: 'ssh-offline-1', selector: '--host ssh:ssh-offline-1', connected: false, connectionStatus: 'disconnected' }
+const ENV_ONLINE_HOST = { kind: 'environment', name: 'strana-immers', id: 'env-1', platform: 'linux', selector: '--environment strana-immers' }
+const ENV_OFFLINE_HOST = { kind: 'environment', name: 'offline-box', id: 'env-offline-1', platform: 'linux', selector: '--environment offline-box' }
+const HOSTS_JSON = hostsJson([SSH_ONLINE_HOST, SSH_OFFLINE_HOST, ENV_ONLINE_HOST])
+const OFFLINE_ENV_HOSTS_JSON = hostsJson([SSH_OFFLINE_HOST, ENV_OFFLINE_HOST])
 const ENV_LIST_JSON = JSON.stringify({
   ok: true,
   result: {
@@ -42,19 +41,10 @@ const ENV_LIST_JSON = JSON.stringify({
   }
 })
 
-const sshKey = (target: string, cwd: string, file: string, ...args: string[]) =>
-  ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
-
-function localEntries(path: string, standing: 'pass' | 'fail' = 'pass', problems = 0, changedIndex = 4): [string, ExecResult][] {
-  return [
-    ['hookah --version', okResult('hookah 0.7.2\n')],
-    [`hookah status --json --root ${path}`, okResult(statusJson(path, standing, problems, []))],
-    [`hookah slop --changed --json --root ${path}`, okResult(slopJson(path, changedIndex))],
-    [`hookah slop --json --root ${path}`, okResult(slopJson(path, 10))],
-    ['hookah setup --detect', okResult('')],
-    [`hookah detect ${path}`, okResult(`project: ${path}\necosystem: node\ncache: hit\ntools: none detected\n`)]
-  ]
-}
+const CHECK_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'check', '--changed', '--root', REMOTE_MAIN)
+const SETUP_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'setup', 'claude', '--scope', 'project')
+const VERSION_KEY = sshKey('strana-immers', '/', 'hookah', '--version')
+const STATUS_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'status', '--json', '--root', REMOTE_MAIN)
 
 function remoteTable(
   target: string,
@@ -70,47 +60,53 @@ function remoteTable(
   ])
 }
 
-function replaceSshResponses(table: Map<string, ExecResult | Promise<ExecResult>>, response: ExecResult): void {
-  for (const key of [...table.keys()]) {
-    if (key.startsWith('ssh ')) table.set(key, response)
-  }
-}
-
 async function mountRemoteWorker(options: {
   table: Map<string, ExecResult | Promise<ExecResult>>; readContext: TestContext | (() => TestContext)
   workspaces?: unknown[]; settings?: Record<string, string | number>
 }) {
   const calls: string[] = []
-  main.runner.exec = keyedExec(options.table, calls)
-  const host = mockHost({
-    settings: options.settings ?? {},
-    results: {
-      'workspace.list': { workspaces: options.workspaces ?? [LOCAL_WS, SSH_MAIN_WS, SSH_FIX_WS, OTHER_HOST_WS, OFFLINE_WS], truncated: false },
-      'workspace.readContext': options.readContext,
-      'statusBar.update': { ok: true },
-      'notifications.show': { delivered: true }
-    }
+  const mounted = await mountHookahWorker({
+    exec: keyedExec(options.table, calls),
+    listing: { workspaces: options.workspaces ?? [LOCAL_WS, SSH_MAIN_WS, SSH_FIX_WS, OTHER_HOST_WS, OFFLINE_WS], truncated: false },
+    readContext: options.readContext,
+    settings: options.settings
   })
-  let writeSetting!: (key: string, value: string | number) => Promise<void>
-  const worker = await mountWorker({
-    default(orca) {
-      writeSetting = (key, value) => orca.settings.set(key, value)
-      main.default(orca)
-    }
-  }, { host })
-  await tick()
-  return { worker, host, calls, writeSetting }
+  return { ...mounted, calls }
 }
 
-const CHECK_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'check', '--changed', '--root', REMOTE_MAIN)
-const SETUP_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'setup', 'claude', '--scope', 'project')
-const VERSION_KEY = sshKey('strana-immers', '/', 'hookah', '--version')
+async function listOnce(options: Parameters<typeof mountRemoteWorker>[0]) {
+  const { worker, host, calls } = await mountRemoteWorker(options)
+  const answer = await worker.request('hookah.list')
+  await worker.deactivate()
+  return { answer, host, calls }
+}
 
-async function mountMissingRemoteHookah() {
+async function listAfterSshDrop(failure: ExecResult) {
+  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }])
+  const { worker, calls } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
+  ;[...table.keys()].filter((key) => key.startsWith('ssh ')).forEach((key) => table.set(key, failure))
+  calls.length = 0
+  const first = await worker.request('hookah.list')
+  const sshCountAfterDrop = calls.filter((call) => call.startsWith('ssh ')).length
+  const second = await worker.request('hookah.list')
+  const sshCountAfterSecond = calls.filter((call) => call.startsWith('ssh ')).length
+  await worker.deactivate()
+  return { first, second, sshCountAfterDrop, sshCountAfterSecond }
+}
+
+async function listAfterMissingRecovery(
+  recover: (mounted: Awaited<ReturnType<typeof mountRemoteWorker>>) => Promise<unknown>,
+  listInput?: { refresh?: boolean }
+) {
   const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN, standing: 'pass', changedIndex: 1 }, { path: REMOTE_FIX }])
   table.set(VERSION_KEY, { code: 127, stdout: '', stderr: 'not found\n', failed: null })
   const mounted = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
-  return { ...mounted, restoreBinary: () => table.set(VERSION_KEY, okResult('hookah 0.7.2\n')) }
+  const failed = await mounted.worker.request('hookah.list')
+  table.set(VERSION_KEY, okResult('hookah 0.7.2\n'))
+  await recover(mounted)
+  const recovered = await mounted.worker.request('hookah.list', listInput)
+  await mounted.worker.deactivate()
+  return { failed, recovered }
 }
 
 async function mountActionRemote(extra: [string, ExecResult][], setupDetect = '') {
@@ -120,89 +116,139 @@ async function mountActionRemote(extra: [string, ExecResult][], setupDetect = ''
   return mounted
 }
 
+async function switchToLocalWhileRemotePending(
+  table: Map<string, ExecResult | Promise<ExecResult>>,
+  pendingKey: string,
+  resolution: ExecResult
+) {
+  let current = workspaceCtx('rem-1')
+  let finishPending!: (result: ExecResult) => void
+  table.set(pendingKey, new Promise<ExecResult>((resolve) => { finishPending = resolve }))
+  const { worker, host } = await mountRemoteWorker({ table, readContext: () => current })
+  current = workspaceCtx('local-1', 'main', 'local-app')
+  await worker.emit('workspace.changed', { context: current })
+  await tick()
+  const localBar = (host.callsOf('statusBar.update') as { text?: string; tooltip?: string }[]).at(-1)
+  finishPending(resolution)
+  await tick()
+  const finalBar = (host.callsOf('statusBar.update') as { text?: string; tooltip?: string }[]).at(-1)
+  await worker.deactivate()
+  return { localBar, finalBar }
+}
+
 test('focused SSH worktree loads status, slop, siblings, SSH badge, and real status bar standing', async () => {
   const table = remoteTable('strana-immers', [
     { path: REMOTE_MAIN, standing: 'fail', problems: 2, lines: ['src/app.ts:4: boom'], changedIndex: 14, overallIndex: 31 },
     { path: REMOTE_FIX, standing: 'pass', changedIndex: 3 }
   ])
-  const { worker, host } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
-
-  const answer = await worker.request('hookah.list')
+  const { answer, host } = await listOnce({ table, readContext: workspaceCtx('rem-1') })
   const lastBar = (host.callsOf('statusBar.update') as { text?: string; tone?: string }[]).at(-1)
 
-  assert.deepEqual([answer.error, answer.unsupportedWorkspace, answer.focusedWorkspaceId, answer.worktrees[0].slop.overall?.index],
-    [null, null, 'rem-1', 31])
+  assert.deepEqual([answer.error, answer.unsupportedWorkspace, answer.focusedWorkspaceId, answer.worktrees[0].slop.overall?.index], [null, null, 'rem-1', 31])
   assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.hostLabel, w.overall, w.problems]),
     [['rem-1', 'SSH: strana-immers', 'fail', 2], ['rem-2', 'SSH: strana-immers', 'pass', 0]])
   assert.deepEqual([lastBar?.text, lastBar?.tone], ['hookah: 2 problems', 'danger'])
-  await worker.deactivate()
 })
 
 test('explicitly mapped remote worktree includes only same-host project siblings', async () => {
   const customMain = { id: 'c-1', kind: 'worktree', name: 'main', projectId: 'repo-a', path: REMOTE_MAIN, branch: 'main', hostId: 'ssh:custom-1' }
   const customFix = { id: 'c-2', kind: 'worktree', name: 'fix', projectId: 'repo-a', path: REMOTE_FIX, branch: 'fix', hostId: 'ssh:custom-1' }
   const table = remoteTable('dev@custom.internal', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }])
-  table.set('orca host list --json', okResult(JSON.stringify({ ok: true, result: { hosts: [] } })))
-  const { worker } = await mountRemoteWorker({
+  table.set('orca host list --json', okResult(EMPTY_HOSTS_JSON))
+
+  const { answer } = await listOnce({
     table, settings: { remoteHosts: 'ssh:custom-1=dev@custom.internal' },
     workspaces: [customMain, customFix, SSH_MAIN_WS, OTHER_HOST_WS], readContext: workspaceCtx('c-1')
   })
 
-  const answer = await worker.request('hookah.list')
-
   assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.hostLabel]),
     [['c-1', 'SSH: dev@custom.internal'], ['c-2', 'SSH: dev@custom.internal']])
-  await worker.deactivate()
 })
 
 test('paired environment worktree absent from workspace.list resolves via orca environment and SSH', async () => {
   const table = remoteTable('strana-immers', [
-    { path: REMOTE_MAIN, standing: 'pass', changedIndex: 5, overallIndex: 11 },
-    { path: REMOTE_FIX, standing: 'pass', changedIndex: 0 }
+    { path: REMOTE_MAIN, standing: 'pass', changedIndex: 5, overallIndex: 11 }, { path: REMOTE_FIX, standing: 'pass', changedIndex: 0 }
   ], [['orca worktree list --environment strana-immers --json', okResult(ENV_LIST_JSON)]])
-  const { worker } = await mountRemoteWorker({ table, workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`) })
 
-  const answer = await worker.request('hookah.list')
+  const { answer } = await listOnce({ table, workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`) })
 
   assert.deepEqual([answer.error, answer.focusedWorkspaceId, answer.worktrees[0].hostLabel, answer.worktrees[0].slop.overall?.index],
     [null, `repo-a::${REMOTE_MAIN}`, 'Remote: strana-immers', 11])
   assert.deepEqual(answer.worktrees.map((w) => w.workspaceId), [`repo-a::${REMOTE_MAIN}`, `repo-a::${REMOTE_FIX}`])
-  await worker.deactivate()
 })
 
 test('default wslDistro miss still resolves a matching paired remote environment by exact ID', async () => {
-  const wslListKey = ['wsl.exe', '-d', 'Ubuntu', '--exec', 'sh', '-lc', WSL_SH, '_', 'orca', 'worktree', 'list', '--json'].join(' ')
   const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN, standing: 'pass' }, { path: REMOTE_FIX }], [
-    [wslListKey, okResult(JSON.stringify({ ok: true, result: { worktrees: [] } }))],
-    ['orca worktree list --environment strana-immers --json', okResult(ENV_LIST_JSON)]
+    [WSL_LIST_KEY, okResult(EMPTY_WSL_JSON)], ['orca worktree list --environment strana-immers --json', okResult(ENV_LIST_JSON)]
   ])
-  const { worker } = await mountRemoteWorker({
+
+  const { answer } = await listOnce({
     table, settings: { wslDistro: 'Ubuntu' }, workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`)
   })
 
-  const answer = await worker.request('hookah.list')
-
   assert.deepEqual([answer.error, answer.focusedWorkspaceId, answer.worktrees[0].hostLabel],
     [null, `repo-a::${REMOTE_MAIN}`, 'Remote: strana-immers'])
-  await worker.deactivate()
+})
+
+test('absent workspace ID preserves orca host list daemon failure without wslDistro', async () => {
+  const table = new Map<string, ExecResult>([['orca host list --json', DAEMON_OFFLINE]])
+
+  const { answer } = await listOnce({ table, workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`) })
+
+  assert.equal(answer.focusedWorkspaceId, null)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /Could not query Orca hosts: daemon offline/)
+})
+
+test('absent workspace ID with default wslDistro miss preserves both WSL advice and host discovery error', async () => {
+  const table = new Map<string, ExecResult>([[WSL_LIST_KEY, okResult(EMPTY_WSL_JSON)], ['orca host list --json', DAEMON_OFFLINE]])
+
+  const { answer } = await listOnce({
+    table, settings: { wslDistro: 'Ubuntu' }, workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`)
+  })
+
+  assert.equal(answer.focusedWorkspaceId, null)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /not found in WSL distribution Ubuntu/)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /Remote host discovery also failed: Could not query Orca hosts: daemon offline/)
+})
+
+test('remote row with default wslDistro miss combines WSL advice and host discovery failure', async () => {
+  const table = new Map<string, ExecResult>([[WSL_LIST_KEY, okResult(EMPTY_WSL_JSON)], ['orca host list --json', DAEMON_OFFLINE]])
+
+  const { answer } = await listOnce({
+    table, settings: { wslDistro: 'Ubuntu' }, workspaces: [LOCAL_WS, RUNTIME_WS], readContext: workspaceCtx('rt-1')
+  })
+
+  assert.equal(answer.focusedWorkspaceId, null)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /not found in WSL distribution Ubuntu/)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /Remote host discovery also failed: Could not query Orca hosts: daemon offline/)
+})
+
+test('remote row with default wslDistro miss returns WSL-only advice when host discovery succeeds empty', async () => {
+  const table = new Map<string, ExecResult>([[WSL_LIST_KEY, okResult(EMPTY_WSL_JSON)], ['orca host list --json', okResult(EMPTY_HOSTS_JSON)]])
+
+  const { answer } = await listOnce({
+    table, settings: { wslDistro: 'Ubuntu' }, workspaces: [LOCAL_WS, RUNTIME_WS], readContext: workspaceCtx('rt-1')
+  })
+
+  assert.equal(answer.focusedWorkspaceId, null)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /not found in WSL distribution Ubuntu/)
+  assert.equal(String(answer.unsupportedWorkspace?.reason).includes('Remote host discovery also failed'), false)
 })
 
 test('remote hookah client enforces verifyRoot and rejects mismatched status root', async () => {
   const table = remoteTable('strana-immers', [
     { path: REMOTE_MAIN, reportedRoot: '/srv/other-repo', standing: 'fail', problems: 5, lines: ['x.ts:1: wrong'], changedIndex: 50, overallIndex: 60 }
   ])
-  const { worker } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
 
-  const answer = await worker.request('hookah.list')
+  const { answer } = await listOnce({ table, readContext: workspaceCtx('rem-1') })
 
   assert.match(String(answer.worktrees[0].statusError), /root mismatch/)
   assert.deepEqual([answer.worktrees[0].overall, answer.worktrees[0].slop], [null, { overall: null, changed: null }])
-  await worker.deactivate()
 })
 
 test('switching focus between local and remote SSH emits focusChanged and isolates state', async () => {
   let current = workspaceCtx('rem-1')
-  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN, standing: 'fail', problems: 1 }, { path: REMOTE_FIX }], localEntries(LOCAL_PATH, 'pass', 0, 2))
+  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN, standing: 'fail', problems: 1 }, { path: REMOTE_FIX }], localHookahEntries(LOCAL_PATH, 'pass', 0, 2))
   const { worker } = await mountRemoteWorker({ table, readContext: () => current })
   await worker.emit('workspace.changed', { context: current })
   await tick()
@@ -219,52 +265,61 @@ test('switching focus between local and remote SSH emits focusChanged and isolat
 })
 
 test('pending SSH status bar scan never blocks a local focus status bar update', async () => {
-  let current = workspaceCtx('rem-1')
-  let finishSsh!: (result: ExecResult) => void
-  const slowSsh = new Promise<ExecResult>((resolve) => { finishSsh = resolve })
   const table = new Map<string, ExecResult | Promise<ExecResult>>([
-    ['orca host list --json', okResult(HOSTS_JSON)],
-    [VERSION_KEY, slowSsh],
-    ...localEntries(LOCAL_PATH, 'pass', 0, 2)
+    ['orca host list --json', okResult(HOSTS_JSON)], ...localHookahEntries(LOCAL_PATH, 'pass', 0, 2)
   ])
-  const { worker, host } = await mountRemoteWorker({ table, readContext: () => current })
 
-  current = workspaceCtx('local-1', 'main', 'local-app')
-  await worker.emit('workspace.changed', { context: current })
-  await tick()
-  const localBar = (host.callsOf('statusBar.update') as { text?: string; tooltip?: string }[]).at(-1)
-  finishSsh({ code: 255, stdout: '', stderr: 'timed out\n', failed: null })
-  await tick()
-  const finalBar = (host.callsOf('statusBar.update') as { text?: string; tooltip?: string }[]).at(-1)
+  const { localBar, finalBar } = await switchToLocalWhileRemotePending(
+    table, VERSION_KEY, { code: 255, stdout: '', stderr: 'timed out\n', failed: null }
+  )
 
   assert.equal(localBar?.text, 'hookah: ok')
   assert.match(String(localBar?.tooltip), /local-app/)
   assert.equal(finalBar?.text, 'hookah: ok')
-  await worker.deactivate()
+})
+
+test('late successful remote status completion after focus switches to local does not overwrite local status bar', async () => {
+  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }], localHookahEntries(LOCAL_PATH, 'pass', 0, 2))
+
+  const { finalBar } = await switchToLocalWhileRemotePending(
+    table, STATUS_MAIN_KEY, okResult(statusJson(REMOTE_MAIN, 'fail', 2, ['src/app.ts:4: boom']))
+  )
+
+  assert.equal(finalBar?.text, 'hookah: ok')
+  assert.match(String(finalBar?.tooltip), /local-app/)
+})
+
+test('explicit remoteHosts mapping to an offline paired environment makes zero SSH calls and returns disconnected diagnostic', async () => {
+  const table = new Map<string, ExecResult>([
+    ['orca host list --json', okResult(OFFLINE_ENV_HOSTS_JSON)],
+    ['orca worktree list --environment offline-box --json', okResult(ENV_LIST_JSON)]
+  ])
+
+  const { answer, calls } = await listOnce({
+    table, settings: { remoteHosts: 'env-offline-1=ops@offline.internal, offline-box=ops@offline.internal' },
+    workspaces: [LOCAL_WS], readContext: workspaceCtx(`repo-a::${REMOTE_MAIN}`)
+  })
+
+  assert.equal(answer.focusedWorkspaceId, null)
+  assert.match(String(answer.unsupportedWorkspace?.reason), /Remote host offline-box is disconnected/)
+  assert.equal(calls.some((call) => call.startsWith('ssh ')), false)
 })
 
 test('disconnected SSH host makes zero SSH calls even when explicitly mapped in remoteHosts', async () => {
   const table = new Map<string, ExecResult>([['orca host list --json', okResult(HOSTS_JSON)]])
-  const { worker, host, calls } = await mountRemoteWorker({
+
+  const { answer, host, calls } = await listOnce({
     table, settings: { remoteHosts: `${OFFLINE_HOST_ID}=ops@offline.internal` }, readContext: workspaceCtx('off-1', 'main', 'offline-wt')
   })
+  const lastBar = (host.callsOf('statusBar.update') as { text?: string }[]).at(-1)
 
-  const answer = await worker.request('hookah.list')
-  const lastBar = (host.callsOf('statusBar.update') as { text?: string; tooltip?: string }[]).at(-1)
-
-  assert.equal(answer.focusedWorkspaceId, null)
-  assert.equal(answer.unsupportedWorkspace?.hostId, OFFLINE_HOST_ID)
+  assert.deepEqual([answer.focusedWorkspaceId, answer.unsupportedWorkspace?.hostId, lastBar?.text], [null, OFFLINE_HOST_ID, 'hookah: remote'])
   assert.match(String(answer.unsupportedWorkspace?.reason), /offline-box is disconnected/)
-  assert.equal(lastBar?.text, 'hookah: remote')
   assert.equal(calls.some((call) => call.startsWith('ssh ')), false)
-  await worker.deactivate()
 })
 
 test('host discovery failure surfaces discovery error in hookah.list and hookah.status alongside local rows', async () => {
-  const table = new Map<string, ExecResult>([
-    ['orca host list --json', { code: 1, stdout: '', stderr: 'daemon offline\n', failed: null }],
-    ...localEntries(LOCAL_PATH, 'pass', 0, 2)
-  ])
+  const table = new Map<string, ExecResult>([['orca host list --json', DAEMON_OFFLINE], ...localHookahEntries(LOCAL_PATH, 'pass', 0, 2)])
   const { worker } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
 
   const list = await worker.request('hookah.list')
@@ -277,27 +332,30 @@ test('host discovery failure surfaces discovery error in hookah.list and hookah.
 })
 
 test('mid-session SSH transport failure invalidates warm binary and skips SSH on next list', async () => {
-  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }])
-  const { worker, calls } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
-  replaceSshResponses(table, { code: 255, stdout: '', stderr: 'Connection reset by peer\n', failed: null })
-  calls.length = 0
-
-  const first = await worker.request('hookah.list')
-  const sshCountAfterDrop = calls.filter((call) => call.startsWith('ssh ')).length
-  const second = await worker.request('hookah.list')
-  const sshCountAfterSecond = calls.filter((call) => call.startsWith('ssh ')).length
+  const { first, second, sshCountAfterDrop, sshCountAfterSecond } = await listAfterSshDrop(
+    { code: 255, stdout: '', stderr: 'Connection reset by peer\n', failed: null }
+  )
 
   assert.match(String(first.unsupportedWorkspace?.reason), /cannot reach SSH host strana-immers: Connection reset by peer/)
   assert.equal(second.unsupportedWorkspace?.reason, first.unsupportedWorkspace?.reason)
   assert.equal(sshCountAfterSecond, sshCountAfterDrop)
-  await worker.deactivate()
+})
+
+test('warm-cache spawn ENOENT invalidates binary, caches transport failure, and returns unsupportedWorkspace', async () => {
+  const { first, second, sshCountAfterDrop, sshCountAfterSecond } = await listAfterSshDrop(
+    { code: null, stdout: '', stderr: '', failed: 'spawn ssh ENOENT' }
+  )
+
+  assert.equal(first.focusedWorkspaceId, null)
+  assert.match(String(first.unsupportedWorkspace?.reason), /cannot reach SSH host strana-immers: spawn ssh ENOENT/)
+  assert.equal(second.unsupportedWorkspace?.reason, first.unsupportedWorkspace?.reason)
+  assert.equal(sshCountAfterSecond, sshCountAfterDrop)
 })
 
 test('in-flight probe failure on old target after remoteHosts change does not poison new target', async () => {
   let finishOld!: (result: ExecResult) => void
-  const oldPending = new Promise<ExecResult>((resolve) => { finishOld = resolve })
   const table = remoteTable('dev@good.internal', [{ path: REMOTE_MAIN, standing: 'pass' }, { path: REMOTE_FIX }], [
-    [sshKey('dev@bad.internal', '/', 'hookah', '--version'), oldPending]
+    [sshKey('dev@bad.internal', '/', 'hookah', '--version'), new Promise<ExecResult>((resolve) => { finishOld = resolve })]
   ])
   const { worker } = await mountRemoteWorker({
     table, settings: { remoteHosts: `${SSH_HOST_ID}=dev@bad.internal` }, readContext: workspaceCtx('rem-1')
@@ -314,48 +372,32 @@ test('in-flight probe failure on old target after remoteHosts change does not po
 })
 
 test('hookah.settings.set clears warm negative HostCache and recovers remote access', async () => {
-  const { worker, restoreBinary } = await mountMissingRemoteHookah()
-
-  const failed = await worker.request('hookah.list')
-  restoreBinary()
-  await worker.request('hookah.settings.set', { checkTimeoutSeconds: 120 })
-  const recovered = await worker.request('hookah.list')
+  const { failed, recovered } = await listAfterMissingRecovery(({ worker }) =>
+    worker.request('hookah.settings.set', { checkTimeoutSeconds: 120 }))
 
   assert.equal(failed.focusedWorkspaceId, null)
   assert.deepEqual([recovered.focusedWorkspaceId, recovered.unsupportedWorkspace, recovered.worktrees[0].overall], ['rem-1', null, 'pass'])
-  await worker.deactivate()
 })
 
 test('native orca.settings.onDidChange clears warm negative HostCache and recovers remote access', async () => {
-  const { worker, writeSetting, restoreBinary } = await mountMissingRemoteHookah()
-
-  const failed = await worker.request('hookah.list')
-  restoreBinary()
-  await writeSetting('checkTimeoutSeconds', 180)
-  const recovered = await worker.request('hookah.list')
+  const { failed, recovered } = await listAfterMissingRecovery(({ writeSetting }) => writeSetting('checkTimeoutSeconds', 180))
 
   assert.equal(failed.focusedWorkspaceId, null)
   assert.deepEqual([recovered.focusedWorkspaceId, recovered.unsupportedWorkspace, recovered.worktrees[0].overall], ['rem-1', null, 'pass'])
-  await worker.deactivate()
 })
 
 test('manual refresh clears negative remote cache and recovers when remote hookah becomes available', async () => {
-  const { worker, restoreBinary } = await mountMissingRemoteHookah()
-
-  const failed = await worker.request('hookah.list')
-  restoreBinary()
-  const recovered = await worker.request('hookah.list', { refresh: true })
+  const { failed, recovered } = await listAfterMissingRecovery(async () => undefined, { refresh: true })
 
   assert.equal(failed.focusedWorkspaceId, null)
   assert.deepEqual([recovered.focusedWorkspaceId, recovered.unsupportedWorkspace, recovered.worktrees[0].overall], ['rem-1', null, 'pass'])
-  await worker.deactivate()
 })
 
 test('hookah.status reports healthy local worktree even when remote SSH probe fails', async () => {
   const table = new Map<string, ExecResult>([
     ['orca host list --json', okResult(HOSTS_JSON)],
-    [sshKey('strana-immers', '/', 'hookah', '--version'), { code: 255, stdout: '', stderr: 'Connection timed out\n', failed: null }],
-    ...localEntries(LOCAL_PATH, 'pass', 0, 2)
+    [VERSION_KEY, { code: 255, stdout: '', stderr: 'Connection timed out\n', failed: null }],
+    ...localHookahEntries(LOCAL_PATH, 'pass', 0, 2)
   ])
   const { worker } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
 
@@ -432,8 +474,7 @@ test('agent.launch.before in auto mode makes zero SSH calls on remote worktrees'
 })
 
 test('hookah.settings.set rejects invalid remoteHosts without saving', async () => {
-  const table = new Map<string, ExecResult>(localEntries(LOCAL_PATH))
-  const { worker } = await mountRemoteWorker({ table, readContext: workspaceCtx('local-1', 'main', 'local-app') })
+  const { worker } = await mountRemoteWorker({ table: new Map(localHookahEntries(LOCAL_PATH)), readContext: workspaceCtx('local-1', 'main', 'local-app') })
 
   const rejected = await worker.request('hookah.settings.set', { remoteHosts: 'ssh:box=-bad' })
 
@@ -443,8 +484,7 @@ test('hookah.settings.set rejects invalid remoteHosts without saving', async () 
 })
 
 test('hookah.settings.set saves trimmed valid remoteHosts mappings', async () => {
-  const table = new Map<string, ExecResult>(localEntries(LOCAL_PATH))
-  const { worker } = await mountRemoteWorker({ table, readContext: workspaceCtx('local-1', 'main', 'local-app') })
+  const { worker } = await mountRemoteWorker({ table: new Map(localHookahEntries(LOCAL_PATH)), readContext: workspaceCtx('local-1', 'main', 'local-app') })
 
   const saved = await worker.request('hookah.settings.set', { remoteHosts: '  ssh:box=dev@box.internal  ' })
 

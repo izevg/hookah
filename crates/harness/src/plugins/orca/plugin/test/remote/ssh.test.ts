@@ -73,6 +73,36 @@ test('parseRemoteHostMapping rejects control characters in raw input', () => {
   assertRejected(parsed, /control characters/)
 })
 
+test('parseRemoteHostMapping rejects port 0 in host:port targets', () => {
+  const parsed = parseRemoteHostMapping('ssh:box=prod-box:0')
+
+  assertRejected(parsed, /Invalid SSH target/)
+})
+
+test('parseRemoteHostMapping rejects port above 65535 in host:port targets', () => {
+  const parsed = parseRemoteHostMapping('ssh:box=prod-box:70000')
+
+  assertRejected(parsed, /Invalid SSH target/)
+})
+
+test('parseRemoteHostMapping rejects non-numeric port in host:port targets', () => {
+  const parsed = parseRemoteHostMapping('ssh:box=prod-box:abc')
+
+  assertRejected(parsed, /Invalid SSH target/)
+})
+
+test('parseRemoteHostMapping rejects multiple colons in SSH targets', () => {
+  const parsed = parseRemoteHostMapping('ssh:box=prod-box:22:22')
+
+  assertRejected(parsed, /Invalid SSH target/)
+})
+
+test('parseRemoteHostMapping rejects empty host before :port in SSH targets', () => {
+  const parsed = parseRemoteHostMapping('ssh:box=:2222')
+
+  assertRejected(parsed, /Invalid SSH target/)
+})
+
 test('isValidSshTarget accepts standard user@host and alias forms', () => {
   const valid = [isValidSshTarget('strana-immers'), isValidSshTarget('dev@10.0.0.5'), isValidSshTarget('box_1.internal:22')]
 
@@ -139,6 +169,44 @@ test('sshExec builds non-interactive BatchMode SSH argv and forwards timeoutMs',
       `cd '/srv/my repo' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' 'status' '--root' '/srv/my repo'`
     ]
   }])
+})
+
+test('sshExec passes validated host:port as -p port before -- and host', async () => {
+  const recorded: { file: string; args: string[]; cwd: string; timeoutMs: number }[] = []
+  const baseExec: Exec = async (file, args, options) => {
+    recorded.push({ file, args, cwd: options.cwd, timeoutMs: options.timeoutMs })
+    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
+  }
+  const exec = sshExec(baseExec, 'prod-box:2222')
+
+  await exec('hookah', ['--version'], { cwd: '/', timeoutMs: 5000 })
+
+  assert.deepEqual(recorded, [{
+    file: 'ssh',
+    cwd: '.',
+    timeoutMs: 5000,
+    args: [
+      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '-p', '2222', '--', 'prod-box',
+      `cd '/' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' '--version'`
+    ]
+  }])
+  assert.equal(recorded[0].args.includes('prod-box:2222'), false)
+})
+
+test('sshExec passes user@host:port as -p port before -- and user@host', async () => {
+  const recorded: string[][] = []
+  const baseExec: Exec = async (_file, args) => {
+    recorded.push(args)
+    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
+  }
+  const exec = sshExec(baseExec, 'dev@prod-box.internal:2222')
+
+  await exec('hookah', ['--version'], { cwd: '/', timeoutMs: 5000 })
+
+  assert.deepEqual(recorded[0], [
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '-p', '2222', '--', 'dev@prod-box.internal',
+    `cd '/' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' '--version'`
+  ])
 })
 
 test('sshExec rejects an invalid SSH target immediately without invoking exec', () => {

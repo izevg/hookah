@@ -10,16 +10,20 @@
 //! severity, anywhere); otherwise the changed-lines filter decides. A session without a baseline
 //! gets its baseline job started by its first edit, which is itself not baseline-filtered.
 
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use hookah_domain::finding::Finding;
+use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::display_path;
-use hookah_domain::project::Project;
-use hookah_domain::project::locate_project;
+use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::{ChangedLines, FileRole, Phase};
-use hookah_domain::slop::{SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
-use hookah_domain::toolchain::CheckKind;
-use hookah_domain::verdict::{CheckPolicy, CheckRecord, Notice, ReportingFilter};
+use hookah_domain::slop::{FileSlop, SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
+use hookah_domain::toolchain::{CheckKind, Toolchain};
+use hookah_domain::verdict::{CheckStatus, Notice, ReportingFilter};
 
 use super::baseline::lookup;
-use super::request::{CheckRun, EditRequest, ExternalSlopContext, Outcome, RunLog};
+use super::request::{CheckRun, EditRequest, ExternalSlopContext, Outcome, RunLog, elapsed_ms};
 use super::status::record;
 use crate::ports::Ports;
 
@@ -38,47 +42,41 @@ impl<'a> CheckEdit<'a> {
         }
     }
 
-    /// Checks `request.file`. Never panics and never fails on a port error.
+    /// Checks `request.file` in default Assist mode. Never panics and never fails on a port error.
     pub fn run(&self, request: &EditRequest) -> Outcome {
-        self.run_detailed(request).outcome
+        self.run_detailed(request, &CheckPolicy::assist()).outcome
     }
 
-    /// Checks `request.file` and returns per-check records alongside the verdict.
-    pub fn run_detailed(&self, request: &EditRequest) -> CheckRun {
-        let file = request.file.as_path();
-        let manifests = match self.ports.locator.manifests_above(file) {
-            Ok(m) => m,
-            Err(e) => return CheckRun::degraded(format!("locating project: {e}")),
-        };
-        let Some(project) = locate_project(file, &manifests) else {
-            return CheckRun::pass();
-        };
-        if !project.ecosystem.can_check(file) {
-            return CheckRun::pass();
-        }
-        let rel = match project.relative(file) {
-            Ok(r) => r,
-            Err(e) => return CheckRun::degraded(e.to_string()),
-        };
-        let policy = self.ports.slop.policy_for(&project);
-        let mut log = RunLog::default();
-        let Some(toolchain) =
-            self.detect_toolchain(&project, &policy, &request.display_root, &mut log)
-        else {
-            return log.finish_detailed(self.report_limit);
+    /// Checks `request.file` under `policy` and returns full per-check execution evidence.
+    pub fn run_detailed(&self, request: &EditRequest, policy: &CheckPolicy) -> CheckRun {
+        let scope = vec![request.shown_file()];
+        let (project, rel, toolchain) = match self.prepare(request, policy, &scope) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return CheckRun::pass(policy.clone(), scope),
+            Err(run) => return *run,
         };
         let targets = [rel.to_string_lossy().into_owned()];
-        // Looked up before the tools run: a baseline job started by this very edit must not
-        // finish in time to be used for it.
+        // Looked up before tools run so a baseline job spawned by this edit is not read by it.
         let baseline = lookup(&self.ports, &project, request.session.as_deref(), true);
+        let project_display = display_path(&project.root, &request.display_root);
 
+        let mut log = RunLog::for_project(project_display);
+        if let Some(err) = toolchain.detection_error() {
+            log.record_error(
+                CheckKind::Lint,
+                "detect",
+                Vec::new(),
+                format!("detecting toolchain: {err}"),
+            );
+        }
         log.report_missing(&toolchain, |k| Phase::Edit.check_kinds().contains(&k));
         self.run_edit_tools(&project, &toolchain, request, &targets, &mut log);
 
-        let (filter, edit_lines) = self.build_filter(&project, file, rel, baseline, &mut log);
-        log.filter(&filter, &policy, &project.root, &request.display_root);
+        let (filter, edit_lines) =
+            self.build_filter(&project, request.file.as_path(), rel, baseline, &mut log);
+        log.filter(&filter, policy, &project.root, &request.display_root);
         let slop_config =
-            self.check_slop(&project, request, &edit_lines, &filter, &policy, &mut log);
+            self.check_slop(&project, request, &edit_lines, &filter, policy, &mut log);
         if slop_config.mode != SlopMode::Off {
             if slop_config.external.runs_in(Phase::Edit) {
                 log.report_missing(&toolchain, |k| k == CheckKind::Slop);
@@ -90,14 +88,15 @@ impl<'a> CheckEdit<'a> {
                 targets: &targets,
                 filter: &filter,
                 mode: slop_config.mode,
-                policy: &policy,
+                policy,
                 display_root: &request.display_root,
                 limit: self.report_limit,
             };
             log.run_external_slop_tools(&ctx, &toolchain, &slop_config.external);
         }
-        log.enforce_policy(policy.mode, &project.root, &request.display_root);
-        let run = log.finish_detailed(self.report_limit);
+        log.apply_policy(policy, Phase::Edit);
+
+        let run = log.finish_run(self.report_limit, policy.clone(), scope);
         record(
             &self.ports,
             &project.root,
@@ -108,55 +107,106 @@ impl<'a> CheckEdit<'a> {
         run
     }
 
-    fn detect_toolchain(
+    fn prepare(
         &self,
-        project: &Project,
+        request: &EditRequest,
         policy: &CheckPolicy,
-        display_root: &std::path::Path,
-        log: &mut RunLog,
-    ) -> Option<hookah_domain::toolchain::Toolchain> {
-        match self.ports.detector.detect(project) {
-            Ok(toolchain) => {
-                if let Some(err) = toolchain.detection_error() {
-                    log.fail(format!("detecting toolchain: {err}"));
-                }
-                Some(toolchain)
-            }
+        scope: &[PathBuf],
+    ) -> Result<Option<(Project, PathBuf, Toolchain)>, Box<CheckRun>> {
+        let file = request.file.as_path();
+        let manifests = match self.ports.locator.manifests_above(file) {
+            Ok(m) => m,
             Err(e) => {
-                log.fail(format!("detecting toolchain: {e}"));
-                log.enforce_policy(policy.mode, &project.root, display_root);
-                None
-            }
-        }
-    }
-
-    fn build_filter(
-        &self,
-        project: &Project,
-        file: &std::path::Path,
-        rel: std::path::PathBuf,
-        baseline: Option<hookah_domain::finding::baseline::Baseline>,
-        log: &mut RunLog,
-    ) -> (ReportingFilter, ChangedLines) {
-        let mut filter = ReportingFilter::new();
-        if let Some(baseline) = baseline {
-            filter = filter.with_baseline(baseline);
-        }
-        let edit_lines = match self.ports.changes.changed_lines(&project.root, file) {
-            Ok(lines) => lines,
-            Err(e) => {
-                log.fail(format!("reading changes: {e}"));
-                ChangedLines::Ranges(vec![])
+                return Err(Box::new(self.error_run(
+                    Path::new("."),
+                    "locate",
+                    format!("locating project: {e}"),
+                    policy,
+                    scope,
+                )));
             }
         };
-        filter.track(rel, edit_lines.clone());
-        (filter, edit_lines)
+        let Some(project) = locate_project(file, &manifests) else {
+            if policy.is_strict() && is_supported_source(file) {
+                return Err(Box::new(
+                    self.manifestless_strict_run(request, policy, scope),
+                ));
+            }
+            return Ok(None);
+        };
+        if !project.ecosystem.can_check(file) {
+            return Ok(None);
+        }
+        let project_display = display_path(&project.root, &request.display_root);
+        let rel = match project.relative(file) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(Box::new(self.error_run(
+                    &project_display,
+                    "locate",
+                    e.to_string(),
+                    policy,
+                    scope,
+                )));
+            }
+        };
+        let toolchain = match self.ports.detector.detect(&project) {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(Box::new(self.error_run(
+                    &project_display,
+                    "detect",
+                    format!("detecting toolchain: {e}"),
+                    policy,
+                    scope,
+                )));
+            }
+        };
+        Ok(Some((project, rel, toolchain)))
+    }
+
+    fn manifestless_strict_run(
+        &self,
+        request: &EditRequest,
+        policy: &CheckPolicy,
+        scope: &[PathBuf],
+    ) -> CheckRun {
+        let shown = request.shown_file();
+        let mut log = RunLog::for_project(shown.clone());
+        if policy.required_checks.is_empty() {
+            log.record_skipped(
+                CheckKind::Lint,
+                "project",
+                vec![shown.to_string_lossy().into_owned()],
+                "no project manifest found",
+            );
+        }
+        log.apply_policy(policy, Phase::Edit);
+        log.finish_run(self.report_limit, policy.clone(), scope.to_vec())
+    }
+
+    fn error_run(
+        &self,
+        project_display: &Path,
+        tool: &str,
+        reason: String,
+        policy: &CheckPolicy,
+        scope: &[PathBuf],
+    ) -> CheckRun {
+        let mut log = RunLog::for_project(project_display.to_path_buf());
+        let targets = scope
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        log.record_error(CheckKind::Lint, tool, targets, reason);
+        log.apply_policy(policy, Phase::Edit);
+        log.finish_run(self.report_limit, policy.clone(), scope.to_vec())
     }
 
     fn run_edit_tools(
         &self,
         project: &Project,
-        toolchain: &hookah_domain::toolchain::Toolchain,
+        toolchain: &Toolchain,
         request: &EditRequest,
         targets: &[String],
         log: &mut RunLog,
@@ -178,6 +228,29 @@ impl<'a> CheckEdit<'a> {
         }
     }
 
+    fn build_filter(
+        &self,
+        project: &Project,
+        file: &Path,
+        rel: PathBuf,
+        baseline: Option<hookah_domain::finding::baseline::Baseline>,
+        log: &mut RunLog,
+    ) -> (ReportingFilter, ChangedLines) {
+        let mut filter = ReportingFilter::new();
+        if let Some(baseline) = baseline {
+            filter = filter.with_baseline(baseline);
+        }
+        let edit_lines = match self.ports.changes.changed_lines(&project.root, file) {
+            Ok(lines) => lines,
+            Err(e) => {
+                log.fail(format!("reading changes: {e}"));
+                ChangedLines::Ranges(vec![])
+            }
+        };
+        filter.track(rel, edit_lines.clone());
+        (filter, edit_lines)
+    }
+
     fn check_slop(
         &self,
         project: &Project,
@@ -192,6 +265,8 @@ impl<'a> CheckEdit<'a> {
             return config;
         }
         let file = &request.file;
+        let scope = vec![request.shown_file().to_string_lossy().into_owned()];
+        let started = Instant::now();
         let is_test = self.ports.detector.classify(project, file, edit_lines) == FileRole::Test;
         let file_slop = match self
             .ports
@@ -200,42 +275,27 @@ impl<'a> CheckEdit<'a> {
         {
             Ok(file_slop) => file_slop,
             Err(e) => {
-                let detail = format!("slop: {e}");
-                log.checks.push(CheckRecord::error(
-                    "hookah-slop",
-                    CheckKind::Slop,
-                    detail.clone(),
-                ));
-                log.fail(detail);
+                log.record_slop_check(
+                    CheckStatus::Error,
+                    elapsed_ms(started),
+                    scope,
+                    0,
+                    Some(format!("slop: {e}")),
+                );
                 return config;
             }
         };
-        let mut hotspots = Vec::new();
-        if config.rules.complexity {
-            let snapshot = filter.slop_snapshot();
-            hotspots = hotspot_findings(&file_slop, &config.thresholds, snapshot);
-            if snapshot.is_none() {
-                let changed = edit_lines.count() != Some(0);
-                hotspots.retain(|f| {
-                    filter.keeps(f) || (changed && f.rule.as_deref() == Some("slop/file-size"))
-                });
-            }
-        }
-        let mut findings = filter.apply(
-            file_slop
-                .findings
-                .into_iter()
-                .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
-                .collect(),
+        let duration_ms = elapsed_ms(started);
+        let findings = policy.apply_finding_waivers(
+            Some("hookah-slop"),
+            collect_edit_slop_findings(file_slop, &config, edit_lines, filter),
         );
-        findings.extend(hotspots);
-        let findings = policy.apply_waivers(Some("hookah-slop"), findings);
-        let record = if findings.is_empty() {
-            CheckRecord::pass("hookah-slop", CheckKind::Slop)
+        let status = if findings.is_empty() {
+            CheckStatus::Pass
         } else {
-            CheckRecord::fail("hookah-slop", CheckKind::Slop, findings.len())
+            CheckStatus::Fail
         };
-        log.checks.push(record);
+        log.record_slop_check(status, duration_ms, scope, findings.len(), None);
         log.report_slop(
             policy.effective_slop_mode(config.mode),
             findings,
@@ -245,6 +305,46 @@ impl<'a> CheckEdit<'a> {
         );
         config
     }
+}
+
+const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
+    Ecosystem::Java,
+    Ecosystem::Node,
+    Ecosystem::Php,
+    Ecosystem::Python,
+    Ecosystem::Rust,
+];
+
+fn is_supported_source(file: &Path) -> bool {
+    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
+}
+
+fn collect_edit_slop_findings(
+    file_slop: FileSlop,
+    config: &SlopConfig,
+    edit_lines: &ChangedLines,
+    filter: &ReportingFilter,
+) -> Vec<Finding> {
+    let mut hotspots = Vec::new();
+    if config.rules.complexity {
+        let snapshot = filter.slop_snapshot();
+        hotspots = hotspot_findings(&file_slop, &config.thresholds, snapshot);
+        if snapshot.is_none() {
+            let changed = edit_lines.count() != Some(0);
+            hotspots.retain(|f| {
+                filter.keeps(f) || (changed && f.rule.as_deref() == Some("slop/file-size"))
+            });
+        }
+    }
+    let mut findings = filter.apply(
+        file_slop
+            .findings
+            .into_iter()
+            .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
+            .collect(),
+    );
+    findings.extend(hotspots);
+    findings
 }
 
 #[cfg(test)]
@@ -867,8 +967,10 @@ mod tests {
             ],
         );
 
-        let detailed =
-            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/a.py", "/r"));
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.py", "/r"),
+            &CheckPolicy::assist(),
+        );
 
         assert!(w.calls().is_empty());
         assert_eq!(detailed.outcome, Outcome::pass());
@@ -899,8 +1001,10 @@ mod tests {
             ],
         );
 
-        let detailed =
-            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/a.py", "/r"));
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.py", "/r"),
+            &CheckPolicy::assist(),
+        );
 
         assert_eq!(w.calls(), ["pyscn src/a.py"]);
         assert_eq!(detailed.checks[1].tool, "pyscn");
@@ -914,31 +1018,205 @@ mod tests {
 
     #[test]
     fn strict_policy_preserves_primary_detection_error_while_running_external_slop() {
+        use hookah_domain::light::POLICY_RULE_ID;
         use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
         use hookah_domain::toolchain::Toolchain;
-        use hookah_domain::verdict::{CheckPolicy, CheckStatus, PolicyMode};
+        use hookah_domain::verdict::CheckStatus;
 
         let mut w = World::new("/r/Cargo.toml", vec![]);
         w.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])
             .with_detection_error("primary toolchain detection failed: cargo metadata failed");
         w.slop_config.mode = SlopMode::Warn;
         w.slop_config.external.phase = ExternalSlopPhase::Both;
-        w.policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![],
-        };
 
-        let detailed =
-            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/lib.rs", "/r"));
+        let detailed = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/lib.rs", "/r"),
+            &CheckPolicy::strict(),
+        );
 
+        let polyscan = detailed
+            .checks
+            .iter()
+            .find(|c| c.tool == "polyscan")
+            .unwrap();
         assert_eq!(w.calls(), ["polyscan src/lib.rs"]);
-        assert_eq!(detailed.checks[1].tool, "polyscan");
-        assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
+        assert_eq!(polyscan.status, CheckStatus::Pass);
         assert!(matches!(
             detailed.outcome.verdict,
             Verdict::Fail(ref report)
                 if report.lines().iter().any(|line| line.contains("primary toolchain detection failed")
-                    && line.contains("policy/strict-error"))
+                    && line.contains(POLICY_RULE_ID))
         ));
+    }
+
+    #[test]
+    fn detailed_edit_records_distinct_pass_fail_skipped_timeout_and_error_statuses() {
+        let mut w = World::new(
+            "/r/Cargo.toml",
+            vec![
+                tool("fmt", CheckKind::Format),
+                tool("lint", CheckKind::Lint),
+                tool("types", CheckKind::Typecheck),
+                tool("arch", CheckKind::Architecture),
+            ],
+        );
+        w.toolchain = w.toolchain.clone().with_missing(vec![MissingTool::new(
+            "dep-check",
+            CheckKind::Architecture,
+            "install dep-check",
+        )]);
+        w.findings
+            .insert("lint".into(), vec![lint(Severity::Error, "src/a.rs", 2)]);
+        w.timeouts = vec!["types".into()];
+        w.run_fails = vec!["arch".into()];
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.rs", "/r"),
+            &CheckPolicy::assist(),
+        );
+
+        assert_eq!(run.scope, vec![PathBuf::from("src/a.rs")]);
+        let statuses: Vec<(&str, CheckStatus, usize)> = run
+            .checks
+            .iter()
+            .map(|c| (c.tool.as_str(), c.status, c.findings_count))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                ("dep-check", CheckStatus::Skipped, 0),
+                ("fmt", CheckStatus::Pass, 0),
+                ("lint", CheckStatus::Fail, 1),
+                ("types", CheckStatus::Timeout, 0),
+                ("arch", CheckStatus::Error, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn filtered_out_warning_leaves_check_status_as_pass() {
+        let mut w = world();
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(1, 1).unwrap()]);
+        w.findings
+            .insert("lint".into(), vec![lint(Severity::Warning, "src/a.rs", 50)]);
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(
+            &EditRequest::new("/r/src/a.rs", "/r"),
+            &CheckPolicy::assist(),
+        );
+
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
+        let lint_check = run.checks.iter().find(|c| c.tool == "lint").unwrap();
+        assert_eq!(lint_check.status, CheckStatus::Pass);
+        assert_eq!(lint_check.findings_count, 0);
+    }
+
+    fn fail_rules(verdict: &Verdict) -> Vec<(CheckKind, Option<String>)> {
+        match verdict {
+            Verdict::Fail(report) => report
+                .findings()
+                .iter()
+                .map(|f| (f.kind, f.rule.clone()))
+                .collect(),
+            other => panic!("expected Fail verdict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strict_edit_fails_closed_on_tool_timeout() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let mut w = world();
+        w.timeouts = vec!["lint".into()];
+        let req = EditRequest::new("/r/src/a.rs", "/r");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+    }
+
+    #[test]
+    fn strict_edit_waives_tool_timeout_and_preserves_degraded_verdict() {
+        use hookah_domain::light::PolicyWaiver;
+
+        let mut w = world();
+        w.timeouts = vec!["lint".into()];
+        let mut policy = CheckPolicy::strict();
+        policy.waivers.push(PolicyWaiver {
+            check: CheckKind::Lint,
+            reason: "lint timeout accepted temporarily".into(),
+        });
+        let req = EditRequest::new("/r/src/a.rs", "/r");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &policy);
+
+        let lint_rec = run.checks.iter().find(|c| c.tool == "lint").unwrap();
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Degraded("lint timed out after 5s".into())
+        );
+        assert_eq!(lint_rec.status, CheckStatus::Timeout);
+        assert!(lint_rec.waived);
+    }
+
+    #[test]
+    fn manifestless_supported_source_passes_in_assist_mode() {
+        let w = world();
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_in_strict_mode() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let w = world();
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "project");
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("no project manifest found")
+        );
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_with_explicit_required_checks() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let w = world();
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Lint];
+        let req = EditRequest::new("/elsewhere/a.rs", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &policy);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].kind, CheckKind::Lint);
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn manifestless_unsupported_file_passes_in_strict_mode() {
+        let w = world();
+        let req = EditRequest::new("/elsewhere/README.md", "/elsewhere");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
     }
 }

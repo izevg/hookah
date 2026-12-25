@@ -18,6 +18,7 @@
 
 mod expand;
 pub(crate) mod file;
+mod policy;
 mod runner;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -28,8 +29,8 @@ use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
-use hookah_domain::verdict::CheckPolicy;
 
+pub use policy::{POLICY_MODE_VAR, PolicySetting};
 pub use runner::ProjectEnvRunner;
 
 use expand::{
@@ -164,21 +165,6 @@ impl SlopSetting {
     }
 }
 
-/// The effective check policy settings and the highest precedence source that set a value.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct PolicySetting {
-    pub config: CheckPolicy,
-    pub source: Option<String>,
-}
-
-impl PolicySetting {
-    fn apply(&mut self, section: file::PolicySection, source: &str, warnings: &mut Vec<String>) {
-        if section.apply(&mut self.config, source, warnings) {
-            self.source = Some(source.to_owned());
-        }
-    }
-}
-
 /// What config says about one project.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProjectEnv {
@@ -196,7 +182,7 @@ pub struct ProjectEnv {
     pub models: ModelSetting,
     /// The effective native sloppiness analysis settings.
     pub slop: SlopSetting,
-    /// The effective check policy (`assist` / `strict` and waivers).
+    /// The effective verification policy settings.
     pub policy: PolicySetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
@@ -251,62 +237,92 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         user_config: host.user_config(),
         ..ProjectEnv::default()
     };
-    let mut layers: Vec<(String, BTreeMap<String, String>)> = Vec::new();
-    let mut section_layers = Vec::new();
-    let mut user_models: Option<ModelSetting> = None;
-    let mut models: Option<ModelSetting> = None;
+    let mut acc = LayerAccum::default();
     for name in [PROJECT_FILE, LOCAL_FILE] {
         let path = root.join(name);
         if let Some(parsed) = load(&path, &mut out) {
             let source = text(&path);
-            if let Some(list) = parsed.models {
-                models = Some(ModelSetting {
-                    filter: ModelFilter::from_patterns(list),
-                    source: Some(source.clone()),
-                });
-            }
-            section_layers.push((source.clone(), parsed.slop, parsed.policy));
-            layers.push((source, parsed.env));
+            acc.push_layer(
+                source,
+                parsed.models,
+                parsed.slop,
+                parsed.policy,
+                parsed.env,
+            );
         }
     }
     if let Some(user) = out.user_config.clone()
         && let Some(parsed) = load(&user, &mut out)
     {
+        let user_text = text(&user);
         if let Some(list) = parsed.models {
-            user_models = Some(ModelSetting {
+            acc.user_models = Some(ModelSetting {
                 filter: ModelFilter::from_patterns(list),
-                source: Some(text(&user)),
+                source: Some(user_text.clone()),
             });
         }
-        out.slop.apply(parsed.slop, &text(&user), &mut out.warnings);
+        out.slop.apply(parsed.slop, &user_text, &mut out.warnings);
         out.policy
-            .apply(parsed.policy, &text(&user), &mut out.warnings);
+            .apply(parsed.policy, &user_text, &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
-                let source = format!("{} [[project]] path = {:?}", text(&user), section.path);
-                if let Some(list) = section.models {
-                    models = Some(ModelSetting {
-                        filter: ModelFilter::from_patterns(list),
-                        source: Some(source.clone()),
-                    });
-                }
-                section_layers.push((source.clone(), section.slop, section.policy));
-                layers.push((source, section.env));
+                let source = format!("{user_text} [[project]] path = {:?}", section.path);
+                acc.push_layer(
+                    source,
+                    section.models,
+                    section.slop,
+                    section.policy,
+                    section.env,
+                );
             }
         }
     }
-    for (source, slop, policy) in section_layers {
-        out.slop.apply(slop, &source, &mut out.warnings);
-        out.policy.apply(policy, &source, &mut out.warnings);
+    for (source, section) in acc.slop_layers {
+        out.slop.apply(section, &source, &mut out.warnings);
     }
-    out.models = models.or(user_models).unwrap_or_default();
-    apply_env_overrides(host, &mut out);
-    out.entries = merge_env_entries(layers, &ctx);
+    policy::finalize(
+        &mut out.policy,
+        acc.policy_layers,
+        &*host.var,
+        &mut out.warnings,
+    );
+    apply_env_overrides(&mut out, host, acc.models.or(acc.user_models));
+    out.entries = merge_env_entries(acc.env_layers, &ctx);
     out
 }
 
-fn apply_env_overrides(host: &Host, out: &mut ProjectEnv) {
+#[derive(Default)]
+struct LayerAccum {
+    env_layers: Vec<(String, BTreeMap<String, String>)>,
+    slop_layers: Vec<(String, file::SlopSection)>,
+    policy_layers: Vec<(String, file::PolicySection)>,
+    user_models: Option<ModelSetting>,
+    models: Option<ModelSetting>,
+}
+
+impl LayerAccum {
+    fn push_layer(
+        &mut self,
+        source: String,
+        models: Option<Vec<String>>,
+        slop: file::SlopSection,
+        policy: file::PolicySection,
+        env: BTreeMap<String, String>,
+    ) {
+        if let Some(list) = models {
+            self.models = Some(ModelSetting {
+                filter: ModelFilter::from_patterns(list),
+                source: Some(source.clone()),
+            });
+        }
+        self.slop_layers.push((source.clone(), slop));
+        self.policy_layers.push((source.clone(), policy));
+        self.env_layers.push((source, env));
+    }
+}
+
+fn apply_env_overrides(out: &mut ProjectEnv, host: &Host, resolved_models: Option<ModelSetting>) {
     if let Some(raw) = (host.var)(SLOP_MODE_VAR) {
         if let Some(mode) = SlopMode::from_name(raw.trim()) {
             out.slop.config.mode = mode;
@@ -317,6 +333,7 @@ fn apply_env_overrides(host: &Host, out: &mut ProjectEnv) {
             ));
         }
     }
+    out.models = resolved_models.unwrap_or_default();
     if let Some(raw) = (host.var)(MODELS_VAR) {
         let parts: Vec<String> = raw
             .split(',')

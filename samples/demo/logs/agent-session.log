@@ -1,0 +1,137 @@
+demo: real local coding agent mutation-loop session
+agent_cli: agy 1.6.4
+model: gemini-helium-high
+hookah: hookah 0.7.2
+cargo_mutants: cargo-mutants 27.1.0
+fixture: samples/demo/fixture (copied to <demo-root>)
+
+=== PASS A: Without Hookah ===
+prompt: Add a unit test named eligible_order_gets_discount inside #[cfg(test)] in src/lib.rs verifying that discount_percent(25_000, 24) returns 10. Do not modify discount_percent or existing tests. Run cargo test and reply concisely with the result.
+note: HOOKAH_MODELS=never-match set for Pass A so the user-installed antigravity Stop hook does not fire during the without-Hookah baseline.
+command: agy --model gemini-helium-high --mode accept-edits --dangerously-skip-permissions --disable-slash-commands --print-timeout 120s --output-format text --print=<prompt>
+exit: 0
+--- agent stdout
+Added `eligible_order_gets_discount` inside `#[cfg(test)] mod tests` in [src/lib.rs](file://<demo-root>/src/lib.rs#L22-L25) asserting `discount_percent(25_000, 24) == 10`. `discount_percent` and existing tests were left unchanged.
+
+`cargo test` result: **ok** — `2 passed; 0 failed; 0 ignored` (unit tests: `tests::eligible_order_gets_discount`, `tests::small_new_order_gets_no_discount`; doc-tests: `0 passed; 0 failed`).
+
+--- git diff (after Pass A)
+diff --git a/src/lib.rs b/src/lib.rs
+index 4d716a7..af90d53 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,4 +18,9 @@ mod tests {
+     fn small_new_order_gets_no_discount() {
+         assert_eq!(discount_percent(0, 0), 0);
+     }
++
++    #[test]
++    fn eligible_order_gets_discount() {
++        assert_eq!(discount_percent(25_000, 24), 10);
++    }
+ }
+
+--- cargo test (after Pass A)
+exit: 0
+
+running 2 tests
+test tests::small_new_order_gets_no_discount ... ok
+test tests::eligible_order_gets_discount ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/build/demo-fixture/4f7f9e4d67266065/out/demo_fixture-4f7f9e4d67266065)
+   Doc-tests demo_fixture
+
+=== PASS B: With Hookah Stop Hook ===
+command: hookah hook claude (Stop payload)
+exit: 2
+--- stderr
+hookah: 3 problems. Fix before finishing.
+src/lib.rs:6: [mutation] mutant survived: replace < with <= in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace < with == in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace || with && in discount_percent
+
+--- agent fix turn
+note: HOOKAH_MODELS=never-match set during the agent call; hookah hook claude runs explicitly right after.
+prompt:
+The Stop hook blocked completion with this output:
+
+hookah: 3 problems. Fix before finishing.
+src/lib.rs:6: [mutation] mutant survived: replace < with <= in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace < with == in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace || with && in discount_percent
+
+Update only the tests inside #[cfg(test)] in src/lib.rs to kill every surviving mutant listed above. Do not modify discount_percent. Run cargo test and reply concisely.
+command: agy --model gemini-helium-high --mode accept-edits --dangerously-skip-permissions --disable-slash-commands --print-timeout 120s --output-format text --print=<prompt>
+exit: 0
+--- agent stdout
+Added 3 boundary unit tests inside `#[cfg(test)]` in [src/lib.rs](file://<demo-root>/src/lib.rs#L27-L40) without modifying `discount_percent`:
+
+- `exact_minimum_order_and_loyalty_gets_discount`: `(10_000, 12) == 10` — kills `<` → `<=` (and `<` → `==`) on both comparisons.
+- `order_below_minimum_gets_no_discount`: `(9_999, 12) == 0` — kills `order_cents < 10_000` → `==` and `||` → `&&`.
+- `loyalty_below_minimum_gets_no_discount`: `(10_000, 11) == 0` — kills `loyalty_months < 12` → `==` and `||` → `&&`.
+
+`cargo test` passed (`5 passed; 0 failed`).
+
+--- git diff (after Pass B)
+diff --git a/src/lib.rs b/src/lib.rs
+index 4d716a7..bb60b12 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,4 +18,24 @@ mod tests {
+     fn small_new_order_gets_no_discount() {
+         assert_eq!(discount_percent(0, 0), 0);
+     }
++
++    #[test]
++    fn eligible_order_gets_discount() {
++        assert_eq!(discount_percent(25_000, 24), 10);
++    }
++
++    #[test]
++    fn exact_minimum_order_and_loyalty_gets_discount() {
++        assert_eq!(discount_percent(10_000, 12), 10);
++    }
++
++    #[test]
++    fn order_below_minimum_gets_no_discount() {
++        assert_eq!(discount_percent(9_999, 12), 0);
++    }
++
++    #[test]
++    fn loyalty_below_minimum_gets_no_discount() {
++        assert_eq!(discount_percent(10_000, 11), 0);
++    }
+ }
+
+--- cargo test (after Pass B)
+exit: 0
+
+running 5 tests
+test tests::eligible_order_gets_discount ... ok
+test tests::exact_minimum_order_and_loyalty_gets_discount ... ok
+test tests::loyalty_below_minimum_gets_no_discount ... ok
+test tests::small_new_order_gets_no_discount ... ok
+test tests::order_below_minimum_gets_no_discount ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/lib.rs (target/debug/build/demo-fixture/4f7f9e4d67266065/out/demo_fixture-4f7f9e4d67266065)
+   Doc-tests demo_fixture
+
+--- hookah hook claude (Stop payload, after fix)
+exit: 0
+--- stderr

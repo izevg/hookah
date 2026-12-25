@@ -1,7 +1,8 @@
 // Runs src/worker.ts's activate(orca) over a mock Orca host and a fake hookah.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import type { Exec } from '../src/hookah'
+import { assert, test } from 'orca/testing'
+import type { Exec, ExecResult } from '../src/hookah'
 import * as main from '../src/worker'
+import { mountHookahWorker, okResult, slopJson, tick, workspaceCtx } from './fixtures/hookah'
 
 const WORKTREES = {
   workspaces: [
@@ -34,28 +35,41 @@ const DETECT_MISSING =
   'kimi: installed (binary /bin/kimi); project: no project config; user: not configured\n' +
   'codex: installed (binary /bin/codex); project: not configured; user: configured\n'
 
-/** Records every hookah call and answers like hookah would. */
-function fakeHookah(detection: string): { calls: string[]; exec: Exec } {
+const STATUS_BY_PATH = new Map<string, unknown>([
+  ['/repo/feat', FAILING], ['/orphan/one', { v: 1, projects: [] }], ['/orphan/two', { v: 1, projects: [] }]
+])
+const SLOP_FILES = [{ path: 'src/a.rs', score: 18, sloc: 30, max_cc: 3, findings: 0, is_test: false }]
+const SLOP_CHANGED = slopJson('/', 18, SLOP_FILES)
+const SLOP_OVERALL = slopJson('/', 36, SLOP_FILES)
+const FAIL_CHECK: ExecResult = { code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null }
+
+function worktreeEntries(path: string, detection: string): [string, ExecResult][] {
+  const status = JSON.stringify(STATUS_BY_PATH.get(path) ?? NEVER)
+  const detect = `project: ${path}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`
+  return [
+    [`hookah status --json --root ${path} ${path}`, okResult(status)],
+    [`hookah slop --changed --json --root ${path} ${path}`, okResult(SLOP_CHANGED)],
+    [`hookah slop --json --root ${path} ${path}`, okResult(SLOP_OVERALL)],
+    [`hookah detect ${path} ${path}`, okResult(detect)],
+    [`hookah setup --detect ${path}`, okResult(detection)],
+    [`hookah setup claude --scope project ${path}`, okResult('created settings\n')],
+    [`hookah setup antigravity --scope project ${path}`, okResult('created settings\n')],
+    [`hookah check --changed --root ${path} ${path}`, FAIL_CHECK]
+  ]
+}
+
+/** Records [file, ...args, cwd] and answers strictly via an exact keyed map with no fallback. */
+function fakeHookah(detection: string, paths: readonly string[]): { calls: string[]; exec: Exec } {
   const calls: string[] = []
-  const exec: Exec = async (_file, args, options) => {
-    calls.push([...args, options.cwd].join(' '))
-    const ok = (stdout: string) => ({ code: 0, stdout, stderr: '', failed: null })
-    if (args[0] === '--version') return ok('hookah 0.2.0\n')
-    if (args[0] === 'status') {
-      return ok(JSON.stringify(options.cwd.startsWith('/orphan') ? { v: 1, projects: [] } : options.cwd === '/repo/feat' ? FAILING : NEVER))
-    }
-    if (args[0] === 'detect') {
-      return ok(`project: ${options.cwd}\necosystem: rust\ncache: hit\ntools:\n  lint clippy: cargo clippy\n`)
-    }
-    if (args[0] === 'slop') {
-      return ok(JSON.stringify({ v: 1, index: args.includes('--changed') ? 18 : 36,
-        partial: false, scoring_version: '1', dimensions: [],
-        files: [{ path: 'src/a.rs', score: 18, sloc: 30, max_cc: 3, findings: 0, is_test: false }], findings: [] }))
-    }
-    if (args[0] === 'setup' && args[1] === '--detect') return ok(detection)
-    if (args[0] === 'setup') return ok('created settings\n')
-    if (args[0] === 'check') return { code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null }
-    return { code: 2, stdout: '', stderr: 'unexpected\n', failed: null }
+  const table = new Map<string, ExecResult>([
+    ['orca host list --json .', okResult(JSON.stringify({ ok: true, result: { hosts: [] } }))],
+    ['hookah --version .', okResult('hookah 0.2.0\n')],
+    ...[...new Set([...paths, '/repo/feat/lib'])].flatMap((path) => worktreeEntries(path, detection))
+  ])
+  const exec: Exec = async (file, args, options) => {
+    const key = [file, ...args, options.cwd].join(' ')
+    calls.push(key)
+    return table.get(key) ?? { code: 2, stdout: '', stderr: `unexpected: ${key}\n`, failed: null }
   }
   return { calls, exec }
 }
@@ -64,29 +78,18 @@ async function setupWorker(
   settings: Record<string, string | number> = {}, focused: string | null = 'w1', detection = DETECT_MISSING,
   listing = WORKTREES
 ) {
-  const fake = fakeHookah(detection)
-  main.runner.exec = fake.exec
-  const host = mockHost({
-    settings,
-    results: {
-      'workspace.list': listing,
-      'workspace.readContext': focused === null ? null : { workspaceId: focused, branch: 'feat', displayName: 'feat', terminals: [] },
-      'statusBar.update': { ok: true },
-      'notifications.show': { delivered: true }
-    }
+  const localPaths = listing.workspaces
+    .filter((w) => w.kind === 'worktree' && (w.hostId === null || w.hostId === 'local'))
+    .map((w) => w.path)
+  const fake = fakeHookah(detection, localPaths)
+  const mounted = await mountHookahWorker({
+    exec: fake.exec,
+    listing,
+    readContext: focused === null ? null : workspaceCtx(focused, 'feat', 'feat'),
+    settings
   })
-  let writeSetting!: (key: string, value: string | number) => Promise<void>
-  const worker = await mountWorker({
-    default(orca) {
-      writeSetting = (key, value) => orca.settings.set(key, value)
-      main.default(orca)
-    }
-  }, { host })
-  await tick()
-  return { worker, host, fake, writeSetting }
+  return { ...mounted, fake }
 }
-
-const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 function launch(agent: string, overrides: Record<string, unknown> = {}) {
   return { agent, workspaceId: 'w1', workspaceKind: 'worktree' as const, command: agent, env: {}, ...overrides }
@@ -124,7 +127,7 @@ test('the hover scan caps worktrees and includes the focused project before othe
   const { worker, host, fake } = await setupWorker({}, 'w1', DETECT_MISSING, {
     workspaces: [...others, ...WORKTREES.workspaces], truncated: false
   })
-  const slopCalls = fake.calls.filter((call) => call.startsWith('slop --changed'))
+  const slopCalls = fake.calls.filter((call) => call.startsWith('hookah slop --changed'))
   assert.equal(new Set(slopCalls).size, 12)
   assert.ok(slopCalls.some((call) => call.endsWith('/repo/feat')))
   assert.ok(slopCalls.some((call) => call.endsWith('/repo/fix')))
@@ -152,23 +155,26 @@ test('the panel queries only local worktrees of the focused project, with focus 
       ['w2', null, 0, false]
     ]
   )
-  assert.deepEqual(fake.calls.filter((call) => call.startsWith('status')).sort(), [
-    'status --json --root /repo/feat /repo/feat', 'status --json --root /repo/fix /repo/fix'
+  assert.deepEqual(fake.calls.filter((call) => call.startsWith('hookah status')).sort(), [
+    'hookah status --json --root /repo/feat /repo/feat', 'hookah status --json --root /repo/fix /repo/fix'
   ])
   assert.equal(fake.calls.some((call) => /\/(other|orphan|srv)\//.test(call)), false)
   assert.equal(answer.worktrees[1].slop.changed?.filesCount, 1)
   assert.equal(answer.worktrees[1].slop.changed?.index, 18)
-  assert.deepEqual(fake.calls.filter((call) => /^slop .*\/repo\/fix/.test(call)), [
-    'slop --changed --json --root /repo/fix /repo/fix'
+  assert.deepEqual(fake.calls.filter((call) => /^hookah slop .*\/repo\/fix/.test(call)), [
+    'hookah slop --changed --json --root /repo/fix /repo/fix'
   ])
-  assert.equal(fake.calls.some((call) => /^(detect|setup) .*\/repo\/fix/.test(call)), false)
+  assert.equal(fake.calls.some((call) => /^hookah (detect|setup) .*\/repo\/fix/.test(call)), false)
   await worker.deactivate()
 })
 
 test('without a valid focus the list is empty and runs no commands', async () => {
   const { worker, fake } = await setupWorker({}, null)
-  assert.deepEqual(await worker.request('hookah.list'), {
-    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null
+
+  const answer = await worker.request('hookah.list')
+
+  assert.deepEqual(answer, {
+    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null, unsupportedWorkspace: null
   })
   assert.deepEqual(fake.calls, [])
   await worker.deactivate()
@@ -202,8 +208,8 @@ test('tool health, agent hooks and both slop scores follow the inspected worktre
   assert.equal(error, null)
   assert.equal(sibling?.projects[0].health[0].state, 'idle')
   assert.equal(sibling?.slop.changed?.index, 18)
-  assert.ok(fake.calls.includes('setup --detect /repo/fix'))
-  assert.ok(fake.calls.includes('slop --changed --json --root /repo/fix /repo/fix'))
+  assert.ok(fake.calls.includes('hookah setup --detect /repo/fix'))
+  assert.ok(fake.calls.includes('hookah slop --changed --json --root /repo/fix /repo/fix'))
   assert.equal(fake.calls.some((call) => call.endsWith('/repo/feat')), false)
   await worker.deactivate()
 })
@@ -238,8 +244,8 @@ test('panel setup writes missing project hooks in the selected sibling and posts
   const answer = await worker.request('hookah.setup', { workspaceId: 'w2' })
   assert.equal(answer.ok, true)
   assert.match(answer.message, /claude: wrote its project config in fix/)
-  assert.deepEqual(fake.calls.filter((call) => call.startsWith('setup ') && !call.startsWith('setup --detect')), [
-    'setup claude --scope project /repo/fix', 'setup antigravity --scope project /repo/fix'
+  assert.deepEqual(fake.calls.filter((call) => call.startsWith('hookah setup ') && !call.startsWith('hookah setup --detect')), [
+    'hookah setup claude --scope project /repo/fix', 'hookah setup antigravity --scope project /repo/fix'
   ])
   assert.deepEqual(worker.posts.slice(before).filter((post) => post.event === 'hookah.changed').map((post) => post.payload), [
     { workspaceId: 'w2' }
@@ -276,10 +282,33 @@ test('a failed status read is distinct from a worktree without a result', async 
 
 test('an explicit non-local focus never substitutes a matching local name or branch', async () => {
   // setupWorker supplies "feat" as the context name and branch even for this remote ID.
+  const { worker } = await setupWorker({}, 'w3')
+
+  const listed = await worker.request('hookah.list')
+
+  assert.equal(listed.focusedWorkspaceId, null)
+  assert.equal(listed.unsupportedWorkspace?.workspaceId, 'w3')
+  assert.equal(listed.unsupportedWorkspace?.hostId, 'ssh:box')
+  await worker.deactivate()
+})
+
+test('hookah.check reports unbridged guidance without running check for an explicit non-local focus', async () => {
   const { worker, fake } = await setupWorker({}, 'w3')
-  assert.equal((await worker.request('hookah.list')).focusedWorkspaceId, null)
-  assert.equal(String(await worker.command('hookah.check')), 'hookah: no worktree is focused')
-  assert.equal(fake.calls.some((call) => call.startsWith('check')), false)
+
+  const message = String(await worker.command('hookah.check'))
+
+  assert.match(message, /unbridged paired or remote server/)
+  assert.equal(fake.calls.some((call) => call.startsWith('hookah check')), false)
+  await worker.deactivate()
+})
+
+test('hookah.setup reports unbridged guidance without running setup for an explicit non-local focus', async () => {
+  const { worker, fake } = await setupWorker({}, 'w3')
+
+  const result = String(await worker.command('hookah.setup'))
+
+  assert.match(result, /unbridged paired or remote server/)
+  assert.equal(fake.calls.some((call) => call.startsWith('hookah setup')), false)
   await worker.deactivate()
 })
 
@@ -289,9 +318,12 @@ test('a panel check that cannot launch exposes its error alongside the saved res
     if (args[0] === 'check') return { code: null, stdout: '', stderr: '', failed: 'check timed out' }
     return fake.exec(file, args, options)
   }
-  assert.equal((await worker.request('hookah.check', { workspaceId: 'w1' })).started, true)
+
+  const started = await worker.request('hookah.check', { workspaceId: 'w1' })
   await tick()
   const answer = await worker.request('hookah.list')
+
+  assert.equal(started.started, true)
   assert.deepEqual(
     answer.worktrees.map((w) => [w.workspaceId, w.overall, w.checkError]),
     [['w1', 'fail', 'check timed out'], ['w2', null, null]]
@@ -321,28 +353,52 @@ test('an unavailable binary with a long path still fits the tooltip limit', asyn
   await worker.deactivate()
 })
 
-test('settings reject invalid modes and persist normalized values with a live refresh', async () => {
-  const { worker, host } = await setupWorker()
-  const initial = { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300 }
-  assert.deepEqual(await worker.request('hookah.settings.get'), initial)
+test('settings default to expected values', async () => {
+  const { worker } = await setupWorker()
 
+  const initial = await worker.request('hookah.settings.get')
+
+  assert.deepEqual(initial, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' })
+  await worker.deactivate()
+})
+
+test('settings reject invalid modes without persisting or posting a refresh', async () => {
+  const { worker } = await setupWorker()
   const before = worker.posts.length
-  const invalid = await worker.request('hookah.settings.set', { setup: 'invalid' as 'suggest', hookahPath: '/bin/bad' })
-  assert.match(invalid.error ?? '', /suggest, auto, or off/)
-  assert.deepEqual(invalid.settings, initial)
-  assert.equal(worker.posts.length, before)
 
+  const invalid = await worker.request('hookah.settings.set', { setup: 'invalid' as 'suggest', hookahPath: '/bin/bad' })
+
+  assert.match(invalid.error ?? '', /suggest, auto, or off/)
+  assert.deepEqual(invalid.settings, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' })
+  assert.equal(worker.posts.length, before)
+  await worker.deactivate()
+})
+
+test('settings persist normalized values and refresh the panel and status bar', async () => {
+  const { worker, host } = await setupWorker()
+  const before = worker.posts.length
   const barBefore = host.callsOf('statusBar.update').length
-  const saved = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 }
-  assert.deepEqual(await worker.request('hookah.settings.set', {
+
+  const updated = await worker.request('hookah.settings.set', {
     hookahPath: '  /bin/custom  ', setup: 'off', checkTimeoutSeconds: 2500
-  }), { settings: saved, error: null })
-  assert.deepEqual(await worker.request('hookah.settings.get'), saved)
-  assert.deepEqual(host.data().settings, saved)
-  assert.ok(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'))
+  })
+  const stored = await worker.request('hookah.settings.get')
   await tick()
-  assert.ok(host.callsOf('statusBar.update').length > barBefore)
+
+  const expected = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '', remoteHosts: '' }
+  assert.deepEqual(updated, { settings: expected, error: null })
+  assert.deepEqual(stored, expected)
+  assert.deepEqual(host.data().settings, { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 })
+  assert.equal(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'), true)
+  assert.equal(host.callsOf('statusBar.update').length > barBefore, true)
+  await worker.deactivate()
+})
+
+test('settings clamp low check timeouts to the minimum', async () => {
+  const { worker } = await setupWorker()
+
   const low = await worker.request('hookah.settings.set', { checkTimeoutSeconds: 3 })
+
   assert.equal(low.settings.checkTimeoutSeconds, 10)
   await worker.deactivate()
 })
@@ -376,7 +432,7 @@ test('the check command runs in the background and notifies', async () => {
     finishCheck()
   }
   await tick()
-  assert.ok(fake.calls.includes('check --changed --root /repo/feat /repo/feat'))
+  assert.ok(fake.calls.includes('hookah check --changed --root /repo/feat /repo/feat'))
   assert.deepEqual(notices(host), ['hookah: feat'])
   assert.equal(worker.posts.some((p) => p.event === 'hookah.changed'), true)
   await worker.deactivate()
@@ -391,8 +447,8 @@ test('the setup command installs project hooks where supported and prints user s
   assert.match(text, /kimi: has no project config/)
   assert.equal(text.includes('codex'), false)
   assert.deepEqual(
-    fake.calls.filter((c) => c.startsWith('setup ') && !c.startsWith('setup --detect')),
-    ['setup claude --scope project /repo/feat', 'setup antigravity --scope project /repo/feat']
+    fake.calls.filter((c) => c.startsWith('hookah setup ') && !c.startsWith('hookah setup --detect')),
+    ['hookah setup claude --scope project /repo/feat', 'hookah setup antigravity --scope project /repo/feat']
   )
   await worker.deactivate()
 })
@@ -405,7 +461,7 @@ test('suggest mode only notifies, once per worktree and agent', async () => {
   }
   await tick()
   assert.deepEqual(notices(host), ['hookah is not set up for claude'])
-  assert.equal(fake.calls.some((c) => c.startsWith('setup claude')), false)
+  assert.equal(fake.calls.some((c) => c.startsWith('hookah setup claude')), false)
   await worker.deactivate()
 })
 
@@ -413,7 +469,7 @@ test('auto mode sets up the agent before it starts, and tells the user', async (
   const { worker, host, fake } = await setupWorker({ setup: 'auto' })
   const decision = await worker.hooks.fire('agent.launch.before', launch('claude'))
   assert.deepEqual(decision, { kind: 'continue', event: launch('claude') })
-  assert.ok(fake.calls.includes('setup claude --scope project /repo/feat'))
+  assert.ok(fake.calls.includes('hookah setup claude --scope project /repo/feat'))
   await tick()
   assert.deepEqual(notices(host), ['hookah: set up for claude'])
   await worker.deactivate()
@@ -423,11 +479,11 @@ test('auto mode resolves the launch hook worktree ID to the workspace list entry
   const { worker, fake } = await setupWorker({ setup: 'auto' })
   const otherProject = launch('claude', { workspaceId: 'other-project::/repo/feat' })
   assert.deepEqual(await worker.hooks.fire('agent.launch.before', otherProject), { kind: 'continue', event: otherProject })
-  assert.equal(fake.calls.some((c) => c.startsWith('setup claude')), false)
+  assert.equal(fake.calls.some((c) => c.startsWith('hookah setup claude')), false)
 
   const event = launch('claude', { workspaceId: 'p::/repo/feat' })
   assert.deepEqual(await worker.hooks.fire('agent.launch.before', event), { kind: 'continue', event })
-  assert.ok(fake.calls.includes('setup claude --scope project /repo/feat'))
+  assert.ok(fake.calls.includes('hookah setup claude --scope project /repo/feat'))
   await worker.deactivate()
 })
 
@@ -435,7 +491,7 @@ test('auto mode never writes the user config for an agent without a project conf
   const { worker, host, fake } = await setupWorker({ setup: 'auto' })
   await worker.hooks.fire('agent.launch.before', launch('kimi'))
   await tick()
-  assert.equal(fake.calls.some((c) => c.startsWith('setup kimi')), false)
+  assert.equal(fake.calls.some((c) => c.startsWith('hookah setup kimi')), false)
   assert.deepEqual(notices(host), ['hookah is not set up for kimi'])
   await worker.deactivate()
 })
@@ -451,7 +507,7 @@ test('ZCode launch suggests user setup once in both modes even with project hook
     const notifications = host.callsOf('notifications.show') as { title: string; body: string }[]
     assert.equal(notifications.length, 1)
     assert.match(notifications[0].body, /hookah setup zcode --scope user/)
-    assert.equal(fake.calls.some((c) => c.startsWith('setup zcode')), false)
+    assert.equal(fake.calls.some((c) => c.startsWith('hookah setup zcode')), false)
     await worker.deactivate()
   }
 })
@@ -464,14 +520,14 @@ test('ZCode with user hooks needs no launch suggestion or palette setup', async 
   assert.match(String(await worker.command('hookah.setup')), /nothing to set up/)
   await tick()
   assert.deepEqual(notices(host), [])
-  assert.equal(fake.calls.some((c) => c.startsWith('setup zcode')), false)
+  assert.equal(fake.calls.some((c) => c.startsWith('hookah setup zcode')), false)
   await worker.deactivate()
 })
 
 test('nothing happens when it is off, configured, unknown, or not a worktree', async () => {
   const off = await setupWorker({ setup: 'off' })
   await off.worker.hooks.fire('agent.launch.before', launch('claude'))
-  assert.equal(off.fake.calls.some((c) => c.startsWith('setup')), false)
+  assert.equal(off.fake.calls.some((c) => c.startsWith('hookah setup')), false)
   await off.worker.deactivate()
 
   const { worker, host, fake } = await setupWorker({ setup: 'auto' })
@@ -479,7 +535,7 @@ test('nothing happens when it is off, configured, unknown, or not a worktree', a
     assert.equal((await worker.hooks.fire('agent.launch.before', event)).kind, 'continue')
   }
   await tick()
-  assert.equal(fake.calls.some((c) => c.startsWith('setup codex') || c.startsWith('setup claude')), false)
+  assert.equal(fake.calls.some((c) => c.startsWith('hookah setup codex') || c.startsWith('hookah setup claude')), false)
   assert.deepEqual(notices(host), [])
   await worker.deactivate()
 })
@@ -530,5 +586,50 @@ test('a focus change refreshes the panel once, even as the terminal list changes
     context: { workspaceId: 'w1', branch: 'feat', displayName: 'feat', terminals: [] }
   })
   assert.equal(worker.posts.length, before + 2)
+  await worker.deactivate()
+})
+
+test('unbridged remote focus sets status bar to hookah: remote with actionable tooltip', async () => {
+  const { worker, host } = await setupWorker({}, 'w3')
+
+  const last = (host.callsOf('statusBar.update') as { text?: string; tone?: string; icon?: string; tooltip?: string }[]).at(-1)
+
+  assert.equal(last?.text, 'hookah: remote')
+  assert.equal(last?.tone, 'neutral')
+  assert.equal(last?.icon, 'info')
+  assert.match(last?.tooltip ?? '', /^far: Set WSL distribution in Settings or run hookah ui on the server\.$/)
+  await worker.deactivate()
+})
+
+test('settings reject invalid wslDistro values without persisting', async () => {
+  const { worker } = await setupWorker()
+
+  const rejected = await worker.request('hookah.settings.set', { wslDistro: '-bad;id' })
+
+  assert.match(rejected.error ?? '', /Invalid WSL distribution name/)
+  assert.equal(rejected.settings.wslDistro, '')
+  await worker.deactivate()
+})
+
+test('settings persist trimmed valid wslDistro values and refresh the panel', async () => {
+  const { worker } = await setupWorker()
+  const before = worker.posts.length
+
+  const saved = await worker.request('hookah.settings.set', { wslDistro: '  runtime:a=Ubuntu, wsl:d=Debian  ' })
+
+  assert.equal(saved.error, null)
+  assert.equal(saved.settings.wslDistro, 'runtime:a=Ubuntu, wsl:d=Debian')
+  assert.equal(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'), true)
+  await worker.deactivate()
+})
+
+test('agent.launch.before stays local-only and never runs setup on a remote workspace ID', async () => {
+  const { worker, fake } = await setupWorker({ setup: 'auto', wslDistro: 'Ubuntu' }, 'w1')
+  const remoteEvent = launch('claude', { workspaceId: 'w3' })
+
+  const decision = await worker.hooks.fire('agent.launch.before', remoteEvent)
+
+  assert.deepEqual(decision, { kind: 'continue', event: remoteEvent })
+  assert.equal(fake.calls.some((call) => call.startsWith('hookah setup claude')), false)
   await worker.deactivate()
 })

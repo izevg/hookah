@@ -488,7 +488,8 @@ mod tests {
         w.lines = ChangedLines::Ranges(vec![LineRange::new(1, 1).unwrap()]);
         let stop_req = StopRequest::new("/r").with_session(Some("s".into()));
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&stop_req);
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&stop_req, &hookah_domain::light::CheckPolicy::assist());
 
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(detailed.checks[1].tool, "pyscn");

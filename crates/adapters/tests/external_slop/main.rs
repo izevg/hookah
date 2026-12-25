@@ -15,10 +15,10 @@ use hookah_adapters::ecosystems::cache::CacheConfig;
 use hookah_adapters::ecosystems::external_slop;
 use hookah_adapters::process::ProcessRunner;
 use hookah_application::ports::{CheckRunner, ToolchainDetector};
+use hookah_domain::light::{FindingWaiver, PolicyMode};
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::slop::{ExternalSlopEngine, ExternalSlopPhase};
 use hookah_domain::toolchain::CheckKind;
-use hookah_domain::verdict::{PolicyMode, Waiver};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -216,10 +216,10 @@ fn config_parses_policy_mode_and_waivers_from_project_toml() {
 
     let resolved = resolve(scratch.root(), &host_with(vec![]));
 
-    assert_eq!(resolved.policy.config.mode, PolicyMode::Strict);
+    assert_eq!(resolved.policy.policy.mode, PolicyMode::Strict);
     assert_eq!(
-        resolved.policy.config.waivers,
-        vec![Waiver {
+        resolved.policy.policy.finding_waivers,
+        vec![FindingWaiver {
             rule: Some("polyscan/complexity".into()),
             tool: None,
             path: Some("src/legacy/**".into()),
@@ -239,10 +239,10 @@ fn config_parses_short_string_policy_waivers_and_warns_on_invalid_mode() {
 
     let resolved = resolve(scratch.root(), &host_with(vec![]));
 
-    assert_eq!(resolved.policy.config.mode, PolicyMode::Assist);
+    assert_eq!(resolved.policy.policy.mode, PolicyMode::Assist);
     assert_eq!(
-        resolved.policy.config.waivers,
-        vec![Waiver::rule("pyscn/dead-code")]
+        resolved.policy.policy.finding_waivers,
+        vec![FindingWaiver::rule("pyscn/dead-code")]
     );
     assert_eq!(resolved.warnings.len(), 1);
 }

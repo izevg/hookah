@@ -30,6 +30,7 @@ pub struct ConfigFile {
     pub update: UpdateSection,
     #[serde(default)]
     pub slop: SlopSection,
+    /// Verification policy settings (`[policy]`).
     #[serde(default)]
     pub policy: PolicySection,
     /// Source writes through the shell are reported by default.
@@ -65,85 +66,38 @@ pub struct ProjectSection {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub slop: SlopSection,
+    /// Verification policy overrides for matching projects (`[project.policy]`).
     #[serde(default)]
     pub policy: PolicySection,
 }
 
-/// Check policy settings (`[policy]`) provided by a single config layer.
+/// Verification policy settings provided by one config layer.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct PolicySection {
     pub mode: Option<String>,
-    pub waivers: Option<Vec<WaiverEntry>>,
+    pub required_checks: Option<Vec<String>>,
+    pub waivers: Option<Vec<PolicyWaiverEntry>>,
 }
 
 /// One waiver entry in `[policy].waivers` or `[[policy.waivers]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-pub enum WaiverEntry {
+pub enum PolicyWaiverEntry {
     Rule(String),
-    Detailed {
-        rule: Option<String>,
-        tool: Option<String>,
-        path: Option<String>,
-        reason: Option<String>,
-    },
+    Detailed(PolicyWaiverSection),
 }
 
-impl PolicySection {
-    pub(super) fn apply(
-        self,
-        target: &mut hookah_domain::verdict::CheckPolicy,
-        source: &str,
-        warnings: &mut Vec<String>,
-    ) -> bool {
-        let mut applied = false;
-        if let Some(raw_mode) = self.mode {
-            if let Some(mode) = hookah_domain::verdict::PolicyMode::from_name(raw_mode.trim()) {
-                target.mode = mode;
-                applied = true;
-            } else {
-                warnings.push(format!(
-                    "{source}: invalid policy.mode {raw_mode:?}; ignoring it"
-                ));
-            }
-        }
-        if let Some(entries) = self.waivers {
-            let mut parsed = Vec::new();
-            for entry in entries {
-                let waiver = into_waiver(entry);
-                if waiver.is_empty() {
-                    warnings.push(format!("{source}: empty policy.waivers entry; ignoring it"));
-                } else {
-                    parsed.push(waiver);
-                }
-            }
-            target.waivers = parsed;
-            applied = true;
-        }
-        applied
-    }
-}
-
-fn into_waiver(entry: WaiverEntry) -> hookah_domain::verdict::Waiver {
-    let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    match entry {
-        WaiverEntry::Rule(rule) => hookah_domain::verdict::Waiver {
-            rule: clean(Some(rule)),
-            ..Default::default()
-        },
-        WaiverEntry::Detailed {
-            rule,
-            tool,
-            path,
-            reason,
-        } => hookah_domain::verdict::Waiver {
-            rule: clean(rule),
-            tool: clean(tool),
-            path: clean(path),
-            reason: clean(reason),
-        },
-    }
+/// Detailed waiver entry supporting check-kind waivers (`check`, `reason`) and finding waivers
+/// (`rule`, `tool`, `path`, `reason`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PolicyWaiverSection {
+    pub check: Option<String>,
+    pub rule: Option<String>,
+    pub tool: Option<String>,
+    pub path: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Sloppiness settings provided by a single config layer.

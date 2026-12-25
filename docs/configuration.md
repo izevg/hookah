@@ -1,8 +1,81 @@
 # Configuration
 
-> Partly implemented. The `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
+> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
 > work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
 > are planned for the same files.
+
+## The `[policy]` table: Assist and Strict modes
+
+By default, Hookah runs in `assist` mode: checks above configured budgets are skipped with a non-blocking notice, and timeouts or tool errors fail open. Set `[policy]` in `.hookah.toml`, `.hookah.local.toml`, or `[project.policy]` in the user config to configure strict verification gates and explicit waivers.
+
+```toml
+[policy]
+mode = "assist" # "assist" (default) | "strict"
+required_checks = ["lint", "typecheck", "test"]
+
+[[policy.waivers]]
+check = "mutation"
+reason = "Large refactor covered in nightly CI"
+
+[[policy.waivers]]
+rule = "polyscan/complexity"
+path = "src/legacy/**"
+reason = "Tracked refactoring"
+```
+
+Short string entries (`waivers = ["pyscn/dead-code"]`) are also accepted when waiving a finding
+rule across the whole project. Check-level waivers (`check` + required `reason`) exempt an
+incomplete or absent check kind from `strict` mode, while finding-level waivers (`rule`, `tool`,
+and/or `path`) suppress matching findings.
+
+In user config (`~/.config/hookah/config.toml` on Unix, `%APPDATA%\hookah\config.toml` on Windows), put directory-specific rules under `[project.policy]` inside a matching `[[project]]` section:
+
+```toml
+[[project]]
+path = "~/Work/Code/service"
+
+[project.policy]
+mode = "strict"
+required_checks = ["lint", "typecheck", "test", "mutation"]
+```
+
+**Precedence**, lowest to highest:
+
+1. Built-in default (`mode = "assist"`).
+2. Global user `[policy]` table in `~/.config/hookah/config.toml`.
+3. `<project root>/.hookah.toml`.
+4. `<project root>/.hookah.local.toml`.
+5. Matching `[[project]]` sections of the user config, in file order.
+6. `HOOKAH_POLICY_MODE` environment variable (`assist` or `strict`).
+7. CLI flags (`--strict` or `--assist`).
+
+**Explicit check statuses in `hookah check --json`:**
+
+When run with `--json`, `hookah check` reports each check kind with one of five statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `pass` | The check ran and produced no blocking findings |
+| `fail` | The check ran and produced blocking findings |
+| `skipped` | The check did not run due to a budget limit (`HOOKAH_TEST_BUDGET`, `HOOKAH_MUTATION_MAX_FILES`, `HOOKAH_MUTATION_MAX_LINES`), budget `0`, a missing tool, a manifestless supported source file under `strict`, or an absent `required_checks` entry under `strict` |
+| `timeout` | The check exceeded its timeout and its process tree was terminated |
+| `error` | The tool failed to start, crashed, or exited without a readable report |
+
+Ordinary non-applicable checks (for example, mutation testing when no test file changed, or tests when no related test matches) are omitted from `checks` unless explicitly listed in `required_checks` under `strict` mode.
+
+In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `strict` mode:
+
+- When `required_checks` is empty (`[]`, default), every incomplete check (`skipped`, `timeout`, `error`) fails closed unless it has a matching entry in `[[policy.waivers]]`.
+- When `required_checks` is non-empty, `strict` mode enforces only the listed check kinds. Unlisted incomplete checks are reported in `checks` without failing closed, and every listed kind applicable to the active phase must pass or have a valid waiver (absent ones get a `skipped` record).
+- Non-waived slop findings in `warn` mode escalate to blocking findings (`block`) under `strict` mode (`[slop].mode = "off"` stays disabled).
+
+Always record a concrete `reason` in every check waiver. An invalid waiver entry (missing `check` and finding criteria, unknown check kind, or empty `reason` on a check waiver) logs a warning and is ignored without dropping the rest of `[policy]`.
+
+```sh
+hookah check --changed --strict --json
+```
+
+See [Quality gates](guides/quality-gates.md) for the clean PR checkout procedure in CI (`git reset --soft` onto the merge base) and harness blocking limits.
 
 ## Shell guard
 
@@ -344,25 +417,6 @@ phase = "stop"
 `[slop.external]` follows the same layering precedence as `[slop]`. Setting `[slop].profile`
 resets built-in rules and thresholds without clearing `[slop.external]` settings.
 
-## The `[policy]` table: assist, strict, and waivers
-
-Configure check enforcement mode and rule/path waivers under `[policy]` in `.hookah.toml`,
-`.hookah.local.toml`, or the user config (or `[project.policy]` under `[[project]]`):
-
-```toml
-[policy]
-mode = "assist" # default: fail open on tool errors and timeouts; "strict" fails closed
-
-[[policy.waivers]]
-rule = "polyscan/complexity"
-path = "src/legacy/**"
-reason = "tracked refactoring"
-```
-
-Short string entries (`waivers = ["pyscn/dead-code"]`) are also accepted when waiving a rule
-across the whole project. In `strict` mode, tool errors, timeouts, and non-waived slop findings
-fail closed (`Verdict::Fail`) instead of degrading open.
-
 ## The `[update]` table: self-update
 
 hookah checks for a newer official release at a session start and installs it by itself (see
@@ -398,9 +452,10 @@ takes a whole number; anything else is ignored and the default stays.
 | `HOOKAH_MUTATION_MAX_LINES` | `150` | The most changed lines in them (versus `HEAD`) mutation testing accepts; a new file counts as long as the file. `0` switches mutation testing off. |
 
 Over a mutation budget the run is skipped with `mutation testing skipped: change too large (X
-files / Y lines, budget F / L)`. A budget never fails a check: the notice is non-blocking, and it
-shows for the user as a warning. Only the stop phase has budgets; the edit phase runs no tests and
-no mutation testing. Example, for a fast CI machine:
+files / Y lines, budget F / L)`. In default `assist` mode a budget never fails a check: the notice
+is non-blocking, and it shows for the user as a warning. In `strict` mode an unwaived budget skip
+fails closed when enforced by `[policy]`. Only the stop phase has budgets; the edit phase runs no
+tests and no mutation testing. Example, for a fast CI machine:
 
 ```sh
 HOOKAH_TEST_BUDGET=100 HOOKAH_MUTATION_MAX_LINES=400 hookah check --changed

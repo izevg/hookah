@@ -1,43 +1,13 @@
-//! Check execution policy (`assist` fail-open vs `strict` fail-closed) and rule/path waivers.
+//! Finding-level waivers suppressing matching diagnostics by rule, tool, and/or path pattern.
 
 use std::path::Path;
 
 use crate::finding::Finding;
 use crate::path::slashed;
-use crate::slop::SlopMode;
-
-/// Enforcement mode for check errors, timeouts, and sloppiness findings.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum PolicyMode {
-    /// Fail open on tool errors and timeouts; slop findings follow `[slop].mode`.
-    #[default]
-    Assist,
-    /// Fail closed on tool errors, timeouts, and non-waived findings.
-    Strict,
-}
-
-impl PolicyMode {
-    /// Stable lowercase identifier used in configuration.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Assist => "assist",
-            Self::Strict => "strict",
-        }
-    }
-
-    /// Parses a policy mode from configuration.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "assist" => Some(Self::Assist),
-            "strict" => Some(Self::Strict),
-            _ => None,
-        }
-    }
-}
 
 /// One waiver suppressing matching findings by rule, tool, and/or path pattern.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Waiver {
+pub struct FindingWaiver {
     /// Optional rule identifier or `*` wildcard pattern (e.g. `"polyscan/complexity"` or `"polyscan/*"`).
     pub rule: Option<String>,
     /// Optional tool or engine name (e.g. `"polyscan"`, `"pyscn"`, `"eslint"`).
@@ -48,7 +18,7 @@ pub struct Waiver {
     pub reason: Option<String>,
 }
 
-impl Waiver {
+impl FindingWaiver {
     /// Builds a waiver matching a rule pattern.
     pub fn rule(pattern: impl Into<String>) -> Self {
         Self {
@@ -93,45 +63,6 @@ impl Waiver {
             return false;
         }
         true
-    }
-}
-
-/// Effective `[policy]` configuration for a project.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CheckPolicy {
-    pub mode: PolicyMode,
-    pub waivers: Vec<Waiver>,
-}
-
-impl CheckPolicy {
-    /// Returns whether any configured waiver suppresses `finding`.
-    pub fn is_waived(&self, finding: &Finding, tool: Option<&str>) -> bool {
-        self.waivers
-            .iter()
-            .any(|waiver| waiver.matches(finding, tool))
-    }
-
-    /// Removes waived findings while preserving order.
-    pub fn apply_waivers(&self, tool: Option<&str>, findings: Vec<Finding>) -> Vec<Finding> {
-        if self.waivers.is_empty() {
-            return findings;
-        }
-        findings
-            .into_iter()
-            .filter(|finding| !self.is_waived(finding, tool))
-            .collect()
-    }
-
-    /// Resolves the effective slop reporting mode under this policy.
-    ///
-    /// `Off` stays disabled; in `Strict` mode, `Warn` escalates to `Block` so non-waived
-    /// findings fail closed.
-    pub fn effective_slop_mode(&self, configured: SlopMode) -> SlopMode {
-        match (self.mode, configured) {
-            (_, SlopMode::Off) => SlopMode::Off,
-            (PolicyMode::Strict, SlopMode::Warn) => SlopMode::Block,
-            (_, mode) => mode,
-        }
     }
 }
 
@@ -180,6 +111,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::finding::{Location, Severity};
+    use crate::light::CheckPolicy;
     use crate::toolchain::CheckKind;
 
     fn slop_finding(path: &str, rule: &str) -> Finding {
@@ -193,37 +125,8 @@ mod tests {
     }
 
     #[test]
-    fn policy_mode_names_round_trip() {
-        let parsed = (
-            PolicyMode::from_name(PolicyMode::Assist.name()),
-            PolicyMode::from_name(PolicyMode::Strict.name()),
-            PolicyMode::from_name("unknown"),
-        );
-
-        assert_eq!(
-            parsed,
-            (Some(PolicyMode::Assist), Some(PolicyMode::Strict), None)
-        );
-    }
-
-    #[test]
-    fn strict_policy_escalates_warn_slop_mode_to_block() {
-        let policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![],
-        };
-
-        let resolved = (
-            policy.effective_slop_mode(SlopMode::Warn),
-            policy.effective_slop_mode(SlopMode::Off),
-        );
-
-        assert_eq!(resolved, (SlopMode::Block, SlopMode::Off));
-    }
-
-    #[test]
     fn empty_waiver_never_matches_any_finding() {
-        let waiver = Waiver::default();
+        let waiver = FindingWaiver::default();
         let finding = slop_finding("src/a.rs", "polyscan/complexity");
 
         let matched = waiver.matches(&finding, Some("polyscan"));
@@ -233,21 +136,19 @@ mod tests {
 
     #[test]
     fn rule_and_path_waiver_suppresses_matching_finding_only() {
-        let policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![Waiver {
-                rule: Some("polyscan/*".into()),
-                tool: None,
-                path: Some("src/legacy/**".into()),
-                reason: Some("tracked debt".into()),
-            }],
-        };
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver {
+            rule: Some("polyscan/*".into()),
+            tool: None,
+            path: Some("src/legacy/**".into()),
+            reason: Some("tracked debt".into()),
+        });
         let findings = vec![
             slop_finding("src/legacy/old.rs", "polyscan/complexity"),
             slop_finding("src/core/new.rs", "polyscan/complexity"),
         ];
 
-        let remaining = policy.apply_waivers(Some("polyscan"), findings);
+        let remaining = policy.apply_finding_waivers(Some("polyscan"), findings);
 
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].location.path, Path::new("src/core/new.rs"));
@@ -255,9 +156,9 @@ mod tests {
 
     #[test]
     fn tool_waiver_matches_tool_name_or_rule_prefix() {
-        let waiver = Waiver {
+        let waiver = FindingWaiver {
             tool: Some("pyscn".into()),
-            ..Waiver::default()
+            ..FindingWaiver::default()
         };
         let finding = slop_finding("pkg/a.py", "pyscn/dead-code");
 

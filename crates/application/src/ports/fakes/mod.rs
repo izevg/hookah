@@ -14,7 +14,6 @@ use hookah_domain::status::{RecordedStatus, Status};
 use hookah_domain::toolchain::{
     Arg, CheckKind, CommandSpec, MutationSelection, TestSelection, Tool, Toolchain,
 };
-use hookah_domain::verdict::CheckPolicy;
 
 use super::*;
 use crate::error::PortError;
@@ -66,7 +65,6 @@ pub struct World {
     pub statuses: RefCell<HashMap<PathBuf, Status>>,
     pub record_fails: bool,
     pub slop_config: SlopConfig,
-    pub policy: CheckPolicy,
     pub slop_targets: HashMap<PathBuf, SlopTarget>,
     pub slop_configs_used: RefCell<Vec<SlopConfig>>,
     pub slop_files: HashMap<PathBuf, FileSlop>,
@@ -116,7 +114,6 @@ impl World {
                 mode: SlopMode::Off,
                 ..Default::default()
             },
-            policy: CheckPolicy::default(),
             slop_targets: HashMap::new(),
             slop_configs_used: RefCell::new(vec![]),
             slop_files: HashMap::new(),
@@ -183,10 +180,6 @@ pub fn tool(name: &str, kind: CheckKind) -> Tool {
 impl SlopAnalyzer for World {
     fn config_for(&self, _: &Project) -> SlopConfig {
         self.slop_config.clone()
-    }
-
-    fn policy_for(&self, _: &Project) -> CheckPolicy {
-        self.policy.clone()
     }
 
     fn resolve_target(&self, _: &Path, path: &Path) -> Result<SlopTarget, PortError> {

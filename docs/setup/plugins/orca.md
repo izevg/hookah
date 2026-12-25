@@ -105,7 +105,7 @@ for:
 | `workspace:read` | List worktrees and their paths, and know which one is focused. |
 | `agent:read` | Learn when an agent finishes a turn, to refresh the status. |
 | `notifications:show` | Show the result of a check and the setup notices. |
-| `settings:own` | Read and save its three settings. |
+| `settings:own` | Read and save its five settings. |
 
 It does **not** ask to type into terminals, launch agents, create or change workspaces, or read
 terminal output. It needs Orca `>= 1.4.248`.
@@ -119,13 +119,69 @@ folder stay.
 
 Edit these in the panel's **Settings** tab or in Orca's native plugin Settings. Changes refresh
 the panel and status bar immediately. The hook mode saves on selection. Use **Save command**,
-**Save timeout**, or Enter from either field to save the command or timeout.
+**Save timeout**, **Save WSL distribution**, **Save remote hosts**, or Enter from a field to save
+its value.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | hookah command | `hookah` | The executable. Use an absolute path if Orca cannot find it. |
 | Hooks for hosted agents | `suggest` | `suggest`, `auto`, or `off`; see above. |
 | Check timeout (seconds) | `300` | How long **hookah: check this worktree** may run, tests included. Accepts whole seconds from 10 to 1800. |
+| WSL distribution (paired server) | empty | Optional WSL distribution for a paired Orca Server on Windows, such as `Ubuntu` or `hostId=Ubuntu, otherHost=Debian`. Leave empty to disable the WSL bridge. |
+| Remote hosts (SSH mapping) | empty | Optional comma- or semicolon-separated `hostId=sshTarget` mappings for remote servers and SSH hosts, such as `ssh:mybox=dev@mybox.internal, runtime:env1=prod-box`. Leave empty to auto-resolve connected Orca SSH hosts. |
+
+### Remote servers and SSH hosts
+
+When a focused worktree lives on a remote SSH host or a paired Orca environment, the plugin resolves
+its transport automatically from `orca host list --json` (cached for 30 seconds with a 5-second
+timeout) or from explicit **Remote hosts (SSH mapping)** overrides:
+
+- **Connected SSH hosts (`ssh:*`).** The plugin matches the worktree's `hostId` against connected
+  SSH entries in `orca host list --json`, keeps same-host project siblings together, and shows an
+  `SSH: <target>` badge in the sidebar header. Disconnected SSH hosts always report an actionable
+  diagnostic without spawning `ssh`, even when a target is mapped in **Remote hosts (SSH mapping)**.
+- **Paired Orca environments.** When a focused workspace ID is absent from local `workspace.list`
+  and is not matched by an explicit WSL host mapping or found in a default WSL distribution, the
+  plugin queries `orca worktree list --environment <selector> --json`, keeps only rows owned locally
+  by that server, matches strictly by exact workspace ID (never by branch or display name), pairs
+  the environment with a connected SSH host of the same name (or an explicit `Remote hosts` mapping
+  when no matching SSH host is reported disconnected), and shows a `Remote: <name>` badge.
+
+Remote commands run over non-interactive SSH (`ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- <target> ...`)
+with every remote path and argument POSIX-single-quoted and `$HOME/.local/bin` prepended to `PATH`.
+You need passwordless key-based SSH authentication to the target host and `hookah` installed on that
+host. Before rendering status or sloppiness data, the plugin verifies that the reported `root`
+matches the remote worktree path.
+
+Per-host binary paths and short-lived unreachable failures are cached so an offline remote server
+never stalls status bar refreshes or local worktree polling. Clicking **Refresh** or saving
+settings clears the cache immediately. On-demand **Check**, sibling inspection, and manual
+**Setup project hooks** work on verified remote worktrees over SSH; `agent.launch.before` stays
+strictly local-only and never runs SSH or modifies remote configs automatically.
+
+### Paired Orca Server in WSL (Windows)
+
+When Orca Desktop on Windows pairs with an Orca Server running in WSL, the server owns the
+worktrees inside Linux while the plugin worker runs on Windows. By default the bridge is off, so
+focusing a paired workspace shows a **Paired workspace** callout in the sidebar and
+`hookah: remote` in the status bar.
+
+To follow WSL paired worktrees from the sidebar, set **WSL distribution (paired server)** to either:
+
+- a single distribution name (for example `Ubuntu`), used for paired server workspaces without a
+  more specific host entry; or
+- comma- or semicolon-separated `hostId=Distro` mappings (for example
+  `runtime:abc=Ubuntu, wsl:debian=Debian`).
+
+With the bridge enabled, the plugin runs `orca worktree list --json` inside the configured WSL
+distribution via `wsl.exe --exec` (bypassing the distro login shell and without shell
+interpolation), keeps only worktrees hosted locally on that WSL server, matches the focused
+workspace strictly by exact workspace ID (never by branch or display name), and runs Linux
+`hookah` inside that distribution at the matched worktree path. Before displaying status or sloppiness data, it checks
+that the `root` field returned by `hookah status --json` and `hookah slop --json` matches the
+verified WSL worktree path. The header shows a `WSL: <distro>` badge while viewing a bridged
+worktree. Hosted-agent launch hooks remain local-only and never write configs into remote or WSL
+repositories automatically.
 
 ### Verify
 
@@ -149,8 +205,11 @@ have a record, and `null` when none has. It runs no checks and always exits 0.
 
 ## Limitations
 
-- **Local worktrees only.** Worktrees on an SSH host or a paired Orca server are skipped: the plugin
-  runs the `hookah` on this machine.
+- **Non-interactive SSH required for remote hosts.** Remote SSH and paired environment workspaces
+  require non-interactive SSH access (`BatchMode=yes`, key-based auth without password prompts) and
+  `hookah` installed on the remote machine. When a remote host is disconnected, unmapped, or lacks
+  `hookah`, the sidebar shows a diagnostic callout with **Open Settings**, and you can run
+  `hookah ui` inside the worktree on that server instead.
 - **The status is the latest run.** It is not a history, and two agents in one project overwrite
   each other's record.
 - **No inline results.** The plugin reports; the hooks of the hosted agent still feed findings to

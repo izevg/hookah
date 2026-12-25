@@ -6,6 +6,7 @@
 //! exit is the deliberate 2 of a failing verdict.
 
 mod args;
+mod check;
 mod hooks;
 mod render;
 mod setup;
@@ -22,8 +23,7 @@ use std::process::ExitCode;
 use clap::{Parser, ValueEnum};
 use hookah_adapters::config::env::{Host, resolve as resolve_env};
 use hookah_application::{
-    CheckEdit, CheckSession, ComputeBaseline, EditRequest, Outcome, ReadStatus, StartSession,
-    StopRequest,
+    CheckEdit, CheckSession, ComputeBaseline, Outcome, ReadStatus, StartSession,
 };
 use hookah_domain::path::{display_path, slashed};
 use hookah_domain::project::locate_project;
@@ -65,9 +65,27 @@ fn main() -> ExitCode {
             changed: true,
             root,
             json,
+            strict,
+            assist,
             ..
-        } => exit(check_changed(root.as_deref(), json, limit)),
-        Command::Check { paths, json, .. } => exit(check(&paths, json, limit)),
+        } => exit(check::run_changed(
+            root.as_deref(),
+            limit,
+            json,
+            check::mode_override(strict, assist),
+        )),
+        Command::Check {
+            paths,
+            json,
+            strict,
+            assist,
+            ..
+        } => exit(check::run_files(
+            &paths,
+            limit,
+            json,
+            check::mode_override(strict, assist),
+        )),
         Command::Slop(args) => exit(slop::run(args, limit)),
         Command::Ui(args) => exit(ui::run(args, limit)),
         Command::Status { root, json } => exit(status(root.as_deref(), json)),
@@ -86,71 +104,12 @@ fn exit(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
-/// `hookah check`: exit 1 if any file fails.
-fn check(paths: &[PathBuf], json: bool, limit: usize) -> i32 {
-    let adapters = wiring::build();
-    let use_case = CheckEdit::new(adapters.ports(), limit);
-    let style = Style::for_stdout();
-    let mut failed = false;
-    let mut runs = Vec::new();
-    for path in paths {
-        let file = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        let display_root = std::env::current_dir()
-            .unwrap_or_else(|_| file.parent().map(Path::to_path_buf).unwrap_or_default());
-        let request = match Invocation::Edit(EditRequest::new(file, display_root)).canonical() {
-            Invocation::Edit(request) => request,
-            _ => continue,
-        };
-        let run = use_case.run_detailed(&request);
-        failed |= matches!(
-            run.outcome.verdict,
-            hookah_domain::verdict::Verdict::Fail(_)
-        );
-        let shown = display_path(&request.file, &request.display_root);
-        if json {
-            runs.push((shown, run));
-        } else {
-            print_out(&render::outcome(style, &shown, &run.outcome));
-        }
-    }
-    if json {
-        print_out(&render::check_edit_json(&runs));
-    }
-    i32::from(failed)
-}
-
 /// `hookah baseline`: the background job. Failures are recorded in the store; the exit code is
 /// always 0, and nothing is printed because nobody reads the output.
 fn baseline(root: &Path, session: &str) -> i32 {
     let adapters = wiring::build();
     let _ = ComputeBaseline::new(adapters.ports()).run(root, session);
     0
-}
-
-/// `hookah check --changed`: the stop phase over everything changed under `root`; exit 1 if it
-/// fails.
-fn check_changed(root: Option<&Path>, json: bool, limit: usize) -> i32 {
-    let request = StopRequest::new(canonical_dir(&absolute_dir(root)));
-    let adapters = wiring::build();
-    let run = CheckSession::new(adapters.ports(), limit)
-        .with_budgets(wiring::budgets())
-        .run_detailed(&request);
-    let failed = matches!(
-        run.outcome.verdict,
-        hookah_domain::verdict::Verdict::Fail(_)
-    );
-    if json {
-        print_out(&render::check_json(&request.root, &run));
-        return i32::from(failed);
-    }
-    let shown = display_path(&request.root, &request.display_root);
-    let shown = if shown.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        shown
-    };
-    print_out(&render::outcome(Style::for_stdout(), &shown, &run.outcome));
-    i32::from(failed)
 }
 
 /// `hookah status`: the latest recorded outcome per project under `root`. Exit 0 whatever the
@@ -324,7 +283,7 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             }
                         },
                     ),
-                    antigravity::Event::Stop { eligible: true } => {
+                    antigravity::Event::Stop { eligible: true, .. } => {
                         let adapters = wiring::build();
                         let ports = adapters.ports();
                         (
@@ -335,7 +294,9 @@ fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
                             )),
                         )
                     }
-                    antigravity::Event::Stop { eligible: false } => (
+                    antigravity::Event::Stop {
+                        eligible: false, ..
+                    } => (
                         "stop (ineligible)",
                         DiagnosticScopes::Evaluate(payload.roots),
                     ),
@@ -616,17 +577,33 @@ fn run_invocation(
     let adapters = wiring::build();
     let ports = adapters.ports();
     match invocation {
-        Invocation::Edit(request) => CheckEdit::new(ports, limit).run(request),
+        Invocation::Edit(request) => {
+            let policy = check::resolve_policy(hooks::model::edit_dir(request), None);
+            CheckEdit::new(ports, limit)
+                .run_detailed(request, &policy)
+                .outcome
+        }
         Invocation::EditBatch(requests) => {
             let use_case = CheckEdit::new(ports, limit);
-            merge_outcomes(requests.iter().map(|r| use_case.run(r)).collect(), limit)
+            merge_outcomes(
+                requests
+                    .iter()
+                    .map(|r| {
+                        let policy = check::resolve_policy(hooks::model::edit_dir(r), None);
+                        use_case.run_detailed(r, &policy).outcome
+                    })
+                    .collect(),
+                limit,
+            )
         }
         Invocation::Stop { request, .. } => {
             let allow = |dir: &Path| gate.allows(dir);
+            let policy_for = |dir: &Path| check::resolve_policy(dir, None);
             CheckSession::new(ports, limit)
                 .with_budgets(wiring::budgets())
                 .with_dir_filter(&allow)
-                .run(request)
+                .run_detailed_with_policy(request, &policy_for)
+                .outcome
         }
         Invocation::Start(request) => {
             let allow = |dir: &Path| gate.allows(dir);

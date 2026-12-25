@@ -1,21 +1,23 @@
 //! Stop-phase built-in and external sloppiness analysis helpers.
 
 use std::path::Path;
+use std::time::Instant;
 
 use hookah_domain::finding::{Finding, Location, Severity};
+use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{
-    SlopConfig, SlopMode, clone_findings, hotspot_findings, is_hotspot_rule, regression_notice,
-    score_project,
+    ProjectSlop, SlopConfig, SlopMode, clone_findings, hotspot_findings, is_hotspot_rule,
+    regression_notice, score_project,
 };
 use hookah_domain::toolchain::{CheckKind, Toolchain};
-use hookah_domain::verdict::{CheckPolicy, CheckRecord, Notice};
+use hookah_domain::verdict::{CheckStatus, Notice};
 
 use super::PreparedProject;
 use crate::ports::Ports;
-use crate::usecases::request::{ExternalSlopContext, RunLog};
+use crate::usecases::request::{ExternalSlopContext, RunLog, elapsed_ms};
 
 pub(crate) struct StopSlopInput<'a> {
     pub ports: &'a Ports<'a>,
@@ -49,6 +51,13 @@ pub(crate) fn run_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8
 }
 
 fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
+    let scope: Vec<String> = input
+        .prep
+        .touched
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let started = Instant::now();
     let project_slop = match input
         .ports
         .slop
@@ -56,17 +65,49 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
     {
         Ok(project_slop) => project_slop,
         Err(e) => {
-            let detail = format!("slop: {e}");
-            log.checks.push(CheckRecord::error(
-                "hookah-slop",
-                CheckKind::Slop,
-                detail.clone(),
-            ));
-            log.fail(detail);
+            log.record_slop_check(
+                CheckStatus::Error,
+                elapsed_ms(started),
+                scope,
+                0,
+                Some(format!("slop: {e}")),
+            );
             return None;
         }
     };
+    let duration_ms = elapsed_ms(started);
     let score = score_project(&project_slop, &input.config.thresholds);
+    let snapshot = input.prep.filter.slop_snapshot();
+    let findings = collect_builtin_findings(project_slop, input);
+    let regression = unwaived_regression(snapshot, &score, input);
+    let count = findings.len() + usize::from(regression.is_some());
+    let status = if count > 0 {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Pass
+    };
+    log.record_slop_check(status, duration_ms, scope, count, None);
+    let effective_mode = input.policy.effective_slop_mode(input.config.mode);
+    log.report_slop(
+        effective_mode,
+        findings,
+        &input.project.root,
+        input.display_root,
+        input.report_limit,
+    );
+    if let Some(message) = regression {
+        report_regression(
+            effective_mode,
+            message,
+            &input.project.root,
+            input.display_root,
+            log,
+        );
+    }
+    Some(score.index)
+}
+
+fn collect_builtin_findings(project_slop: ProjectSlop, input: &StopSlopInput<'_>) -> Vec<Finding> {
     let snapshot = input.prep.filter.slop_snapshot();
     let mut discrete = Vec::new();
     let mut hotspots = Vec::new();
@@ -97,33 +138,9 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
     }
     let mut findings = input.prep.filter.apply(discrete);
     findings.extend(hotspots);
-    let findings = input.policy.apply_waivers(Some("hookah-slop"), findings);
-    let regression = unwaived_regression(snapshot, &score, input);
-    let count = findings.len() + usize::from(regression.is_some());
-    let record = if count == 0 {
-        CheckRecord::pass("hookah-slop", CheckKind::Slop)
-    } else {
-        CheckRecord::fail("hookah-slop", CheckKind::Slop, count)
-    };
-    log.checks.push(record);
-    let effective_mode = input.policy.effective_slop_mode(input.config.mode);
-    log.report_slop(
-        effective_mode,
-        findings,
-        &input.project.root,
-        input.display_root,
-        input.report_limit,
-    );
-    if let Some(message) = regression {
-        report_regression(
-            effective_mode,
-            message,
-            &input.project.root,
-            input.display_root,
-            log,
-        );
-    }
-    Some(score.index)
+    input
+        .policy
+        .apply_finding_waivers(Some("hookah-slop"), findings)
 }
 
 fn unwaived_regression(
@@ -140,7 +157,10 @@ fn unwaived_regression(
         message,
     )
     .with_rule("slop/regression");
-    (!input.policy.is_waived(&finding, Some("hookah-slop"))).then_some(finding.message)
+    (!input
+        .policy
+        .is_finding_waived(&finding, Some("hookah-slop")))
+    .then_some(finding.message)
 }
 
 fn report_regression(
@@ -153,14 +173,17 @@ fn report_regression(
     match mode {
         SlopMode::Off => {}
         SlopMode::Warn => log.notices.push(Notice::Advisory(message)),
-        SlopMode::Block => log.findings.push(
-            Finding::new(
-                CheckKind::Slop,
-                Severity::Warning,
-                Location::file(display_path(project_root, display_root)),
-                message,
-            )
-            .with_rule("slop/regression"),
+        SlopMode::Block => log.push_findings(
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Warning,
+                    Location::file(display_path(project_root, display_root)),
+                    message,
+                )
+                .with_rule("slop/regression"),
+            ],
+            None,
         ),
     }
 }

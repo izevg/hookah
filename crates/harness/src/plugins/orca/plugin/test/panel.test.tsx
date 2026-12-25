@@ -16,16 +16,8 @@ const scores: SlopSummary = {
 }
 
 const row = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({
-  workspaceId: 'w1',
-  name: 'feat',
-  branch: 'feature/feat',
-  path: '/repo/feat',
-  overall: 'fail',
-  problems: 2,
-  atMs: 1000,
-  running: false,
-  statusError: null,
-  checkError: null,
+  workspaceId: 'w1', name: 'feat', branch: 'feature/feat', path: '/repo/feat',
+  overall: 'fail', problems: 2, atMs: 1000, running: false, statusError: null, checkError: null,
   projects: [{
     root: '/repo/feat/src',
     status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, atMs: 1000, lines: ['a.rs:1: x'] },
@@ -51,7 +43,7 @@ const unchecked = (workspaceId: string, name: string): WorktreeRow => row({
 })
 
 function listing(worktrees: WorktreeRow[], focusedWorkspaceId = 'w1'): WorktreeList {
-  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null }
+  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null, unsupportedWorkspace: null }
 }
 
 type View = Awaited<ReturnType<typeof mount>>
@@ -83,55 +75,139 @@ test('Overview shows four KPIs, tool health and bounded check findings', async (
   await verifyRender(view)
 })
 
-test('Settings can set up project hooks, show instructions and save validated settings', async () => {
-  let worktree = row()
-  const setups: string[] = []
-  let settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300 }
+const DEFAULT_SETTINGS: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' }
+const SETTINGS_PERSISTED = { workspace: { 'hookah.activeTab': 'settings' } }
+
+function settingsHost(
+  getWorktree: () => WorktreeRow = () => row(),
+  onSetup: (workspaceId: string) => { ok: boolean; message: string } = () => ({ ok: true, message: '' })
+) {
+  let settings: PluginSettings = { ...DEFAULT_SETTINGS }
+  const writes: Partial<PluginSettings>[] = []
   const host = mockHost({
     requests: {
-      'hookah.list': () => listing([worktree]),
-      'hookah.setup': ({ workspaceId }) => {
-        setups.push(workspaceId)
-        worktree = row({
-          agentHooks: [{ harness: 'claude', scope: null }, { harness: 'codex', scope: null }, { harness: 'kimi', scope: 'user' }]
-        })
-        return { ok: true, message: 'Restart the agent so it reads the new hooks.' }
-      },
+      'hookah.list': () => listing([getWorktree()]),
+      'hookah.setup': ({ workspaceId }) => onSetup(workspaceId),
       'hookah.settings.get': () => settings,
       'hookah.settings.set': (patch) => {
+        writes.push(patch)
         settings = { ...settings, ...patch }
         return { settings, error: null }
       }
     }
   })
+  return { host, writes, getSettings: () => settings, setSettings: (next: PluginSettings) => { settings = next } }
+}
+
+async function mountSettings() {
+  const ctx = settingsHost()
+  const view = await mount(panel, { host: ctx.host, persisted: SETTINGS_PERSISTED })
+  return { ...ctx, view }
+}
+
+async function saveTextSetting(label: string, value: string) {
+  const ctx = await mountSettings()
+  await ctx.view.type({ label }, value, { replace: true, submit: true })
+  const savedCallout = ctx.view.find({ type: 'Callout', text: 'Settings saved.' })
+  return { ...ctx, savedCallout }
+}
+
+test('Configure opens Settings with missing tool hints and hook status', async () => {
+  const { host } = settingsHost()
   const view = await mount(panel, { host })
+
   await view.press({ text: 'Configure' })
-  assert.equal(view.valueOf(tabs), 'settings')
-  assert.ok(view.find({ type: 'Code', text: /cargo install cargo-mutants/ }))
-  assert.ok(view.find({ type: 'Badge', text: 'Project hooks missing' }))
+  const activeTab = view.valueOf(tabs)
+  const installHint = view.find({ type: 'Code', text: /cargo install cargo-mutants/ })
+  const missingBadge = view.find({ type: 'Badge', text: 'Project hooks missing' })
+
+  assert.equal(activeTab, 'settings')
+  assert.equal(installHint !== null, true)
+  assert.equal(missingBadge !== null, true)
+  await verifyRender(view)
+})
+
+test('Settings sets up project hooks and displays user hook instructions', async () => {
+  let worktree = row()
+  const setups: string[] = []
+  const { host } = settingsHost(
+    () => worktree,
+    (workspaceId) => {
+      setups.push(workspaceId)
+      worktree = row({
+        agentHooks: [{ harness: 'claude', scope: null }, { harness: 'codex', scope: null }, { harness: 'kimi', scope: 'user' }]
+      })
+      return { ok: true, message: 'Restart the agent so it reads the new hooks.' }
+    }
+  )
+  const view = await mount(panel, { host, persisted: SETTINGS_PERSISTED })
+
   await view.press({ text: 'Setup project hooks' })
+  const configuredCount = view.findAll({ type: 'Badge', text: 'Configured' }).length
+  const userRequired = view.find({ type: 'Badge', text: 'User hooks required' })
+  const userCommand = view.find({ type: 'Code', text: 'hookah setup kimi --scope user' })
+  const restartCallout = view.find({ type: 'Callout', text: /Restart the agent/ })
+  const setupButton = view.find({ text: 'Setup project hooks' })
+
   assert.deepEqual(setups, ['w1'])
-  assert.equal(view.findAll({ type: 'Badge', text: 'Configured' }).length, 2)
-  assert.ok(view.find({ type: 'Badge', text: 'User hooks required' }))
-  assert.ok(view.find({ type: 'Code', text: 'hookah setup kimi --scope user' }))
-  assert.ok(view.find({ type: 'Callout', text: /Restart the agent/ }))
-  assert.equal(view.find({ text: 'Setup project hooks' }), null)
+  assert.equal(configuredCount, 2)
+  assert.equal(userRequired !== null, true)
+  assert.equal(userCommand !== null, true)
+  assert.equal(restartCallout !== null, true)
+  assert.equal(setupButton, null)
+  await verifyRender(view)
+})
+
+test('Settings saves updated hook mode and shows feedback', async () => {
+  const { view, writes, getSettings } = await mountSettings()
 
   await view.select({ label: 'Hooks for hosted agents' }, 'auto')
-  assert.equal(settings.setup, 'auto')
-  const command = { label: 'hookah command' }
-  await view.type(command, '/opt/hookah', { replace: true, submit: true })
-  assert.equal(settings.hookahPath, '/opt/hookah')
-  const timeout = { label: 'Check timeout (seconds)' }
-  await view.type(timeout, '2', { replace: true, submit: true })
-  assert.equal(settings.checkTimeoutSeconds, 300)
-  assert.ok(view.find({ type: 'Callout', text: /10.*1800/ }))
-  await view.type(timeout, '60', { replace: true, submit: true })
-  assert.equal(settings.checkTimeoutSeconds, 60)
-  assert.ok(view.find({ type: 'Callout', text: 'Settings saved.' }))
-  settings = { ...settings, setup: 'off' }
+  const savedCallout = view.find({ type: 'Callout', text: 'Settings saved.' })
+
+  assert.deepEqual(writes, [{ setup: 'auto' }])
+  assert.equal(getSettings().setup, 'auto')
+  assert.equal(savedCallout !== null, true)
+  await verifyRender(view)
+})
+
+test('Settings saves updated hookah command and shows feedback', async () => {
+  const { view, writes, getSettings, savedCallout } = await saveTextSetting('hookah command', '/opt/hookah')
+
+  assert.deepEqual(writes, [{ hookahPath: '/opt/hookah' }])
+  assert.equal(getSettings().hookahPath, '/opt/hookah')
+  assert.equal(savedCallout !== null, true)
+  await verifyRender(view)
+})
+
+test('Settings saves updated check timeout and shows feedback', async () => {
+  const { view, writes, getSettings, savedCallout } = await saveTextSetting('Check timeout (seconds)', '60')
+
+  assert.deepEqual(writes, [{ checkTimeoutSeconds: 60 }])
+  assert.equal(getSettings().checkTimeoutSeconds, 60)
+  assert.equal(savedCallout !== null, true)
+  await verifyRender(view)
+})
+
+test('Settings rejects an out-of-range check timeout without saving', async () => {
+  const { view, writes, getSettings } = await mountSettings()
+
+  await view.type({ label: 'Check timeout (seconds)' }, '2', { replace: true, submit: true })
+  const rangeWarning = view.find({ type: 'Callout', text: /10.*1800/ })
+
+  assert.equal(getSettings().checkTimeoutSeconds, 300)
+  assert.deepEqual(writes, [])
+  assert.equal(rangeWarning !== null, true)
+  await verifyRender(view)
+})
+
+test('Settings refreshes displayed values on hookah.changed', async () => {
+  const { view, setSettings } = await mountSettings()
+  setSettings({ ...DEFAULT_SETTINGS, setup: 'off' })
+
   await view.post('hookah.changed', { workspaceId: null })
-  assert.equal(view.valueOf({ label: 'Hooks for hosted agents' }), 'off')
+  const selectedMode = view.valueOf({ label: 'Hooks for hosted agents' })
+
+  assert.equal(selectedMode, 'off')
   await verifyRender(view)
 })
 
@@ -282,5 +358,89 @@ test('distinguishes an unavailable executable, a failed status read and a failed
   await view.post('hookah.changed', { workspaceId: 'w1' })
   assert.ok(view.find({ type: 'Callout', text: /check timed out/ }))
   assert.ok(view.find({ type: 'Code', text: /a\.rs:1: x/ }))
+  await verifyRender(view)
+})
+
+const UNBRIDGED_LIST: WorktreeList = {
+  worktrees: [], focusedWorkspaceId: null, projectId: null, error: null,
+  unsupportedWorkspace: {
+    workspaceId: 'repo::/home/dev/srv', name: 'srv-feat', branch: 'feat', hostId: 'runtime:abc',
+    reason: 'This workspace is on a paired or remote Orca Server. On Windows with WSL, set WSL distribution in Settings.'
+  }
+}
+
+test('shows paired workspace guidance and hides local empty state for an unbridged workspace', async () => {
+  const host = mockHost({ requests: { 'hookah.list': () => UNBRIDGED_LIST } })
+
+  const view = await mount(panel, { host })
+  const callout = view.find({ type: 'Callout', text: /paired or remote Orca Server/ })
+  const empty = view.find({ type: 'EmptyState', text: /No local worktree focused/ })
+
+  assert.equal(callout?.props.title, 'Paired workspace (srv-feat)')
+  assert.equal(empty, null)
+  await verifyRender(view)
+})
+
+test('pressing Open Settings on an unbridged workspace switches to Settings tab', async () => {
+  const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' }
+  const host = mockHost({
+    requests: {
+      'hookah.list': () => UNBRIDGED_LIST,
+      'hookah.settings.get': () => settings
+    }
+  })
+  const view = await mount(panel, { host })
+
+  await view.press({ type: 'Button', text: 'Open Settings' })
+  const activeTab = view.valueOf(tabs)
+
+  assert.equal(activeTab, 'settings')
+  await verifyRender(view)
+})
+
+test('renders hostLabel badge on a bridged WSL worktree in DashboardBar', async () => {
+  const wslRow = row({ hostLabel: 'WSL: Ubuntu' })
+  const host = mockHost({ requests: { 'hookah.list': () => listing([wslRow]) } })
+
+  const view = await mount(panel, { host })
+  const badge = view.find({ type: 'Badge', text: 'WSL: Ubuntu' })
+
+  assert.equal(badge?.text, 'WSL: Ubuntu')
+  await verifyRender(view)
+})
+
+test('persisted Slop tab shows paired workspace guidance instead of sloppiness unavailable', async () => {
+  const host = mockHost({ requests: { 'hookah.list': () => UNBRIDGED_LIST } })
+
+  const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'slop' } } })
+  const activeTab = view.valueOf(tabs)
+  const callout = view.find({ type: 'Callout', text: /paired or remote Orca Server/ })
+  const openSettings = view.find({ type: 'Button', text: 'Open Settings' })
+  const unavailable = view.find({ type: 'EmptyState', text: /Sloppiness data unavailable/ })
+
+  assert.equal(activeTab, 'slop')
+  assert.equal(callout?.props.title, 'Paired workspace (srv-feat)')
+  assert.equal(openSettings !== null, true)
+  assert.equal(unavailable, null)
+  await verifyRender(view)
+})
+
+test('Settings rejects an invalid WSL distribution without saving', async () => {
+  const { view, writes } = await mountSettings()
+
+  await view.type({ label: 'WSL distribution (paired server)' }, '-invalid distro', { replace: true, submit: true })
+  const warning = view.find({ type: 'Callout', text: /Invalid WSL distribution name/ })
+
+  assert.equal(warning !== null, true)
+  assert.deepEqual(writes, [])
+  await verifyRender(view)
+})
+
+test('Settings saves a valid WSL distribution and shows feedback', async () => {
+  const { view, writes, getSettings, savedCallout } = await saveTextSetting('WSL distribution (paired server)', 'Ubuntu')
+
+  assert.deepEqual(writes, [{ wslDistro: 'Ubuntu' }])
+  assert.equal(getSettings().wslDistro, 'Ubuntu')
+  assert.equal(savedCallout !== null, true)
   await verifyRender(view)
 })

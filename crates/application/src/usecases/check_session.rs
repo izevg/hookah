@@ -22,23 +22,32 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Severity;
-use hookah_domain::light::Budgets;
-use hookah_domain::project::{Project, locate_project};
-use hookah_domain::session::{ChangeSet, Phase, TestRun};
+use hookah_domain::light::{Budgets, CheckPolicy, PolicyMode};
+use hookah_domain::path::display_path;
+use hookah_domain::project::{Ecosystem, Project, locate_project};
+use hookah_domain::session::{ChangeSet, Phase, ProjectChanges, TestRun};
 use hookah_domain::slop::SlopMode;
-use hookah_domain::toolchain::CheckKind;
+use hookah_domain::toolchain::{CheckKind, Toolchain};
 use hookah_domain::verdict::Verdict;
 
 use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
 use super::stop::slop::{StopSlopInput, run_slop};
-use super::stop::{StopTargets, prepare_project, select_mutation_targets, select_test_targets};
+use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
 
 struct LocatedChanges {
     located: Vec<(Project, PathBuf)>,
+    manifestless: Vec<PathBuf>,
     errors: Vec<String>,
+}
+
+struct ManifestlessEval {
+    evaluated: bool,
+    policy: CheckPolicy,
+    scope: BTreeSet<PathBuf>,
+    log: RunLog,
 }
 
 /// Runs the static checks, related tests, and mutation testing for everything changed in the
@@ -81,13 +90,23 @@ impl<'a> CheckSession<'a> {
 
     /// Read-only discovery of the changed-file config directories `run` evaluates for `root`
     /// (before filtering). Falls back to `[root]` when there are no changed checkable files.
-    pub fn discover_scopes(&self, root: &Path) -> Vec<std::path::PathBuf> {
+    pub fn discover_scopes(&self, root: &Path) -> Vec<PathBuf> {
         let Ok(found) = self.collect_changed_files(root) else {
             return vec![root.to_path_buf()];
         };
         let mut scopes = Vec::new();
-        for (project, file) in found.located {
-            let dir = file.parent().unwrap_or(&project.root).to_path_buf();
+        let dirs = found
+            .located
+            .iter()
+            .map(|(project, file)| file.parent().unwrap_or(&project.root))
+            .chain(
+                found
+                    .manifestless
+                    .iter()
+                    .map(|file| file.parent().unwrap_or(root)),
+            );
+        for dir in dirs {
+            let dir = dir.to_path_buf();
             if !scopes.contains(&dir) {
                 scopes.push(dir);
             }
@@ -101,74 +120,187 @@ impl<'a> CheckSession<'a> {
     fn collect_changed_files(&self, root: &Path) -> Result<LocatedChanges, crate::PortError> {
         let files = self.ports.changes.changed_files(root)?;
         let mut located = Vec::new();
+        let mut manifestless = Vec::new();
         let mut errors = Vec::new();
         for file in files {
             match self.ports.locator.manifests_above(&file) {
                 Err(e) => errors.push(format!("locating project: {e}")),
-                Ok(manifests) => {
-                    if let Some(p) = locate_project(&file, &manifests)
-                        && p.ecosystem.can_check(&file)
-                    {
-                        located.push((p, file));
-                    }
-                }
+                Ok(manifests) => match locate_project(&file, &manifests) {
+                    Some(p) if p.ecosystem.can_check(&file) => located.push((p, file)),
+                    Some(_) => {}
+                    None if is_supported_source(&file) => manifestless.push(file),
+                    None => {}
+                },
             }
         }
-        Ok(LocatedChanges { located, errors })
+        Ok(LocatedChanges {
+            located,
+            manifestless,
+            errors,
+        })
     }
 
-    /// Runs the stop phase. Never panics and never fails on a port error.
+    /// Runs the stop phase in default Assist mode. Never panics and never fails on a port error.
     pub fn run(&self, request: &StopRequest) -> Outcome {
-        self.run_detailed(request).outcome
+        self.run_detailed(request, &CheckPolicy::assist()).outcome
     }
 
-    /// Runs the stop phase and returns per-check records alongside the verdict.
-    pub fn run_detailed(&self, request: &StopRequest) -> CheckRun {
+    /// Runs the stop phase under `policy` and returns full per-check execution evidence.
+    pub fn run_detailed(&self, request: &StopRequest, policy: &CheckPolicy) -> CheckRun {
+        self.run_detailed_with_policy(request, &|_| policy.clone())
+    }
+
+    /// Runs the stop phase, resolving the effective [`CheckPolicy`] per project root.
+    pub fn run_detailed_with_policy(
+        &self,
+        request: &StopRequest,
+        policy_for: &dyn Fn(&Path) -> CheckPolicy,
+    ) -> CheckRun {
+        let root_policy = policy_for(&request.root);
         let found = match self.collect_changed_files(&request.root) {
             Ok(found) => found,
-            Err(_) if !self.allows(&request.root) => return CheckRun::pass(),
-            Err(e) => return CheckRun::degraded(format!("reading changes: {e}")),
+            Err(_) if !self.allows(&request.root) => {
+                return CheckRun::pass(root_policy, Vec::new());
+            }
+            Err(e) => return self.changes_error_run(request, root_policy, e),
         };
-        let mut total = RunLog::default();
-        for err in found.errors {
-            total.fail(err);
+        let (mut total, has_root_errors) = self.root_locate_log(request, &found, &root_policy);
+        let (set, mut scope) = self.build_change_set(&found.located, &request.display_root);
+        let groups: Vec<_> = set.groups().collect();
+        let manifestless = self.evaluate_manifestless(&found.manifestless, request, policy_for);
+        let mut combined_policy =
+            if (groups.is_empty() && !manifestless.evaluated) || has_root_errors {
+                root_policy
+            } else {
+                CheckPolicy::assist()
+            };
+        for group in groups {
+            let project_policy = policy_for(&group.project.root);
+            let log = self.run_project(group, request, &project_policy);
+            merge_policy(&mut combined_policy, project_policy);
+            total.absorb(log);
         }
+        let manifestless_failed = !manifestless.log.findings.is_empty();
+        merge_policy(&mut combined_policy, manifestless.policy);
+        scope.extend(manifestless.scope);
+        total.absorb(manifestless.log);
+        if !manifestless_failed {
+            self.record_clean(&request.root, &found.located);
+        }
+        total.finish_run(
+            self.report_limit,
+            combined_policy,
+            scope.into_iter().collect(),
+        )
+    }
+
+    fn evaluate_manifestless(
+        &self,
+        files: &[PathBuf],
+        request: &StopRequest,
+        policy_for: &dyn Fn(&Path) -> CheckPolicy,
+    ) -> ManifestlessEval {
+        let mut evaluated = false;
+        let mut policy = CheckPolicy::assist();
+        let mut scope = BTreeSet::new();
+        let mut total = RunLog::default();
+        for file in files {
+            let dir = file.parent().unwrap_or(&request.root);
+            if !self.allows(dir) {
+                continue;
+            }
+            let file_policy = policy_for(dir);
+            if !file_policy.is_strict() {
+                continue;
+            }
+            evaluated = true;
+            let shown = display_path(file, &request.display_root);
+            scope.insert(shown.clone());
+            let mut log = RunLog::for_project(shown.clone());
+            if file_policy.required_checks.is_empty() {
+                log.record_skipped(
+                    CheckKind::Lint,
+                    "project",
+                    vec![shown.display().to_string()],
+                    "no project manifest found",
+                );
+            }
+            log.apply_policy(&file_policy, Phase::Stop);
+            merge_policy(&mut policy, file_policy);
+            total.absorb(log);
+        }
+        ManifestlessEval {
+            evaluated,
+            policy,
+            scope,
+            log: total,
+        }
+    }
+
+    fn changes_error_run(
+        &self,
+        request: &StopRequest,
+        root_policy: CheckPolicy,
+        error: crate::PortError,
+    ) -> CheckRun {
+        let root_display = display_path(&request.root, &request.display_root);
+        let mut log = RunLog::for_project(root_display);
+        log.record_error(
+            CheckKind::Lint,
+            "changes",
+            Vec::new(),
+            format!("reading changes: {error}"),
+        );
+        log.apply_policy(&root_policy, Phase::Stop);
+        log.finish_run(self.report_limit, root_policy, Vec::new())
+    }
+
+    fn root_locate_log(
+        &self,
+        request: &StopRequest,
+        found: &LocatedChanges,
+        root_policy: &CheckPolicy,
+    ) -> (RunLog, bool) {
+        let root_display = display_path(&request.root, &request.display_root);
+        let mut total = RunLog::for_project(root_display);
+        for err in &found.errors {
+            total.record_error(CheckKind::Lint, "locate", Vec::new(), err.clone());
+        }
+        let has_errors = !total.checks.is_empty();
+        if has_errors {
+            total.apply_policy(root_policy, Phase::Stop);
+        }
+        (total, has_errors)
+    }
+
+    fn build_change_set(
+        &self,
+        located: &[(Project, PathBuf)],
+        display_root: &Path,
+    ) -> (ChangeSet, BTreeSet<PathBuf>) {
         let mut set = ChangeSet::new();
-        for (p, file) in &found.located {
+        let mut scope = BTreeSet::new();
+        for (p, file) in located {
             if self.allows(file.parent().unwrap_or(&p.root)) {
                 set.add(p, file);
+                scope.insert(display_path(file, display_root));
             }
         }
-
-        for group in set.groups() {
-            self.run_project(group, request, &mut total);
-        }
-        self.record_clean(&request.root, &found.located);
-        total.finish_detailed(self.report_limit)
+        (set, scope)
     }
 
     fn run_project(
         &self,
-        group: &hookah_domain::session::ProjectChanges,
+        group: &ProjectChanges,
         request: &StopRequest,
-        total: &mut RunLog,
-    ) {
+        policy: &CheckPolicy,
+    ) -> RunLog {
         let project = &group.project;
-        let policy = self.ports.slop.policy_for(project);
-        let toolchain = match self.ports.detector.detect(project) {
-            Ok(t) => t,
-            Err(e) => {
-                let mut log = RunLog::default();
-                log.fail(format!("detecting toolchain: {e}"));
-                log.enforce_policy(policy.mode, &project.root, &request.display_root);
-                total.absorb(log);
-                return;
-            }
+        let project_display = display_path(&project.root, &request.display_root);
+        let mut log = RunLog::for_project(project_display);
+        let Some(toolchain) = self.detect_project_toolchain(project, policy, &mut log) else {
+            return log;
         };
-        let mut log = RunLog::default();
-        if let Some(err) = toolchain.detection_error() {
-            log.fail(format!("detecting toolchain: {err}"));
-        }
         let prep = prepare_project(
             &self.ports,
             project,
@@ -177,38 +309,45 @@ impl<'a> CheckSession<'a> {
         );
         let test_targets =
             select_test_targets(&self.ports, &self.budgets, project, &group.files, &mut log);
-        let (mutation, mutant_targets, mutation_skip) =
-            select_mutation_targets(&self.ports, &self.budgets, project, &toolchain, &prep);
+        let mutants = select_mutation_targets(
+            &self.ports,
+            &self.budgets,
+            project,
+            &toolchain,
+            &prep,
+            &mut log,
+        );
         let slop_config = self.ports.slop.config_for(project);
         log.report_missing(&toolchain, |k| match k {
             CheckKind::Format => false,
             CheckKind::Test => !test_targets.is_empty(),
-            CheckKind::Mutation => mutation,
+            CheckKind::Mutation => mutants.applies,
             CheckKind::Slop => {
                 slop_config.mode != SlopMode::Off && slop_config.external.runs_in(Phase::Stop)
             }
             _ => true,
         });
-        let targets = StopTargets {
-            static_targets: &prep.static_targets,
-            test_targets: &test_targets,
-            mutant_targets: &mutant_targets,
-            mutation_skip: mutation_skip.as_ref(),
-        };
-        self.run_stop_tools(project, &toolchain, &targets, &mut log);
-        log.filter(&prep.filter, &policy, &project.root, &request.display_root);
+        self.run_project_tools(
+            project,
+            &toolchain,
+            &prep.static_targets,
+            &test_targets,
+            &mutants,
+            &mut log,
+        );
+        log.filter(&prep.filter, policy, &project.root, &request.display_root);
         let slop_input = StopSlopInput {
             ports: &self.ports,
             project,
             toolchain: &toolchain,
             config: &slop_config,
-            policy: &policy,
+            policy,
             prep: &prep,
             display_root: &request.display_root,
             report_limit: self.report_limit,
         };
         let slop_index = run_slop(&slop_input, &mut log);
-        log.enforce_policy(policy.mode, &project.root, &request.display_root);
+        log.apply_policy(policy, Phase::Stop);
         let project_outcome = log.clone().finish(self.report_limit);
         record(
             &self.ports,
@@ -217,44 +356,98 @@ impl<'a> CheckSession<'a> {
             &project_outcome.verdict,
             slop_index,
         );
-        total.absorb(log);
+        log
     }
 
-    fn run_stop_tools(
+    fn detect_project_toolchain(
         &self,
         project: &Project,
-        toolchain: &hookah_domain::toolchain::Toolchain,
-        targets: &StopTargets<'_>,
+        policy: &CheckPolicy,
+        log: &mut RunLog,
+    ) -> Option<Toolchain> {
+        let toolchain = match self.ports.detector.detect(project) {
+            Ok(t) => t,
+            Err(e) => {
+                log.record_error(
+                    CheckKind::Lint,
+                    "detect",
+                    Vec::new(),
+                    format!("detecting toolchain: {e}"),
+                );
+                log.apply_policy(policy, Phase::Stop);
+                return None;
+            }
+        };
+        if let Some(err) = toolchain.detection_error() {
+            log.record_error(
+                CheckKind::Lint,
+                "detect",
+                Vec::new(),
+                format!("detecting toolchain: {err}"),
+            );
+        }
+        Some(toolchain)
+    }
+
+    fn run_project_tools(
+        &self,
+        project: &Project,
+        toolchain: &Toolchain,
+        static_targets: &[String],
+        test_targets: &[String],
+        mutants: &MutantPlan,
         log: &mut RunLog,
     ) {
         let mut test_run = TestRun::NotRun;
         for &kind in Phase::Stop.check_kinds() {
-            if kind == CheckKind::Mutation {
-                if !test_run.allows_mutation() {
-                    continue;
-                }
-                if let Some(skip) = targets.mutation_skip {
-                    log.skipped(skip);
-                    continue;
-                }
-            }
-            let kind_targets = targets.for_kind(kind);
-            if kind_targets.is_empty() {
+            if kind == CheckKind::Mutation && !test_run.allows_mutation() {
                 continue;
             }
-            let (found_before, failed_before) = (log.findings.len(), log.failure_count());
-            let mut ran = false;
-            for tool in toolchain.of_kind(kind) {
-                ran = true;
-                log.run_tool(&self.ports, project, Phase::Stop, tool, kind_targets);
+            if kind == CheckKind::Mutation
+                && let Some((skip, skipped_targets)) = &mutants.budget_skip
+            {
+                log.skipped(skip);
+                log.record_skipped(
+                    CheckKind::Mutation,
+                    "mutation",
+                    skipped_targets.clone(),
+                    skip.to_string(),
+                );
+                continue;
             }
+            let targets = match kind {
+                CheckKind::Test => test_targets,
+                CheckKind::Mutation => &mutants.targets,
+                _ => static_targets,
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let next = self.run_kind_tools(project, toolchain, kind, targets, log);
             if kind == CheckKind::Test {
-                let errors = log.findings[found_before..]
-                    .iter()
-                    .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
-                test_run = TestRun::observe(ran, errors, log.failure_count() > failed_before);
+                test_run = next;
             }
         }
+    }
+
+    fn run_kind_tools(
+        &self,
+        project: &Project,
+        toolchain: &Toolchain,
+        kind: CheckKind,
+        targets: &[String],
+        log: &mut RunLog,
+    ) -> TestRun {
+        let (found_before, failed_before) = (log.findings.len(), log.failure_count());
+        let mut ran = false;
+        for tool in toolchain.of_kind(kind) {
+            ran = true;
+            log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+        }
+        let errors = log.findings[found_before..]
+            .iter()
+            .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
+        TestRun::observe(ran, errors, log.failure_count() > failed_before)
     }
 
     /// Records a clean stop pass for the root project when nothing changed, and clears stale
@@ -296,16 +489,50 @@ impl<'a> CheckSession<'a> {
     }
 }
 
+const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
+    Ecosystem::Java,
+    Ecosystem::Node,
+    Ecosystem::Php,
+    Ecosystem::Python,
+    Ecosystem::Rust,
+];
+
+fn is_supported_source(file: &Path) -> bool {
+    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
+}
+
+fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
+    if next.is_strict() {
+        target.mode = PolicyMode::Strict;
+    }
+    for kind in next.required_checks {
+        if !target.required_checks.contains(&kind) {
+            target.required_checks.push(kind);
+        }
+    }
+    for waiver in next.waivers {
+        if !target.waivers.contains(&waiver) {
+            target.waivers.push(waiver);
+        }
+    }
+    for waiver in next.finding_waivers {
+        if !target.finding_waivers.contains(&waiver) {
+            target.finding_waivers.push(waiver);
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::Path;
 
     use hookah_domain::finding::{Finding, Location, Severity};
+    use hookah_domain::light::{CheckPolicy, FindingWaiver, POLICY_RULE_ID, PolicyMode};
     use hookah_domain::session::ChangedLines;
     use hookah_domain::slop::clone_findings;
     use hookah_domain::toolchain::{MissingTool, MutationSelection, TestSelection};
-    use hookah_domain::verdict::{CheckPolicy, CheckStatus, Notice, PolicyMode, Verdict, Waiver};
+    use hookah_domain::verdict::{CheckStatus, Notice, Verdict};
 
     use super::*;
     use crate::ports::fakes::{World, tool};
@@ -1411,7 +1638,6 @@ mod tests {
         use crate::ports::BaselineState;
         use hookah_domain::finding::baseline::Baseline;
         use hookah_domain::slop::{FileSlop, SlopMode};
-        use hookah_domain::verdict::CheckStatus;
 
         let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
         w.files = vec!["/r/src/a.py".into()];
@@ -1441,7 +1667,8 @@ mod tests {
         w.findings.insert("pyscn".into(), vec![old, fresh]);
         let request = StopRequest::new("/r").with_session(Some("s".into()));
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request);
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
 
         assert_eq!(w.calls(), ["pyscn src/a.py"]);
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
@@ -1473,7 +1700,8 @@ mod tests {
             ],
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
@@ -1497,7 +1725,8 @@ mod tests {
             )),
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Error);
         assert!(matches!(
@@ -1513,7 +1742,8 @@ mod tests {
         w.slop_config.mode = SlopMode::Block;
         w.timeouts.push("polyscan".into());
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Timeout);
         assert!(matches!(
@@ -1527,21 +1757,18 @@ mod tests {
         let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
         w.files = vec!["/r/src/a.rs".into()];
         w.slop_config.mode = SlopMode::Warn;
-        w.policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![],
-        };
         w.parse_results.insert(
             "polyscan".into(),
             Err(crate::PortError::new("polyscan analysis error (exit 2)")),
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Error);
         assert!(matches!(
             detailed.outcome.verdict,
-            Verdict::Fail(ref report) if report.lines().iter().any(|line| line.contains("policy/strict-error"))
+            Verdict::Fail(ref report) if report.lines().iter().any(|line| line.contains(POLICY_RULE_ID))
         ));
     }
 
@@ -1550,13 +1777,10 @@ mod tests {
         let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
         w.files = vec!["/r/src/a.rs".into()];
         w.slop_config.mode = SlopMode::Warn;
-        w.policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![],
-        };
         w.timeouts.push("polyscan".into());
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Timeout);
         assert!(matches!(
@@ -1570,15 +1794,13 @@ mod tests {
         let mut w = World::new("/r/Cargo.toml", vec![tool("polyscan", CheckKind::Slop)]);
         w.files = vec!["/r/src/a.rs".into()];
         w.slop_config.mode = SlopMode::Warn;
-        w.policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![Waiver {
-                rule: Some("polyscan/complexity".into()),
-                tool: None,
-                path: Some("src/a.rs".into()),
-                reason: Some("approved legacy hotspot".into()),
-            }],
-        };
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver {
+            rule: Some("polyscan/complexity".into()),
+            tool: None,
+            path: Some("src/a.rs".into()),
+            reason: Some("approved legacy hotspot".into()),
+        });
         w.findings.insert(
             "polyscan".into(),
             vec![
@@ -1599,7 +1821,8 @@ mod tests {
             ],
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"), &policy);
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
         assert_eq!(detailed.checks[1].findings_count, 1);
@@ -1626,7 +1849,8 @@ mod tests {
             )],
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(detailed.checks[0].tool, "eslint");
@@ -1655,7 +1879,8 @@ mod tests {
             ],
         );
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"));
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
         assert_eq!(detailed.checks[1].findings_count, 1);
@@ -1684,7 +1909,8 @@ mod tests {
         w.findings.insert("polyscan".into(), vec![existing]);
         let request = StopRequest::new("/r").with_session(Some("s".into()));
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request);
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
 
         assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
         assert_eq!(detailed.checks[1].findings_count, 0);
@@ -1700,10 +1926,8 @@ mod tests {
         let mut w = world();
         w.slop_config.mode = SlopMode::Warn;
         w.slop_config.rules.complexity = false;
-        w.policy = CheckPolicy {
-            mode: PolicyMode::Strict,
-            waivers: vec![Waiver::rule("slop/*")],
-        };
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver::rule("slop/*"));
         w.slop_project.files = vec![FileSlop {
             path: "src/a.rs".into(),
             sloc: 500,
@@ -1717,7 +1941,7 @@ mod tests {
         );
         let request = StopRequest::new("/r").with_session(Some("s".into()));
 
-        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request);
+        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request, &policy);
 
         assert!(index > w.slop_config.thresholds.max_index_delta);
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
@@ -1725,5 +1949,305 @@ mod tests {
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
         assert_eq!(detailed.checks[0].findings_count, 0);
+    }
+
+    fn fail_rules(verdict: &Verdict) -> Vec<(CheckKind, Option<String>)> {
+        match verdict {
+            Verdict::Fail(report) => report
+                .findings()
+                .iter()
+                .map(|f| (f.kind, f.rule.clone()))
+                .collect(),
+            other => panic!("expected Fail verdict, got {other:?}"),
+        }
+    }
+
+    fn budget_skip_world() -> World {
+        let mut w = world();
+        w.selection = TestSelection::Targets(vec!["a".into(), "b".into(), "c".into()]);
+        w
+    }
+
+    #[test]
+    fn detailed_stop_records_budget_skip_timeout_and_error() {
+        let mut w = World::new(
+            "/r/Cargo.toml",
+            vec![
+                tool("lint", CheckKind::Lint),
+                tool("types", CheckKind::Typecheck),
+                tool("test", CheckKind::Test),
+            ],
+        );
+        w.files = vec!["/r/src/a.rs".into()];
+        w.timeouts = vec!["lint".into()];
+        w.run_fails = vec!["types".into()];
+        w.selection = TestSelection::Targets(vec!["t1".into(), "t2".into(), "t3".into()]);
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(1, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        let statuses: Vec<(CheckKind, CheckStatus)> =
+            run.checks.iter().map(|c| (c.kind, c.status)).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (CheckKind::Test, CheckStatus::Skipped),
+                (CheckKind::Lint, CheckStatus::Timeout),
+                (CheckKind::Typecheck, CheckStatus::Error),
+            ]
+        );
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Degraded("lint timed out after 5s; types: not found".into())
+        );
+    }
+
+    #[test]
+    fn detailed_stop_records_budget_zero_skip_reason() {
+        let w = budget_skip_world();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(0, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        let test_rec = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Test)
+            .unwrap();
+        assert_eq!(test_rec.status, CheckStatus::Skipped);
+        assert_eq!(test_rec.reason.as_deref(), Some("disabled by budget=0"));
+    }
+
+    #[test]
+    fn strict_stop_fails_closed_on_budget_skip() {
+        let w = budget_skip_world();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(1, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Test, Some(POLICY_RULE_ID.into()))]);
+    }
+
+    #[test]
+    fn strict_stop_waives_budget_skip() {
+        use hookah_domain::light::PolicyWaiver;
+
+        let w = budget_skip_world();
+        let mut policy = CheckPolicy::strict();
+        policy.waivers.push(PolicyWaiver {
+            check: CheckKind::Test,
+            reason: "full suite runs in CI".into(),
+        });
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(1, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &policy);
+
+        let test_rec = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Test)
+            .unwrap();
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
+        assert_eq!(test_rec.status, CheckStatus::Skipped);
+        assert!(test_rec.waived);
+    }
+
+    #[test]
+    fn strict_stop_enforces_required_checks_when_no_related_tests_exist() {
+        let w = world();
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Test];
+
+        let run = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"), &policy);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        let test_rec = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Test)
+            .unwrap();
+        assert_eq!(rules, vec![(CheckKind::Test, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(test_rec.status, CheckStatus::Skipped);
+        assert!(!test_rec.waived);
+    }
+
+    #[test]
+    fn run_detailed_with_policy_resolves_distinct_policy_per_project() {
+        use hookah_domain::light::PolicyWaiver;
+        use hookah_domain::project::Manifest;
+
+        let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/b/Cargo.toml")).unwrap());
+        w.files = vec!["/r/a/src/lib.rs".into(), "/r/b/src/lib.rs".into()];
+        let mut strict_b = CheckPolicy::strict();
+        strict_b.required_checks = vec![CheckKind::Lint, CheckKind::Mutation];
+        strict_b.waivers.push(PolicyWaiver {
+            check: CheckKind::Test,
+            reason: "waived in b".into(),
+        });
+        let policies = std::collections::BTreeMap::from([
+            (PathBuf::from("/r/a"), CheckPolicy::assist()),
+            (PathBuf::from("/r/b"), strict_b),
+        ]);
+        let policy_for = |dir: &Path| policies.get(dir).cloned().unwrap_or_default();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        let missing = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Mutation)
+            .unwrap();
+        assert_eq!(run.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            run.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Mutation]
+        );
+        assert_eq!(run.policy.waivers.len(), 1);
+        assert_eq!(
+            rules,
+            vec![(CheckKind::Mutation, Some(POLICY_RULE_ID.into()))]
+        );
+        assert_eq!(missing.project, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn run_detailed_with_policy_uses_root_policy_when_no_files_changed() {
+        let mut w = world();
+        w.files = Vec::new();
+        let policy_for = |_: &Path| CheckPolicy::strict();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert_eq!(run.policy, CheckPolicy::strict());
+        assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn discover_scopes_includes_manifestless_supported_source_dirs() {
+        let mut w = world();
+        w.files = vec![
+            "/elsewhere/sub/orphan.rs".into(),
+            "/elsewhere/notes.md".into(),
+        ];
+
+        let scopes = CheckSession::new(w.ports(), 20).discover_scopes(Path::new("/elsewhere"));
+
+        assert_eq!(scopes, [PathBuf::from("/elsewhere/sub")]);
+    }
+
+    #[test]
+    fn manifestless_supported_source_passes_in_assist_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+        assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.scope, vec![PathBuf::from("orphan.rs")]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "project");
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("no project manifest found")
+        );
+    }
+
+    #[test]
+    fn manifestless_supported_source_enforces_required_checks_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Lint];
+
+        let run =
+            CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/elsewhere"), &policy);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.scope, vec![PathBuf::from("orphan.rs")]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].kind, CheckKind::Lint);
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn manifestless_unsupported_file_passes_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/notes.md".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+        assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_denied_by_dir_filter_passes_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        let allow = |dir: &Path| dir != Path::new("/elsewhere");
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_dir_filter(&allow)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+    }
+
+    #[test]
+    fn manifestless_strict_failure_preserves_stale_nested_status() {
+        use hookah_domain::project::Manifest;
+        use hookah_domain::status::Standing;
+
+        let mut w = world();
+        w.manifests
+            .push(Manifest::from_path(Path::new("/elsewhere/sub/Cargo.toml")).unwrap());
+        w.nested.push(PathBuf::from("/elsewhere/sub"));
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        record(
+            &w.ports(),
+            Path::new("/elsewhere/sub"),
+            Phase::Edit,
+            &Verdict::Degraded("stale".into()),
+            None,
+        );
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        let status = &w.statuses.borrow()[Path::new("/elsewhere/sub")];
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(status.standing, Standing::Degraded);
     }
 }

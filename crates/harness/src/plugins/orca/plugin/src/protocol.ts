@@ -63,12 +63,21 @@ export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; heal
 
 export type AgentHookRow = { harness: string; scope: 'project' | 'user' | null }
 
+export type UnsupportedWorkspace = {
+  workspaceId: string
+  name: string
+  branch: string | null
+  hostId: string | null
+  reason: string
+}
+
 /** One worktree as the panel shows it. A worktree can hold several projects (a monorepo). */
 export type WorktreeRow = {
   workspaceId: string
   name: string
   branch: string | null
   path: string
+  hostLabel?: string | null
   /** The worst standing of its projects; null when hookah recorded nothing yet. */
   overall: Standing | null
   problems: number
@@ -88,18 +97,21 @@ export type WorktreeList = {
   focusedWorkspaceId: string | null
   projectId: string | null
   error: string | null
+  unsupportedWorkspace: UnsupportedWorkspace | null
 }
 
 export type PluginSettings = {
   hookahPath: string
   setup: 'suggest' | 'auto' | 'off'
   checkTimeoutSeconds: number
+  wslDistro: string
+  remoteHosts: string
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Local worktrees in the focused project, with dashboard details on the focused row. */
-    'hookah.list': { output: WorktreeList }
+    /** Worktrees in the focused project, with dashboard details on the focused row. */
+    'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }

@@ -7,7 +7,6 @@ use hookah_application::ports::{ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
-use hookah_domain::verdict::CheckPolicy;
 pub use hookah_slop::NativeSlopAnalyzer;
 
 use crate::config::env::{self, Host};
@@ -26,10 +25,6 @@ impl ConfiguredSlopAnalyzer {
 impl SlopAnalyzer for ConfiguredSlopAnalyzer {
     fn config_for(&self, project: &Project) -> SlopConfig {
         env::resolve(&project.root, &self.host).slop.config
-    }
-
-    fn policy_for(&self, project: &Project) -> CheckPolicy {
-        env::resolve(&project.root, &self.host).policy.config
     }
 
     fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {

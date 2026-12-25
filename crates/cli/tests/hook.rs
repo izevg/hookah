@@ -459,3 +459,82 @@ fn plugin_openclaw_prints_the_embedded_source_and_refuses_out() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("hookah setup openclaw"));
 }
+
+fn run_antigravity_with_trace(trace_target: &std::ffi::OsStr, session: &str) -> Output {
+    let payload = serde_json::json!({
+        "conversationId": session,
+        "workspacePaths": [],
+        "hookEventName": "SessionStart",
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    command
+        .args(["hook", "antigravity"])
+        .env("HOOKAH_HOOK_TRACE", trace_target)
+        .env_remove("HOOKAH_MODELS");
+    run_process(&mut command, &payload.to_string())
+}
+
+#[test]
+fn antigravity_hook_trace_env_writes_jsonl_to_file_without_polluting_stdout() {
+    let dir = std::env::temp_dir().join(format!("hookah-agy-trace-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let trace_path = dir.join("trace.jsonl");
+
+    let out = run_antigravity_with_trace(trace_path.as_os_str(), "env-trace-file");
+    let stdout_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let trace_raw = std::fs::read_to_string(&trace_path).unwrap();
+    let trace_json: serde_json::Value = serde_json::from_str(trace_raw.trim()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(stdout_json, serde_json::json!({}));
+    assert_eq!(trace_json["hookEventName"], "SessionStart");
+    assert_eq!(trace_json["session"], "env-trace-file");
+    assert_eq!(trace_json["event"], "ignore");
+    assert_eq!(trace_json["decision"], "acknowledge");
+    assert_eq!(trace_json["reason"], "missing_roots");
+}
+
+#[test]
+fn antigravity_hook_trace_env_writes_jsonl_to_stderr_without_polluting_stdout() {
+    let out = run_antigravity_with_trace(std::ffi::OsStr::new("stderr"), "env-trace-stderr");
+    let stdout_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let stderr_text = String::from_utf8(out.stderr).unwrap();
+    let trace_json: serde_json::Value = serde_json::from_str(stderr_text.trim()).unwrap();
+
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(stdout_json, serde_json::json!({}));
+    assert_eq!(trace_json["hookEventName"], "SessionStart");
+    assert_eq!(trace_json["session"], "env-trace-stderr");
+    assert_eq!(trace_json["decision"], "acknowledge");
+    assert_eq!(trace_json["reason"], "missing_roots");
+}
+
+#[cfg(unix)]
+fn assert_clean_ack(out: Output) {
+    let stdout_text = String::from_utf8(out.stdout).unwrap();
+    let stdout_json: serde_json::Value = serde_json::from_str(&stdout_text).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(stdout_text, "{}\n");
+    assert_eq!(stdout_json, serde_json::json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_hook_trace_env_rejects_dev_stdout_without_corrupting_stdout() {
+    let out =
+        run_antigravity_with_trace(std::ffi::OsStr::new("/dev/stdout"), "env-trace-dev-stdout");
+
+    assert_clean_ack(out);
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_hook_trace_env_rejects_dev_fd_one_without_corrupting_stdout() {
+    let out = run_antigravity_with_trace(std::ffi::OsStr::new("/dev/fd/1"), "env-trace-dev-fd1");
+
+    assert_clean_ack(out);
+}

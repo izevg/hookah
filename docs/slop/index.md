@@ -60,7 +60,7 @@ Blending both avoids two common failure modes of single-metric scores:
 
 All sub-scores map raw measurements onto a \\([0, 100]\\) scale:
 
-1. **Smooth ratio curve** — used for Complexity Erosion ratio and Duplication line share:
+1. **Smooth ratio curve**, used for Complexity Erosion ratio and Duplication line share:
    \\[
    \text{smooth}(r, m) = 100 \cdot \frac{(1 + m) \cdot r}{r + m}, \qquad r \in [0, 1]
    \\]
@@ -69,14 +69,14 @@ All sub-scores map raw measurements onto a \\([0, 100]\\) scale:
    across the entire range with **no flat plateau**. Reducing eroded mass from 60% to 30%
    immediately drops \\(\text{smooth}(r, 0.20)\\) from \\(90.0\\) to \\(72.0\\), so refactoring
    large hotspots shows up right away.
-2. **Linear density curve** — used for AI Hygiene and Safety Escapes density:
+2. **Linear density curve**, used for AI Hygiene and Safety Escapes density:
    \\[
    \text{linear}(d, s\_{\text{sat}}) = \min\left(\frac{d}{s\_{\text{sat}}}, 1\right) \cdot 100
    \\]
    Here \\(d = \text{count} / \max(\text{SLOC}\_{\text{prod}}, 1)\\), saturating at
    \\(s\_{\text{sat}} = 0.08\\) (8 comment findings per 100 SLOC) for AI Hygiene and
    \\(s\_{\text{sat}} = 0.05\\) (5 weighted events per 100 SLOC) for Safety Escapes.
-3. **Logarithmic count curve** — used in all four dimensions:
+3. **Logarithmic count curve**, used in all four dimensions:
    \\[
    \text{countScore}(n, s) = 100 \cdot \frac{b}{1 + b}, \qquad b = \ln\left(1 + \frac{n}{s}\right)
    \\]
@@ -207,6 +207,45 @@ duplication points so truncation cannot hide debt. An incomplete source file mar
 production score partial while leaving the project duplication score based on the clone results.
 
 See [configuration](../configuration.md#the-slop-table-for-native-analysis) to customize the defaults.
+
+### Heuristics, known false positives, and tuning
+
+Because the analyzer operates on tokens and lightweight structural parsing without type resolution or semantic analysis, several legitimate patterns can trigger warnings:
+
+| Rule or threshold | Common false positive | Why it happens | Recommended tuning |
+| --- | --- | --- | --- |
+| `slop/complexity` (`max_cc`) | State-machine dispatchers, protocol parsers, exhaustive `match`/`switch` routers | Flat branch counts inflate cyclomatic complexity even when nesting stays shallow | Raise `max_cc` in `[slop.thresholds]` or split dispatch arms into cohesive handlers |
+| `slop/duplication` (`min_clone_tokens`) | Repetitive mapping blocks, DTO/schema conversions, or boilerplate adapters with distinct identifiers | Type-2 normalization treats identifiers and literals as placeholders, so structurally similar blocks above 100 tokens match even after periodic table filtering | Raise `min_clone_tokens` / `min_clone_lines`, or switch `duplication = false` in `[slop.rules]` for generated-like adapter directories via `[project.slop]` |
+| `slop/comment-over-explained` (`max_inline_comment_block`) | Educational, protocol-spec, or legal/math inline comment blocks exceeding 5 consecutive lines | The rule measures inline comment block length rather than prose quality | Raise `max_inline_comment_block` or move long explanations into doc comments / `docs/` |
+| `slop/escape-hatch` | Platform-specific `#[allow(...)]` attributes, justified `unsafe` boundaries, or composition-root `unwrap()` calls | Pattern matching sees the suppression or unchecked call without full module context | Keep `mode = "warn"` during adoption, verify the exception is intentional, or set `escapes = false` only on directories where the pattern is unavoidable |
+| `slop/swallowed-error` | Intentional best-effort cleanup (for example, ignoring an error when removing a temp file or closing a socket) | Empty `catch` blocks and discarded error results look identical syntactically to silent error hiding | Log or explicitly comment/handle the error when practical, or keep `mode = "warn"` until legacy cleanup sites are baselined |
+
+Tuning workflow:
+
+1. Start with `mode = "warn"` (the default) and `profile = "default"` (or `profile = "minimal"` on legacy repositories where comments and duplication create initial noise).
+2. Inspect the current baseline with `hookah slop --changed --json` (or `hookah slop --json` for a full project scan) to see which rules fire most often.
+3. Disable only the noisy rule families under `[slop.rules]` or raise targeted limits under `[slop.thresholds]` in `.hookah.toml` (or per-directory under `[project.slop]` in user config).
+4. Move to `profile = "strict"` or `mode = "block"` only after existing debt is either cleaned up or covered by a session baseline.
+
+Example configuration in `.hookah.toml`:
+
+```toml
+[slop]
+mode = "warn"       # switch to "block" once baseline is clean
+profile = "default" # "minimal" | "default" | "strict"
+
+[slop.thresholds]
+max_cc = 14
+min_clone_tokens = 140
+max_inline_comment_block = 8
+
+[slop.rules]
+complexity = true
+duplication = true
+comments = true
+escapes = true
+ui_a11y = false
+```
 
 ## CLI reference
 

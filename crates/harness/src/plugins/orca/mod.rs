@@ -44,6 +44,22 @@ pub const PLUGIN_FILES: &[PluginFile] = &[
         text: include_str!("plugin/src/worker.ts"),
     },
     PluginFile {
+        path: "src/remote/cache.ts",
+        text: include_str!("plugin/src/remote/cache.ts"),
+    },
+    PluginFile {
+        path: "src/remote/router.ts",
+        text: include_str!("plugin/src/remote/router.ts"),
+    },
+    PluginFile {
+        path: "src/remote/ssh.ts",
+        text: include_str!("plugin/src/remote/ssh.ts"),
+    },
+    PluginFile {
+        path: "src/wsl/bridge.ts",
+        text: include_str!("plugin/src/wsl/bridge.ts"),
+    },
+    PluginFile {
         path: "src/tabs/overview.tsx",
         text: include_str!("plugin/src/tabs/overview.tsx"),
     },

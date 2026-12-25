@@ -4,10 +4,12 @@
 //! finish: internal error, timeout, missing tool). `Degraded` never blocks the agent: this is the
 //! fail-open rule. Only real findings make `Fail`.
 
+pub mod evidence;
 pub mod filter;
 pub mod notice;
 pub mod report;
 
+pub use evidence::{CheckRecord, CheckStatus};
 pub use filter::ReportingFilter;
 pub use notice::Notice;
 pub use report::{DEFAULT_LIMIT, Report};

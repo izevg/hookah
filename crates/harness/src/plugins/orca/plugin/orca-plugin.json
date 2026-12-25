@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hookah",
   "name": "hookah",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Shows check results, tool health, agent hooks, and sloppiness for the focused project, with checks and hook setup on demand.",
   "license": "MIT",
   "repository": "https://github.com/izevg/hookah",
@@ -83,6 +83,13 @@
         "key": "wslDistro",
         "title": "WSL distribution (paired server)",
         "description": "Optional WSL distribution for a paired Orca Server on Windows (for example 'Ubuntu', or 'hostId=Ubuntu, otherHost=Debian'). Leave empty to disable the WSL bridge.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "remoteHosts",
+        "title": "Remote hosts (SSH mapping)",
+        "description": "Optional comma- or semicolon-separated hostId=sshTarget mappings for remote servers and SSH hosts (for example 'ssh:mybox=dev@mybox.internal, runtime:env1=prod-box'). Leave empty to auto-resolve connected Orca SSH hosts.",
         "type": "string",
         "default": ""
       }

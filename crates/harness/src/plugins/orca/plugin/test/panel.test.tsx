@@ -75,7 +75,7 @@ test('Overview shows four KPIs, tool health and bounded check findings', async (
   await verifyRender(view)
 })
 
-const DEFAULT_SETTINGS: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
+const DEFAULT_SETTINGS: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' }
 const SETTINGS_PERSISTED = { workspace: { 'hookah.activeTab': 'settings' } }
 
 function settingsHost(
@@ -382,7 +382,7 @@ test('shows paired workspace guidance and hides local empty state for an unbridg
 })
 
 test('pressing Open Settings on an unbridged workspace switches to Settings tab', async () => {
-  const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
+  const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: '' }
   const host = mockHost({
     requests: {
       'hookah.list': () => UNBRIDGED_LIST,

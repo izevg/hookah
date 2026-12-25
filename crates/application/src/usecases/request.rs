@@ -17,7 +17,7 @@ use hookah_domain::light::Skip;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
-use hookah_domain::slop::{ExternalSlopConfig, SlopMode};
+use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine, SlopMode};
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
 use hookah_domain::verdict::{
     CheckPolicy, CheckRecord, Notice, PolicyMode, Report, ReportingFilter, Verdict,
@@ -232,12 +232,8 @@ impl RunLog {
         for tool in &ports.detector.specialize(project, &scoped, targets) {
             if let Some(found) = self.execute_tool(ports, project, tool, targets) {
                 let check_idx = self.checks.len();
-                let record = if found.is_empty() {
-                    CheckRecord::pass(&tool.name, tool.kind)
-                } else {
-                    CheckRecord::fail(&tool.name, tool.kind, found.len())
-                };
-                self.checks.push(record);
+                self.checks
+                    .push(check_record(&tool.name, tool.kind, found.len()));
                 self.pending_checks.push(check_idx);
                 self.finding_owners.resize(self.findings.len(), None);
                 self.finding_owners
@@ -271,30 +267,32 @@ impl RunLog {
         }
         let effective_mode = ctx.policy.effective_slop_mode(ctx.mode);
         for tool in toolchain.of_kind(CheckKind::Slop) {
+            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, ctx.targets);
+            if tool_targets.is_empty() {
+                continue;
+            }
             let scoped = tool.for_phase(ctx.phase);
             for tool in &ctx
                 .ports
                 .detector
-                .specialize(ctx.project, &scoped, ctx.targets)
+                .specialize(ctx.project, &scoped, &tool_targets)
             {
-                if let Some(found) = self.execute_tool(ctx.ports, ctx.project, tool, ctx.targets) {
-                    let filtered = ctx
-                        .policy
-                        .apply_waivers(Some(&tool.name), ctx.filter.apply(found));
-                    let record = if filtered.is_empty() {
-                        CheckRecord::pass(&tool.name, CheckKind::Slop)
-                    } else {
-                        CheckRecord::fail(&tool.name, CheckKind::Slop, filtered.len())
-                    };
-                    self.checks.push(record);
-                    self.report_slop(
-                        effective_mode,
-                        filtered,
-                        &ctx.project.root,
-                        ctx.display_root,
-                        ctx.limit,
-                    );
-                }
+                let Some(found) = self.execute_tool(ctx.ports, ctx.project, tool, &tool_targets)
+                else {
+                    continue;
+                };
+                let filtered = ctx
+                    .policy
+                    .apply_waivers(Some(&tool.name), ctx.filter.apply(found));
+                self.checks
+                    .push(check_record(&tool.name, CheckKind::Slop, filtered.len()));
+                self.report_slop(
+                    effective_mode,
+                    filtered,
+                    &ctx.project.root,
+                    ctx.display_root,
+                    ctx.limit,
+                );
             }
         }
     }
@@ -371,12 +369,7 @@ impl RunLog {
         }
         for idx in self.pending_checks.drain(..) {
             if let Some(record) = self.checks.get_mut(idx) {
-                let count = counts[idx];
-                *record = if count == 0 {
-                    CheckRecord::pass(record.tool.clone(), record.kind)
-                } else {
-                    CheckRecord::fail(record.tool.clone(), record.kind, count)
-                };
+                *record = check_record(record.tool.clone(), record.kind, counts[idx]);
             }
         }
         display_findings(&mut kept, project_root, display_root);
@@ -472,6 +465,14 @@ impl RunLog {
             outcome: Outcome { verdict, notices },
             checks,
         }
+    }
+}
+
+fn check_record(tool: impl Into<String>, kind: CheckKind, count: usize) -> CheckRecord {
+    if count == 0 {
+        CheckRecord::pass(tool, kind)
+    } else {
+        CheckRecord::fail(tool, kind, count)
     }
 }
 

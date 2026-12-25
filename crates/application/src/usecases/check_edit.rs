@@ -60,20 +60,21 @@ impl<'a> CheckEdit<'a> {
             Ok(r) => r,
             Err(e) => return CheckRun::degraded(e.to_string()),
         };
-        let toolchain = match self.ports.detector.detect(&project) {
-            Ok(t) => t,
-            Err(e) => return CheckRun::degraded(format!("detecting toolchain: {e}")),
+        let policy = self.ports.slop.policy_for(&project);
+        let mut log = RunLog::default();
+        let Some(toolchain) =
+            self.detect_toolchain(&project, &policy, &request.display_root, &mut log)
+        else {
+            return log.finish_detailed(self.report_limit);
         };
         let targets = [rel.to_string_lossy().into_owned()];
         // Looked up before the tools run: a baseline job started by this very edit must not
         // finish in time to be used for it.
         let baseline = lookup(&self.ports, &project, request.session.as_deref(), true);
 
-        let mut log = RunLog::default();
         log.report_missing(&toolchain, |k| Phase::Edit.check_kinds().contains(&k));
         self.run_edit_tools(&project, &toolchain, request, &targets, &mut log);
 
-        let policy = self.ports.slop.policy_for(&project);
         let (filter, edit_lines) = self.build_filter(&project, file, rel, baseline, &mut log);
         log.filter(&filter, &policy, &project.root, &request.display_root);
         let slop_config =
@@ -105,6 +106,28 @@ impl<'a> CheckEdit<'a> {
             None,
         );
         run
+    }
+
+    fn detect_toolchain(
+        &self,
+        project: &Project,
+        policy: &CheckPolicy,
+        display_root: &std::path::Path,
+        log: &mut RunLog,
+    ) -> Option<hookah_domain::toolchain::Toolchain> {
+        match self.ports.detector.detect(project) {
+            Ok(toolchain) => {
+                if let Some(err) = toolchain.detection_error() {
+                    log.fail(format!("detecting toolchain: {err}"));
+                }
+                Some(toolchain)
+            }
+            Err(e) => {
+                log.fail(format!("detecting toolchain: {e}"));
+                log.enforce_policy(policy.mode, &project.root, display_root);
+                None
+            }
+        }
     }
 
     fn build_filter(
@@ -886,6 +909,36 @@ mod tests {
         assert!(matches!(
             detailed.outcome.verdict,
             Verdict::Fail(r) if r.lines() == ["src/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]"]
+        ));
+    }
+
+    #[test]
+    fn strict_policy_preserves_primary_detection_error_while_running_external_slop() {
+        use hookah_domain::slop::{ExternalSlopPhase, SlopMode};
+        use hookah_domain::toolchain::Toolchain;
+        use hookah_domain::verdict::{CheckPolicy, CheckStatus, PolicyMode};
+
+        let mut w = World::new("/r/Cargo.toml", vec![]);
+        w.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])
+            .with_detection_error("primary toolchain detection failed: cargo metadata failed");
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.phase = ExternalSlopPhase::Both;
+        w.policy = CheckPolicy {
+            mode: PolicyMode::Strict,
+            waivers: vec![],
+        };
+
+        let detailed =
+            CheckEdit::new(w.ports(), 20).run_detailed(&EditRequest::new("/r/src/lib.rs", "/r"));
+
+        assert_eq!(w.calls(), ["polyscan src/lib.rs"]);
+        assert_eq!(detailed.checks[1].tool, "polyscan");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
+        assert!(matches!(
+            detailed.outcome.verdict,
+            Verdict::Fail(ref report)
+                if report.lines().iter().any(|line| line.contains("primary toolchain detection failed")
+                    && line.contains("policy/strict-error"))
         ));
     }
 }

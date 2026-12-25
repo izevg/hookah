@@ -8,10 +8,11 @@
 //! problems look new, so any failure marks the whole baseline failed and the phases fall back to
 //! the changed-lines filter. A project without any such tool gets no baseline either.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use hookah_domain::finding::baseline::Baseline;
-use hookah_domain::project::locate_project;
+use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{SlopMode, is_hotspot_rule, snapshot_from_project};
 use hookah_domain::toolchain::CheckKind;
@@ -66,6 +67,9 @@ impl<'a> ComputeBaseline<'a> {
             .detector
             .detect(&project)
             .map_err(|e| format!("detecting toolchain: {e}"))?;
+        if let Some(err) = toolchain.detection_error() {
+            return Err(format!("detecting toolchain: {err}"));
+        }
         let mut log = RunLog::default();
         let mut ran = false;
         for kind in KINDS {
@@ -75,7 +79,7 @@ impl<'a> ComputeBaseline<'a> {
                 log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
             }
         }
-        let slop_snapshot = self.collect_slop(&project, &toolchain, &mut log, &mut ran);
+        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran);
         // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
@@ -92,8 +96,7 @@ impl<'a> ComputeBaseline<'a> {
 
     fn collect_slop(
         &self,
-        project: &hookah_domain::project::Project,
-        toolchain: &hookah_domain::toolchain::Toolchain,
+        project: &Project,
         log: &mut RunLog,
         ran: &mut bool,
     ) -> Option<hookah_domain::slop::SlopSnapshot> {
@@ -119,14 +122,44 @@ impl<'a> ComputeBaseline<'a> {
             Err(e) => log.fail(format!("slop: {e}")),
         }
         if slop_config.external.enabled {
-            for tool in toolchain.of_kind(CheckKind::Slop) {
-                *ran = true;
-                let targets = self.ports.detector.baseline_targets(project, tool);
-                log.run_tool(&self.ports, project, Phase::Stop, tool, &targets);
-            }
+            self.collect_external_slop(project, log, ran);
         }
         slop_snapshot
     }
+
+    fn collect_external_slop(&self, project: &Project, log: &mut RunLog, ran: &mut bool) {
+        let mut seen = BTreeSet::new();
+        for ecosystem in root_ecosystems(project) {
+            let eco_project = Project {
+                root: project.root.clone(),
+                ecosystem,
+                manifests: project.manifests.clone(),
+            };
+            match self.ports.detector.detect_external_slop(&eco_project) {
+                Ok(external) => {
+                    for tool in external.of_kind(CheckKind::Slop) {
+                        if !seen.insert(tool.name.clone()) {
+                            continue;
+                        }
+                        *ran = true;
+                        let targets = self.ports.detector.baseline_targets(&eco_project, tool);
+                        log.run_tool(&self.ports, &eco_project, Phase::Stop, tool, &targets);
+                    }
+                }
+                Err(err) => log.fail(format!("detecting external slop: {err}")),
+            }
+        }
+    }
+}
+
+fn root_ecosystems(project: &Project) -> Vec<Ecosystem> {
+    let mut ecosystems: BTreeSet<Ecosystem> = project
+        .manifests
+        .iter()
+        .map(|manifest| manifest.ecosystem)
+        .collect();
+    ecosystems.insert(project.ecosystem);
+    ecosystems.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -313,5 +346,86 @@ mod tests {
         };
         assert_eq!(w.calls(), ["pyscn ."]);
         assert_eq!(base.count(&Fingerprint::of(&existing)), 1);
+    }
+
+    #[test]
+    fn baseline_captures_all_external_slop_engines_in_mixed_ecosystem_repo() {
+        use hookah_domain::project::Manifest;
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::toolchain::Toolchain;
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/pyproject.toml")).unwrap());
+        w.slop_config.mode = SlopMode::Warn;
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Node),
+            Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])),
+        );
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        let preexisting = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("old.py", 3),
+            "dead code in old: unreachable_after_return",
+        )
+        .with_rule("pyscn/dead-code");
+        w.findings.insert("pyscn".into(), vec![preexisting.clone()]);
+
+        run(&w).unwrap();
+        let state = w.baseline_state("s");
+
+        let BaselineState::Ready(base) = state else {
+            panic!("expected ready baseline");
+        };
+        assert_eq!(w.calls(), ["polyscan .", "pyscn ."]);
+        assert_eq!(base.count(&Fingerprint::of(&preexisting)), 1);
+    }
+
+    #[test]
+    fn mixed_ecosystem_baseline_suppresses_preexisting_python_finding_on_comment_edit() {
+        use crate::usecases::check_session::CheckSession;
+        use crate::usecases::request::StopRequest;
+        use hookah_domain::project::Manifest;
+        use hookah_domain::session::{ChangedLines, LineRange};
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::toolchain::Toolchain;
+        use hookah_domain::verdict::{CheckStatus, Verdict};
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/pyproject.toml")).unwrap());
+        w.slop_config.mode = SlopMode::Block;
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Node),
+            Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])),
+        );
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        let preexisting = Finding::new(
+            CheckKind::Slop,
+            Severity::Error,
+            Location::line("old.py", 10),
+            "dead code in old: unreachable_after_return",
+        )
+        .with_rule("pyscn/dead-code");
+        w.findings.insert("pyscn".into(), vec![preexisting]);
+        run(&w).unwrap();
+        w.toolchain = Toolchain::new(vec![tool("pyscn", CheckKind::Slop)]);
+        w.files = vec!["/r/old.py".into()];
+        w.lines = ChangedLines::Ranges(vec![LineRange::new(1, 1).unwrap()]);
+        let stop_req = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&stop_req);
+
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert_eq!(detailed.checks[1].tool, "pyscn");
+        assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[1].findings_count, 0);
     }
 }

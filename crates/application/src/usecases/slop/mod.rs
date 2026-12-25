@@ -74,12 +74,14 @@ impl<'a> AuditSlop<'a> {
         if config.mode == SlopMode::Off {
             config.mode = SlopMode::Warn;
         }
-        let (score, mut files, mut findings, external_targets) = if request.changed {
-            self.changed(&project, &config)?
-        } else {
-            self.selected(&project, &request.paths, &config)?
-        };
-        let external = external::run_external(&self.ports, &project, &external_targets);
+        let (score, mut files, mut findings, external_targets, discovered_files) =
+            if request.changed {
+                self.changed(&project, &config)?
+            } else {
+                self.selected(&project, &request.paths, &config)?
+            };
+        let external =
+            external::run_external(&self.ports, &project, &external_targets, &discovered_files);
         files.sort_by(|a, b| {
             (Reverse(a.score), Reverse(a.sloc), &a.path).cmp(&(
                 Reverse(b.score),
@@ -132,7 +134,7 @@ impl<'a> AuditSlop<'a> {
         };
         let external_targets = touched.iter().cloned().map(ExternalTarget::File).collect();
         let (score, files, findings) = measure_project(measured, Some(&touched), config);
-        Ok((score, files, findings, external_targets))
+        Ok((score, files, findings, external_targets, Vec::new()))
     }
 
     fn selected(
@@ -163,9 +165,20 @@ impl<'a> AuditSlop<'a> {
                 .analyze_file(project, path, *is_test, config)?;
             let score = score_file(&file, &config.thresholds);
             let row = file_row(&file, score.index, file.findings.len());
-            return Ok((score, vec![row], file.findings, external_targets));
+            return Ok((
+                score,
+                vec![row],
+                file.findings,
+                external_targets,
+                Vec::new(),
+            ));
         }
         let measured = self.ports.slop.analyze_project(project, config)?;
+        let discovered_files: Vec<PathBuf> = measured
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
         let touched = (!targets.is_empty()).then(|| {
             measured
                 .files
@@ -180,11 +193,17 @@ impl<'a> AuditSlop<'a> {
                 .collect()
         });
         let (score, files, findings) = measure_project(measured, touched.as_ref(), config);
-        Ok((score, files, findings, external_targets))
+        Ok((score, files, findings, external_targets, discovered_files))
     }
 }
 
-type Measurement = (SlopScore, Vec<FileAudit>, Vec<Finding>, Vec<ExternalTarget>);
+type Measurement = (
+    SlopScore,
+    Vec<FileAudit>,
+    Vec<Finding>,
+    Vec<ExternalTarget>,
+    Vec<PathBuf>,
+);
 
 fn measure_project(
     mut measured: ProjectSlop,
@@ -733,5 +752,175 @@ mod tests {
             audit.external[0].detail.as_deref(),
             Some("external discovery failed")
         );
+    }
+
+    #[test]
+    fn audit_explicit_dot_directory_passes_dot_target_never_empty() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.slop_targets
+            .insert(".".into(), SlopTarget::Directory(PathBuf::new()));
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        let req = SlopRequest {
+            paths: vec![".".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+        assert_eq!(w.calls(), ["pyscn ."]);
+        assert_eq!(audit.external.len(), 1);
+        assert_eq!(audit.external[0].engine, "pyscn");
+        assert_eq!(audit.external[0].status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn audit_sub_directory_under_node_root_discovers_python_engine() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::project::Manifest;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/sub/pyproject.toml")).unwrap());
+        w.slop_targets
+            .insert("sub".into(), SlopTarget::Directory("sub".into()));
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Node),
+            Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)])),
+        );
+        w.external_slop_by_project.insert(
+            ("/r/sub".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        let req = SlopRequest {
+            paths: vec!["sub".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+        assert_eq!(w.calls(), ["pyscn ."]);
+        assert_eq!(audit.external.len(), 1);
+        assert_eq!(audit.external[0].engine, "pyscn");
+        assert_eq!(audit.external[0].status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn audit_sub_directory_with_python_files_under_node_root_discovers_local_pyscn() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.slop_project.files = vec![file("sub/old.py", 12)];
+        w.slop_targets
+            .insert("sub".into(), SlopTarget::Directory("sub".into()));
+        w.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), Ok(Toolchain::default()));
+        w.external_slop_by_project.insert(
+            ("/r/sub".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        let req = SlopRequest {
+            paths: vec!["sub".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+        assert_eq!(w.calls(), ["pyscn ."]);
+        assert_eq!(audit.external.len(), 1);
+        assert_eq!(audit.external[0].engine, "pyscn");
+    }
+
+    #[test]
+    fn audit_rebases_subproject_external_findings_to_audit_root() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::finding::{Location, Severity};
+        use hookah_domain::project::Manifest;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/sub/pyproject.toml")).unwrap());
+        w.slop_targets.insert(
+            "old.py".into(),
+            SlopTarget::File {
+                path: "old.py".into(),
+                is_test: false,
+            },
+        );
+        w.slop_targets.insert(
+            "sub/old.py".into(),
+            SlopTarget::File {
+                path: "sub/old.py".into(),
+                is_test: false,
+            },
+        );
+        let pyscn = Toolchain::new(vec![tool("pyscn", CheckKind::Slop)]);
+        w.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Python), Ok(pyscn.clone()));
+        w.external_slop_by_project
+            .insert(("/r/sub".into(), Ecosystem::Python), Ok(pyscn));
+        w.findings.insert(
+            "pyscn".into(),
+            vec![
+                Finding::new(
+                    CheckKind::Slop,
+                    Severity::Error,
+                    Location::line("old.py", 3),
+                    "dead code in old",
+                )
+                .with_rule("pyscn/dead-code"),
+            ],
+        );
+        let req = SlopRequest {
+            paths: vec!["old.py".into(), "sub/old.py".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+        let finding_paths: Vec<&Path> = audit
+            .external
+            .iter()
+            .flat_map(|report| report.findings.iter())
+            .map(|finding| finding.location.path.as_path())
+            .collect();
+
+        assert_eq!(
+            finding_paths,
+            [Path::new("old.py"), Path::new("sub/old.py")]
+        );
+    }
+
+    #[test]
+    fn changed_audit_skips_external_slop_when_only_unsupported_files_changed() {
+        use crate::ports::fakes::tool;
+        use hookah_domain::toolchain::{CheckKind, Toolchain};
+
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.files = vec!["/r/README.md".into()];
+        w.external_slop_by_project.insert(
+            ("/r".into(), Ecosystem::Python),
+            Ok(Toolchain::new(vec![tool("pyscn", CheckKind::Slop)])),
+        );
+        w.parse_results.insert(
+            "pyscn".into(),
+            Err(PortError::new("pyscn returned malformed JSON (exit 0)")),
+        );
+        let req = SlopRequest {
+            changed: true,
+            ..request()
+        };
+
+        let audit = AuditSlop::new(w.ports()).run(&req).unwrap();
+
+        assert!(w.calls().is_empty());
+        assert!(audit.external.is_empty());
     }
 }

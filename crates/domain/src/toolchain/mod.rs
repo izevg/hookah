@@ -17,6 +17,7 @@ pub struct Toolchain {
     tools: Vec<Tool>,
     missing: Vec<MissingTool>,
     notes: Vec<ToolNote>,
+    detection_error: Option<String>,
 }
 
 impl Toolchain {
@@ -26,6 +27,7 @@ impl Toolchain {
             tools,
             missing: vec![],
             notes: vec![],
+            detection_error: None,
         }
     }
 
@@ -41,10 +43,21 @@ impl Toolchain {
         self
     }
 
+    /// Records a primary ecosystem detection failure preserved alongside partial tools.
+    pub fn with_detection_error(mut self, error: impl Into<String>) -> Self {
+        self.detection_error = Some(error.into());
+        self
+    }
+
     /// Appends additional tools and missing-tool notices to this toolchain.
     pub fn extend(&mut self, tools: Vec<Tool>, missing: Vec<MissingTool>) {
         self.tools.extend(tools);
         self.missing.extend(missing);
+    }
+
+    /// Primary detection failure preserved when fallback tools were still discovered.
+    pub fn detection_error(&self) -> Option<&str> {
+        self.detection_error.as_deref()
     }
 
     /// Heads-ups about how the tools run. Use cases turn each into a non-blocking notice.
@@ -127,5 +140,14 @@ mod tests {
         assert!(!Toolchain::new(vec![tool("fmt", CheckKind::Format)]).is_empty());
         let missing = MissingTool::new("x", CheckKind::Lint, "h");
         assert!(!Toolchain::default().with_missing(vec![missing]).is_empty());
+    }
+
+    #[test]
+    fn detection_error_is_preserved_independently_of_tools() {
+        let toolchain = Toolchain::default().with_detection_error("cargo metadata failed");
+
+        let error = toolchain.detection_error();
+
+        assert_eq!(error, Some("cargo metadata failed"));
     }
 }

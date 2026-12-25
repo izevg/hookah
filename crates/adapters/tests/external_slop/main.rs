@@ -197,12 +197,13 @@ fn fake_polyscan_executable_runs_and_parses_through_ecosystems() {
         .run(&tool.command, &["src/app.ts".into()])
         .unwrap();
     let findings = eco.parse(&proj, tool, &output).unwrap();
+    let score = external_slop::health_score(tool, &output);
 
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].rule.as_deref(), Some("polyscan/complexity"));
     assert_eq!(findings[0].location.path, Path::new("src/app.ts"));
     assert_eq!(findings[0].location.line, Some(1));
-    assert_eq!(external_slop::health_score(tool, &output), Some(72));
+    assert_eq!(score, Some(72));
 }
 
 #[test]
@@ -267,9 +268,8 @@ fn rust_project_discovers_polyscan_even_when_cargo_metadata_fails() {
     assert_eq!(Path::new(&external_only.tools()[0].command.program), bin);
     assert_eq!(Path::new(&full.tools()[0].command.program), bin);
     assert!(
-        full.notes()
-            .iter()
-            .any(|note| note.text.contains("primary toolchain detection failed"))
+        full.detection_error()
+            .is_some_and(|err| err.contains("primary toolchain detection failed"))
     );
 }
 

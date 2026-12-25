@@ -98,8 +98,7 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
     let mut findings = input.prep.filter.apply(discrete);
     findings.extend(hotspots);
     let findings = input.policy.apply_waivers(Some("hookah-slop"), findings);
-    let regression =
-        snapshot.and_then(|before| regression_notice(before, &score, &input.config.thresholds));
+    let regression = unwaived_regression(snapshot, &score, input);
     let count = findings.len() + usize::from(regression.is_some());
     let record = if count == 0 {
         CheckRecord::pass("hookah-slop", CheckKind::Slop)
@@ -125,6 +124,23 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
         );
     }
     Some(score.index)
+}
+
+fn unwaived_regression(
+    snapshot: Option<&hookah_domain::slop::SlopSnapshot>,
+    score: &hookah_domain::slop::SlopScore,
+    input: &StopSlopInput<'_>,
+) -> Option<String> {
+    let message =
+        snapshot.and_then(|before| regression_notice(before, score, &input.config.thresholds))?;
+    let finding = Finding::new(
+        CheckKind::Slop,
+        Severity::Warning,
+        Location::file("."),
+        message,
+    )
+    .with_rule("slop/regression");
+    (!input.policy.is_waived(&finding, Some("hookah-slop"))).then_some(finding.message)
 }
 
 fn report_regression(

@@ -1,5 +1,7 @@
 //! Configuration and report types for external sloppiness analyzers (`pyscn`, `polyscan`).
 
+use std::path::Path;
+
 use crate::finding::Finding;
 use crate::project::Ecosystem;
 use crate::session::Phase;
@@ -50,6 +52,35 @@ impl ExternalSlopEngine {
             Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java => Some(Self::Polyscan),
             Ecosystem::Php => None,
         }
+    }
+
+    /// Returns whether this engine supports analyzing `path` based on its file extension.
+    pub fn supports_file(self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let ext = ext.to_ascii_lowercase();
+        let exts: &[&str] = match self {
+            Self::Pyscn => &["py", "pyi"],
+            Self::Polyscan => &[
+                "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "java", "go", "c", "cc", "cpp",
+                "cxx", "h", "hpp",
+            ],
+        };
+        exts.contains(&ext.as_str())
+    }
+
+    /// Filters explicit target paths to those supported by `tool_name`, preserving `"."` and
+    /// unknown tool names unchanged.
+    pub fn filter_targets(tool_name: &str, targets: &[String]) -> Vec<String> {
+        let Some(engine) = Self::from_name(tool_name) else {
+            return targets.to_vec();
+        };
+        targets
+            .iter()
+            .filter(|target| target.as_str() == "." || engine.supports_file(Path::new(target)))
+            .cloned()
+            .collect()
     }
 }
 
@@ -199,6 +230,22 @@ mod tests {
         );
 
         assert_eq!(support, (true, false, true, false));
+    }
+
+    #[test]
+    fn engine_supports_file_filters_by_supported_extensions() {
+        let support = (
+            ExternalSlopEngine::Pyscn.supports_file(Path::new("pkg/a.py")),
+            ExternalSlopEngine::Pyscn.supports_file(Path::new("pkg/a.pyi")),
+            ExternalSlopEngine::Pyscn.supports_file(Path::new("README.md")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.ts")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.rs")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.cpp")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("pkg/a.py")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("README.md")),
+        );
+
+        assert_eq!(support, (true, true, false, true, true, true, false, false));
     }
 
     #[test]

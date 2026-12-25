@@ -3018,3 +3018,32 @@ fn external_slop_strict_policy_fails_closed_on_exit_two_error() {
     assert_eq!(code, Some(1));
     assert_eq!(doc["verdict"], "fail");
 }
+
+#[cfg(unix)]
+#[test]
+fn external_slop_strict_check_preserves_broken_cargo_toml_detection_error() {
+    let clean_polyscan = "#!/bin/sh\ncat <<'EOF'\n{\"summary\":{\"health_score\":100,\"total_files\":1,\"analyzed_files\":1,\"skipped_files\":0},\"complexity\":{\"functions\":[]}}\nEOF\nexit 0\n";
+    let (f, path_env) = setup_polyscan_fixture(
+        "ext-slop-strict-broken-cargo",
+        "[slop]\nmode = \"warn\"\n[slop.external]\nphase = \"both\"\n[policy]\nmode = \"strict\"\n",
+        clean_polyscan,
+    );
+    f.write("Cargo.toml", "[package\nbroken");
+    let env = [("PATH", path_env.as_str())];
+
+    let checked = f.hookah_with(&["check", "src/lib.rs", "--json"], "", &env);
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&checked)).unwrap();
+    let file_doc = &doc["files"][0];
+    let polyscan = check_entry(file_doc, "polyscan");
+    let findings = file_doc["findings"].as_array().unwrap();
+
+    assert_eq!(checked.status.code(), Some(1), "{}", stdout(&checked));
+    assert_eq!(file_doc["verdict"], "fail");
+    assert_eq!(polyscan["status"], "pass");
+    assert!(findings.iter().any(|line| {
+        line.as_str().is_some_and(|text| {
+            text.contains("primary toolchain detection failed")
+                && text.contains("policy/strict-error")
+        })
+    }));
+}

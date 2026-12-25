@@ -27,9 +27,7 @@ use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{
-    CheckKind, MutationSelection, TestSelection, Tool, ToolNote, Toolchain,
-};
+use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
 
 use crate::config::env::{self, Host};
 use cache::{CacheConfig, Origin, detect_cached};
@@ -111,13 +109,9 @@ impl Ecosystems {
             }
             Err(err) if extra.tools.is_empty() && extra.missing.is_empty() => Err(err),
             Err(err) => {
-                let note = ToolNote::new(
-                    CheckKind::Lint,
-                    format!("primary toolchain detection failed: {err}"),
-                );
                 let toolchain = Toolchain::new(extra.tools)
                     .with_missing(extra.missing)
-                    .with_notes(vec![note]);
+                    .with_detection_error(format!("primary toolchain detection failed: {err}"));
                 Ok((toolchain, Origin::Off))
             }
         }

@@ -265,6 +265,7 @@ mod tests {
     #[test]
     fn json_defaults_to_all_file_rows_and_rounds_dimension_percentages() {
         let audit = audit();
+
         let rendered = report(&audit, true, None, false, 1);
         let doc: serde_json::Value = serde_json::from_str(&rendered).unwrap();
 
@@ -273,17 +274,25 @@ mod tests {
         assert_eq!(doc["files"][1]["is_test"], true);
         assert_eq!(doc["findings"].as_array().unwrap().len(), 2);
         assert_eq!(doc["findings"][1], "+2 more");
+        assert!(doc.get("external").is_none());
+    }
 
+    #[test]
+    fn json_top_caps_file_rows_while_preserving_findings() {
+        let audit = audit();
+
+        let default_doc: serde_json::Value =
+            serde_json::from_str(&report(&audit, true, None, false, 1)).unwrap();
         let capped: serde_json::Value =
             serde_json::from_str(&report(&audit, true, Some(1), true, 1)).unwrap();
+
         assert_eq!(
             capped["files"],
             json!([{
                 "path": "src/file00.rs", "score": 0, "sloc": 4, "max_cc": 1, "findings": 0, "is_test": false
             }])
         );
-        assert_eq!(capped["findings"], doc["findings"]);
-        assert!(doc.get("external").is_none());
+        assert_eq!(capped["findings"], default_doc["findings"]);
     }
 
     #[test]

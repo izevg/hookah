@@ -166,6 +166,9 @@ impl<'a> CheckSession<'a> {
             }
         };
         let mut log = RunLog::default();
+        if let Some(err) = toolchain.detection_error() {
+            log.fail(format!("detecting toolchain: {err}"));
+        }
         let prep = prepare_project(
             &self.ports,
             project,
@@ -1686,5 +1689,41 @@ mod tests {
         assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
         assert_eq!(detailed.checks[1].findings_count, 0);
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn stop_phase_strict_policy_waiver_suppresses_native_slop_regression() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopSnapshot, score_project};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.rules.complexity = false;
+        w.policy = CheckPolicy {
+            mode: PolicyMode::Strict,
+            waivers: vec![Waiver::rule("slop/*")],
+        };
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            sloc: 500,
+            escape_count: 100,
+            ..Default::default()
+        }];
+        let index = score_project(&w.slop_project, &w.slop_config.thresholds).index;
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+        );
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request);
+
+        assert!(index > w.slop_config.thresholds.max_index_delta);
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert!(detailed.outcome.notices.is_empty());
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Pass);
+        assert_eq!(detailed.checks[0].findings_count, 0);
     }
 }

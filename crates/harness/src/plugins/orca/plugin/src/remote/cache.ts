@@ -11,13 +11,19 @@ export type OrcaHost = {
   platform: string | null
 }
 
+export type HostDiscovery =
+  | { ok: true; hosts: OrcaHost[] }
+  | { ok: false; error: string }
+
 export type HostCache = {
-  getHosts(): OrcaHost[] | undefined
-  setHosts(hosts: OrcaHost[], ttlMs?: number): void
-  getBinary(hostKey: string, configuredPath: string): string | null
-  setBinary(hostKey: string, configuredPath: string, bin: string): void
-  getUnreachable(hostKey: string): string | null
-  setUnreachable(hostKey: string, reason: string): void
+  generation(): number
+  getHosts(): HostDiscovery | undefined
+  setHosts(discovery: HostDiscovery, generation?: number, ttlMs?: number): void
+  getBinary(hostKey: string, target: string, configuredPath: string): string | null
+  setBinary(hostKey: string, target: string, configuredPath: string, bin: string, generation?: number): void
+  getUnreachable(hostKey: string, target: string): string | null
+  setUnreachable(hostKey: string, target: string, reason: string, generation?: number): void
+  invalidateHost(hostKey: string, target: string, reason: string, generation?: number): void
   clear(): void
 }
 
@@ -31,47 +37,65 @@ function readFresh<T>(entry: Timed<T> | undefined, now: number): T | undefined {
   return entry !== undefined && now < entry.expiresAt ? entry.value : undefined
 }
 
+function readMapFresh(map: Map<string, Timed<string>>, key: string, now: number): string | null {
+  const value = readFresh(map.get(key), now)
+  if (value === undefined) {
+    map.delete(key)
+    return null
+  }
+  return value
+}
+
+function hostTargetKey(hostKey: string, target: string): string {
+  return `${hostKey}::${target}`
+}
+
+function binaryCacheKey(hostKey: string, target: string, configuredPath: string): string {
+  return `${hostTargetKey(hostKey, target)}\0${configuredPath}`
+}
+
 export function createHostCache(now: () => number = () => Date.now()): HostCache {
-  let hosts: Timed<OrcaHost[]> | undefined
+  let gen = 0
+  let hosts: Timed<HostDiscovery> | undefined
   const binaries = new Map<string, Timed<string>>()
   const unreachable = new Map<string, Timed<string>>()
 
-  const binaryKey = (hostKey: string, configuredPath: string) => `${hostKey}\0${configuredPath}`
-
   return {
-    getHosts(): OrcaHost[] | undefined {
+    generation: () => gen,
+    getHosts(): HostDiscovery | undefined {
       const value = readFresh(hosts, now())
       if (value === undefined) hosts = undefined
       return value
     },
-    setHosts(entries: OrcaHost[], ttlMs = HOST_LIST_TTL_MS): void {
-      hosts = { value: entries, expiresAt: now() + ttlMs }
+    setHosts(discovery: HostDiscovery, generation = gen, ttlMs = HOST_LIST_TTL_MS): void {
+      if (generation !== gen) return
+      hosts = { value: discovery, expiresAt: now() + ttlMs }
     },
-    getBinary(hostKey: string, configuredPath: string): string | null {
-      const key = binaryKey(hostKey, configuredPath)
-      const value = readFresh(binaries.get(key), now())
-      if (value === undefined) {
-        binaries.delete(key)
-        return null
+    getBinary(hostKey: string, target: string, configuredPath: string): string | null {
+      return readMapFresh(binaries, binaryCacheKey(hostKey, target, configuredPath), now())
+    },
+    setBinary(hostKey: string, target: string, configuredPath: string, bin: string, generation = gen): void {
+      if (generation !== gen) return
+      binaries.set(binaryCacheKey(hostKey, target, configuredPath), { value: bin, expiresAt: now() + BINARY_TTL_MS })
+      unreachable.delete(hostTargetKey(hostKey, target))
+    },
+    getUnreachable(hostKey: string, target: string): string | null {
+      return readMapFresh(unreachable, hostTargetKey(hostKey, target), now())
+    },
+    setUnreachable(hostKey: string, target: string, reason: string, generation = gen): void {
+      if (generation !== gen) return
+      unreachable.set(hostTargetKey(hostKey, target), { value: reason, expiresAt: now() + UNREACHABLE_TTL_MS })
+    },
+    invalidateHost(hostKey: string, target: string, reason: string, generation = gen): void {
+      if (generation !== gen) return
+      const prefix = `${hostTargetKey(hostKey, target)}\0`
+      for (const key of [...binaries.keys()]) {
+        if (key.startsWith(prefix)) binaries.delete(key)
       }
-      return value
-    },
-    setBinary(hostKey: string, configuredPath: string, bin: string): void {
-      binaries.set(binaryKey(hostKey, configuredPath), { value: bin, expiresAt: now() + BINARY_TTL_MS })
-      unreachable.delete(hostKey)
-    },
-    getUnreachable(hostKey: string): string | null {
-      const value = readFresh(unreachable.get(hostKey), now())
-      if (value === undefined) {
-        unreachable.delete(hostKey)
-        return null
-      }
-      return value
-    },
-    setUnreachable(hostKey: string, reason: string): void {
-      unreachable.set(hostKey, { value: reason, expiresAt: now() + UNREACHABLE_TTL_MS })
+      unreachable.set(hostTargetKey(hostKey, target), { value: reason, expiresAt: now() + UNREACHABLE_TTL_MS })
     },
     clear(): void {
+      gen++
       hosts = undefined
       binaries.clear()
       unreachable.clear()

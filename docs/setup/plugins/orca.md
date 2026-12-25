@@ -138,13 +138,14 @@ timeout) or from explicit **Remote hosts (SSH mapping)** overrides:
 
 - **Connected SSH hosts (`ssh:*`).** The plugin matches the worktree's `hostId` against connected
   SSH entries in `orca host list --json`, keeps same-host project siblings together, and shows an
-  `SSH: <target>` badge in the sidebar header. Disconnected SSH hosts report an actionable
-  diagnostic without spawning `ssh` unless overridden in **Remote hosts (SSH mapping)**.
+  `SSH: <target>` badge in the sidebar header. Disconnected SSH hosts always report an actionable
+  diagnostic without spawning `ssh`, even when a target is mapped in **Remote hosts (SSH mapping)**.
 - **Paired Orca environments.** When a focused workspace ID is absent from local `workspace.list`
-  and not handled by the WSL bridge, the plugin queries `orca worktree list --environment <selector> --json`,
-  keeps only rows owned locally by that server, matches strictly by exact workspace ID (never by
-  branch or display name), pairs the environment with a connected SSH host of the same name (or an
-  explicit `Remote hosts` mapping), and shows a `Remote: <name>` badge.
+  and is not matched by an explicit WSL host mapping or found in a default WSL distribution, the
+  plugin queries `orca worktree list --environment <selector> --json`, keeps only rows owned locally
+  by that server, matches strictly by exact workspace ID (never by branch or display name), pairs
+  the environment with a connected SSH host of the same name (or an explicit `Remote hosts` mapping
+  when no matching SSH host is reported disconnected), and shows a `Remote: <name>` badge.
 
 Remote commands run over non-interactive SSH (`ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- <target> ...`)
 with every remote path and argument POSIX-single-quoted and `$HOME/.local/bin` prepended to `PATH`.

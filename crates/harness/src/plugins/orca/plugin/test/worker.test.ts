@@ -65,7 +65,12 @@ async function setupWorker(
   listing = WORKTREES
 ) {
   const fake = fakeHookah(detection)
-  main.runner.exec = fake.exec
+  main.runner.exec = async (file, args, options) => {
+    if (file === 'orca' && args[0] === 'host') {
+      return { code: 0, stdout: JSON.stringify({ ok: true, result: { hosts: [] } }), stderr: '', failed: null }
+    }
+    return fake.exec(file, args, options)
+  }
   const host = mockHost({
     settings,
     results: {

@@ -100,6 +100,21 @@ test('disconnected SSH workspace shows Remote workspace callout on Slop and Work
   await verifyClean(view)
 })
 
+test('Slop tab with no worktree focused renders No local worktree focused instead of sloppiness unavailable', async () => {
+  const emptyList: WorktreeList = {
+    worktrees: [], focusedWorkspaceId: null, projectId: null, error: null, unsupportedWorkspace: null
+  }
+  const host = mockHost({ requests: { 'hookah.list': () => emptyList } })
+
+  const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'slop' } } })
+  const empty = view.find({ type: 'EmptyState', text: /No local worktree focused/ })
+  const unavailable = view.find({ type: 'EmptyState', text: /Sloppiness data unavailable/ })
+
+  assert.equal(empty !== null, true)
+  assert.equal(unavailable, null)
+  await verifyClean(view)
+})
+
 test('pressing Refresh sends refresh true to hookah.list', async () => {
   const inputs: unknown[] = []
   const host = mockHost({

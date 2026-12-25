@@ -9,8 +9,12 @@ import {
 
 function assertRejected(parsed: RemoteHostMapping, pattern: RegExp): void {
   assert.deepEqual(parsed.byHost, {})
-  assert.match(parsed.error ?? '', pattern)
+  assert.match(String(parsed.error), pattern)
 }
+
+const SAMPLE_HOSTS = [{
+  kind: 'ssh', id: 's1', name: 'box', selector: null, connected: true, connectionStatus: 'connected', platform: 'linux'
+}]
 
 test('parseRemoteHostMapping returns empty mapping for whitespace-only input', () => {
   const parsed = parseRemoteHostMapping('   ')
@@ -162,53 +166,78 @@ test('remoteCandidates tries an explicit POSIX path before hookah', () => {
   assert.deepEqual(bins, ['/usr/local/bin/hookah', 'hookah'])
 })
 
-test('HostCache returns cached hosts within TTL and expires after HOST_LIST_TTL_MS', () => {
+test('HostCache returns cached host discovery within TTL and expires after HOST_LIST_TTL_MS', () => {
   let clock = 1000
   const cache = createHostCache(() => clock)
-  const hosts = [{ kind: 'ssh', id: 's1', name: 'box', selector: null, connected: true, connectionStatus: 'connected', platform: 'linux' }]
-  cache.setHosts(hosts)
+  const discovery = { ok: true as const, hosts: SAMPLE_HOSTS }
+  cache.setHosts(discovery, cache.generation())
 
   const before = cache.getHosts()
   clock += HOST_LIST_TTL_MS
   const after = cache.getHosts()
 
-  assert.deepEqual(before, hosts)
+  assert.deepEqual(before, discovery)
   assert.equal(after, undefined)
 })
 
-test('HostCache isolates resolved binaries by hostKey and configured path', () => {
+test('HostCache isolates resolved binaries by hostKey, target, and configured path', () => {
   let clock = 1000
   const cache = createHostCache(() => clock)
-  cache.setBinary('ssh:a', 'hookah', '/home/a/.local/bin/hookah')
+  cache.setBinary('ssh:a', 'box-1', 'hookah', '/home/a/.local/bin/hookah', cache.generation())
 
-  const hit = cache.getBinary('ssh:a', 'hookah')
-  const otherHost = cache.getBinary('ssh:b', 'hookah')
-  const otherPath = cache.getBinary('ssh:a', '/opt/hookah')
+  const hit = cache.getBinary('ssh:a', 'box-1', 'hookah')
+  const otherHost = cache.getBinary('ssh:b', 'box-1', 'hookah')
+  const otherTarget = cache.getBinary('ssh:a', 'box-2', 'hookah')
+  const otherPath = cache.getBinary('ssh:a', 'box-1', '/opt/hookah')
   clock += BINARY_TTL_MS
-  const expired = cache.getBinary('ssh:a', 'hookah')
+  const expired = cache.getBinary('ssh:a', 'box-1', 'hookah')
 
-  assert.deepEqual([hit, otherHost, otherPath, expired], ['/home/a/.local/bin/hookah', null, null, null])
+  assert.deepEqual([hit, otherHost, otherTarget, otherPath, expired], ['/home/a/.local/bin/hookah', null, null, null, null])
 })
 
-test('HostCache caches unreachable diagnostics until UNREACHABLE_TTL_MS expires', () => {
+test('HostCache caches unreachable diagnostics by hostKey and target until UNREACHABLE_TTL_MS', () => {
   let clock = 5000
   const cache = createHostCache(() => clock)
-  cache.setUnreachable('ssh:slow', 'Connection timed out')
+  cache.setUnreachable('ssh:slow', 'slow-box', 'Connection timed out', cache.generation())
 
-  const cached = cache.getUnreachable('ssh:slow')
+  const cached = cache.getUnreachable('ssh:slow', 'slow-box')
+  const otherTarget = cache.getUnreachable('ssh:slow', 'fast-box')
   clock += UNREACHABLE_TTL_MS
-  const after = cache.getUnreachable('ssh:slow')
+  const after = cache.getUnreachable('ssh:slow', 'slow-box')
 
-  assert.deepEqual([cached, after], ['Connection timed out', null])
+  assert.deepEqual([cached, otherTarget, after], ['Connection timed out', null, null])
 })
 
-test('HostCache clear removes hosts, binaries, and unreachable entries', () => {
+test('HostCache clear removes entries and ignores stale generation writes', () => {
   const cache = createHostCache(() => 1000)
-  cache.setHosts([{ kind: 'ssh', id: 's1', name: 'box', selector: null, connected: true, connectionStatus: 'connected', platform: 'linux' }])
-  cache.setBinary('ssh:a', 'hookah', 'hookah')
-  cache.setUnreachable('ssh:b', 'timeout')
+  const staleGen = cache.generation()
+  cache.setHosts({ ok: true, hosts: SAMPLE_HOSTS }, staleGen)
+  cache.setBinary('ssh:a', 'box-1', 'hookah', 'hookah', staleGen)
+  cache.setUnreachable('ssh:b', 'box-2', 'timeout', staleGen)
 
   cache.clear()
+  cache.setHosts({ ok: false, error: 'stale error' }, staleGen)
+  cache.setBinary('ssh:a', 'box-1', 'hookah', '/stale/hookah', staleGen)
+  cache.setUnreachable('ssh:b', 'box-2', 'stale failure', staleGen)
+  cache.invalidateHost('ssh:a', 'box-1', 'stale drop', staleGen)
+  const hosts = cache.getHosts()
+  const bin = cache.getBinary('ssh:a', 'box-1', 'hookah')
+  const unreachableA = cache.getUnreachable('ssh:a', 'box-1')
+  const unreachableB = cache.getUnreachable('ssh:b', 'box-2')
 
-  assert.deepEqual([cache.getHosts(), cache.getBinary('ssh:a', 'hookah'), cache.getUnreachable('ssh:b')], [undefined, null, null])
+  assert.deepEqual([hosts, bin, unreachableA, unreachableB], [undefined, null, null, null])
+})
+
+test('HostCache invalidateHost clears cached binaries for that target and marks it unreachable', () => {
+  const cache = createHostCache(() => 1000)
+  const gen = cache.generation()
+  cache.setBinary('ssh:a', 'box-1', 'hookah', '/usr/bin/hookah', gen)
+  cache.setBinary('ssh:a', 'box-2', 'hookah', '/usr/bin/hookah', gen)
+
+  cache.invalidateHost('ssh:a', 'box-1', 'Connection lost', gen)
+  const droppedBin = cache.getBinary('ssh:a', 'box-1', 'hookah')
+  const droppedReason = cache.getUnreachable('ssh:a', 'box-1')
+  const siblingBin = cache.getBinary('ssh:a', 'box-2', 'hookah')
+
+  assert.deepEqual([droppedBin, droppedReason, siblingBin], [null, 'Connection lost', '/usr/bin/hookah'])
 })

@@ -31,7 +31,7 @@ import {
 } from './wsl/bridge'
 import { createHostCache, type HostCache } from './remote/cache'
 import { probeRemoteHookah, resolvePairedEnvironmentFocus, resolveRemoteHost } from './remote/router'
-import { lookupRemoteHost, parseRemoteHostMapping } from './remote/ssh'
+import { lookupRemoteHost, parseRemoteHostMapping, type RemoteHostMapping } from './remote/ssh'
 
 type Worktree = {
   id: string
@@ -129,13 +129,25 @@ function attachRemote(w: Worktree, target: string, hostKey: string, hostLabel: s
   return { ...w, remoteTarget: target, hostKey, hostLabel }
 }
 
-function pickWslDistro(mapping: WslMapping, hostId: string | null): string | null {
+type WorkspaceInfo = {
+  workspaceId: string
+  name: string
+  branch: string | null
+  hostId: string | null
+}
+
+type WslFocusResult =
+  | { kind: 'wsl'; distro: string; focus: Worktree; list: Worktree[] }
+  | { kind: 'not_found'; workspace: UnsupportedWorkspace }
+  | { kind: 'error'; workspace: UnsupportedWorkspace }
+
+function pickWslDistro(mapping: WslMapping, hostId: string | null): { distro: string; explicit: boolean } | null {
   if (mapping.error !== null || hostId === 'local') return null
   if (hostId !== null && Object.prototype.hasOwnProperty.call(mapping.byHost, hostId)) {
-    return mapping.byHost[hostId]
+    return { distro: mapping.byHost[hostId], explicit: true }
   }
   if (hostId !== null && hostId.startsWith('ssh:')) return null
-  return mapping.defaultDistro
+  return mapping.defaultDistro !== null ? { distro: mapping.defaultDistro, explicit: false } : null
 }
 
 function scanOrder(list: Worktree[], focus: Worktree | null): Worktree[] {
@@ -205,13 +217,62 @@ function errorMessage(error: unknown): string {
 function remoteWorkspaceInfo(
   remote: Worktree | null,
   ctx: { workspaceId: string; branch: string; displayName: string }
-): { workspaceId: string; name: string; branch: string | null; hostId: string | null } {
+): WorkspaceInfo {
   return {
     workspaceId: ctx.workspaceId,
     name: remote?.name ?? (ctx.displayName || ctx.workspaceId),
     branch: remote?.branch ?? (ctx.branch || null),
     hostId: remote?.hostId ?? null
   }
+}
+
+function remoteListForRow(
+  remoteWorktrees: Worktree[],
+  remoteRow: Worktree,
+  target: string,
+  hostKey: string,
+  hostLabel: string
+): FocusResult {
+  const sameHost = remoteWorktrees.filter((w) => w.hostId === remoteRow.hostId)
+  const list = siblingsOf(sameHost, remoteRow).map((w) => attachRemote(w, target, hostKey, hostLabel))
+  return { kind: 'remote', target, hostKey, focus: list[0], list }
+}
+
+async function resolveRemoteRow(
+  remoteWorktrees: Worktree[],
+  remoteRow: Worktree,
+  info: WorkspaceInfo,
+  remoteMapping: RemoteHostMapping,
+  cache: HostCache,
+  fallbackWorkspace: UnsupportedWorkspace | null
+): Promise<FocusResult> {
+  const resolved = await resolveRemoteHost(runner.exec, cache, remoteMapping, info.hostId)
+  if (resolved.kind === 'ssh' || resolved.kind === 'environment') {
+    return remoteListForRow(remoteWorktrees, remoteRow, resolved.target, resolved.hostKey, resolved.hostLabel)
+  }
+  if (resolved.kind === 'disconnected') return { kind: 'unsupported', workspace: { ...info, reason: resolved.reason } }
+  if (fallbackWorkspace !== null) return { kind: 'unsupported', workspace: fallbackWorkspace }
+  const reason = resolved.kind === 'error' ? resolved.reason : UNBRIDGED_REASON
+  return { kind: 'unsupported', workspace: { ...info, reason } }
+}
+
+async function resolvePairedFocus(
+  info: WorkspaceInfo,
+  remoteMapping: RemoteHostMapping,
+  cache: HostCache,
+  fallbackWorkspace: UnsupportedWorkspace | null
+): Promise<FocusResult> {
+  const paired = await resolvePairedEnvironmentFocus(runner.exec, cache, remoteMapping, info.workspaceId, info.hostId)
+  if (paired.kind === 'resolved') {
+    const { target, hostKey, hostLabel, focus: matchFocus, siblings } = paired.match
+    const focus = fromRemoteServerWorktree(matchFocus, info.hostId, target, hostKey, hostLabel)
+    const rest = siblings.map((entry) => fromRemoteServerWorktree(entry, info.hostId, target, hostKey, hostLabel))
+    return { kind: 'remote', target, hostKey, focus, list: [focus, ...rest] }
+  }
+  if (paired.kind === 'diagnostic') return { kind: 'unsupported', workspace: { ...info, reason: paired.reason } }
+  if (fallbackWorkspace !== null) return { kind: 'unsupported', workspace: fallbackWorkspace }
+  const reason = paired.kind === 'discovery_error' ? paired.reason : UNBRIDGED_REASON
+  return { kind: 'unsupported', workspace: { ...info, reason } }
 }
 
 async function resolveNonLocalFocus(
@@ -224,37 +285,31 @@ async function resolveNonLocalFocus(
   const remoteRow = findById(remoteWorktrees, ctx.workspaceId)
   const info = remoteWorkspaceInfo(remoteRow, ctx)
   const remoteMapping = parseRemoteHostMapping(cfg.remoteHosts)
-  const explicitSsh = info.hostId !== null ? lookupRemoteHost(remoteMapping, [info.hostId]) : null
-  if (explicitSsh !== null && remoteRow !== null && info.hostId !== null) {
-    const labelText = `SSH: ${explicitSsh}`
-    const sameHost = remoteWorktrees.filter((w) => w.hostId === remoteRow.hostId)
-    const list = siblingsOf(sameHost, remoteRow).map((w) => attachRemote(w, explicitSsh, info.hostId!, labelText))
-    return { kind: 'remote', target: explicitSsh, hostKey: info.hostId, focus: list[0], list }
-  }
-  const distro = pickWslDistro(parseWslMapping(cfg.wslDistro), info.hostId)
-  if (distro !== null) return resolveWslFocus(distro, info)
+  const wsl = pickWslDistro(parseWslMapping(cfg.wslDistro), info.hostId)
 
-  if (remoteRow !== null) {
-    const resolved = await resolveRemoteHost(runner.exec, cache, remoteMapping, info.hostId)
-    if (resolved.kind === 'ssh' || resolved.kind === 'environment') {
-      const sameHost = remoteWorktrees.filter((w) => w.hostId === remoteRow.hostId)
-      const list = siblingsOf(sameHost, remoteRow)
-        .map((w) => attachRemote(w, resolved.target, resolved.hostKey, resolved.hostLabel))
-      return { kind: 'remote', target: resolved.target, hostKey: resolved.hostKey, focus: list[0], list }
+  let fallbackWorkspace: UnsupportedWorkspace | null = null
+  if (wsl !== null) {
+    const hasExplicitRemote = remoteRow !== null && info.hostId !== null && lookupRemoteHost(remoteMapping, [info.hostId]) !== null
+    if (wsl.explicit || !hasExplicitRemote) {
+      const wslResult = await resolveWslFocus(wsl.distro, info)
+      if (wslResult.kind === 'wsl') return wslResult
+      if (wsl.explicit || wslResult.kind === 'error') return { kind: 'unsupported', workspace: wslResult.workspace }
+      fallbackWorkspace = wslResult.workspace
     }
-    const reason = resolved.kind === 'disconnected' ? resolved.reason : UNBRIDGED_REASON
-    return { kind: 'unsupported', workspace: { ...info, reason } }
   }
+  return remoteRow !== null
+    ? resolveRemoteRow(remoteWorktrees, remoteRow, info, remoteMapping, cache, fallbackWorkspace)
+    : resolvePairedFocus(info, remoteMapping, cache, fallbackWorkspace)
+}
 
-  const paired = await resolvePairedEnvironmentFocus(runner.exec, cache, remoteMapping, info.workspaceId, info.hostId)
-  if (paired.kind === 'resolved') {
-    const { target, hostKey, hostLabel, focus: matchFocus, siblings } = paired.match
-    const focus = fromRemoteServerWorktree(matchFocus, info.hostId, target, hostKey, hostLabel)
-    const rest = siblings.map((entry) => fromRemoteServerWorktree(entry, info.hostId, target, hostKey, hostLabel))
-    return { kind: 'remote', target, hostKey, focus, list: [focus, ...rest] }
-  }
-  const reason = paired.kind === 'diagnostic' ? paired.reason : UNBRIDGED_REASON
-  return { kind: 'unsupported', workspace: { ...info, reason } }
+function remoteFailureList(resolved: FocusResult, cache: HostCache): WorktreeList | null {
+  if (resolved.kind !== 'remote') return null
+  const unreachable = cache.getUnreachable(resolved.hostKey, resolved.target)
+  if (unreachable === null) return null
+  return emptyList({
+    workspaceId: resolved.focus.id, name: resolved.focus.name, branch: resolved.focus.branch,
+    hostId: resolved.focus.hostId, reason: unreachable
+  })
 }
 
 function launchNoticeBody(harness: string, scope: 'project' | 'user', name: string): string {
@@ -267,16 +322,13 @@ function processEnv(): Record<string, string | undefined> {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {}
 }
 
-async function resolveWslFocus(
-  distro: string,
-  workspace: { workspaceId: string; name: string; branch: string | null; hostId: string | null }
-): Promise<FocusResult> {
+async function resolveWslFocus(distro: string, workspace: WorkspaceInfo): Promise<WslFocusResult> {
   try {
     const entries = await listWslWorktrees(runner.exec, distro)
     const matched = matchWslWorktree(entries, workspace.workspaceId)
     if (matched === null) {
       return {
-        kind: 'unsupported',
+        kind: 'not_found',
         workspace: {
           ...workspace,
           reason: `Workspace was not found in WSL distribution ${distro}. Check the WSL distribution setting or map this host with hostId=Distro.`
@@ -288,7 +340,7 @@ async function resolveWslFocus(
     return { kind: 'wsl', distro, focus, list: [focus, ...siblings] }
   } catch (e) {
     return {
-      kind: 'unsupported',
+      kind: 'error',
       workspace: { ...workspace, reason: `Could not query WSL distribution ${distro}: ${errorMessage(e)}` }
     }
   }
@@ -321,7 +373,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   const settingUp = new Map<string, Promise<string>>()
   const told = new Set<string>()
   let statusRefresh = 0
-  let refreshingStatus = false
   let settingsWrites = 0
   let previousFocus: string | null | undefined
 
@@ -471,15 +522,15 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function refreshStatusBar(): Promise<void> {
     const sequence = ++statusRefresh
-    if (refreshingStatus) return
-    refreshingStatus = true
     const update = async (display: Label, tooltip: string) => {
       if (sequence !== statusRefresh) return
       await orca.host.call('statusBar.update', { id: 'status', ...display, tooltip: truncateTooltip(tooltip) })
     }
     try {
       const known = await listAllWorkspaces()
+      if (sequence !== statusRefresh) return
       const resolved = await focused(known)
+      if (sequence !== statusRefresh) return
       if (resolved.kind === 'none') {
         await update(label({ overall: null, problems: 0 }), 'hookah: no worktree focused')
         return
@@ -494,12 +545,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       await update(current.statusError === null ? label(current) : UNAVAILABLE_LABEL,
         formatStatusTooltip(summaries, 256, allTargets.length - summaries.length))
     } catch (e) {
+      if (sequence !== statusRefresh) return
       const message = errorMessage(e)
       orca.log(`status bar: ${message}`)
       await update(UNAVAILABLE_LABEL, message).catch(() => undefined)
-    } finally {
-      refreshingStatus = false
-      if (sequence !== statusRefresh) void refreshStatusBar()
     }
   }
 
@@ -663,7 +712,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { worktrees: resolved.list.map((w) => row(w, [])), ...scope, error: errorMessage(e) }
       }
       const rows = await mapWorktrees(resolved.list, (w, index) => index === 0 ? inspect(client, w) : readDiff(client, w))
-      return { worktrees: rows, ...scope, error: null }
+      return remoteFailureList(resolved, hostCache) ?? { worktrees: rows, ...scope, error: null }
     } catch (e) {
       return emptyList(null, errorMessage(e))
     }

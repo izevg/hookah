@@ -192,8 +192,8 @@ function SlopTab({ current, unsupported }: {
   current: WorktreeRow | null
   unsupported: UnsupportedWorkspace | null
 }) {
-  if (current === null && unsupported !== null) return <UnfocusedState unsupported={unsupported} />
-  return <Slop slop={current?.slop ?? { overall: null, changed: null }} />
+  if (current === null) return <UnfocusedState unsupported={unsupported} />
+  return <Slop slop={current.slop} />
 }
 
 function WorktreesTab({ worktrees, focusId, selectedId, unavailable, unsupported, onSelect }: {

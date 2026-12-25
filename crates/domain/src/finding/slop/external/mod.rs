@@ -309,4 +309,55 @@ mod tests {
 
         assert_eq!(gates, (true, true, false, false));
     }
+
+    #[test]
+    fn filter_targets_keeps_dot_and_supported_files_for_known_engine() {
+        let targets = vec![
+            ".".into(),
+            "src/lib.rs".into(),
+            "pkg/app.py".into(),
+            "README.md".into(),
+        ];
+
+        let filtered = ExternalSlopEngine::filter_targets("polyscan", &targets);
+
+        assert_eq!(filtered, vec![".".to_string(), "src/lib.rs".to_string()]);
+    }
+
+    #[test]
+    fn filter_targets_preserves_targets_for_unknown_tool() {
+        let targets = vec!["README.md".into(), "pkg/app.py".into()];
+
+        let filtered = ExternalSlopEngine::filter_targets("custom-tool", &targets);
+
+        assert_eq!(filtered, targets);
+    }
+
+    #[test]
+    fn phase_names_return_stable_lowercase_identifiers() {
+        let names = (
+            ExternalSlopPhase::Stop.name(),
+            ExternalSlopPhase::Both.name(),
+        );
+
+        assert_eq!(names, ("stop", "both"));
+    }
+
+    #[test]
+    fn phase_from_name_parses_known_values_and_rejects_unknown() {
+        let parsed = (
+            ExternalSlopPhase::from_name("stop"),
+            ExternalSlopPhase::from_name("both"),
+            ExternalSlopPhase::from_name("edit"),
+        );
+
+        assert_eq!(
+            parsed,
+            (
+                Some(ExternalSlopPhase::Stop),
+                Some(ExternalSlopPhase::Both),
+                None,
+            )
+        );
+    }
 }

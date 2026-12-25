@@ -1,5 +1,6 @@
 //! Stop-phase target preparation and sloppiness evaluation helpers for [`super::CheckSession`].
 
+pub(super) mod policy;
 pub(super) mod slop;
 
 use std::collections::BTreeSet;

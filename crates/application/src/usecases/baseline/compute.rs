@@ -496,4 +496,68 @@ mod tests {
         assert_eq!(detailed.checks[1].status, CheckStatus::Pass);
         assert_eq!(detailed.checks[1].findings_count, 0);
     }
+
+    #[test]
+    fn baseline_skips_external_slop_when_external_slop_is_disabled() {
+        use hookah_domain::slop::{FileSlop, SlopMode};
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.enabled = false;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.py".into(),
+            sloc: 10,
+            ..Default::default()
+        }];
+
+        let result = run(&w);
+
+        assert!(result.is_ok());
+        assert!(w.calls().is_empty());
+    }
+
+    #[test]
+    fn baseline_skips_external_slop_engine_when_discovered_files_lack_supported_extensions() {
+        use hookah_domain::slop::{FileSlop, SlopMode};
+
+        let mut w = World::new("/r/pyproject.toml", vec![tool("pyscn", CheckKind::Slop)]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/lib.rs".into(),
+            sloc: 10,
+            ..Default::default()
+        }];
+
+        let result = run(&w);
+
+        assert!(result.is_ok());
+        assert!(w.calls().is_empty());
+    }
+
+    #[test]
+    fn baseline_deduplicates_shared_external_slop_engine_across_ecosystems() {
+        use hookah_domain::project::Manifest;
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::toolchain::Toolchain;
+
+        let mut w = World::new("/r/package.json", vec![]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/Cargo.toml")).unwrap());
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/app.ts".into(),
+            sloc: 5,
+            ..Default::default()
+        }];
+        let polyscan = Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]));
+        w.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), polyscan.clone());
+        w.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Rust), polyscan);
+
+        let result = run(&w);
+
+        assert!(result.is_ok());
+        assert_eq!(w.calls(), ["polyscan ."]);
+    }
 }

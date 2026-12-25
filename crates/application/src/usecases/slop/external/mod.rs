@@ -65,10 +65,7 @@ fn run_project_external(
     state: &mut RunState,
 ) {
     let config = ctx.ports.slop.config_for(project);
-    if !config.external.enabled
-        || project_targets.is_empty()
-        || !has_supported_target(ctx, project, project_targets)
-    {
+    if !config.external.enabled || !has_supported_target(ctx, project, project_targets) {
         return;
     }
     match ctx.ports.detector.detect_external_slop(project) {

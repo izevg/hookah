@@ -18,19 +18,100 @@ export type SshOptions = {
   platform?: string
   controlPath?: string
   limit?: ConcurrencyLimiter
+  ensureControlDir?: (dir: string) => Promise<boolean>
 }
 
 export const MAX_SSH_CONCURRENCY = 3
-export const DEFAULT_CONTROL_PATH = '/tmp/hk-ssh-%C'
 
+const MAX_CONTROL_PATH_BYTES = 96
+const CONTROL_HASH_EXTRA_BYTES = 38
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/
 const SSH_DESTINATION = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const PORT_DIGITS = /^[1-9][0-9]{0,4}$/
 const WINDOWS_PATH = /^[A-Za-z]:[\\/]|^\\\\|\.exe$/i
 const REMOTE_PATH = '$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH'
 
+type NodeProcess = {
+  platform?: string
+  env?: Record<string, string | undefined>
+  getuid?: () => number
+}
+
+type FsStat = {
+  isDirectory: () => boolean
+  isSymbolicLink: () => boolean
+  uid: number
+  mode: number
+}
+
+type FsPromises = {
+  mkdir: (path: string, options: { recursive: boolean; mode: number }) => Promise<unknown>
+  lstat: (path: string) => Promise<FsStat>
+  chmod: (path: string, mode: number) => Promise<void>
+}
+
+function currentProcess(): NodeProcess | undefined {
+  return (globalThis as { process?: NodeProcess }).process
+}
+
 export function processPlatform(): string {
-  return (globalThis as { process?: { platform?: string } }).process?.platform ?? 'linux'
+  return currentProcess()?.platform ?? 'linux'
+}
+
+function processEnv(): Record<string, string | undefined> {
+  return currentProcess()?.env ?? {}
+}
+
+function processUid(): number | null {
+  const uid = currentProcess()?.getuid?.()
+  return typeof uid === 'number' && Number.isInteger(uid) && uid >= 0 ? uid : null
+}
+
+function cleanPosixDir(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  return trimmed.startsWith('/') && !CONTROL_CHARS.test(trimmed) ? trimmed : null
+}
+
+function fitsControlPath(template: string): boolean {
+  const bytes = encodeURIComponent(template).replace(/%[0-9A-F]{2}/g, 'x').length
+  return bytes + CONTROL_HASH_EXTRA_BYTES <= MAX_CONTROL_PATH_BYTES
+}
+
+/** Picks a private user-owned OpenSSH ControlPath template fitting within macOS sun_path limits. */
+export function defaultControlPath(
+  env: Record<string, string | undefined> = processEnv(),
+  uid: number | null = processUid()
+): string | null {
+  const xdg = cleanPosixDir(env.XDG_RUNTIME_DIR)
+  if (xdg !== null && fitsControlPath(`${xdg}/hk-%C`)) return `${xdg}/hk-%C`
+  const home = cleanPosixDir(env.HOME)
+  if (home !== null && fitsControlPath(`${home}/.cache/hk-ssh/%C`)) return `${home}/.cache/hk-ssh/%C`
+  if (uid !== null && Number.isInteger(uid) && uid >= 0 && fitsControlPath(`/tmp/hk-${uid}/%C`)) {
+    return `/tmp/hk-${uid}/%C`
+  }
+  return null
+}
+
+function isOwnedPrivateDir(stat: FsStat, uid: number): boolean {
+  return !stat.isSymbolicLink() && stat.isDirectory() && stat.uid === uid && (stat.mode & 0o777) === 0o700
+}
+
+/** Creates or verifies a non-symlink 0700 directory owned by `uid`; fails closed to `false`. */
+export async function ensurePrivateControlDir(dir: string, uid: number | null = processUid()): Promise<boolean> {
+  if (uid === null || cleanPosixDir(dir) === null) return false
+  try {
+    const specifier = 'node:fs'
+    const { promises: fs } = (await import(specifier)) as { promises: FsPromises }
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+    const first = await fs.lstat(dir)
+    if (first.isSymbolicLink() || !first.isDirectory() || first.uid !== uid) return false
+    if ((first.mode & 0o777) === 0o700) return true
+    await fs.chmod(dir, 0o700)
+    return isOwnedPrivateDir(await fs.lstat(dir), uid)
+  } catch {
+    return false
+  }
 }
 
 /** Caps concurrent async operations in FIFO order and always releases its slot. */
@@ -147,12 +228,24 @@ export function buildRemoteCommand(cwd: string, file: string, args: readonly str
   return `cd ${quotePosix(cwd)} && PATH="${REMOTE_PATH}" exec ${argv}`
 }
 
-function sshPrefixArgs(parsed: ParsedSshTarget, options?: SshOptions): string[] {
-  const platform = options?.platform ?? processPlatform()
-  const controlPath = options?.controlPath ?? DEFAULT_CONTROL_PATH
+function controlParentDir(controlPath: string): string | null {
+  const slash = controlPath.lastIndexOf('/')
+  return slash > 0 ? controlPath.slice(0, slash) : null
+}
+
+async function resolveControlPath(options: SshOptions = {}): Promise<string | null> {
+  const { platform = processPlatform(), controlPath, ensureControlDir = ensurePrivateControlDir } = options
+  // OpenSSH on Windows does not support Unix domain ControlPath sockets.
+  if (platform === 'win32') return null
+  if (controlPath !== undefined) return controlPath || null
+  const candidate = defaultControlPath()
+  const dir = candidate === null ? null : controlParentDir(candidate)
+  return dir !== null && await ensureControlDir(dir) ? candidate : null
+}
+
+function sshPrefixArgs(parsed: ParsedSshTarget, controlPath: string | null): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
-  if (platform !== 'win32') {
-    // OpenSSH on Windows does not support Unix domain ControlPath sockets.
+  if (controlPath !== null) {
     args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60')
   }
   args.push('-T')
@@ -165,10 +258,17 @@ function sshPrefixArgs(parsed: ParsedSshTarget, options?: SshOptions): string[] 
 export function sshExec(exec: Exec, target: string, options?: SshOptions): Exec {
   const parsed = parseSshTarget(target)
   if (parsed === null) throw new Error(`${INVALID_TARGET_ERROR} Got: ${target}`)
-  const prefix = sshPrefixArgs(parsed, options)
+  let prefixPromise: Promise<string[]> | undefined
+  const getPrefix = () => {
+    prefixPromise ??= resolveControlPath(options).then((controlPath) => sshPrefixArgs(parsed, controlPath))
+    return prefixPromise
+  }
   const limit = options?.limit
   return (file, args, { cwd, timeoutMs }) => {
-    const run = () => exec('ssh', [...prefix, buildRemoteCommand(cwd, file, args)], { cwd: '.', timeoutMs })
+    const run = async () => {
+      const prefix = await getPrefix()
+      return exec('ssh', [...prefix, buildRemoteCommand(cwd, file, args)], { cwd: '.', timeoutMs })
+    }
     return limit !== undefined ? limit(run) : run()
   }
 }

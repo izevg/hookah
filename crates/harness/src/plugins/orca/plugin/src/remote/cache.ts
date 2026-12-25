@@ -153,7 +153,8 @@ export function createHostCache(
     },
     clearUnreachable: () => {
       unreachable.clear()
-      if (hosts !== undefined && !hosts.value.ok) hosts = undefined
+      hosts = undefined
+      inFlightHosts.clear()
     },
     clear: () => {
       gen++

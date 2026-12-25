@@ -308,23 +308,24 @@ function isSshTransportFailure(result: ExecResult): boolean {
 }
 
 function trackedSshExec(
-  bridged: Exec,
+  rawBridged: Exec,
   cache: HostCache,
   target: string,
   hostKey: string,
   generation: number
 ): Exec {
-  return async (file, args, options) => {
+  const limit = cache.limitFor(target)
+  return (file, args, options) => limit(async () => {
     const blocked = cache.getUnreachable(hostKey, target)
     if (blocked !== null) return { code: 255, stdout: '', stderr: '', failed: blocked }
-    const result = await bridged(file, args, options)
+    const result = await rawBridged(file, args, options)
     if (isSshTransportFailure(result)) {
       const reason = transportFailureMessage(target, result)
       cache.invalidateHost(hostKey, target, reason, generation)
       return { ...result, failed: reason }
     }
     return result
-  }
+  })
 }
 
 async function probeRemoteBinary(
@@ -364,16 +365,18 @@ export async function probeRemoteHookah(
   if (blocked !== null) throw new Error(blocked)
 
   const generation = cache.generation()
-  const bridged = sshExec(exec, target, { limit: cache.limitFor(target) })
-  const tracked = trackedSshExec(bridged, cache, target, hostKey, generation)
+  const rawBridged = sshExec(exec, target)
+  const tracked = trackedSshExec(rawBridged, cache, target, hostKey, generation)
   const cachedBin = cache.getBinary(hostKey, target, configuredHookahPath)
   if (cachedBin !== null) return hookahClient(tracked, cachedBin, { verifyRoot: true })
 
+  const limit = cache.limitFor(target)
+  const probeBridged: Exec = (file, args, options) => limit(() => rawBridged(file, args, options))
   const bin = await cache.dedupeProbe(
     hostKey,
     target,
     configuredHookahPath,
-    (probeGen) => probeRemoteBinary(bridged, cache, target, hostKey, configuredHookahPath, probeGen)
+    (probeGen) => probeRemoteBinary(probeBridged, cache, target, hostKey, configuredHookahPath, probeGen)
   )
   return hookahClient(tracked, bin, { verifyRoot: true })
 }

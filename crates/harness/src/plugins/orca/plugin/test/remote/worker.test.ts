@@ -33,12 +33,10 @@ const HOSTS_JSON = hostsJson([SSH_ONLINE_HOST, SSH_OFFLINE_HOST, ENV_ONLINE_HOST
 const OFFLINE_ENV_HOSTS_JSON = hostsJson([SSH_OFFLINE_HOST, ENV_OFFLINE_HOST])
 const ENV_LIST_JSON = JSON.stringify({
   ok: true,
-  result: {
-    worktrees: [
-      { id: `repo-a::${REMOTE_MAIN}`, repoId: 'repo-a', displayName: 'main', branch: 'refs/heads/main', path: REMOTE_MAIN, hostId: 'local' },
-      { id: `repo-a::${REMOTE_FIX}`, repoId: 'repo-a', displayName: 'fix', branch: 'refs/heads/fix', path: REMOTE_FIX, hostId: 'local' }
-    ]
-  }
+  result: { worktrees: [
+    { id: `repo-a::${REMOTE_MAIN}`, repoId: 'repo-a', displayName: 'main', branch: 'refs/heads/main', path: REMOTE_MAIN, hostId: 'local' },
+    { id: `repo-a::${REMOTE_FIX}`, repoId: 'repo-a', displayName: 'fix', branch: 'refs/heads/fix', path: REMOTE_FIX, hostId: 'local' }
+  ] }
 })
 
 const CHECK_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'check', '--changed', '--root', REMOTE_MAIN)
@@ -369,9 +367,27 @@ test('manual refresh clears unreachable SSH cache and retries immediately while 
   await worker.deactivate()
 
   assert.match(String(failed.unsupportedWorkspace?.reason), /Connection reset by peer/)
-  assert.equal(cached.unsupportedWorkspace?.reason, failed.unsupportedWorkspace?.reason)
-  assert.equal(sshCallsWithoutRefresh, 0)
+  assert.deepEqual([cached.unsupportedWorkspace?.reason, sshCallsWithoutRefresh], [failed.unsupportedWorkspace?.reason, 0])
   assert.deepEqual([recovered.focusedWorkspaceId, recovered.unsupportedWorkspace, recovered.worktrees[0].overall], ['rem-1', null, 'pass'])
+})
+
+test('manual refresh clears cached disconnected host discovery and loads reconnected SSH worktree', async () => {
+  const disconnected = { ...SSH_ONLINE_HOST, connected: false, connectionStatus: 'disconnected' }
+  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN, standing: 'pass', changedIndex: 1 }, { path: REMOTE_FIX }])
+  table.set('orca host list --json', okResult(hostsJson([disconnected])))
+  const { worker, calls } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
+  const before = await worker.request('hookah.list')
+  table.set('orca host list --json', okResult(hostsJson([SSH_ONLINE_HOST])))
+  calls.length = 0
+
+  const stillCached = await worker.request('hookah.list', {})
+  const refreshed = await worker.request('hookah.list', { refresh: true })
+  await worker.deactivate()
+
+  assert.match(String(before.unsupportedWorkspace?.reason), /strana-immers is disconnected/)
+  assert.equal(stillCached.unsupportedWorkspace?.reason, before.unsupportedWorkspace?.reason)
+  assert.equal(calls.includes('orca host list --json'), true)
+  assert.deepEqual([refreshed.focusedWorkspaceId, refreshed.unsupportedWorkspace, refreshed.worktrees[0].overall], ['rem-1', null, 'pass'])
 })
 
 test('hookah.status reports healthy local worktree even when remote SSH probe fails', async () => {

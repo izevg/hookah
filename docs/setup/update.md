@@ -117,13 +117,90 @@ every project.
 - **Integrity.** The archive's SHA-256 must equal the entry in the release's `SHA256SUMS`, which is
   downloaded from the same release, before a byte is extracted. Only the executable is read from the
   archive, in memory, never by a path from the archive.
+- **Build provenance.** Releases built by the updated release workflow generate GitHub Artifact
+  Attestations for every `hookah-*` archive and `SHA256SUMS` via `actions/attest-build-provenance`.
+  You can verify an archive with the GitHub CLI before extracting or running it:
+  `gh attestation verify hookah-<version>-<target>.tar.gz --repo izevg/hookah`.
+  Releases published before this workflow change do not carry attestations.
 - **No half-updates.** Every step leaves the installed binary untouched when it fails, and the new
   binary must run and report the expected version before it replaces anything.
 - **What it cannot give you.** `SHA256SUMS` comes from the same place as the archive, so the checksum
-  catches a corrupted or truncated download, not a compromised release. Trust rests on GitHub and the
-  repository's release process, as it does for the installer script. If that is not enough for you,
-  opt out and install from a source you verify.
+  catches a corrupted or truncated download, not a compromised release. Build provenance attests
+  which GitHub Actions workflow and commit produced the archive, and self-update does not run
+  `gh attestation verify` automatically. Provenance does not audit the source code itself, and trust
+  still rests on GitHub and the repository's release process. If that is not enough for you, opt out
+  and build from source.
 - **No tokens, no telemetry.** Requests carry no credentials and no machine identifiers, only a
   `hookah/<version>` user agent.
+
+## Verifiable install without curl-to-shell
+
+If you prefer not to pipe a remote script directly into a shell, use one of the options below.
+
+### Pin a release version
+
+The installer scripts accept a specific version instead of resolving `latest`:
+
+```sh
+# Linux and macOS
+curl -fsSL https://izevg.github.io/hookah/install.sh | sh -s -- --version X.Y.Z
+# or with an environment variable
+HOOKAH_VERSION=X.Y.Z curl -fsSL https://izevg.github.io/hookah/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+$env:HOOKAH_VERSION = 'X.Y.Z'
+irm https://izevg.github.io/hookah/install.ps1 | iex
+```
+
+### Download and verify manually
+
+Download the archive for your platform and `SHA256SUMS` from
+`https://github.com/izevg/hookah/releases/tag/vX.Y.Z`, check the digest, and verify GitHub build
+provenance before extracting the binary:
+
+```sh
+VERSION="X.Y.Z"
+TARGET="aarch64-apple-darwin" # pick your target from the table above
+ARCHIVE="hookah-${VERSION}-${TARGET}.tar.gz"
+BASE="https://github.com/izevg/hookah/releases/download/v${VERSION}"
+
+curl -fsSLO "${BASE}/${ARCHIVE}"
+curl -fsSLO "${BASE}/SHA256SUMS"
+
+# Verify SHA-256 checksum (Linux: sha256sum, macOS: shasum)
+grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -
+# macOS alternative:
+grep " ${ARCHIVE}\$" SHA256SUMS | shasum -a 256 -c -
+
+# Verify GitHub build provenance (requires GitHub CLI; releases with attestations)
+gh attestation verify "${ARCHIVE}" --repo izevg/hookah
+
+tar -xzf "${ARCHIVE}"
+install -m 755 "hookah-${VERSION}-${TARGET}/hookah" "$HOME/.local/bin/hookah"
+```
+
+### Build from source
+
+With a Rust toolchain installed, build a tagged release directly from Git:
+
+```sh
+cargo install --git https://github.com/izevg/hookah --tag vX.Y.Z --locked hookah
+```
+
+Cargo installs development builds with version `0.0.0` under `~/.cargo/bin`, so self-update stays
+disabled automatically.
+
+### Disable automatic updates
+
+To turn off background update checks and installs for any install method, set `HOOKAH_NO_UPDATE=1`
+in your environment or configure `~/.config/hookah/config.toml` as shown in [Opting out](#opting-out):
+
+```toml
+[update]
+check = false # disable checks and installs
+auto = false  # or set check = true and auto = false to notify only
+```
 
 To remove the state file, see [Uninstall](uninstall.md#where-things-live).

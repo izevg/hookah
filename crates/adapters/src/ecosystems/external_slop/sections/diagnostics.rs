@@ -88,7 +88,7 @@ fn summary_skip_error(doc: &Value) -> Option<String> {
 fn is_fatal_diagnostic(entry: &Value) -> bool {
     if let Some(code) = string_field(entry, &["code", "kind", "type"]) {
         let lower = code.to_ascii_lowercase();
-        if lower == "parse_error" || lower == "fatal" || lower.ends_with("_error") {
+        if lower == "fatal" || lower.ends_with("_error") {
             return true;
         }
     }

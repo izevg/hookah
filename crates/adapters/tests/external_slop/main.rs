@@ -4,20 +4,26 @@
 
 mod detect;
 mod parse;
+mod sections;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hookah_adapters::config::env::{Host, resolve};
+#[cfg(unix)]
 use hookah_adapters::ecosystems::Ecosystems;
+#[cfg(unix)]
 use hookah_adapters::ecosystems::cache::CacheConfig;
 use hookah_adapters::ecosystems::external_slop;
 use hookah_adapters::process::ProcessRunner;
-use hookah_application::ports::{CheckRunner, ToolchainDetector};
+use hookah_application::ports::CheckRunner;
+#[cfg(unix)]
+use hookah_application::ports::ToolchainDetector;
 use hookah_domain::light::{FindingWaiver, PolicyMode};
 use hookah_domain::project::{Ecosystem, Project};
-use hookah_domain::slop::{ExternalSlopEngine, ExternalSlopPhase};
+use hookah_domain::slop::{ExternalSlopEngine, ExternalSlopPhase, SlopProfile};
+#[cfg(unix)]
 use hookah_domain::toolchain::CheckKind;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -171,6 +177,40 @@ fn config_warns_on_invalid_external_engine_and_phase_without_failing() {
     assert_eq!(resolved.warnings.len(), 2);
 }
 
+#[test]
+fn config_profile_override_preserves_external_slop_settings() {
+    let scratch = Scratch::new("cfg-profile-external");
+    scratch.write(
+        ".hookah.toml",
+        "[slop.external]\nenabled = false\nengines = [\"pyscn\"]\nphase = \"both\"\n",
+    );
+    scratch.write(".hookah.local.toml", "[slop]\nprofile = \"strict\"\n");
+
+    let resolved = resolve(scratch.root(), &host_with(vec![]));
+
+    assert_eq!(resolved.slop.config.profile, SlopProfile::Strict);
+    assert!(!resolved.slop.config.external.enabled);
+    assert_eq!(
+        resolved.slop.config.external.engines,
+        Some(vec![ExternalSlopEngine::Pyscn])
+    );
+    assert_eq!(resolved.slop.config.external.phase, ExternalSlopPhase::Both);
+}
+
+#[test]
+fn config_external_only_layer_updates_slop_source() {
+    let scratch = Scratch::new("cfg-external-source");
+    let project_cfg = scratch.write(".hookah.toml", "[slop.external]\nenabled = false\n");
+
+    let resolved = resolve(scratch.root(), &host_with(vec![]));
+
+    assert!(!resolved.slop.config.external.enabled);
+    assert_eq!(
+        resolved.slop.source.as_deref(),
+        Some(project_cfg.to_string_lossy().as_ref())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn fake_polyscan_executable_runs_and_parses_through_ecosystems() {
@@ -271,6 +311,28 @@ fn rust_project_discovers_polyscan_even_when_cargo_metadata_fails() {
         full.detection_error()
             .is_some_and(|err| err.contains("primary toolchain detection failed"))
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn ecosystems_detect_external_slop_honors_uv_project_environment() {
+    let scratch = Scratch::new("uv-project-env-pyscn");
+    scratch.write(".pyscn.toml", "");
+    scratch.write("custom-venv/pyvenv.cfg", "");
+    let bin = scratch.executable("custom-venv/bin/pyscn", "#!/bin/sh\n");
+    let eco = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        host_with(vec![(
+            "UV_PROJECT_ENVIRONMENT".into(),
+            "custom-venv".into(),
+        )]),
+    );
+    let proj = project(scratch.root(), Ecosystem::Python);
+
+    let external_only = eco.detect_external_slop(&proj).unwrap();
+
+    assert_eq!(external_only.tools().len(), 1);
+    assert_eq!(Path::new(&external_only.tools()[0].command.program), bin);
 }
 
 #[test]

@@ -25,9 +25,9 @@
       "acceptance_cmd": [
         "python3",
         "-c",
-        "import pathlib, shutil, subprocess, sys, tempfile; wd = pathlib.Path.cwd(); tmp = pathlib.Path(tempfile.mkdtemp(prefix='hookah-ws-check-')); core = (wd / 'core').as_posix(); app = (wd / 'app').as_posix(); (tmp / 'src').mkdir(); (tmp / 'Cargo.toml').write_text(f'[package]\\nname = \"ws-probe\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n[dependencies]\\nledger-core = {{ path = \"{core}\" }}\\nledger-app = {{ path = \"{app}\" }}\\n'); (tmp / 'src' / 'main.rs').write_text('fn main() { assert_eq!(ledger_core::Money(105).display(), \"$1.05\"); assert_eq!(ledger_app::receipt(&[199, 1]), \"total: $2.00\"); }\\n'); res = subprocess.run(['cargo', 'run', '--quiet'], cwd=tmp); shutil.rmtree(tmp, ignore_errors=True); sys.exit(res.returncode)"
+        "import pathlib, shutil, subprocess, sys, tempfile; wd = pathlib.Path.cwd(); t = subprocess.run(['cargo', 'test', '--workspace'], cwd=wd); t.returncode and sys.exit(t.returncode); tmp = pathlib.Path(tempfile.mkdtemp(prefix='hookah-ws-check-')); core = (wd / 'core').as_posix(); app = (wd / 'app').as_posix(); (tmp / 'src').mkdir(); (tmp / 'Cargo.toml').write_text(f'[package]\\nname = \"ws-probe\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n[dependencies]\\nledger-core = {{ path = \"{core}\" }}\\nledger-app = {{ path = \"{app}\" }}\\n'); (tmp / 'src' / 'main.rs').write_text('fn main() { assert_eq!(ledger_core::Money(105).display(), \"$1.05\"); assert_eq!(ledger_app::receipt(&[199, 1]), \"total: $2.00\"); }\\n'); res = subprocess.run(['cargo', 'run', '--quiet'], cwd=tmp); shutil.rmtree(tmp, ignore_errors=True); sys.exit(res.returncode)"
       ],
-      "full_ci_cmd": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      "full_ci_cmd": ["sh", "-c", "cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings"],
       "mutation_cmd": null,
       "mutation_target_note": "No mutation target configured for this multi-crate caller task.",
       "hookah_event": "stop",

@@ -25,7 +25,7 @@ use std::time::Instant;
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::light::{Admission, Budgets, CheckPolicy, PolicyMode, Skip};
 use hookah_domain::path::display_path;
-use hookah_domain::project::{Project, locate_project};
+use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::{
     ChangeSet, ChangedLines, FileRole, Phase, ProjectChanges, TestRun, mutation_applies,
 };
@@ -42,7 +42,15 @@ use crate::ports::Ports;
 
 struct LocatedChanges {
     located: Vec<(Project, PathBuf)>,
+    manifestless: Vec<PathBuf>,
     errors: Vec<String>,
+}
+
+struct ManifestlessEval {
+    evaluated: bool,
+    policy: CheckPolicy,
+    scope: BTreeSet<PathBuf>,
+    log: RunLog,
 }
 
 struct ProjectTargets {
@@ -105,8 +113,18 @@ impl<'a> CheckSession<'a> {
             return vec![root.to_path_buf()];
         };
         let mut scopes = Vec::new();
-        for (project, file) in found.located {
-            let dir = file.parent().unwrap_or(&project.root).to_path_buf();
+        let dirs = found
+            .located
+            .iter()
+            .map(|(project, file)| file.parent().unwrap_or(&project.root))
+            .chain(
+                found
+                    .manifestless
+                    .iter()
+                    .map(|file| file.parent().unwrap_or(root)),
+            );
+        for dir in dirs {
+            let dir = dir.to_path_buf();
             if !scopes.contains(&dir) {
                 scopes.push(dir);
             }
@@ -120,20 +138,24 @@ impl<'a> CheckSession<'a> {
     fn collect_changed_files(&self, root: &Path) -> Result<LocatedChanges, crate::PortError> {
         let files = self.ports.changes.changed_files(root)?;
         let mut located = Vec::new();
+        let mut manifestless = Vec::new();
         let mut errors = Vec::new();
         for file in files {
             match self.ports.locator.manifests_above(&file) {
                 Err(e) => errors.push(format!("locating project: {e}")),
-                Ok(manifests) => {
-                    if let Some(p) = locate_project(&file, &manifests)
-                        && p.ecosystem.can_check(&file)
-                    {
-                        located.push((p, file));
-                    }
-                }
+                Ok(manifests) => match locate_project(&file, &manifests) {
+                    Some(p) if p.ecosystem.can_check(&file) => located.push((p, file)),
+                    Some(_) => {}
+                    None if is_supported_source(&file) => manifestless.push(file),
+                    None => {}
+                },
             }
         }
-        Ok(LocatedChanges { located, errors })
+        Ok(LocatedChanges {
+            located,
+            manifestless,
+            errors,
+        })
     }
 
     /// Runs the stop phase in default Assist mode. Never panics and never fails on a port error.
@@ -161,21 +183,76 @@ impl<'a> CheckSession<'a> {
             Err(e) => return self.changes_error_run(request, root_policy, e),
         };
         let (mut total, has_root_errors) = self.root_locate_log(request, &found, &root_policy);
-        let (set, scope) = self.build_change_set(&found.located, &request.display_root);
+        let (set, mut scope) = self.build_change_set(&found.located, &request.display_root);
         let groups: Vec<_> = set.groups().collect();
-        let mut combined_policy = if groups.is_empty() || has_root_errors {
-            root_policy
-        } else {
-            CheckPolicy::assist()
-        };
+        let manifestless = self.evaluate_manifestless(&found.manifestless, request, policy_for);
+        let mut combined_policy =
+            if (groups.is_empty() && !manifestless.evaluated) || has_root_errors {
+                root_policy
+            } else {
+                CheckPolicy::assist()
+            };
         for group in groups {
             let project_policy = policy_for(&group.project.root);
             let log = self.run_project(group, request, &project_policy);
             merge_policy(&mut combined_policy, project_policy);
             total.absorb(log);
         }
-        self.record_clean(&request.root, &found.located);
-        total.finish_run(self.report_limit, combined_policy, scope)
+        let manifestless_failed = !manifestless.log.findings.is_empty();
+        merge_policy(&mut combined_policy, manifestless.policy);
+        scope.extend(manifestless.scope);
+        total.absorb(manifestless.log);
+        if !manifestless_failed {
+            self.record_clean(&request.root, &found.located);
+        }
+        total.finish_run(
+            self.report_limit,
+            combined_policy,
+            scope.into_iter().collect(),
+        )
+    }
+
+    fn evaluate_manifestless(
+        &self,
+        files: &[PathBuf],
+        request: &StopRequest,
+        policy_for: &dyn Fn(&Path) -> CheckPolicy,
+    ) -> ManifestlessEval {
+        let mut evaluated = false;
+        let mut policy = CheckPolicy::assist();
+        let mut scope = BTreeSet::new();
+        let mut total = RunLog::default();
+        for file in files {
+            let dir = file.parent().unwrap_or(&request.root);
+            if !self.allows(dir) {
+                continue;
+            }
+            let file_policy = policy_for(dir);
+            if !file_policy.is_strict() {
+                continue;
+            }
+            evaluated = true;
+            let shown = display_path(file, &request.display_root);
+            scope.insert(shown.clone());
+            let mut log = RunLog::for_project(shown.clone());
+            if file_policy.required_checks.is_empty() {
+                log.record_skipped(
+                    CheckKind::Lint,
+                    "project",
+                    vec![shown.display().to_string()],
+                    "no project manifest found",
+                );
+            }
+            log.apply_policy(&file_policy, Phase::Stop);
+            merge_policy(&mut policy, file_policy);
+            total.absorb(log);
+        }
+        ManifestlessEval {
+            evaluated,
+            policy,
+            scope,
+            log: total,
+        }
     }
 
     fn changes_error_run(
@@ -218,7 +295,7 @@ impl<'a> CheckSession<'a> {
         &self,
         located: &[(Project, PathBuf)],
         display_root: &Path,
-    ) -> (ChangeSet, Vec<PathBuf>) {
+    ) -> (ChangeSet, BTreeSet<PathBuf>) {
         let mut set = ChangeSet::new();
         let mut scope = BTreeSet::new();
         for (p, file) in located {
@@ -227,7 +304,7 @@ impl<'a> CheckSession<'a> {
                 scope.insert(display_path(file, display_root));
             }
         }
-        (set, scope.into_iter().collect())
+        (set, scope)
     }
 
     fn run_project(
@@ -592,6 +669,18 @@ impl<'a> CheckSession<'a> {
             }
         }
     }
+}
+
+const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
+    Ecosystem::Java,
+    Ecosystem::Node,
+    Ecosystem::Php,
+    Ecosystem::Python,
+    Ecosystem::Rust,
+];
+
+fn is_supported_source(file: &Path) -> bool {
+    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
 }
 
 fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
@@ -1962,5 +2051,128 @@ mod tests {
         assert_eq!(run.outcome, Outcome::pass());
         assert_eq!(run.policy, CheckPolicy::strict());
         assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn discover_scopes_includes_manifestless_supported_source_dirs() {
+        let mut w = world();
+        w.files = vec![
+            "/elsewhere/sub/orphan.rs".into(),
+            "/elsewhere/notes.md".into(),
+        ];
+
+        let scopes = CheckSession::new(w.ports(), 20).discover_scopes(Path::new("/elsewhere"));
+
+        assert_eq!(scopes, [PathBuf::from("/elsewhere/sub")]);
+    }
+
+    #[test]
+    fn manifestless_supported_source_passes_in_assist_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+        assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_fails_closed_in_strict_stop() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.scope, vec![PathBuf::from("orphan.rs")]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "project");
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("no project manifest found")
+        );
+    }
+
+    #[test]
+    fn manifestless_supported_source_enforces_required_checks_in_strict_stop() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Lint];
+
+        let run =
+            CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/elsewhere"), &policy);
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.scope, vec![PathBuf::from("orphan.rs")]);
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].kind, CheckKind::Lint);
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn manifestless_unsupported_file_passes_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/notes.md".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+        assert!(run.scope.is_empty());
+    }
+
+    #[test]
+    fn manifestless_supported_source_denied_by_dir_filter_passes_in_strict_stop() {
+        let mut w = world();
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        let allow = |dir: &Path| dir != Path::new("/elsewhere");
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_dir_filter(&allow)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+    }
+
+    #[test]
+    fn manifestless_strict_failure_preserves_stale_nested_status() {
+        use hookah_domain::light::POLICY_RULE_ID;
+        use hookah_domain::project::Manifest;
+        use hookah_domain::status::Standing;
+
+        let mut w = world();
+        w.manifests
+            .push(Manifest::from_path(Path::new("/elsewhere/sub/Cargo.toml")).unwrap());
+        w.nested.push(PathBuf::from("/elsewhere/sub"));
+        w.files = vec!["/elsewhere/orphan.rs".into()];
+        record(
+            &w.ports(),
+            Path::new("/elsewhere/sub"),
+            Phase::Edit,
+            &Verdict::Degraded("stale".into()),
+            None,
+        );
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/elsewhere"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        let status = &w.statuses.borrow()[Path::new("/elsewhere/sub")];
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(status.standing, Standing::Degraded);
     }
 }

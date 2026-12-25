@@ -86,6 +86,25 @@ impl Fixture {
         f
     }
 
+    fn manifestless_staged(name: &str, config: Option<&str>, file: &str, body: &str) -> Self {
+        let root = Self::unique_dir(&std::env::temp_dir(), name);
+        fs::create_dir_all(&root).unwrap();
+        let f = Self {
+            root,
+            cleanup: true,
+        };
+        f.write("README.md", "# notes\n");
+        if let Some(toml) = config {
+            f.write(".hookah.toml", toml);
+        }
+        f.init_git();
+        f.write(file, body);
+        f.git(&["add", "-A"]);
+        f.git(&["commit", "-q", "-m", "stage change"]);
+        f.git(&["reset", "--soft", "HEAD~1"]);
+        f
+    }
+
     fn init_git(&self) {
         self.git(&["init", "-q"]);
         self.git(&["add", "-A"]);
@@ -521,4 +540,56 @@ fn ci_soft_reset_to_base_exposes_committed_pr_errors_to_strict_check() {
     assert_eq!(doc["verdict"], "fail");
     assert_eq!(doc["scope"], json!(["src/lib.rs"]));
     assert!(!doc["findings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn manifestless_supported_source_in_stop_fails_closed_under_strict_with_required_lint() {
+    let f = Fixture::manifestless_staged(
+        "stop-strict-rs",
+        Some("[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\"]\n"),
+        "orphan.rs",
+        CLEAN_LIB,
+    );
+
+    let out = f.hookah(&["check", "--changed", "--strict", "--json"]);
+
+    let doc = assert_json_verdict(&out, 1, "strict", "fail");
+    assert_eq!(doc["scope"], json!(["orphan.rs"]));
+    assert!(has_check(&doc, "lint", "skipped", false));
+    assert!(has_finding(&doc, "policy/required-check"));
+}
+
+#[test]
+fn hook_claude_stop_fails_closed_on_manifestless_source_under_strict_config() {
+    let f = Fixture::manifestless_staged(
+        "hook-stop-strict-rs",
+        Some("[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\"]\n"),
+        "orphan.rs",
+        CLEAN_LIB,
+    );
+    let payload = claude_stop_payload(&f.root);
+
+    let out = f.hookah_stdin(&["hook", "claude"], &payload);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("policy/required-check"), "stderr: {stderr}");
+}
+
+#[test]
+fn manifestless_supported_source_in_stop_passes_under_assist() {
+    let f = Fixture::manifestless_staged("stop-assist-rs", None, "orphan.rs", CLEAN_LIB);
+
+    let out = f.hookah(&["check", "--changed", "--json"]);
+
+    assert_json_verdict(&out, 0, "assist", "pass");
+}
+
+#[test]
+fn manifestless_unsupported_file_in_stop_passes_under_strict() {
+    let f = Fixture::manifestless_staged("stop-strict-md", None, "notes.md", "# note\n");
+
+    let out = f.hookah(&["check", "--changed", "--strict", "--json"]);
+
+    assert_json_verdict(&out, 0, "strict", "pass");
 }

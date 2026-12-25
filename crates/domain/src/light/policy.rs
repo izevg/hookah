@@ -249,29 +249,56 @@ mod tests {
         rec
     }
 
-    #[test]
-    fn mode_and_check_kind_parsing_is_case_insensitive() {
-        assert_eq!(PolicyMode::from_name(" assist "), Some(PolicyMode::Assist));
-        assert_eq!(PolicyMode::from_name("STRICT"), Some(PolicyMode::Strict));
-        assert_eq!(PolicyMode::from_name("unknown"), None);
-        assert_eq!(PolicyMode::Assist.name(), "assist");
-        assert_eq!(PolicyMode::Strict.name(), "strict");
-
-        let kinds = [
-            ("format", CheckKind::Format),
-            ("LINT", CheckKind::Lint),
-            (" typecheck ", CheckKind::Typecheck),
-            ("architecture", CheckKind::Architecture),
-            ("unused", CheckKind::Unused),
-            ("test", CheckKind::Test),
-            ("mutation", CheckKind::Mutation),
-            ("slop", CheckKind::Slop),
-        ];
-        for (raw, expected) in kinds {
-            assert_eq!(parse_check_kind(raw), Some(expected));
-        }
-        assert_eq!(parse_check_kind("bogus"), None);
+    fn waiver_policy(check: CheckKind, reason: &str) -> CheckPolicy {
+        let mut policy = CheckPolicy::strict();
+        policy.waivers.push(PolicyWaiver {
+            check,
+            reason: reason.into(),
+        });
+        policy
     }
+
+    macro_rules! parse_tests {
+        ($mod_name:ident, $fn_path:expr, [$(($name:ident, $raw:expr, $expected:expr)),* $(,)?]) => {
+            mod $mod_name {
+                use super::*;
+                $(#[test] fn $name() { let actual = $fn_path($raw); assert_eq!(actual, $expected); })*
+            }
+        };
+    }
+
+    parse_tests!(
+        mode_parse,
+        PolicyMode::from_name,
+        [
+            (assist_trimmed, " assist ", Some(PolicyMode::Assist)),
+            (strict_upper, "STRICT", Some(PolicyMode::Strict)),
+            (rejects_unknown, "unknown", None),
+        ]
+    );
+    parse_tests!(
+        mode_name,
+        PolicyMode::name,
+        [
+            (assist_is_lowercase, PolicyMode::Assist, "assist"),
+            (strict_is_lowercase, PolicyMode::Strict, "strict"),
+        ]
+    );
+    parse_tests!(
+        check_kind_parse,
+        parse_check_kind,
+        [
+            (format, "format", Some(CheckKind::Format)),
+            (lint_upper, "LINT", Some(CheckKind::Lint)),
+            (typecheck_trimmed, " typecheck ", Some(CheckKind::Typecheck)),
+            (architecture, "architecture", Some(CheckKind::Architecture)),
+            (unused, "unused", Some(CheckKind::Unused)),
+            (test, "test", Some(CheckKind::Test)),
+            (mutation, "mutation", Some(CheckKind::Mutation)),
+            (slop, "slop", Some(CheckKind::Slop)),
+            (rejects_bogus, "bogus", None),
+        ]
+    );
 
     #[test]
     fn assist_mode_returns_no_findings_and_does_not_mutate_checks() {
@@ -331,21 +358,58 @@ mod tests {
 
         let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
 
-        assert_eq!(findings.len(), 3);
-        assert_eq!(findings[0].kind, CheckKind::Typecheck);
-        assert_eq!(findings[0].rule.as_deref(), Some(POLICY_RULE_ID));
-        assert_eq!(findings[1].kind, CheckKind::Test);
-        assert_eq!(findings[2].kind, CheckKind::Mutation);
-        assert!(checks.iter().all(|c| !c.waived));
+        let found: Vec<(CheckKind, Option<&str>)> = findings
+            .iter()
+            .map(|f| (f.kind, f.rule.as_deref()))
+            .collect();
+        let waived: Vec<bool> = checks.iter().map(|c| c.waived).collect();
+        assert_eq!(
+            found,
+            vec![
+                (CheckKind::Typecheck, Some(POLICY_RULE_ID)),
+                (CheckKind::Test, Some(POLICY_RULE_ID)),
+                (CheckKind::Mutation, Some(POLICY_RULE_ID)),
+            ]
+        );
+        assert_eq!(waived, vec![false, false, false, false]);
+    }
+
+    #[test]
+    fn strict_mode_populates_waiver_reason_when_incomplete_check_has_no_reason() {
+        let policy = waiver_policy(CheckKind::Test, "flaky in sandbox");
+        let mut checks = vec![record(
+            CheckKind::Test,
+            "cargo-test",
+            CheckStatus::Timeout,
+            None,
+        )];
+
+        let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
+
+        assert!(findings.is_empty());
+        assert!(checks[0].waived);
+        assert_eq!(
+            checks[0].reason.as_deref(),
+            Some("waived: flaky in sandbox")
+        );
+    }
+
+    #[test]
+    fn strict_mode_deduplicates_repeated_required_checks() {
+        let mut policy = CheckPolicy::strict();
+        policy.required_checks = vec![CheckKind::Test, CheckKind::Test];
+        let mut checks = Vec::new();
+
+        let findings = evaluate_policy(&policy, Phase::Stop, &mut checks, Path::new("."));
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, CheckKind::Test);
+        assert_eq!(checks.len(), 1);
     }
 
     #[test]
     fn strict_mode_waives_incomplete_check_without_emitting_finding() {
-        let mut policy = CheckPolicy::strict();
-        policy.waivers.push(PolicyWaiver {
-            check: CheckKind::Mutation,
-            reason: "covered in nightly CI".into(),
-        });
+        let policy = waiver_policy(CheckKind::Mutation, "covered in nightly CI");
         let mut checks = vec![record(
             CheckKind::Mutation,
             "mutation",

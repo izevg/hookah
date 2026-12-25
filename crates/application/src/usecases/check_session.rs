@@ -1726,8 +1726,25 @@ mod tests {
         );
     }
 
+    fn fail_rules(verdict: &Verdict) -> Vec<(CheckKind, Option<String>)> {
+        match verdict {
+            Verdict::Fail(report) => report
+                .findings()
+                .iter()
+                .map(|f| (f.kind, f.rule.clone()))
+                .collect(),
+            other => panic!("expected Fail verdict, got {other:?}"),
+        }
+    }
+
+    fn budget_skip_world() -> World {
+        let mut w = world();
+        w.selection = TestSelection::Targets(vec!["a".into(), "b".into(), "c".into()]);
+        w
+    }
+
     #[test]
-    fn detailed_stop_records_budget_skip_budget_zero_timeout_and_error() {
+    fn detailed_stop_records_budget_skip_timeout_and_error() {
         let mut w = World::new(
             "/r/Cargo.toml",
             vec![
@@ -1755,73 +1772,85 @@ mod tests {
                 (CheckKind::Typecheck, CheckStatus::Error),
             ]
         );
-        assert!(matches!(run.outcome.verdict, Verdict::Degraded(_)));
-
-        let off_run = CheckSession::new(w.ports(), 20)
-            .with_budgets(Budgets::new(0, 3, 150))
-            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
-        let off_test = off_run
-            .checks
-            .iter()
-            .find(|c| c.kind == CheckKind::Test)
-            .unwrap();
-        assert_eq!(off_test.status, CheckStatus::Skipped);
-        assert_eq!(off_test.reason.as_deref(), Some("disabled by budget=0"));
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Degraded("lint timed out after 5s; types: not found".into())
+        );
     }
 
     #[test]
-    fn strict_stop_fails_closed_on_budget_skip_unless_waived() {
-        use hookah_domain::light::{POLICY_RULE_ID, PolicyWaiver};
+    fn detailed_stop_records_budget_zero_skip_reason() {
+        let w = budget_skip_world();
 
-        let mut w = world();
-        w.selection = TestSelection::Targets(vec!["a".into(), "b".into(), "c".into()]);
-        let budgets = Budgets::new(1, 3, 150);
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(0, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
-        let strict_run = CheckSession::new(w.ports(), 20)
-            .with_budgets(budgets)
-            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
-        let Verdict::Fail(report) = &strict_run.outcome.verdict else {
-            panic!("expected strict fail on budget skip");
-        };
-        assert!(
-            report
-                .findings()
-                .iter()
-                .any(|f| f.kind == CheckKind::Test && f.rule.as_deref() == Some(POLICY_RULE_ID))
-        );
-
-        let mut waived = CheckPolicy::strict();
-        waived.waivers.push(PolicyWaiver {
-            check: CheckKind::Test,
-            reason: "full suite runs in CI".into(),
-        });
-        let waived_run = CheckSession::new(w.ports(), 20)
-            .with_budgets(budgets)
-            .run_detailed(&StopRequest::new("/r"), &waived);
-        assert_eq!(waived_run.outcome.verdict, Verdict::Pass);
-        let test_rec = waived_run
+        let test_rec = run
             .checks
             .iter()
             .find(|c| c.kind == CheckKind::Test)
             .unwrap();
+        assert_eq!(test_rec.status, CheckStatus::Skipped);
+        assert_eq!(test_rec.reason.as_deref(), Some("disabled by budget=0"));
+    }
+
+    #[test]
+    fn strict_stop_fails_closed_on_budget_skip() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
+        let w = budget_skip_world();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(1, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Test, Some(POLICY_RULE_ID.into()))]);
+    }
+
+    #[test]
+    fn strict_stop_waives_budget_skip() {
+        use hookah_domain::light::PolicyWaiver;
+
+        let w = budget_skip_world();
+        let mut policy = CheckPolicy::strict();
+        policy.waivers.push(PolicyWaiver {
+            check: CheckKind::Test,
+            reason: "full suite runs in CI".into(),
+        });
+
+        let run = CheckSession::new(w.ports(), 20)
+            .with_budgets(Budgets::new(1, 3, 150))
+            .run_detailed(&StopRequest::new("/r"), &policy);
+
+        let test_rec = run
+            .checks
+            .iter()
+            .find(|c| c.kind == CheckKind::Test)
+            .unwrap();
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
         assert_eq!(test_rec.status, CheckStatus::Skipped);
         assert!(test_rec.waived);
     }
 
     #[test]
     fn strict_stop_enforces_required_checks_when_no_related_tests_exist() {
+        use hookah_domain::light::POLICY_RULE_ID;
+
         let w = world();
         let mut policy = CheckPolicy::strict();
         policy.required_checks = vec![CheckKind::Test];
 
         let run = CheckSession::new(w.ports(), 20).run_detailed(&StopRequest::new("/r"), &policy);
 
-        assert!(matches!(run.outcome.verdict, Verdict::Fail(_)));
+        let rules = fail_rules(&run.outcome.verdict);
         let test_rec = run
             .checks
             .iter()
             .find(|c| c.kind == CheckKind::Test)
             .unwrap();
+        assert_eq!(rules, vec![(CheckKind::Test, Some(POLICY_RULE_ID.into()))]);
         assert_eq!(test_rec.status, CheckStatus::Skipped);
         assert!(!test_rec.waived);
     }

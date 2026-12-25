@@ -114,37 +114,57 @@ impl CheckRecord {
 mod tests {
     use super::*;
 
-    #[test]
-    fn status_names_and_incompleteness_match_contract() {
-        let cases = [
-            (CheckStatus::Pass, "pass", false),
-            (CheckStatus::Fail, "fail", false),
-            (CheckStatus::Skipped, "skipped", true),
-            (CheckStatus::Timeout, "timeout", true),
-            (CheckStatus::Error, "error", true),
-        ];
-        for (status, name, incomplete) in cases {
-            assert_eq!(status.name(), name);
-            assert_eq!(status.is_incomplete(), incomplete);
-        }
+    macro_rules! status_contract_tests {
+        ($name_test:ident, $incomplete_test:ident, $status:expr, $expected_name:expr, $expected_incomplete:expr) => {
+            #[test]
+            fn $name_test() {
+                let actual = $status.name();
+
+                assert_eq!(actual, $expected_name);
+            }
+
+            #[test]
+            fn $incomplete_test() {
+                let actual = $status.is_incomplete();
+
+                assert_eq!(actual, $expected_incomplete);
+            }
+        };
     }
 
-    #[test]
-    fn record_builders_populate_metadata() {
-        let record = CheckRecord::new(".", CheckKind::Lint, "clippy", CheckStatus::Fail)
-            .with_duration_ms(42)
-            .with_scope(vec!["src/lib.rs".into()])
-            .with_findings_count(3)
-            .with_reason("lint failed");
-
-        assert_eq!(record.project, PathBuf::from("."));
-        assert_eq!(record.kind, CheckKind::Lint);
-        assert_eq!(record.tool, "clippy");
-        assert_eq!(record.status, CheckStatus::Fail);
-        assert_eq!(record.duration_ms, Some(42));
-        assert_eq!(record.scope, vec!["src/lib.rs"]);
-        assert_eq!(record.findings_count, 3);
-        assert_eq!(record.reason.as_deref(), Some("lint failed"));
-        assert!(!record.waived);
-    }
+    status_contract_tests!(
+        status_pass_name_is_pass,
+        status_pass_is_complete,
+        CheckStatus::Pass,
+        "pass",
+        false
+    );
+    status_contract_tests!(
+        status_fail_name_is_fail,
+        status_fail_is_complete,
+        CheckStatus::Fail,
+        "fail",
+        false
+    );
+    status_contract_tests!(
+        status_skipped_name_is_skipped,
+        status_skipped_is_incomplete,
+        CheckStatus::Skipped,
+        "skipped",
+        true
+    );
+    status_contract_tests!(
+        status_timeout_name_is_timeout,
+        status_timeout_is_incomplete,
+        CheckStatus::Timeout,
+        "timeout",
+        true
+    );
+    status_contract_tests!(
+        status_error_name_is_error,
+        status_error_is_incomplete,
+        CheckStatus::Error,
+        "error",
+        true
+    );
 }

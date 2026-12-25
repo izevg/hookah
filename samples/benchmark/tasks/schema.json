@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hookah-cli/hookah/samples/benchmark/tasks/schema.json",
+  "title": "Hookah Comparative Benchmark Records",
+  "description": "Schema for experiment manifest and per-trial result records comparing agent runs without hookah versus with hookah.",
+  "oneOf": [
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/trial_result" }
+  ],
+  "$defs": {
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record_type",
+        "model",
+        "harness",
+        "harness_version",
+        "base_commit",
+        "tool_versions",
+        "budgets",
+        "cache_condition",
+        "trials_per_arm"
+      ],
+      "properties": {
+        "record_type": { "const": "manifest" },
+        "created_at": { "type": "string" },
+        "model": { "type": "string", "minLength": 1 },
+        "harness": { "type": "string", "minLength": 1 },
+        "harness_version": { "type": "string", "minLength": 1 },
+        "base_commit": { "type": "string", "minLength": 1 },
+        "tool_versions": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "null"] }
+        },
+        "budgets": {
+          "type": "object",
+          "required": ["wall_clock_sec"],
+          "properties": {
+            "wall_clock_sec": { "type": "number", "exclusiveMinimum": 0 },
+            "max_turns": { "type": ["integer", "null"], "minimum": 1 },
+            "max_cost_usd": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+          },
+          "additionalProperties": true
+        },
+        "cache_condition": {
+          "type": "string",
+          "enum": ["cold", "warm", "mixed"]
+        },
+        "trials_per_arm": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "trial_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arm",
+        "task_id",
+        "trial_index",
+        "accepted",
+        "escaped_regressions",
+        "false_completion",
+        "mutation_score_pct",
+        "input_tokens",
+        "output_tokens",
+        "cost_usd",
+        "wall_clock_sec",
+        "hookah_overhead_sec",
+        "fix_iterations",
+        "change_scoped_defects_caught",
+        "full_ci_defects_caught"
+      ],
+      "properties": {
+        "record_type": { "const": "trial" },
+        "arm": {
+          "type": "string",
+          "enum": ["without_hookah", "with_hookah"]
+        },
+        "task_id": { "type": "string", "minLength": 1 },
+        "trial_index": { "type": "integer", "minimum": 0 },
+        "accepted": { "type": "boolean" },
+        "escaped_regressions": { "type": "integer", "minimum": 0 },
+        "false_completion": { "type": "boolean" },
+        "mutation_score_pct": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "mutation_scope_note": { "type": ["string", "null"] },
+        "input_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
+        "cost_usd": { "type": ["number", "null"], "minimum": 0 },
+        "wall_clock_sec": { "type": "number", "minimum": 0 },
+        "hookah_overhead_sec": { "type": ["number", "null"], "minimum": 0 },
+        "fix_iterations": { "type": "integer", "minimum": 0 },
+        "change_scoped_defects_caught": { "type": ["integer", "null"], "minimum": 0 },
+        "full_ci_defects_caught": { "type": ["integer", "null"], "minimum": 0 },
+        "agent_exit_code": { "type": "integer" },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}

@@ -30,6 +30,9 @@ pub struct ConfigFile {
     pub update: UpdateSection,
     #[serde(default)]
     pub slop: SlopSection,
+    /// Verification policy settings (`[policy]`).
+    #[serde(default)]
+    pub policy: PolicySection,
     /// Source writes through the shell are reported by default.
     #[serde(default)]
     pub shell_guard: ShellGuardSection,
@@ -63,6 +66,26 @@ pub struct ProjectSection {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub slop: SlopSection,
+    /// Verification policy overrides for matching projects (`[project.policy]`).
+    #[serde(default)]
+    pub policy: PolicySection,
+}
+
+/// Verification policy settings provided by one config layer.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PolicySection {
+    pub mode: Option<String>,
+    pub required_checks: Option<Vec<String>>,
+    pub waivers: Option<Vec<PolicyWaiverSection>>,
+}
+
+/// One waiver entry in `[[policy.waivers]]`.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PolicyWaiverSection {
+    pub check: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Sloppiness settings provided by a single config layer.

@@ -79,9 +79,11 @@ jobs:
     name: release
     needs: version
     if: needs.version.outputs.version != ''
-    # The release job of release.yml creates the tag and the release.
+    # The publish job of release.yml creates the tag, release, and build provenance attestations.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/release.yml
     with:
       version: ${{ needs.version.outputs.version }}

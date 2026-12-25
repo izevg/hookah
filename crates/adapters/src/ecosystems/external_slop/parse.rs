@@ -33,6 +33,9 @@ pub fn health_score(tool: &Tool, output: &ProcessOutput) -> Option<u8> {
         return None;
     }
     let doc = parse_top_level_json(&output.stdout)?;
+    if sections::fatal_diagnostic(std::path::Path::new("."), &doc).is_some() {
+        return None;
+    }
     extract_health_score(&doc)
 }
 
@@ -65,13 +68,13 @@ pub fn parse_report(
             &format!("returned malformed JSON (exit {exit_code})"),
         ));
     };
-    let health_score = extract_health_score(&doc);
-    if let Some(reason) = fatal_json_error(&doc) {
+    if let Some(reason) = sections::fatal_diagnostic(&project.root, &doc) {
         return Err(PortError::new(format!("{engine} analysis error: {reason}")));
     }
+    let health_score = extract_health_score(&doc);
     let mut findings = sections::collect_all(&project.root, engine, &doc);
     if exit_code == 1 && findings.is_empty() {
-        if let Some(reason) = first_section_error(&doc) {
+        if let Some(reason) = sections::first_section_error(&doc) {
             return Err(PortError::new(format!("{engine} analysis error: {reason}")));
         }
         findings.push(exit_one_summary(engine, health_score));
@@ -143,7 +146,8 @@ fn compact_diagnostic(output: &ProcessOutput) -> Option<String> {
             .and_then(Value::as_str)
             .map(|text| cap(text, 160))
             .filter(|text| !text.is_empty())
-            .or_else(|| first_section_error(&doc));
+            .or_else(|| sections::fatal_diagnostic(std::path::Path::new("."), &doc))
+            .or_else(|| sections::first_section_error(&doc));
         if json_msg.is_some() {
             return json_msg;
         }
@@ -171,41 +175,6 @@ fn extract_health_score(doc: &Value) -> Option<u8> {
     score
         .is_finite()
         .then(|| score.round().clamp(0.0, 100.0) as u8)
-}
-
-fn fatal_json_error(doc: &Value) -> Option<String> {
-    let summary = doc.get("summary")?;
-    let total = summary.get("total_files").and_then(Value::as_u64)?;
-    let analyzed = summary.get("analyzed_files").and_then(Value::as_u64)?;
-    let skipped = summary.get("skipped_files").and_then(Value::as_u64)?;
-    if total > 0 && analyzed == 0 && skipped > 0 {
-        return first_section_error(doc)
-            .or_else(|| Some("all target files failed to parse".into()));
-    }
-    None
-}
-
-fn first_section_error(doc: &Value) -> Option<String> {
-    for section in [
-        "complexity",
-        "dead_code",
-        "clone",
-        "clones",
-        "system",
-        "deps",
-    ] {
-        let Some(node) = doc.get(section) else {
-            continue;
-        };
-        let errors = node
-            .get("errors")
-            .or_else(|| node.get("analysis").and_then(|a| a.get("errors")))
-            .and_then(Value::as_array);
-        if let Some(first) = errors.and_then(|list| list.iter().find_map(Value::as_str)) {
-            return Some(cap(first, 160));
-        }
-    }
-    None
 }
 
 fn exit_one_summary(engine: &str, health_score: Option<u8>) -> Finding {

@@ -20,14 +20,22 @@ fn pyscn_is_detected_when_configured_in_pyproject_and_present_in_venv() {
     let proj = project(scratch.root(), Ecosystem::Python);
 
     let found = detect(&proj, &ExternalSlopConfig::default(), &[], None);
+    let args = found
+        .tools
+        .first()
+        .map(|tool| tool.command.expand_args(&["src/a.py".into()]));
 
     assert_eq!(found.tools.len(), 1);
     assert_eq!(found.tools[0].name, PYSCN);
     assert_eq!(found.tools[0].kind, CheckKind::Slop);
     assert_eq!(Path::new(&found.tools[0].command.program), bin);
     assert_eq!(
-        found.tools[0].command.expand_args(&["src/a.py".into()]),
-        ["analyze", "--json", "--output", "-", "src/a.py"]
+        args.as_deref(),
+        Some(
+            ["analyze", "--json", "--output", "-", "src/a.py"]
+                .map(str::to_owned)
+                .as_slice()
+        )
     );
     assert!(found.missing.is_empty());
 }
@@ -150,20 +158,28 @@ fn polyscan_is_detected_in_node_modules_before_path_and_forwards_visible_config(
     scratch.executable("bin/polyscan", "#!/bin/sh\n");
 
     let found = detect_with_bin(&scratch, Ecosystem::Node, &ExternalSlopConfig::default());
+    let args = found
+        .tools
+        .first()
+        .map(|tool| tool.command.expand_args(&["src/a.ts".into()]));
 
     assert_eq!(found.tools.len(), 1);
     assert_eq!(found.tools[0].name, POLYSCAN);
     assert_eq!(Path::new(&found.tools[0].command.program), local);
     assert_eq!(
-        found.tools[0].command.expand_args(&["src/a.ts".into()]),
-        [
-            "analyze",
-            "--format",
-            "json",
-            "--config",
-            "polyscan.toml",
-            "src/a.ts",
-        ]
+        args.as_deref(),
+        Some(
+            [
+                "analyze",
+                "--format",
+                "json",
+                "--config",
+                "polyscan.toml",
+                "src/a.ts",
+            ]
+            .map(str::to_owned)
+            .as_slice()
+        )
     );
 }
 
@@ -175,11 +191,19 @@ fn polyscan_omits_config_flag_when_hidden_dot_polyscan_toml_exists() {
     scratch.executable("bin/polyscan", "#!/bin/sh\n");
 
     let found = detect_with_bin(&scratch, Ecosystem::Rust, &ExternalSlopConfig::default());
+    let args = found
+        .tools
+        .first()
+        .map(|tool| tool.command.expand_args(&["src/lib.rs".into()]));
 
     assert_eq!(found.tools.len(), 1);
     assert_eq!(
-        found.tools[0].command.expand_args(&["src/lib.rs".into()]),
-        ["analyze", "--format", "json", "src/lib.rs"]
+        args.as_deref(),
+        Some(
+            ["analyze", "--format", "json", "src/lib.rs"]
+                .map(str::to_owned)
+                .as_slice()
+        )
     );
 }
 

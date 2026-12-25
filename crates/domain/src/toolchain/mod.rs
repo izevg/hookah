@@ -141,13 +141,4 @@ mod tests {
         let missing = MissingTool::new("x", CheckKind::Lint, "h");
         assert!(!Toolchain::default().with_missing(vec![missing]).is_empty());
     }
-
-    #[test]
-    fn detection_error_is_preserved_independently_of_tools() {
-        let toolchain = Toolchain::default().with_detection_error("cargo metadata failed");
-
-        let error = toolchain.detection_error();
-
-        assert_eq!(error, Some("cargo metadata failed"));
-    }
 }

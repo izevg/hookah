@@ -1,6 +1,9 @@
 //! Section-level finding extractors for `pyscn` and `polyscan` JSON reports.
 
+mod diagnostics;
 mod system;
+
+pub(super) use diagnostics::{fatal_diagnostic, first_section_error};
 
 use std::path::{Path, PathBuf};
 

@@ -200,18 +200,27 @@ fn pyscn_malformed_json_maps_to_error() {
     assert!(err.message().contains("malformed JSON"));
 }
 
+fn parse_err_and_score(
+    ecosystem: Ecosystem,
+    engine: &str,
+    out: &ProcessOutput,
+) -> (String, Option<u8>) {
+    let proj = project_at("/proj", ecosystem);
+    let analyzer = tool(engine);
+    let err = parse_report(&proj, &analyzer, out).unwrap_err();
+    let score = health_score(&analyzer, out);
+    (err.message().to_owned(), score)
+}
+
 #[test]
 fn pyscn_truncated_multiline_json_with_inner_object_maps_to_error() {
     let truncated = "{\n  \"summary\": {\n    \"health_score\": 100\n  },\n  \"complexity\": {\n    \"functions\": [\n      {\"name\": \"inner\"}\n";
-    let proj = project_at("/proj", Ecosystem::Python);
-    let pyscn = tool(PYSCN);
     let out = output(0, truncated, "");
 
-    let err = parse_report(&proj, &pyscn, &out).unwrap_err();
-    let score = health_score(&pyscn, &out);
+    let (message, score) = parse_err_and_score(Ecosystem::Python, PYSCN, &out);
 
     assert_eq!(score, None);
-    assert!(err.message().contains("malformed JSON"));
+    assert!(message.contains("malformed JSON"));
 }
 
 #[test]
@@ -235,11 +244,69 @@ fn pyscn_unparseable_files_in_json_summary_map_to_analysis_error() {
         "summary": {"health_score": 44, "total_files": 1, "analyzed_files": 0, "skipped_files": 1},
         "complexity": {"functions": [], "errors": ["[pkg/broken.py] Parse error: syntax errors"]}
     }"#;
+    let out = output(0, json, "");
+
+    let (message, score) = parse_err_and_score(Ecosystem::Python, PYSCN, &out);
+
+    assert_eq!(score, None);
+    assert!(message.contains("Parse error"));
+}
+
+#[test]
+fn pyscn_exit_zero_with_partial_parse_error_diagnostic_maps_to_analysis_error() {
+    let json = r#"{
+        "summary": {"health_score": 72, "total_files": 2, "analyzed_files": 1, "skipped_files": 1},
+        "complexity": {
+            "functions": [{"name": "ok", "file_path": "/proj/ok.py", "start_line": 1, "risk_level": "low", "metrics": {"complexity": 1}}],
+            "errors": ["[broken.py] Parse error: syntax errors found in source code"]
+        },
+        "diagnostics": [
+            {"file_path": "/proj/broken.py", "code": "parse_error", "message": "syntax errors found in source code"}
+        ]
+    }"#;
+    let out = output(0, json, "");
+
+    let (message, score) = parse_err_and_score(Ecosystem::Python, PYSCN, &out);
+
+    assert_eq!(score, None);
+    assert_eq!(
+        message,
+        "pyscn analysis error: broken.py: parse_error: syntax errors found in source code"
+    );
+    assert!(!message.contains('{'));
+}
+
+#[test]
+fn pyscn_exit_zero_with_non_fatal_diagnostic_keeps_clean_result() {
+    let json = r#"{
+        "summary": {"health_score": 98, "total_files": 1, "analyzed_files": 1, "skipped_files": 0},
+        "complexity": {"functions": []},
+        "diagnostics": [{"code": "info_note", "severity": "info", "message": "analysis cached"}]
+    }"#;
     let proj = project_at("/proj", Ecosystem::Python);
 
-    let err = parse(&proj, &tool(PYSCN), &output(0, json, "")).unwrap_err();
+    let parsed = parse_report(&proj, &tool(PYSCN), &output(0, json, "")).unwrap();
 
-    assert!(err.message().contains("Parse error"));
+    assert_eq!(parsed.health_score, Some(98));
+    assert!(parsed.findings.is_empty());
+}
+
+#[test]
+fn polyscan_exit_zero_with_top_level_errors_maps_to_analysis_error() {
+    let json = r#"{
+        "summary": {"health_score": 90, "total_files": 2, "analyzed_files": 1, "skipped_files": 1},
+        "complexity": {"functions": []},
+        "errors": [{"file_path": "/proj/src/bad.ts", "severity": "error", "message": "unexpected token"}]
+    }"#;
+    let out = output(0, json, "");
+
+    let (message, score) = parse_err_and_score(Ecosystem::Node, POLYSCAN, &out);
+
+    assert_eq!(score, None);
+    assert_eq!(
+        message,
+        "polyscan analysis error: src/bad.ts: unexpected token"
+    );
 }
 
 #[test]

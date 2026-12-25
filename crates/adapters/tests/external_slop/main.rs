@@ -313,3 +313,33 @@ fn live_pyscn_smoke_parses_real_json() {
             .any(|f| f.rule.as_deref() == Some("pyscn/dead-code"))
     );
 }
+
+#[test]
+#[ignore = "live smoke test requiring pyscn binary on PATH"]
+fn live_pyscn_partial_parse_error_surfaces_error_on_exit_zero() {
+    let path_var = std::env::var_os("PATH").expect("PATH must be set");
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let scratch = Scratch::new("live-pyscn-partial-parse");
+    scratch.write(
+        "pyproject.toml",
+        "[project]\nname = \"demo\"\n[tool.pyscn]\n",
+    );
+    scratch.write("ok.py", "def ok(x):\n    return x + 1\n");
+    scratch.write("broken.py", "def broken(:\n    pass\n");
+    let proj = project(scratch.root(), Ecosystem::Python);
+    let detected = external_slop::detect(&proj, &Default::default(), &path_dirs, None);
+    let tool = detected
+        .tools
+        .first()
+        .expect("pyscn must be detected when present on PATH");
+
+    let output = ProcessRunner
+        .run(&tool.command, &["ok.py".into(), "broken.py".into()])
+        .unwrap();
+    let err = external_slop::parse_report(&proj, tool, &output).unwrap_err();
+
+    assert_eq!(output.exit_code, Some(0));
+    assert!(err.message().contains("broken.py"), "{}", err.message());
+    assert!(err.message().contains("parse_error"), "{}", err.message());
+    assert!(!err.message().contains('{'), "{}", err.message());
+}

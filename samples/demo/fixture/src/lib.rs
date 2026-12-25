@@ -16,6 +16,7 @@ mod tests {
 
     #[test]
     fn small_new_order_gets_no_discount() {
-        assert_eq!(discount_percent(0, 0), 0);
+        let actual = discount_percent(0, 0);
+        assert_eq!(actual, 0);
     }
 }

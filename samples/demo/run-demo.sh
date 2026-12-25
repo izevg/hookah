@@ -140,12 +140,14 @@ mod tests {
 
     #[test]
     fn small_new_order_gets_no_discount() {
-        assert_eq!(discount_percent(0, 0), 0);
+        let actual = discount_percent(0, 0);
+        assert_eq!(actual, 0);
     }
 
     #[test]
     fn eligible_order_gets_discount() {
-        assert_eq!(discount_percent(25_000, 24), 10);
+        let actual = discount_percent(25_000, 24);
+        assert_eq!(actual, 10);
     }
 }
 EOF
@@ -206,15 +208,32 @@ mod tests {
 
     #[test]
     fn small_new_order_gets_no_discount() {
-        assert_eq!(discount_percent(0, 0), 0);
+        let actual = discount_percent(0, 0);
+        assert_eq!(actual, 0);
     }
 
     #[test]
     fn eligible_order_gets_discount() {
-        assert_eq!(discount_percent(25_000, 24), 10);
-        assert_eq!(discount_percent(10_000, 12), 10);
-        assert_eq!(discount_percent(9_999, 12), 0);
-        assert_eq!(discount_percent(10_000, 11), 0);
+        let actual = discount_percent(25_000, 24);
+        assert_eq!(actual, 10);
+    }
+
+    #[test]
+    fn exact_minimum_order_and_loyalty_gets_discount() {
+        let actual = discount_percent(10_000, 12);
+        assert_eq!(actual, 10);
+    }
+
+    #[test]
+    fn order_below_minimum_gets_no_discount() {
+        let actual = discount_percent(9_999, 12);
+        assert_eq!(actual, 0);
+    }
+
+    #[test]
+    fn loyalty_below_minimum_gets_no_discount() {
+        let actual = discount_percent(10_000, 11);
+        assert_eq!(actual, 0);
     }
 }
 EOF

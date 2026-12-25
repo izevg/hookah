@@ -15,6 +15,6 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 --- stderr
    Compiling demo-fixture v0.1.0 (<demo-root>)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
      Running unittests src/lib.rs (target/debug/build/demo-fixture/4f7f9e4d67266065/out/demo_fixture-4f7f9e4d67266065)
    Doc-tests demo_fixture

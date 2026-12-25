@@ -51,7 +51,7 @@ const unchecked = (workspaceId: string, name: string): WorktreeRow => row({
 })
 
 function listing(worktrees: WorktreeRow[], focusedWorkspaceId = 'w1'): WorktreeList {
-  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null }
+  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null, unsupportedWorkspace: null }
 }
 
 type View = Awaited<ReturnType<typeof mount>>
@@ -86,7 +86,7 @@ test('Overview shows four KPIs, tool health and bounded check findings', async (
 test('Settings can set up project hooks, show instructions and save validated settings', async () => {
   let worktree = row()
   const setups: string[] = []
-  let settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300 }
+  let settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
   const host = mockHost({
     requests: {
       'hookah.list': () => listing([worktree]),
@@ -282,5 +282,93 @@ test('distinguishes an unavailable executable, a failed status read and a failed
   await view.post('hookah.changed', { workspaceId: 'w1' })
   assert.ok(view.find({ type: 'Callout', text: /check timed out/ }))
   assert.ok(view.find({ type: 'Code', text: /a\.rs:1: x/ }))
+  await verifyRender(view)
+})
+
+test('shows paired workspace guidance with Open Settings action for an unbridged workspace', async () => {
+  const unbridged: WorktreeList = {
+    worktrees: [],
+    focusedWorkspaceId: null,
+    projectId: null,
+    error: null,
+    unsupportedWorkspace: {
+      workspaceId: 'repo::/home/dev/srv',
+      name: 'srv-feat',
+      branch: 'feat',
+      hostId: 'runtime:abc',
+      reason: 'This workspace is on a paired or remote Orca Server. On Windows with WSL, set WSL distribution in Settings.'
+    }
+  }
+  const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
+  const host = mockHost({
+    requests: {
+      'hookah.list': () => unbridged,
+      'hookah.settings.get': () => settings
+    }
+  })
+  const view = await mount(panel, { host })
+
+  const callout = view.find({ type: 'Callout', text: /paired or remote Orca Server/ })
+  const empty = view.find({ type: 'EmptyState', text: /No local worktree focused/ })
+  await view.press({ type: 'Button', text: 'Open Settings' })
+
+  assert.equal(callout?.props.title, 'Paired workspace (srv-feat)')
+  assert.equal(empty, null)
+  assert.equal(view.valueOf(tabs), 'settings')
+  await verifyRender(view)
+})
+
+test('renders hostLabel badge on a bridged WSL worktree in DashboardBar', async () => {
+  const wslRow = row({ hostLabel: 'WSL: Ubuntu' })
+  const host = mockHost({ requests: { 'hookah.list': () => listing([wslRow]) } })
+
+  const view = await mount(panel, { host })
+
+  assert.equal(view.find({ type: 'Badge', text: 'WSL: Ubuntu' })?.text, 'WSL: Ubuntu')
+  await verifyRender(view)
+})
+
+test('Settings rejects an invalid WSL distribution without saving', async () => {
+  const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
+  const writes: Partial<PluginSettings>[] = []
+  const host = mockHost({
+    requests: {
+      'hookah.list': () => listing([row()]),
+      'hookah.settings.get': () => settings,
+      'hookah.settings.set': (patch) => {
+        writes.push(patch)
+        return { settings, error: null }
+      }
+    }
+  })
+  const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'settings' } } })
+
+  await view.type({ label: 'WSL distribution (paired server)' }, '-invalid distro', { replace: true, submit: true })
+
+  assert.equal(view.find({ type: 'Callout', text: /Invalid WSL distribution name/ }) !== null, true)
+  assert.deepEqual(writes, [])
+  await verifyRender(view)
+})
+
+test('Settings saves a valid WSL distribution and shows feedback', async () => {
+  let settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
+  const writes: Partial<PluginSettings>[] = []
+  const host = mockHost({
+    requests: {
+      'hookah.list': () => listing([row()]),
+      'hookah.settings.get': () => settings,
+      'hookah.settings.set': (patch) => {
+        writes.push(patch)
+        settings = { ...settings, ...patch }
+        return { settings, error: null }
+      }
+    }
+  })
+  const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'settings' } } })
+
+  await view.type({ label: 'WSL distribution (paired server)' }, 'Ubuntu', { replace: true, submit: true })
+
+  assert.deepEqual(writes, [{ wslDistro: 'Ubuntu' }])
+  assert.equal(view.find({ type: 'Callout', text: 'Settings saved.' }) !== null, true)
   await verifyRender(view)
 })

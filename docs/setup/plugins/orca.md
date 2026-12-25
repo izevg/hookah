@@ -105,7 +105,7 @@ for:
 | `workspace:read` | List worktrees and their paths, and know which one is focused. |
 | `agent:read` | Learn when an agent finishes a turn, to refresh the status. |
 | `notifications:show` | Show the result of a check and the setup notices. |
-| `settings:own` | Read and save its three settings. |
+| `settings:own` | Read and save its four settings. |
 
 It does **not** ask to type into terminals, launch agents, create or change workspaces, or read
 terminal output. It needs Orca `>= 1.4.248`.
@@ -119,13 +119,37 @@ folder stay.
 
 Edit these in the panel's **Settings** tab or in Orca's native plugin Settings. Changes refresh
 the panel and status bar immediately. The hook mode saves on selection. Use **Save command**,
-**Save timeout**, or Enter from either field to save the command or timeout.
+**Save timeout**, **Save WSL distribution**, or Enter from a field to save its value.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | hookah command | `hookah` | The executable. Use an absolute path if Orca cannot find it. |
 | Hooks for hosted agents | `suggest` | `suggest`, `auto`, or `off`; see above. |
 | Check timeout (seconds) | `300` | How long **hookah: check this worktree** may run, tests included. Accepts whole seconds from 10 to 1800. |
+| WSL distribution (paired server) | empty | Optional WSL distribution for a paired Orca Server on Windows, such as `Ubuntu` or `hostId=Ubuntu, otherHost=Debian`. Leave empty to disable the WSL bridge. |
+
+### Paired Orca Server in WSL (Windows)
+
+When Orca Desktop on Windows pairs with an Orca Server running in WSL, the server owns the
+worktrees inside Linux while the plugin worker runs on Windows. By default the bridge is off, so
+focusing a paired workspace shows a **Paired workspace** callout in the sidebar and
+`hookah: remote` in the status bar.
+
+To follow WSL paired worktrees from the sidebar, set **WSL distribution (paired server)** to either:
+
+- a single distribution name (for example `Ubuntu`), used for paired server workspaces without a
+  more specific host entry; or
+- comma- or semicolon-separated `hostId=Distro` mappings (for example
+  `runtime:abc=Ubuntu, wsl:debian=Debian`).
+
+With the bridge enabled, the plugin runs `orca worktree list --json` inside the configured WSL
+distribution via `wsl.exe` (without shell interpolation), matches the focused workspace strictly by
+exact workspace ID (never by branch or display name), and runs Linux `hookah` inside that
+distribution at the matched worktree path. Before displaying status or sloppiness data, it checks
+that the `root` field returned by `hookah status --json` and `hookah slop --json` matches the
+verified WSL worktree path. The header shows a `WSL: <distro>` badge while viewing a bridged
+worktree. Hosted-agent launch hooks remain local-only and never write configs into remote or WSL
+repositories automatically.
 
 ### Verify
 
@@ -149,8 +173,11 @@ have a record, and `null` when none has. It runs no checks and always exits 0.
 
 ## Limitations
 
-- **Local worktrees only.** Worktrees on an SSH host or a paired Orca server are skipped: the plugin
-  runs the `hookah` on this machine.
+- **Remote servers outside WSL.** Same-PC WSL paired servers on Windows are supported through the
+  opt-in **WSL distribution (paired server)** setting above. Worktrees on general remote SSH hosts
+  or paired servers on other machines are not bridged yet (tracked in
+  [#45](https://github.com/izevg/hookah/issues/45)); focusing one shows a **Paired workspace**
+  notice so you can run `hookah ui` inside the worktree on that server instead.
 - **The status is the latest run.** It is not a history, and two agents in one project overwrite
   each other's record.
 - **No inline results.** The plugin reports; the hooks of the hosted agent still feed findings to

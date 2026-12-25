@@ -6,7 +6,7 @@ import {
   environmentSelector, listEnvironmentWorktrees, listOrcaHosts, parseOrcaHosts, probeRemoteHookah,
   resolvePairedEnvironmentFocus, resolveRemoteHost
 } from '../../src/remote/router'
-import { parseRemoteHostMapping } from '../../src/remote/ssh'
+import { MAX_SSH_CONCURRENCY, parseRemoteHostMapping } from '../../src/remote/ssh'
 import { keyedExec, okResult, rejectionMessage, slopJson, sshKey, statusJson } from '../fixtures/hookah'
 
 const EMPTY_MAP = parseRemoteHostMapping('')
@@ -15,25 +15,11 @@ const HOSTS_JSON = JSON.stringify({
   ok: true,
   result: {
     hosts: [
-      {
-        kind: 'ssh', name: 'strana-immers', id: 'ssh-1792757253897-nn6cdx',
-        selector: '--host ssh:ssh-1792757253897-nn6cdx', connected: true, connectionStatus: 'connected'
-      },
-      {
-        kind: 'ssh', name: 'offline-box', id: 'ssh-offline-1',
-        selector: '--host ssh:ssh-offline-1', connected: false, connectionStatus: 'disconnected'
-      },
-      {
-        kind: 'ssh', name: 'bool-offline', id: 'ssh-bool-off', connected: false
-      },
-      {
-        kind: 'environment', name: 'strana-immers', id: 'f5a80d25-cb78-417a-8ad6-e3aa5a5d6ec9',
-        platform: 'linux', selector: '--environment strana-immers'
-      },
-      {
-        kind: 'environment', name: 'offline-box', id: 'env-offline-1',
-        platform: 'linux', selector: '--environment offline-box'
-      }
+      { kind: 'ssh', name: 'strana-immers', id: 'ssh-1792757253897-nn6cdx', selector: '--host ssh:ssh-1792757253897-nn6cdx', connected: true, connectionStatus: 'connected' },
+      { kind: 'ssh', name: 'offline-box', id: 'ssh-offline-1', selector: '--host ssh:ssh-offline-1', connected: false, connectionStatus: 'disconnected' },
+      { kind: 'ssh', name: 'bool-offline', id: 'ssh-bool-off', connected: false },
+      { kind: 'environment', name: 'strana-immers', id: 'f5a80d25-cb78-417a-8ad6-e3aa5a5d6ec9', platform: 'linux', selector: '--environment strana-immers' },
+      { kind: 'environment', name: 'offline-box', id: 'env-offline-1', platform: 'linux', selector: '--environment offline-box' }
     ]
   }
 })
@@ -166,27 +152,19 @@ test('resolveRemoteHost matches a connected SSH host from orca host list by ssh:
 })
 
 test('resolveRemoteHost returns disconnected diagnostic for a disconnected SSH host', async () => {
-  const calls: string[] = []
-  const exec = keyedExec(new Map([['orca host list --json', okResult(HOSTS_JSON)]]), calls)
+  const exec = keyedExec(new Map([['orca host list --json', okResult(HOSTS_JSON)]]), [])
 
   const resolution = await resolveRemoteHost(exec, createHostCache(), EMPTY_MAP, 'ssh:ssh-offline-1')
 
-  assert.deepEqual(resolution, {
-    kind: 'disconnected',
-    reason: 'SSH host offline-box is disconnected. Reconnect it in Orca.'
-  })
+  assert.deepEqual(resolution, { kind: 'disconnected', reason: 'SSH host offline-box is disconnected. Reconnect it in Orca.' })
 })
 
 test('resolveRemoteHost treats boolean-only connected false SSH row as disconnected', async () => {
-  const calls: string[] = []
-  const exec = keyedExec(new Map([['orca host list --json', okResult(HOSTS_JSON)]]), calls)
+  const exec = keyedExec(new Map([['orca host list --json', okResult(HOSTS_JSON)]]), [])
 
   const resolution = await resolveRemoteHost(exec, createHostCache(), EMPTY_MAP, 'ssh:ssh-bool-off')
 
-  assert.deepEqual(resolution, {
-    kind: 'disconnected',
-    reason: 'SSH host bool-offline is disconnected. Reconnect it in Orca.'
-  })
+  assert.deepEqual(resolution, { kind: 'disconnected', reason: 'SSH host bool-offline is disconnected. Reconnect it in Orca.' })
 })
 
 test('resolveRemoteHost honors disconnected state even when explicit remoteHosts maps the host', async () => {
@@ -196,10 +174,7 @@ test('resolveRemoteHost honors disconnected state even when explicit remoteHosts
 
   const resolution = await resolveRemoteHost(exec, createHostCache(), mapping, 'ssh:ssh-offline-1')
 
-  assert.deepEqual(resolution, {
-    kind: 'disconnected',
-    reason: 'SSH host offline-box is disconnected. Reconnect it in Orca.'
-  })
+  assert.deepEqual(resolution, { kind: 'disconnected', reason: 'SSH host offline-box is disconnected. Reconnect it in Orca.' })
   assert.deepEqual(calls, ['orca host list --json'])
 })
 
@@ -245,18 +220,14 @@ test('resolvePairedEnvironmentFocus matches worktree ID and pairs with connected
 })
 
 test('resolvePairedEnvironmentFocus returns diagnostic when paired environment SSH host is disconnected', async () => {
-  const calls: string[] = []
   const exec = keyedExec(new Map([
     ['orca host list --json', okResult(HOSTS_JSON)],
     ['orca worktree list --environment offline-box --json', okResult(ENV_WORKTREES_JSON)]
-  ]), calls)
+  ]), [])
 
   const outcome = await resolvePairedEnvironmentFocus(exec, createHostCache(), EMPTY_MAP, 'repo-a::/srv/repo-a/main', 'env-offline-1')
 
-  assert.deepEqual(outcome, {
-    kind: 'diagnostic',
-    reason: 'Remote host offline-box is disconnected. Reconnect it in Orca.'
-  })
+  assert.deepEqual(outcome, { kind: 'diagnostic', reason: 'Remote host offline-box is disconnected. Reconnect it in Orca.' })
 })
 
 test('resolvePairedEnvironmentFocus honors disconnected SSH host even when explicit remoteHosts maps the environment', async () => {
@@ -269,10 +240,7 @@ test('resolvePairedEnvironmentFocus honors disconnected SSH host even when expli
 
   const outcome = await resolvePairedEnvironmentFocus(exec, createHostCache(), mapping, 'repo-a::/srv/repo-a/main', 'env-offline-1')
 
-  assert.deepEqual(outcome, {
-    kind: 'diagnostic',
-    reason: 'Remote host offline-box is disconnected. Reconnect it in Orca.'
-  })
+  assert.deepEqual(outcome, { kind: 'diagnostic', reason: 'Remote host offline-box is disconnected. Reconnect it in Orca.' })
   assert.equal(calls.some((call) => call.startsWith('ssh ')), false)
 })
 
@@ -447,4 +415,69 @@ test('warm client invalidates binary and caches transport failure on spawn ENOEN
     [cache.getBinary('ssh:1', 'strana-immers', 'hookah'), cache.getUnreachable('ssh:1', 'strana-immers'), calls],
     [null, firstError, [statusKey]]
   )
+})
+
+test('concurrent listOrcaHosts calls share one in-flight orca host list command', async () => {
+  const calls: string[] = []
+  let finish!: (result: ExecResult) => void
+  const pending = new Promise<ExecResult>((resolve) => { finish = resolve })
+  const exec = keyedExec(new Map([['orca host list --json', pending]]), calls)
+  const cache = createHostCache(() => 1000)
+
+  const req = Promise.all([listOrcaHosts(exec, cache), listOrcaHosts(exec, cache)])
+  finish(okResult(HOSTS_JSON))
+  const [first, second] = await req
+
+  assert.deepEqual(calls, ['orca host list --json'])
+  assert.equal(first.ok, true)
+  assert.deepEqual(second, first)
+})
+
+test('concurrent probeRemoteHookah calls share one in-flight SSH version probe', async () => {
+  const calls: string[] = []
+  let finish!: (result: ExecResult) => void
+  const pending = new Promise<ExecResult>((resolve) => { finish = resolve })
+  const versionKey = sshKey('strana-immers', '/', 'hookah', '--version')
+  const exec = keyedExec(new Map([[versionKey, pending]]), calls)
+  const cache = createHostCache(() => 1000)
+
+  const req = Promise.all([
+    probeRemoteHookah(exec, cache, 'strana-immers', 'ssh:1', 'hookah'),
+    probeRemoteHookah(exec, cache, 'strana-immers', 'ssh:1', 'hookah')
+  ])
+  finish(okResult('hookah 0.7.2\n'))
+  await req
+
+  assert.deepEqual(calls, [versionKey])
+  assert.equal(cache.getBinary('ssh:1', 'strana-immers', 'hookah'), 'hookah')
+})
+
+test('remote client bounds 16 concurrent commands to MAX_SSH_CONCURRENCY active SSH processes', async () => {
+  const cache = createHostCache(() => 1000, 'linux')
+  const roots = Array.from({ length: 16 }, (_, idx) => `/srv/monorepo/pkg-${idx}`)
+  const responses = new Map<string, ExecResult>([
+    [sshKey('bao-dev', '/', 'hookah', '--version'), okResult('hookah 0.7.2\n')],
+    ...roots.map((root): [string, ExecResult] => [
+      sshKey('bao-dev', root, 'hookah', 'detect', root),
+      okResult(`project: ${root}\necosystem: rust\ncache: hit\ntools: none detected\n`)
+    ])
+  ])
+  const baseExec = keyedExec(responses, [])
+  let active = 0
+  let peak = 0
+  const exec: Exec = async (file, args, options) => {
+    active++
+    peak = Math.max(peak, active)
+    await Promise.resolve()
+    await Promise.resolve()
+    active--
+    return baseExec(file, args, options)
+  }
+
+  const client = await probeRemoteHookah(exec, cache, 'bao-dev', 'ssh:bao', 'hookah')
+  const toolchains = await Promise.all(roots.map((root) => client.toolchain(root)))
+
+  assert.equal(peak, MAX_SSH_CONCURRENCY)
+  assert.equal(active, 0)
+  assert.deepEqual(toolchains.map((t) => t.project), roots)
 })

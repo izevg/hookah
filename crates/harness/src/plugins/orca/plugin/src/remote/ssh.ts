@@ -12,10 +12,60 @@ type ParsedSshTarget = {
   port: string | null
 }
 
+export type ConcurrencyLimiter = <T>(fn: () => Promise<T>) => Promise<T>
+
+export type SshOptions = {
+  platform?: string
+  controlPath?: string
+  limit?: ConcurrencyLimiter
+}
+
+export const MAX_SSH_CONCURRENCY = 3
+export const DEFAULT_CONTROL_PATH = '/tmp/hk-ssh-%C'
+
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/
 const SSH_DESTINATION = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const PORT_DIGITS = /^[1-9][0-9]{0,4}$/
 const WINDOWS_PATH = /^[A-Za-z]:[\\/]|^\\\\|\.exe$/i
+const REMOTE_PATH = '$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH'
+
+export function processPlatform(): string {
+  return (globalThis as { process?: { platform?: string } }).process?.platform ?? 'linux'
+}
+
+/** Caps concurrent async operations in FIFO order and always releases its slot. */
+export function createConcurrencyLimiter(maxConcurrency: number): ConcurrencyLimiter {
+  const cap = Number.isFinite(maxConcurrency) ? Math.max(1, Math.floor(maxConcurrency)) : 1
+  let active = 0
+  const queue: (() => void)[] = []
+
+  const acquire = (): Promise<void> | undefined => {
+    if (active < cap) {
+      active++
+      return undefined
+    }
+    return new Promise<void>((resolve) => { queue.push(resolve) })
+  }
+
+  const release = (): void => {
+    const next = queue.shift()
+    if (next !== undefined) {
+      next()
+      return
+    }
+    active--
+  }
+
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    const wait = acquire()
+    if (wait !== undefined) await wait
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+}
 
 const INVALID_TARGET_ERROR =
   'Invalid SSH target: use host, user@host, or host:port (port 1-65535) with letters, digits, dots, underscores, or hyphens.'
@@ -94,19 +144,33 @@ export function quotePosix(value: string): string {
 /** Builds a single-quoted remote shell command that runs `file` with `args` inside `cwd`. */
 export function buildRemoteCommand(cwd: string, file: string, args: readonly string[]): string {
   const argv = [file, ...args].map(quotePosix).join(' ')
-  return `cd ${quotePosix(cwd)} && PATH="$HOME/.local/bin:$PATH" exec ${argv}`
+  return `cd ${quotePosix(cwd)} && PATH="${REMOTE_PATH}" exec ${argv}`
+}
+
+function sshPrefixArgs(parsed: ParsedSshTarget, options?: SshOptions): string[] {
+  const platform = options?.platform ?? processPlatform()
+  const controlPath = options?.controlPath ?? DEFAULT_CONTROL_PATH
+  const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+  if (platform !== 'win32') {
+    // OpenSSH on Windows does not support Unix domain ControlPath sockets.
+    args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${controlPath}`, '-o', 'ControlPersist=60')
+  }
+  args.push('-T')
+  if (parsed.port !== null) args.push('-p', parsed.port)
+  args.push('--', parsed.destination)
+  return args
 }
 
 /** Adapts an Exec runner to run commands over non-interactive SSH on `target`. */
-export function sshExec(exec: Exec, target: string): Exec {
+export function sshExec(exec: Exec, target: string, options?: SshOptions): Exec {
   const parsed = parseSshTarget(target)
   if (parsed === null) throw new Error(`${INVALID_TARGET_ERROR} Got: ${target}`)
-  const portArgs = parsed.port !== null ? ['-p', parsed.port] : []
-  return (file, args, { cwd, timeoutMs }) => exec(
-    'ssh',
-    ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', ...portArgs, '--', parsed.destination, buildRemoteCommand(cwd, file, args)],
-    { cwd: '.', timeoutMs }
-  )
+  const prefix = sshPrefixArgs(parsed, options)
+  const limit = options?.limit
+  return (file, args, { cwd, timeoutMs }) => {
+    const run = () => exec('ssh', [...prefix, buildRemoteCommand(cwd, file, args)], { cwd: '.', timeoutMs })
+    return limit !== undefined ? limit(run) : run()
+  }
 }
 
 /** Picks POSIX hookah executable candidates to probe on a remote host. */

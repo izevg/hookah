@@ -41,8 +41,14 @@ export const workspaceCtx = (workspaceId: string, branch = 'main', displayName =
   workspaceId, branch, displayName, terminals: []
 })
 
-export const sshKey = (target: string, cwd: string, file: string, ...args: string[]) =>
-  ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
+const SSH_MUX_ARGS =
+  (globalThis as { process?: { platform?: string } }).process?.platform === 'win32'
+    ? []
+    : ['-o', 'ControlMaster=auto', '-o', 'ControlPath=/tmp/hk-ssh-%C', '-o', 'ControlPersist=60']
+
+export function sshKey(target: string, cwd: string, file: string, ...args: string[]): string {
+  return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', ...SSH_MUX_ARGS, '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
+}
 
 export function localHookahEntries(
   path: string,

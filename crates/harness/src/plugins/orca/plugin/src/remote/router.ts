@@ -27,9 +27,9 @@ export type RemoteFocusOutcome =
   | { kind: 'discovery_error'; reason: string }
   | { kind: 'unmatched' }
 
-const HOST_LIST_TIMEOUT_MS = 5_000
+const HOST_LIST_TIMEOUT_MS = 8_000
 const ENV_LIST_TIMEOUT_MS = 10_000
-const PROBE_TIMEOUT_MS = 5_000
+const PROBE_TIMEOUT_MS = 12_000
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -102,22 +102,23 @@ export function environmentSelector(host: OrcaHost): string {
 export async function listOrcaHosts(exec: Exec, cache: HostCache): Promise<HostDiscovery> {
   const cached = cache.getHosts()
   if (cached !== undefined) return cached
-  const generation = cache.generation()
-  const result = await exec('orca', ['host', 'list', '--json'], { cwd: '.', timeoutMs: HOST_LIST_TIMEOUT_MS })
-  if (result.code !== 0) {
-    const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${firstLine(result)}` }
-    cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
-    return discovery
-  }
-  try {
-    const discovery: HostDiscovery = { ok: true, hosts: parseOrcaHosts(result.stdout) }
-    cache.setHosts(discovery, generation, HOST_LIST_TTL_MS)
-    return discovery
-  } catch (e) {
-    const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${errorMessage(e)}` }
-    cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
-    return discovery
-  }
+  return cache.dedupeHosts(async (generation) => {
+    const result = await exec('orca', ['host', 'list', '--json'], { cwd: '.', timeoutMs: HOST_LIST_TIMEOUT_MS })
+    if (result.code !== 0) {
+      const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${firstLine(result)}` }
+      cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
+      return discovery
+    }
+    try {
+      const discovery: HostDiscovery = { ok: true, hosts: parseOrcaHosts(result.stdout) }
+      cache.setHosts(discovery, generation, HOST_LIST_TTL_MS)
+      return discovery
+    } catch (e) {
+      const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${errorMessage(e)}` }
+      cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
+      return discovery
+    }
+  })
 }
 
 /** Lists local-to-server worktrees hosted on one paired Orca environment. */
@@ -326,6 +327,31 @@ function trackedSshExec(
   }
 }
 
+async function probeRemoteBinary(
+  bridged: Exec,
+  cache: HostCache,
+  target: string,
+  hostKey: string,
+  configuredHookahPath: string,
+  generation: number
+): Promise<string> {
+  let lastResult: ExecResult | null = null
+  for (const bin of remoteCandidates(configuredHookahPath)) {
+    const probe = await bridged(bin, ['--version'], { cwd: '/', timeoutMs: PROBE_TIMEOUT_MS })
+    if (probe.code === 0) {
+      cache.setBinary(hostKey, target, configuredHookahPath, bin, generation)
+      return bin
+    }
+    lastResult = probe
+    if (isSshTransportFailure(probe)) break
+  }
+  const reason = lastResult !== null && isSshTransportFailure(lastResult)
+    ? transportFailureMessage(target, lastResult)
+    : `cannot run \`hookah\` on SSH host ${target}: install hookah on the remote host or check Remote hosts in Settings.`
+  cache.setUnreachable(hostKey, target, reason, generation)
+  throw new Error(reason)
+}
+
 /** Probes remote `hookah` over SSH with generation-guarded binary and unreachable caching. */
 export async function probeRemoteHookah(
   exec: Exec,
@@ -338,24 +364,16 @@ export async function probeRemoteHookah(
   if (blocked !== null) throw new Error(blocked)
 
   const generation = cache.generation()
-  const bridged = sshExec(exec, target)
+  const bridged = sshExec(exec, target, { limit: cache.limitFor(target) })
   const tracked = trackedSshExec(bridged, cache, target, hostKey, generation)
   const cachedBin = cache.getBinary(hostKey, target, configuredHookahPath)
   if (cachedBin !== null) return hookahClient(tracked, cachedBin, { verifyRoot: true })
 
-  let lastResult: ExecResult | null = null
-  for (const bin of remoteCandidates(configuredHookahPath)) {
-    const probe = await bridged(bin, ['--version'], { cwd: '/', timeoutMs: PROBE_TIMEOUT_MS })
-    if (probe.code === 0) {
-      cache.setBinary(hostKey, target, configuredHookahPath, bin, generation)
-      return hookahClient(tracked, bin, { verifyRoot: true })
-    }
-    lastResult = probe
-    if (isSshTransportFailure(probe)) break
-  }
-  const reason = lastResult !== null && isSshTransportFailure(lastResult)
-    ? transportFailureMessage(target, lastResult)
-    : `cannot run \`hookah\` on SSH host ${target}: install hookah on the remote host or check Remote hosts in Settings.`
-  cache.setUnreachable(hostKey, target, reason, generation)
-  throw new Error(reason)
+  const bin = await cache.dedupeProbe(
+    hostKey,
+    target,
+    configuredHookahPath,
+    (probeGen) => probeRemoteBinary(bridged, cache, target, hostKey, configuredHookahPath, probeGen)
+  )
+  return hookahClient(tracked, bin, { verifyRoot: true })
 }

@@ -707,7 +707,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('hookah.list', async (input) => {
     try {
       if (input?.refresh === true) {
-        hostCache.clear()
+        hostCache.clearUnreachable()
         void refreshStatusBar()
       }
       const resolved = await focused()

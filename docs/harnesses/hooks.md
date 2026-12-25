@@ -6,7 +6,7 @@ For exact per-harness events, feedback channels, and blocking limits, see the [H
 
 ## One hexagonal contract
 
-Every command-hook and plugin adapter implements `Harness` in [`crates/harness/src/protocol.rs`](../../crates/harness/src/protocol.rs):
+Ten command-hook and plugin adapters implement `Harness` in [`crates/harness/src/protocol.rs`](../../crates/harness/src/protocol.rs):
 
 ```rust
 pub trait Harness {
@@ -14,6 +14,8 @@ pub trait Harness {
     fn render(&self, invocation: &Invocation, outcome: &Outcome) -> Response;
 }
 ```
+
+Antigravity CLI uses its own `Event` enum (`Event::ShellCommand` and a multi-root `PreInvocation` feedback queue) and dedicated CLI handler ([`crates/cli/src/hooks/antigravity.rs`](../../crates/cli/src/hooks/antigravity.rs)). It still feeds the same `CheckEdit` and `CheckSession` use cases and shared shell-guard analyzer.
 
 `parse_event` converts raw stdin JSON into two values:
 
@@ -76,7 +78,7 @@ Every stop-capable adapter refuses to block twice in a row on the same failing s
 
 ### Shell-bypass guard
 
-When an agent edits a supported source file through a shell command (`cat > file.rs`, `sed -i`, `python3 -c`, `git apply`, PowerShell `Set-Content`), file-edit hooks do not fire. All 11 adapters route shell events to `Invocation::ShellCommand` and emit a single-line non-blocking advisory via `shell_response` or `post_tool_advisory` telling the agent to run `hookah check`. Shell events never run checks and never block. See [Shell guard](../shell-guard/index.md).
+When an agent edits a supported source file through a shell command (`cat > file.rs`, `sed -i`, `python3 -c`, `git apply`, PowerShell `Set-Content`), file-edit hooks do not fire. The 10 `Harness` trait adapters route shell events to `Invocation::ShellCommand`, and Antigravity CLI routes them to `Event::ShellCommand` in its dedicated CLI handler ([`crates/cli/src/hooks/antigravity.rs`](../../crates/cli/src/hooks/antigravity.rs)). All 11 harnesses feed the shared shell-guard analyzer and emit a single-line non-blocking advisory via `shell_response` or `post_tool_advisory` telling the agent to run `hookah check`. Shell events never run checks and never block. See [Shell guard](../shell-guard/index.md).
 
 ### Model filtering
 

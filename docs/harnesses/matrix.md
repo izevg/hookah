@@ -39,10 +39,13 @@ Two separate mechanisms govern whether a failing check blocks delivery:
 1. **Hookah policy (`Assist` vs `Strict`).** Configured under `[policy]` in `.hookah.toml` (see [Configuration](../configuration.md#the-policy-table-assist-and-strict-modes)), `Assist` mode is the default: checks above budgets are skipped with a non-blocking notice and `Degraded` results fail open. `Strict` mode treats missing required checks, budget skips, timeouts, and errors without a valid waiver as non-passing outcomes in the verification report.
 2. **Harness blocking capability.** Even with `Strict` enabled, a harness can only enforce what its hook API allows. Kimi Code has no stop hook, Cursor `afterFileEdit` cannot reach the model, Pi print/JSON mode exits before continuation runs, and OpenClaw queues stop findings for the next turn.
 
-When a harness cannot hard-block turn completion (or when you need a merge gate independent of agent behavior), run Hookah in CI as a required check:
+When a harness cannot hard-block turn completion (or when you need a merge gate independent of agent behavior), run Hookah in CI as a required check. Because `hookah check --changed` compares the working tree (staged, unstaged, and untracked files) against `HEAD`, a clean PR checkout in CI must first fetch full history (`fetch-depth: 0`) or the base branch and move `HEAD` softly onto the merge base:
 
 ```sh
+# In CI on a clean PR checkout (never on a branch you push back):
+# expose all PR changes relative to the merge base before running --changed
+git reset --soft "$(git merge-base HEAD "origin/${GITHUB_BASE_REF:-main}")"
 hookah check --changed --strict --json
 ```
 
-Pair that command with your repository's full test and integration suites in CI. Hookah hooks shorten feedback loops during editing, while CI enforces merge policy without relying on any single agent harness.
+`git reset --soft` stages the PR diff without touching tracked files or unrelated commits on `main`. Pair that command with your repository's full test and integration suites in CI. Hookah hooks shorten feedback loops during editing, while CI enforces merge policy without relying on any single agent harness.

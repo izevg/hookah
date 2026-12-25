@@ -37,9 +37,20 @@ Hookah supports two policy modes under `[policy]` in `.hookah.toml` (see [Config
 # Fast manual edit-phase check on one file
 hookah check src/lib.rs
 
-# Stop-phase check over git changes with machine-readable evidence
+# Stop-phase check over local uncommitted git changes with machine-readable evidence
 hookah check --changed --strict --json
 ```
+
+Because `hookah check --changed` inspects the working tree (staged, unstaged, and untracked files) against `HEAD`, a clean PR checkout in CI already has the PR's commits in `HEAD` and reports zero changed files (`scope: []`, `checks: []`). In CI, fetch full history (`fetch-depth: 0`) or the base branch first, then stage the PR diff onto the merge base:
+
+```sh
+# In CI on a clean PR checkout (never on a branch you push back):
+# expose all PR changes relative to the merge base before running --changed
+git reset --soft "$(git merge-base HEAD "origin/${GITHUB_BASE_REF:-main}")"
+hookah check --changed --strict --json
+```
+
+`git reset --soft` moves only `HEAD` to the merge base, staging the PR diff without touching tracked files or unrelated commits on `main`.
 
 ## Machine-readable evidence (`--json`)
 
@@ -49,9 +60,11 @@ When invoked with `--json`, `hookah check` distinguishes five explicit check sta
 | --- | --- |
 | `pass` | The check ran and reported no blocking findings |
 | `fail` | The check ran and reported one or more blocking findings |
-| `skipped` | The check did not run (for example, no related tests, no changed test for mutation, or over a configured budget) |
+| `skipped` | The check did not run due to a budget limit, budget `0`, a missing tool, a manifestless supported source file under `strict`, or an absent `required_checks` entry under `strict` |
 | `timeout` | The check exceeded its configured timeout and its process tree was terminated |
 | `error` | The tool failed to start, exited without a readable report, or could not complete |
+
+Ordinary non-applicable checks (for example, mutation testing when no test file changed, or tests when no related test matches) are omitted from `checks` unless explicitly listed in `required_checks` under `strict` mode.
 
 ## When to rely on CI
 

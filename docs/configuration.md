@@ -47,17 +47,24 @@ When run with `--json`, `hookah check` reports each check kind with one of five 
 | --- | --- |
 | `pass` | The check ran and produced no blocking findings |
 | `fail` | The check ran and produced blocking findings |
-| `skipped` | The check did not run (for example, no related tests, no changed test for mutation, or over a budget) |
+| `skipped` | The check did not run due to a budget limit (`HOOKAH_TEST_BUDGET`, `HOOKAH_MUTATION_MAX_FILES`, `HOOKAH_MUTATION_MAX_LINES`), budget `0`, a missing tool, a manifestless supported source file under `strict`, or an absent `required_checks` entry under `strict` |
 | `timeout` | The check exceeded its timeout and its process tree was terminated |
 | `error` | The tool failed to start, crashed, or exited without a readable report |
 
-In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `strict` mode, any required check that ends in `skipped`, `timeout`, or `error` without a matching entry in `[[policy.waivers]]` produces a non-passing outcome. Always record a concrete `reason` in every waiver.
+Ordinary non-applicable checks (for example, mutation testing when no test file changed, or tests when no related test matches) are omitted from `checks` unless explicitly listed in `required_checks` under `strict` mode.
+
+In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `strict` mode:
+
+- When `required_checks` is empty (`[]`, default), every incomplete check (`skipped`, `timeout`, `error`) fails closed unless it has a matching entry in `[[policy.waivers]]`.
+- When `required_checks` is non-empty, `strict` mode enforces only the listed check kinds. Unlisted incomplete checks are reported in `checks` without failing closed, and every listed kind applicable to the active phase must pass or have a valid waiver (absent ones get a `skipped` record).
+
+Always record a concrete `reason` in every waiver. An invalid waiver entry (missing `check`, unknown check kind, or empty `reason`) logs a warning and is ignored without dropping the rest of `[policy]`.
 
 ```sh
 hookah check --changed --strict --json
 ```
 
-See [Quality gates](guides/quality-gates.md) for CI usage and harness blocking limits.
+See [Quality gates](guides/quality-gates.md) for the clean PR checkout procedure in CI (`git reset --soft` onto the merge base) and harness blocking limits.
 
 ## Shell guard
 
@@ -412,9 +419,10 @@ takes a whole number; anything else is ignored and the default stays.
 | `HOOKAH_MUTATION_MAX_LINES` | `150` | The most changed lines in them (versus `HEAD`) mutation testing accepts; a new file counts as long as the file. `0` switches mutation testing off. |
 
 Over a mutation budget the run is skipped with `mutation testing skipped: change too large (X
-files / Y lines, budget F / L)`. A budget never fails a check: the notice is non-blocking, and it
-shows for the user as a warning. Only the stop phase has budgets; the edit phase runs no tests and
-no mutation testing. Example, for a fast CI machine:
+files / Y lines, budget F / L)`. In default `assist` mode a budget never fails a check: the notice
+is non-blocking, and it shows for the user as a warning. In `strict` mode an unwaived budget skip
+fails closed when enforced by `[policy]`. Only the stop phase has budgets; the edit phase runs no
+tests and no mutation testing. Example, for a fast CI machine:
 
 ```sh
 HOOKAH_TEST_BUDGET=100 HOOKAH_MUTATION_MAX_LINES=400 hookah check --changed

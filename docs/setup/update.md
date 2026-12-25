@@ -145,7 +145,7 @@ The installer scripts accept a specific version instead of resolving `latest`:
 # Linux and macOS
 curl -fsSL https://izevg.github.io/hookah/install.sh | sh -s -- --version X.Y.Z
 # or with an environment variable
-HOOKAH_VERSION=X.Y.Z curl -fsSL https://izevg.github.io/hookah/install.sh | sh
+curl -fsSL https://izevg.github.io/hookah/install.sh | HOOKAH_VERSION=X.Y.Z sh
 ```
 
 ```powershell

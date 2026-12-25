@@ -183,6 +183,14 @@ function OverviewTab({ current, pick, unavailable, checkError, unsupported }: {
   return unavailable === null ? <UnfocusedState unsupported={unsupported} /> : null
 }
 
+function SlopTab({ current, unsupported }: {
+  current: WorktreeRow | null
+  unsupported: UnsupportedWorkspace | null
+}) {
+  if (current === null && unsupported !== null) return <UnfocusedState unsupported={unsupported} />
+  return <Slop slop={current?.slop ?? { overall: null, changed: null }} />
+}
+
 function WorktreesTab({ worktrees, focusId, selectedId, unavailable, unsupported, onSelect }: {
   worktrees: WorktreeRow[]
   focusId: string | null
@@ -242,7 +250,7 @@ export default function Panel() {
           )}
         </Tab>
         <Tab label="Slop" value="slop" icon="bar-chart-3">
-          {tab === 'slop' && <Slop slop={current?.slop ?? { overall: null, changed: null }} />}
+          {tab === 'slop' && <SlopTab current={current} unsupported={unsupported} />}
         </Tab>
         <Tab label="Worktrees" value="worktrees" icon="branch">
           {tab === 'worktrees' && (

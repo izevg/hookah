@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,13 +77,9 @@ impl Fixture {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    fn hookah(&self, args: &[&str]) -> Output {
-        self.hookah_with(args, &[])
-    }
-
-    fn hookah_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_hookah"))
-            .args(args)
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+        cmd.args(args)
             .current_dir(&self.root)
             .env("HOOKAH_CACHE_DIR", self.cache())
             .env("HOOKAH_BASELINE_FOREGROUND", "1")
@@ -93,11 +90,35 @@ impl Fixture {
             .envs(env.iter().copied())
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn hookah(&self, args: &[&str]) -> Output {
+        self.hookah_with(args, &[])
+    }
+
+    fn hookah_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(args, env)
+            .stdin(Stdio::null())
             .output()
             .expect("run hookah")
+    }
+
+    fn hookah_stdin(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self
+            .command(args, &[])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn hookah");
+        // The child may exit before reading everything; ignore a broken pipe.
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin.as_bytes());
+        child.wait_with_output().expect("wait")
     }
 }
 
@@ -162,38 +183,44 @@ fn check_edit_json_reports_fail_and_exits_one_on_compile_error() {
 }
 
 #[test]
-fn check_changed_json_enforces_strict_required_checks_and_assist_override() {
+fn check_changed_json_strict_fails_on_missing_required_check() {
     let f = Fixture::with_policy(
         "stop-strict",
         "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n",
         "pub fn answer() -> i32 {\n    43\n}\n",
     );
 
-    let strict_out = f.hookah(&["check", "--changed", "--json"]);
-    assert_eq!(strict_out.status.code(), Some(1));
-    let strict_doc = stdout_json(&strict_out);
-    assert_eq!(strict_doc["v"], 1);
-    assert_eq!(strict_doc["phase"], "stop");
-    assert_eq!(strict_doc["mode"], "strict");
-    assert_eq!(strict_doc["verdict"], "fail");
-    assert_eq!(strict_doc["scope"], json!(["src/lib.rs"]));
-    assert!(has_check(&strict_doc, "mutation", "skipped", false));
-    assert!(
-        strict_doc["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|line| line
-                .as_str()
-                .is_some_and(|s| s.contains("policy/required-check")))
+    let out = f.hookah(&["check", "--changed", "--json"]);
+
+    let doc = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(doc["v"], 1);
+    assert_eq!(doc["phase"], "stop");
+    assert_eq!(doc["mode"], "strict");
+    assert_eq!(doc["verdict"], "fail");
+    assert_eq!(doc["scope"], json!(["src/lib.rs"]));
+    assert!(has_check(&doc, "mutation", "skipped", false));
+    assert!(doc["findings"].as_array().unwrap().iter().any(|line| {
+        line.as_str()
+            .is_some_and(|s| s.contains("policy/required-check"))
+    }));
+}
+
+#[test]
+fn check_changed_json_assist_flag_overrides_strict_config() {
+    let f = Fixture::with_policy(
+        "stop-assist-override",
+        "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n",
+        "pub fn answer() -> i32 {\n    43\n}\n",
     );
 
-    let assist_out = f.hookah(&["check", "--changed", "--json", "--assist"]);
-    assert_eq!(assist_out.status.code(), Some(0));
-    let assist_doc = stdout_json(&assist_out);
-    assert_eq!(assist_doc["mode"], "assist");
-    assert_eq!(assist_doc["verdict"], "pass");
-    assert_eq!(assist_doc["findings"], json!([]));
+    let out = f.hookah(&["check", "--changed", "--json", "--assist"]);
+
+    let doc = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(doc["mode"], "assist");
+    assert_eq!(doc["verdict"], "pass");
+    assert_eq!(doc["findings"], json!([]));
 }
 
 #[test]
@@ -218,57 +245,121 @@ fn check_changed_strict_honors_waivers_and_records_them_in_json() {
 }
 
 #[test]
-fn env_override_and_cli_strict_flag_fail_closed_on_budget_skip() {
+fn check_changed_env_strict_fails_closed_on_budget_skip() {
     let f = Fixture::with_policy(
         "env-strict",
         "[policy]\nmode = \"assist\"\n",
         "pub fn answer() -> i32 {\n    45\n}\n",
     );
 
-    let env_out = f.hookah_with(
+    let out = f.hookah_with(
         &["check", "--changed", "--json"],
         &[
             ("HOOKAH_POLICY_MODE", "strict"),
             ("HOOKAH_TEST_BUDGET", "0"),
         ],
     );
-    assert_eq!(env_out.status.code(), Some(1));
-    let env_doc = stdout_json(&env_out);
-    assert_eq!(env_doc["mode"], "strict");
-    assert_eq!(env_doc["verdict"], "fail");
-    assert!(has_check(&env_doc, "test", "skipped", false));
 
-    let flag_out = f.hookah_with(
-        &["check", "--changed", "--json", "--strict"],
-        &[("HOOKAH_TEST_BUDGET", "0")],
-    );
-    assert_eq!(flag_out.status.code(), Some(1));
-    let flag_doc = stdout_json(&flag_out);
-    assert_eq!(flag_doc["mode"], "strict");
-    assert_eq!(flag_doc["verdict"], "fail");
-    assert!(has_check(&flag_doc, "test", "skipped", false));
+    let doc = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(doc["mode"], "strict");
+    assert_eq!(doc["verdict"], "fail");
+    assert!(has_check(&doc, "test", "skipped", false));
 }
 
 #[test]
-fn config_prints_default_and_configured_policy_with_source() {
-    let f = Fixture::new("config-policy", CLEAN_LIB);
+fn check_changed_cli_strict_flag_fails_closed_on_budget_skip() {
+    let f = Fixture::with_policy(
+        "cli-strict-flag",
+        "[policy]\nmode = \"assist\"\n",
+        "pub fn answer() -> i32 {\n    45\n}\n",
+    );
 
-    let default_out = f.hookah(&["config"]);
-    assert_eq!(default_out.status.code(), Some(0));
-    assert!(stdout_text(&default_out).contains("policy: assist\n"));
+    let out = f.hookah_with(
+        &["check", "--changed", "--json", "--strict"],
+        &[("HOOKAH_TEST_BUDGET", "0")],
+    );
 
+    let doc = stdout_json(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(doc["mode"], "strict");
+    assert_eq!(doc["verdict"], "fail");
+    assert!(has_check(&doc, "test", "skipped", false));
+}
+
+#[test]
+fn config_prints_default_assist_policy() {
+    let f = Fixture::new("config-policy-default", CLEAN_LIB);
+
+    let out = f.hookah(&["config"]);
+
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text.contains("policy: assist\n"), "{text}");
+}
+
+#[test]
+fn config_prints_configured_strict_policy_with_source() {
+    let f = Fixture::new("config-policy-strict", CLEAN_LIB);
     f.write(
         ".hookah.toml",
         "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"test\"]\n\n[[policy.waivers]]\ncheck = \"mutation\"\nreason = \"nightly\"\n",
     );
-    let configured_out = f.hookah(&["config"]);
-    assert_eq!(configured_out.status.code(), Some(0));
-    let text = stdout_text(&configured_out);
+
+    let out = f.hookah(&["config"]);
+
+    let text = stdout_text(&out);
+    assert_eq!(out.status.code(), Some(0));
     assert!(
         text.contains("policy: strict (required: lint, test; waivers: mutation)  ("),
         "{text}"
     );
     assert!(text.contains(".hookah.toml)"), "{text}");
+}
+
+#[test]
+fn hook_claude_stop_enforces_strict_policy_from_project_config() {
+    let f = Fixture::with_policy(
+        "hook-claude-strict",
+        "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"mutation\"]\n",
+        "pub fn answer() -> i32 {\n    46\n}\n",
+    );
+    let payload = json!({
+        "hook_event_name": "Stop",
+        "session_id": "s",
+        "cwd": f.root,
+        "stop_hook_active": false,
+    })
+    .to_string();
+
+    let out = f.hookah_stdin(&["hook", "claude"], &payload);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("policy/required-check"), "stderr: {stderr}");
+}
+
+#[test]
+fn hook_claude_edit_enforces_strict_policy_from_project_config() {
+    let f = Fixture::with_policy(
+        "hook-claude-edit-strict",
+        "[policy]\nmode = \"strict\"\nrequired_checks = [\"architecture\"]\n",
+        "pub fn answer() -> i32 {\n    47\n}\n",
+    );
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "session_id": "s",
+        "cwd": f.root,
+        "tool_input": { "file_path": "src/lib.rs" },
+    })
+    .to_string();
+
+    let out = f.hookah_stdin(&["hook", "claude"], &payload);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("policy/required-check"), "stderr: {stderr}");
 }
 
 #[test]

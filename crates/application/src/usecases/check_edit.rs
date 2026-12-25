@@ -947,33 +947,51 @@ mod tests {
         assert_eq!(lint_check.findings_count, 0);
     }
 
+    fn fail_rules(verdict: &Verdict) -> Vec<(CheckKind, Option<String>)> {
+        match verdict {
+            Verdict::Fail(report) => report
+                .findings()
+                .iter()
+                .map(|f| (f.kind, f.rule.clone()))
+                .collect(),
+            other => panic!("expected Fail verdict, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn strict_edit_fails_closed_on_timeout_error_and_missing_tool_unless_waived() {
-        use hookah_domain::light::{POLICY_RULE_ID, PolicyWaiver};
+    fn strict_edit_fails_closed_on_tool_timeout() {
+        use hookah_domain::light::POLICY_RULE_ID;
 
         let mut w = world();
         w.timeouts = vec!["lint".into()];
         let req = EditRequest::new("/r/src/a.rs", "/r");
 
-        let strict_run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
-        let Verdict::Fail(report) = &strict_run.outcome.verdict else {
-            panic!("expected strict fail on timeout");
-        };
-        assert!(
-            report
-                .findings()
-                .iter()
-                .any(|f| f.rule.as_deref() == Some(POLICY_RULE_ID))
-        );
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &CheckPolicy::strict());
 
-        let mut waived_policy = CheckPolicy::strict();
-        waived_policy.waivers.push(PolicyWaiver {
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+    }
+
+    #[test]
+    fn strict_edit_waives_tool_timeout_and_preserves_degraded_verdict() {
+        use hookah_domain::light::PolicyWaiver;
+
+        let mut w = world();
+        w.timeouts = vec!["lint".into()];
+        let mut policy = CheckPolicy::strict();
+        policy.waivers.push(PolicyWaiver {
             check: CheckKind::Lint,
             reason: "lint timeout accepted temporarily".into(),
         });
-        let waived_run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &waived_policy);
-        assert!(matches!(waived_run.outcome.verdict, Verdict::Degraded(_)));
-        let lint_rec = waived_run.checks.iter().find(|c| c.tool == "lint").unwrap();
+        let req = EditRequest::new("/r/src/a.rs", "/r");
+
+        let run = CheckEdit::new(w.ports(), 20).run_detailed(&req, &policy);
+
+        let lint_rec = run.checks.iter().find(|c| c.tool == "lint").unwrap();
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Degraded("lint timed out after 5s".into())
+        );
         assert_eq!(lint_rec.status, CheckStatus::Timeout);
         assert!(lint_rec.waived);
     }

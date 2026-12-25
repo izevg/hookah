@@ -154,7 +154,7 @@ pub(super) fn finalize(
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     use hookah_domain::light::{PolicyMode, PolicyWaiver};
     use hookah_domain::toolchain::CheckKind;
@@ -173,12 +173,36 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> std::path::PathBuf {
+    fn temp_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("hookah-policy-cfg-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn precedence_fixture(name: &str) -> (PathBuf, PathBuf, String) {
+        let root = temp_dir(name);
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let canonical_repo = dunce::canonicalize(&repo).unwrap();
+        let user_cfg = root.join("user.toml");
+        fs::write(
+            &user_cfg,
+            format!(
+                "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\"]\n\n[[project]]\npath = {:?}\n[project.policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"typecheck\", \"test\"]\n",
+                canonical_repo.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            repo.join(PROJECT_FILE),
+            "[policy]\nmode = \"assist\"\nrequired_checks = [\"lint\", \"test\"]\n[[policy.waivers]]\ncheck = \"mutation\"\nreason = \"nightly\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join(LOCAL_FILE), "[policy]\nmode = \"assist\"\n").unwrap();
+        let cfg_str = user_cfg.display().to_string();
+        (root, repo, cfg_str)
     }
 
     #[test]
@@ -217,29 +241,12 @@ reason = "Large refactor covered in nightly CI"
     }
 
     #[test]
-    fn resolves_full_precedence_chain_from_user_global_to_env_var() {
-        let root = temp_dir("precedence");
-        let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let canonical_repo = dunce::canonicalize(&repo).unwrap();
-        let user_cfg = root.join("user.toml");
-        fs::write(
-            &user_cfg,
-            format!(
-                "[policy]\nmode = \"strict\"\nrequired_checks = [\"lint\"]\n\n[[project]]\npath = {:?}\n[project.policy]\nmode = \"strict\"\nrequired_checks = [\"lint\", \"typecheck\", \"test\"]\n",
-                canonical_repo.display().to_string()
-            ),
-        )
-        .unwrap();
-        fs::write(
-            repo.join(PROJECT_FILE),
-            "[policy]\nmode = \"assist\"\nrequired_checks = [\"lint\", \"test\"]\n[[policy.waivers]]\ncheck = \"mutation\"\nreason = \"nightly\"\n",
-        )
-        .unwrap();
-        fs::write(repo.join(LOCAL_FILE), "[policy]\nmode = \"assist\"\n").unwrap();
+    fn user_project_section_overrides_repo_files_and_keeps_waivers() {
+        let (root, repo, cfg_str) = precedence_fixture("precedence-files");
+        let host = host_with(&[("HOOKAH_CONFIG", &cfg_str)]);
 
-        let cfg_str = user_cfg.display().to_string();
-        let from_files = resolve(&repo, &host_with(&[("HOOKAH_CONFIG", &cfg_str)]));
+        let from_files = resolve(&repo, &host);
+
         assert_eq!(from_files.policy.policy.mode, PolicyMode::Strict);
         assert_eq!(
             from_files.policy.policy.required_checks,
@@ -253,11 +260,16 @@ reason = "Large refactor covered in nightly CI"
                 .as_deref()
                 .is_some_and(|s| s.contains("[[project]]"))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        let from_env = resolve(
-            &repo,
-            &host_with(&[("HOOKAH_CONFIG", &cfg_str), (POLICY_MODE_VAR, "assist")]),
-        );
+    #[test]
+    fn env_var_overrides_mode_from_user_project_section() {
+        let (root, repo, cfg_str) = precedence_fixture("precedence-env");
+        let host = host_with(&[("HOOKAH_CONFIG", &cfg_str), (POLICY_MODE_VAR, "assist")]);
+
+        let from_env = resolve(&repo, &host);
+
         assert_eq!(from_env.policy.policy.mode, PolicyMode::Assist);
         assert_eq!(from_env.policy.source.as_deref(), Some(POLICY_MODE_VAR));
         let _ = fs::remove_dir_all(&root);
@@ -287,7 +299,7 @@ reason = "Large refactor covered in nightly CI"
     }
 
     #[test]
-    fn invalid_mode_and_entries_warn_and_fall_back_gracefully() {
+    fn invalid_toml_policy_entries_warn_and_fall_back_to_assist() {
         let mut setting = PolicySetting::default();
         let mut warnings = Vec::new();
         let parsed = file::parse(
@@ -308,6 +320,21 @@ reason = "   "
         .unwrap();
 
         setting.apply(parsed.policy, ".hookah.toml", &mut warnings);
+
+        assert_eq!(setting.policy.mode, PolicyMode::Assist);
+        assert_eq!(setting.policy.required_checks, vec![CheckKind::Lint]);
+        assert!(setting.policy.waivers.is_empty());
+        assert_eq!(warnings.len(), 4);
+    }
+
+    #[test]
+    fn invalid_env_policy_mode_warns_and_preserves_existing_mode() {
+        let mut setting = PolicySetting {
+            policy: CheckPolicy::strict(),
+            source: Some(".hookah.toml".into()),
+        };
+        let mut warnings = Vec::new();
+
         finalize(
             &mut setting,
             Vec::new(),
@@ -315,10 +342,9 @@ reason = "   "
             &mut warnings,
         );
 
-        assert_eq!(setting.policy.mode, PolicyMode::Assist);
-        assert_eq!(setting.policy.required_checks, vec![CheckKind::Lint]);
-        assert!(setting.policy.waivers.is_empty());
-        assert_eq!(warnings.len(), 5);
-        assert!(Path::new(".hookah.toml").ends_with(".hookah.toml"));
+        assert_eq!(setting.policy.mode, PolicyMode::Strict);
+        assert_eq!(setting.source.as_deref(), Some(".hookah.toml"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(POLICY_MODE_VAR));
     }
 }

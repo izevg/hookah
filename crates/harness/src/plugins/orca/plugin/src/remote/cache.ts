@@ -1,5 +1,6 @@
 // Per-host cache for Orca host discovery, resolved remote hookah paths, and short-lived
 // unreachable diagnostics so offline SSH servers do not stall status bar polling.
+import { createConcurrencyLimiter, MAX_SSH_CONCURRENCY, processPlatform, type ConcurrencyLimiter } from './ssh'
 
 export type OrcaHost = {
   kind: string
@@ -26,12 +27,22 @@ export type HostCache = {
   getEnvironmentError(selector: string): string | null
   setEnvironmentError(selector: string, reason: string, generation?: number): void
   invalidateHost(hostKey: string, target: string, reason: string, generation?: number): void
+  limitFor(target: string): ConcurrencyLimiter
+  dedupeHosts(load: (generation: number) => Promise<HostDiscovery>): Promise<HostDiscovery>
+  dedupeProbe(
+    hostKey: string,
+    target: string,
+    configuredPath: string,
+    load: (generation: number) => Promise<string>
+  ): Promise<string>
+  clearUnreachable(): void
   clear(): void
 }
 
 export const HOST_LIST_TTL_MS = 30_000
 export const UNREACHABLE_TTL_MS = 20_000
 export const BINARY_TTL_MS = 300_000
+const WINDOWS_SSH_CONCURRENCY = 2
 
 type Timed<T> = { value: T; expiresAt: number }
 
@@ -60,61 +71,98 @@ function envErrorKey(selector: string): string {
   return `env:${selector}`
 }
 
-export function createHostCache(now: () => number = () => Date.now()): HostCache {
+function deleteByPrefix(map: Map<string, Timed<string>>, prefix: string): void {
+  for (const key of [...map.keys()]) {
+    if (key.startsWith(prefix)) map.delete(key)
+  }
+}
+
+function getOrCreateLimiter(
+  limiters: Map<string, ConcurrencyLimiter>,
+  target: string,
+  maxConcurrency: number
+): ConcurrencyLimiter {
+  let limiter = limiters.get(target)
+  if (limiter === undefined) {
+    limiter = createConcurrencyLimiter(maxConcurrency)
+    limiters.set(target, limiter)
+  }
+  return limiter
+}
+
+function dedupeInFlight<K, V>(map: Map<K, Promise<V>>, key: K, load: () => Promise<V>): Promise<V> {
+  const existing = map.get(key)
+  if (existing !== undefined) return existing
+  const promise = load().finally(() => {
+    if (map.get(key) === promise) map.delete(key)
+  })
+  map.set(key, promise)
+  return promise
+}
+
+export function createHostCache(
+  now: () => number = () => Date.now(),
+  platform: string = processPlatform()
+): HostCache {
   let gen = 0
   let hosts: Timed<HostDiscovery> | undefined
   const binaries = new Map<string, Timed<string>>()
   const unreachable = new Map<string, Timed<string>>()
+  const limiters = new Map<string, ConcurrencyLimiter>()
+  const inFlightHosts = new Map<number, Promise<HostDiscovery>>()
+  const inFlightProbes = new Map<string, Promise<string>>()
+  const maxSshConcurrency = platform === 'win32' ? WINDOWS_SSH_CONCURRENCY : MAX_SSH_CONCURRENCY
 
   const setTimed = (map: Map<string, Timed<string>>, key: string, value: string, ttlMs: number, generation: number) => {
-    if (generation !== gen) return
-    map.set(key, { value, expiresAt: now() + ttlMs })
+    if (generation === gen) map.set(key, { value, expiresAt: now() + ttlMs })
   }
 
   return {
     generation: () => gen,
-    getHosts(): HostDiscovery | undefined {
+    getHosts: () => {
       const value = readFresh(hosts, now())
       if (value === undefined) hosts = undefined
       return value
     },
-    setHosts(discovery: HostDiscovery, generation = gen, ttlMs = HOST_LIST_TTL_MS): void {
-      if (generation !== gen) return
-      hosts = { value: discovery, expiresAt: now() + ttlMs }
+    setHosts: (discovery, generation = gen, ttlMs = HOST_LIST_TTL_MS) => {
+      if (generation === gen) hosts = { value: discovery, expiresAt: now() + ttlMs }
     },
-    getBinary(hostKey: string, target: string, configuredPath: string): string | null {
-      return readMapFresh(binaries, binaryCacheKey(hostKey, target, configuredPath), now())
-    },
-    setBinary(hostKey: string, target: string, configuredPath: string, bin: string, generation = gen): void {
+    getBinary: (hostKey, target, configuredPath) => readMapFresh(binaries, binaryCacheKey(hostKey, target, configuredPath), now()),
+    setBinary: (hostKey, target, configuredPath, bin, generation = gen) => {
       if (generation !== gen) return
       binaries.set(binaryCacheKey(hostKey, target, configuredPath), { value: bin, expiresAt: now() + BINARY_TTL_MS })
       unreachable.delete(hostTargetKey(hostKey, target))
     },
-    getUnreachable(hostKey: string, target: string): string | null {
-      return readMapFresh(unreachable, hostTargetKey(hostKey, target), now())
-    },
-    setUnreachable(hostKey: string, target: string, reason: string, generation = gen): void {
-      setTimed(unreachable, hostTargetKey(hostKey, target), reason, UNREACHABLE_TTL_MS, generation)
-    },
-    getEnvironmentError(selector: string): string | null {
-      return readMapFresh(unreachable, envErrorKey(selector), now())
-    },
-    setEnvironmentError(selector: string, reason: string, generation = gen): void {
-      setTimed(unreachable, envErrorKey(selector), reason, UNREACHABLE_TTL_MS, generation)
-    },
-    invalidateHost(hostKey: string, target: string, reason: string, generation = gen): void {
+    getUnreachable: (hostKey, target) => readMapFresh(unreachable, hostTargetKey(hostKey, target), now()),
+    setUnreachable: (hostKey, target, reason, generation = gen) => setTimed(unreachable, hostTargetKey(hostKey, target), reason, UNREACHABLE_TTL_MS, generation),
+    getEnvironmentError: (selector) => readMapFresh(unreachable, envErrorKey(selector), now()),
+    setEnvironmentError: (selector, reason, generation = gen) => setTimed(unreachable, envErrorKey(selector), reason, UNREACHABLE_TTL_MS, generation),
+    invalidateHost: (hostKey, target, reason, generation = gen) => {
       if (generation !== gen) return
-      const prefix = `${hostTargetKey(hostKey, target)}\0`
-      for (const key of [...binaries.keys()]) {
-        if (key.startsWith(prefix)) binaries.delete(key)
-      }
+      deleteByPrefix(binaries, `${hostTargetKey(hostKey, target)}\0`)
       setTimed(unreachable, hostTargetKey(hostKey, target), reason, UNREACHABLE_TTL_MS, generation)
     },
-    clear(): void {
+    limitFor: (target) => getOrCreateLimiter(limiters, target, maxSshConcurrency),
+    dedupeHosts: (load) => {
+      const generation = gen
+      return dedupeInFlight(inFlightHosts, generation, () => load(generation))
+    },
+    dedupeProbe: (hostKey, target, configuredPath, load) => {
+      const generation = gen
+      return dedupeInFlight(inFlightProbes, `${generation}\0${binaryCacheKey(hostKey, target, configuredPath)}`, () => load(generation))
+    },
+    clearUnreachable: () => {
+      unreachable.clear()
+      hosts = undefined
+      inFlightHosts.clear()
+    },
+    clear: () => {
       gen++
       hosts = undefined
       binaries.clear()
       unreachable.clear()
+      inFlightHosts.clear()
+      inFlightProbes.clear()
     }
   }
 }

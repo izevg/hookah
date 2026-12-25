@@ -1,7 +1,7 @@
 // Shared deterministic test fixtures for worker, WSL, and remote SSH test suites.
 import { mockHost, mountWorker } from 'orca/testing'
 import type { Exec, ExecResult } from '../../src/hookah'
-import { buildRemoteCommand } from '../../src/remote/ssh'
+import { buildRemoteCommand, defaultControlPath, processPlatform } from '../../src/remote/ssh'
 import * as main from '../../src/worker'
 
 export type TestContext = {
@@ -41,8 +41,15 @@ export const workspaceCtx = (workspaceId: string, branch = 'main', displayName =
   workspaceId, branch, displayName, terminals: []
 })
 
-export const sshKey = (target: string, cwd: string, file: string, ...args: string[]) =>
-  ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
+const TEST_CONTROL_PATH = processPlatform() === 'win32' ? null : defaultControlPath()
+const SSH_MUX_ARGS =
+  TEST_CONTROL_PATH === null
+    ? []
+    : ['-o', 'ControlMaster=auto', '-o', `ControlPath=${TEST_CONTROL_PATH}`, '-o', 'ControlPersist=60']
+
+export function sshKey(target: string, cwd: string, file: string, ...args: string[]): string {
+  return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', ...SSH_MUX_ARGS, '-T', '--', target, buildRemoteCommand(cwd, file, args)].join(' ')
+}
 
 export function localHookahEntries(
   path: string,

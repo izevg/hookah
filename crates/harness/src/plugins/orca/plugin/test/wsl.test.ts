@@ -20,10 +20,19 @@ const OK = (stdout: string): ExecResult => ({ code: 0, stdout, stderr: '', faile
 const wslCtx = (workspaceId: string, branch = 'main', displayName = branch): WslContext => ({ workspaceId, branch, displayName, terminals: [] })
 const serverJson = (worktrees: Record<string, unknown>[]) => JSON.stringify({ ok: true, result: { worktrees } })
 
+const LOCAL_WORKTREE = {
+  id: 'local-1', kind: 'worktree', name: 'local-app', projectId: 'loc', path: '/local/app', branch: 'dev', hostId: 'local'
+}
+const ENOENT: ExecResult = { code: null, stdout: '', stderr: '', failed: 'spawn hookah ENOENT' }
+
+function serverRow(name: string, extra: Record<string, unknown> = {}, repo = 'r', path = `/w/${name}`, branch = 'main') {
+  return { id: `${repo}::${path}`, repoId: repo, displayName: name, branch, path, ...extra }
+}
+
 const SERVER_WORKTREES_JSON = serverJson([
-  { id: 'repo-a::/home/dev/work/repo-a/main', repoId: 'repo-a', displayName: 'main', branch: 'refs/heads/main', path: '/home/dev/work/repo-a/main', hostId: 'local' },
-  { id: 'repo-a::/home/dev/work/repo-a/fix', repoId: 'repo-a', displayName: 'fix', branch: 'refs/heads/fix', path: '/home/dev/work/repo-a/fix', hostId: 'local' },
-  { id: 'repo-b::/home/dev/work/repo-b/main', repoId: 'repo-b', displayName: 'main', branch: 'refs/heads/main', path: '/home/dev/work/repo-b/main', hostId: 'local' }
+  serverRow('main', { hostId: 'local' }, 'repo-a', '/home/dev/work/repo-a/main', 'refs/heads/main'),
+  serverRow('fix', { hostId: 'local' }, 'repo-a', '/home/dev/work/repo-a/fix', 'refs/heads/fix'),
+  serverRow('main', { hostId: 'local' }, 'repo-b', '/home/dev/work/repo-b/main', 'refs/heads/main')
 ])
 
 function statusJson(root: string, standing: 'pass' | 'fail', problems: number, lines: string[]): string {
@@ -195,7 +204,7 @@ test('parseServerWorktrees normalizes wrapped orca worktree list JSON', () => {
 })
 
 test('parseServerWorktrees accepts rows with hostId local', () => {
-  const json = serverJson([{ id: 'r::/w/a', repoId: 'r', displayName: 'a', branch: 'main', path: '/w/a', hostId: 'local' }])
+  const json = serverJson([serverRow('a', { hostId: 'local' })])
 
   const entries = parseServerWorktrees(json)
 
@@ -204,9 +213,9 @@ test('parseServerWorktrees accepts rows with hostId local', () => {
 
 test('parseServerWorktrees filters out rows with non-local hostId', () => {
   const json = serverJson([
-    { id: 'r::/w/local', repoId: 'r', displayName: 'local', branch: 'main', path: '/w/local', hostId: 'local' },
-    { id: 'r::/w/ssh', repoId: 'r', displayName: 'ssh', branch: 'main', path: '/w/ssh', hostId: 'ssh:box' },
-    { id: 'r::/w/rt', repoId: 'r', displayName: 'rt', branch: 'main', path: '/w/rt', hostId: 'runtime:other' }
+    serverRow('local', { hostId: 'local' }),
+    serverRow('ssh', { hostId: 'ssh:box' }),
+    serverRow('rt', { hostId: 'runtime:other' })
   ])
 
   const entries = parseServerWorktrees(json)
@@ -216,10 +225,10 @@ test('parseServerWorktrees filters out rows with non-local hostId', () => {
 
 test('parseServerWorktrees filters out rows with non-local host or remote flag', () => {
   const json = serverJson([
-    { id: 'r::/w/local', repoId: 'r', displayName: 'local', branch: 'main', path: '/w/local', host: 'local' },
-    { id: 'r::/w/host', repoId: 'r', displayName: 'host', branch: 'main', path: '/w/host', host: 'ssh:box' },
-    { id: 'r::/w/r1', repoId: 'r', displayName: 'r1', branch: 'main', path: '/w/r1', isRemote: true },
-    { id: 'r::/w/r2', repoId: 'r', displayName: 'r2', branch: 'main', path: '/w/r2', remote: true }
+    serverRow('local', { host: 'local' }),
+    serverRow('host', { host: 'ssh:box' }),
+    serverRow('r1', { isRemote: true }),
+    serverRow('r2', { remote: true })
   ])
 
   const entries = parseServerWorktrees(json)
@@ -410,5 +419,38 @@ test('WSL bridge reports unsupportedWorkspace when the focused ID is absent from
   assert.equal(answer.unsupportedWorkspace?.workspaceId, 'repo-c::/home/dev/work/repo-c/main')
   assert.match(answer.unsupportedWorkspace?.reason ?? '', /not found in WSL distribution Ubuntu/)
   assert.equal(lastBar?.text, 'hookah: remote')
+  await worker.deactivate()
+})
+
+test('hookah.status reports both passing WSL focus and unavailable local worktree on local ENOENT', async () => {
+  const table = wslWorktreeTable('Ubuntu', [{ path: '/home/dev/work/repo-b/main', standing: 'pass', changedIndex: 3 }])
+  table.set('hookah --version', ENOENT)
+  const { worker } = await mountWslWorker({
+    table, wslDistro: 'Ubuntu', workspaces: [LOCAL_WORKTREE], readContext: wslCtx('repo-b::/home/dev/work/repo-b/main')
+  })
+
+  const report = String(await worker.command('hookah.status'))
+
+  assert.match(report, /^\* main \(main\): Passed, diff 1f, slop 3\/100/m)
+  assert.match(report, /^local-app \(dev\): Status unavailable \(cannot run `hookah`/m)
+  await worker.deactivate()
+})
+
+test('hookah.status reports both unavailable WSL focus and passing local worktree on WSL ENOENT', async () => {
+  const table = new Map<string, ExecResult>([
+    [wslListArgv('Ubuntu', 'orca', 'worktree', 'list', '--json'), OK(SERVER_WORKTREES_JSON)],
+    [wslCdArgv('Ubuntu', '/', 'hookah', '--version'), ENOENT],
+    ['hookah --version', OK('hookah 0.7.2\n')],
+    ['hookah status --json --root /local/app', OK(statusJson('/local/app', 'pass', 0, []))],
+    ['hookah slop --changed --json --root /local/app', OK(slopJson('/local/app', 5))]
+  ])
+  const { worker } = await mountWslWorker({
+    table, wslDistro: 'Ubuntu', workspaces: [LOCAL_WORKTREE], readContext: wslCtx('repo-b::/home/dev/work/repo-b/main')
+  })
+
+  const report = String(await worker.command('hookah.status'))
+
+  assert.match(report, /^\* main \(main\): Status unavailable \(cannot run `hookah` in WSL distribution Ubuntu/m)
+  assert.match(report, /^local-app \(dev\): Passed, diff 1f, slop 5\/100/m)
   await worker.deactivate()
 })

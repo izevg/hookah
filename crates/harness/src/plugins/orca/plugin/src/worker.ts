@@ -355,6 +355,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     return mapWorktrees(list, async (w) => toDiffSummary(await readDiff(active, w), focus, w))
   }
 
+  async function scanHostDiffs(list: Worktree[], focus: Worktree | null): Promise<WorktreeDiffSummary[]> {
+    try {
+      return await scanDiffs(list, focus)
+    } catch (e) {
+      const message = errorMessage(e)
+      return list.map((w) => toDiffSummary(row(w, [], message), focus, w))
+    }
+  }
+
   function changed(workspaceId: string | null, focusChanged = false): void {
     orca.panels.post('hookah.changed', focusChanged ? { workspaceId, focusChanged } : { workspaceId })
     void refreshStatusBar()
@@ -476,8 +485,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       const local = onlyLocal(known.worktrees)
       const resolved = await focused(known)
       if (resolved.kind === 'wsl') {
-        const wslRows = await scanDiffs([resolved.focus], resolved.focus)
-        const localRows = local.length > 0 ? await scanDiffs(local, null).catch(() => []) : []
+        const [wslRows, localRows] = await Promise.all([
+          scanHostDiffs([resolved.focus], resolved.focus),
+          local.length > 0 ? scanHostDiffs(local, null) : Promise.resolve([])
+        ])
         return formatStatusReport([...wslRows, ...localRows])
       }
       if (local.length === 0) {

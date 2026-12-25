@@ -167,7 +167,10 @@ test('the panel queries only local worktrees of the focused project, with focus 
 
 test('without a valid focus the list is empty and runs no commands', async () => {
   const { worker, fake } = await setupWorker({}, null)
-  assert.deepEqual(await worker.request('hookah.list'), {
+
+  const answer = await worker.request('hookah.list')
+
+  assert.deepEqual(answer, {
     worktrees: [], focusedWorkspaceId: null, projectId: null, error: null, unsupportedWorkspace: null
   })
   assert.deepEqual(fake.calls, [])
@@ -302,9 +305,12 @@ test('a panel check that cannot launch exposes its error alongside the saved res
     if (args[0] === 'check') return { code: null, stdout: '', stderr: '', failed: 'check timed out' }
     return fake.exec(file, args, options)
   }
-  assert.equal((await worker.request('hookah.check', { workspaceId: 'w1' })).started, true)
+
+  const started = await worker.request('hookah.check', { workspaceId: 'w1' })
   await tick()
   const answer = await worker.request('hookah.list')
+
+  assert.equal(started.started, true)
   assert.deepEqual(
     answer.worktrees.map((w) => [w.workspaceId, w.overall, w.checkError]),
     [['w1', 'fail', 'check timed out'], ['w2', null, null]]
@@ -334,28 +340,52 @@ test('an unavailable binary with a long path still fits the tooltip limit', asyn
   await worker.deactivate()
 })
 
-test('settings reject invalid modes and persist normalized values with a live refresh', async () => {
-  const { worker, host } = await setupWorker()
-  const initial = { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' }
-  assert.deepEqual(await worker.request('hookah.settings.get'), initial)
+test('settings default to expected values', async () => {
+  const { worker } = await setupWorker()
 
+  const initial = await worker.request('hookah.settings.get')
+
+  assert.deepEqual(initial, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' })
+  await worker.deactivate()
+})
+
+test('settings reject invalid modes without persisting or posting a refresh', async () => {
+  const { worker } = await setupWorker()
   const before = worker.posts.length
-  const invalid = await worker.request('hookah.settings.set', { setup: 'invalid' as 'suggest', hookahPath: '/bin/bad' })
-  assert.match(invalid.error ?? '', /suggest, auto, or off/)
-  assert.deepEqual(invalid.settings, initial)
-  assert.equal(worker.posts.length, before)
 
+  const invalid = await worker.request('hookah.settings.set', { setup: 'invalid' as 'suggest', hookahPath: '/bin/bad' })
+
+  assert.match(invalid.error ?? '', /suggest, auto, or off/)
+  assert.deepEqual(invalid.settings, { hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '' })
+  assert.equal(worker.posts.length, before)
+  await worker.deactivate()
+})
+
+test('settings persist normalized values and refresh the panel and status bar', async () => {
+  const { worker, host } = await setupWorker()
+  const before = worker.posts.length
   const barBefore = host.callsOf('statusBar.update').length
-  const saved = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '' }
-  assert.deepEqual(await worker.request('hookah.settings.set', {
+
+  const updated = await worker.request('hookah.settings.set', {
     hookahPath: '  /bin/custom  ', setup: 'off', checkTimeoutSeconds: 2500
-  }), { settings: saved, error: null })
-  assert.deepEqual(await worker.request('hookah.settings.get'), saved)
-  assert.deepEqual(host.data().settings, { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 })
-  assert.ok(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'))
+  })
+  const stored = await worker.request('hookah.settings.get')
   await tick()
-  assert.ok(host.callsOf('statusBar.update').length > barBefore)
+
+  const expected = { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800, wslDistro: '' }
+  assert.deepEqual(updated, { settings: expected, error: null })
+  assert.deepEqual(stored, expected)
+  assert.deepEqual(host.data().settings, { hookahPath: '/bin/custom', setup: 'off', checkTimeoutSeconds: 1800 })
+  assert.equal(worker.posts.slice(before).some((post) => post.event === 'hookah.changed'), true)
+  assert.equal(host.callsOf('statusBar.update').length > barBefore, true)
+  await worker.deactivate()
+})
+
+test('settings clamp low check timeouts to the minimum', async () => {
+  const { worker } = await setupWorker()
+
   const low = await worker.request('hookah.settings.set', { checkTimeoutSeconds: 3 })
+
   assert.equal(low.settings.checkTimeoutSeconds, 10)
   await worker.deactivate()
 })

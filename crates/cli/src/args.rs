@@ -57,6 +57,18 @@ pub enum Command {
         /// directory.
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+
+        /// Print one versioned JSON verification report.
+        #[arg(long)]
+        json: bool,
+
+        /// Enforce strict fail-closed verification policy.
+        #[arg(long, conflicts_with = "assist")]
+        strict: bool,
+
+        /// Use fail-open assist verification policy.
+        #[arg(long, conflicts_with = "strict")]
+        assist: bool,
     },
     /// Audit source sloppiness and optionally enforce score limits.
     Slop(SlopArgs),
@@ -637,12 +649,28 @@ mod tests {
                 paths,
                 changed,
                 root,
+                json,
+                strict,
+                assist,
             } => {
                 assert!(paths.is_empty() && changed);
                 assert_eq!(root, Some(PathBuf::from("d")));
+                assert!(!json && !strict && !assist);
             }
             other => panic!("expected check, got {other:?}"),
         }
+        let strict_json =
+            Cli::try_parse_from(["hookah", "check", "a.rs", "--json", "--strict"]).unwrap();
+        assert!(matches!(
+            strict_json.command,
+            Command::Check {
+                json: true,
+                strict: true,
+                assist: false,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["hookah", "check", "a.rs", "--strict", "--assist"]).is_err());
     }
 
     #[test]

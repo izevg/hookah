@@ -22,9 +22,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Severity;
-use hookah_domain::light::{Budgets, CheckPolicy, PolicyMode};
+use hookah_domain::light::{Budgets, CheckPolicy};
 use hookah_domain::path::display_path;
-use hookah_domain::project::{Ecosystem, Project, locate_project};
+use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{ChangeSet, Phase, ProjectChanges, TestRun};
 use hookah_domain::slop::SlopMode;
 use hookah_domain::toolchain::{CheckKind, Toolchain};
@@ -33,6 +33,7 @@ use hookah_domain::verdict::Verdict;
 use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
+use super::stop::policy::{evaluate_manifestless, is_supported_source, merge_policy};
 use super::stop::slop::{StopSlopInput, run_slop};
 use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
@@ -41,13 +42,6 @@ struct LocatedChanges {
     located: Vec<(Project, PathBuf)>,
     manifestless: Vec<PathBuf>,
     errors: Vec<String>,
-}
-
-struct ManifestlessEval {
-    evaluated: bool,
-    policy: CheckPolicy,
-    scope: BTreeSet<PathBuf>,
-    log: RunLog,
 }
 
 /// Runs the static checks, related tests, and mutation testing for everything changed in the
@@ -167,7 +161,12 @@ impl<'a> CheckSession<'a> {
         let (mut total, has_root_errors) = self.root_locate_log(request, &found, &root_policy);
         let (set, mut scope) = self.build_change_set(&found.located, &request.display_root);
         let groups: Vec<_> = set.groups().collect();
-        let manifestless = self.evaluate_manifestless(&found.manifestless, request, policy_for);
+        let manifestless = evaluate_manifestless(
+            &found.manifestless,
+            request,
+            &|dir| self.allows(dir),
+            policy_for,
+        );
         let mut combined_policy =
             if (groups.is_empty() && !manifestless.evaluated) || has_root_errors {
                 root_policy
@@ -192,49 +191,6 @@ impl<'a> CheckSession<'a> {
             combined_policy,
             scope.into_iter().collect(),
         )
-    }
-
-    fn evaluate_manifestless(
-        &self,
-        files: &[PathBuf],
-        request: &StopRequest,
-        policy_for: &dyn Fn(&Path) -> CheckPolicy,
-    ) -> ManifestlessEval {
-        let mut evaluated = false;
-        let mut policy = CheckPolicy::assist();
-        let mut scope = BTreeSet::new();
-        let mut total = RunLog::default();
-        for file in files {
-            let dir = file.parent().unwrap_or(&request.root);
-            if !self.allows(dir) {
-                continue;
-            }
-            let file_policy = policy_for(dir);
-            if !file_policy.is_strict() {
-                continue;
-            }
-            evaluated = true;
-            let shown = display_path(file, &request.display_root);
-            scope.insert(shown.clone());
-            let mut log = RunLog::for_project(shown.clone());
-            if file_policy.required_checks.is_empty() {
-                log.record_skipped(
-                    CheckKind::Lint,
-                    "project",
-                    vec![shown.display().to_string()],
-                    "no project manifest found",
-                );
-            }
-            log.apply_policy(&file_policy, Phase::Stop);
-            merge_policy(&mut policy, file_policy);
-            total.absorb(log);
-        }
-        ManifestlessEval {
-            evaluated,
-            policy,
-            scope,
-            log: total,
-        }
     }
 
     fn changes_error_run(
@@ -485,39 +441,6 @@ impl<'a> CheckSession<'a> {
                     None,
                 );
             }
-        }
-    }
-}
-
-const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
-    Ecosystem::Java,
-    Ecosystem::Node,
-    Ecosystem::Php,
-    Ecosystem::Python,
-    Ecosystem::Rust,
-];
-
-fn is_supported_source(file: &Path) -> bool {
-    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
-}
-
-fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
-    if next.is_strict() {
-        target.mode = PolicyMode::Strict;
-    }
-    for kind in next.required_checks {
-        if !target.required_checks.contains(&kind) {
-            target.required_checks.push(kind);
-        }
-    }
-    for waiver in next.waivers {
-        if !target.waivers.contains(&waiver) {
-            target.waivers.push(waiver);
-        }
-    }
-    for waiver in next.finding_waivers {
-        if !target.finding_waivers.contains(&waiver) {
-            target.finding_waivers.push(waiver);
         }
     }
 }
@@ -2249,5 +2172,195 @@ mod tests {
         let status = &w.statuses.borrow()[Path::new("/elsewhere/sub")];
         assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
         assert_eq!(status.standing, Standing::Degraded);
+    }
+
+    #[test]
+    fn run_detailed_with_policy_does_not_leak_strict_root_policy_into_assist_project() {
+        let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        w.files = vec!["/r/a/src/lib.rs".into()];
+        let policies = std::collections::BTreeMap::from([
+            (PathBuf::from("/r"), CheckPolicy::strict()),
+            (PathBuf::from("/r/a"), CheckPolicy::assist()),
+        ]);
+        let policy_for = |dir: &Path| policies.get(dir).cloned().unwrap_or_default();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert_eq!(run.policy, CheckPolicy::assist());
+    }
+
+    #[test]
+    fn stop_phase_records_locate_error_and_degrades_in_assist_mode() {
+        let mut w = world();
+        w.locate_fails = true;
+        w.files = vec!["/r/src/a.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Degraded("locating project: walk failed".into())
+        );
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "locate");
+        assert_eq!(run.checks[0].status, CheckStatus::Error);
+    }
+
+    #[test]
+    fn stop_phase_locate_error_fails_closed_under_strict_root_policy() {
+        let mut w = world();
+        w.locate_fails = true;
+        w.files = vec!["/r/src/a.rs".into()];
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+
+        let rules = fail_rules(&run.outcome.verdict);
+        assert_eq!(rules, vec![(CheckKind::Lint, Some(POLICY_RULE_ID.into()))]);
+        assert_eq!(run.policy, CheckPolicy::strict());
+        assert_eq!(run.checks[0].tool, "locate");
+        assert_eq!(run.checks[0].status, CheckStatus::Error);
+    }
+
+    #[test]
+    fn stop_phase_ignores_missing_external_slop_tool_when_slop_is_off() {
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.files = vec!["/r/src/a.py".into()];
+        w.slop_config.mode = SlopMode::Off;
+        w.slop_config.external.enabled = true;
+        w.toolchain = w.toolchain.clone().with_missing(vec![MissingTool::new(
+            "pyscn",
+            CheckKind::Slop,
+            "pip install pyscn",
+        )]);
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert!(run.checks.is_empty());
+    }
+
+    #[test]
+    fn stop_phase_ignores_missing_external_slop_tool_when_external_slop_is_disabled() {
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.files = vec!["/r/src/a.py".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.enabled = false;
+        w.toolchain = w.toolchain.clone().with_missing(vec![MissingTool::new(
+            "pyscn",
+            CheckKind::Slop,
+            "pip install pyscn",
+        )]);
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome, Outcome::pass());
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].tool, "hookah-slop");
+    }
+
+    #[test]
+    fn stop_phase_reports_missing_external_slop_tool_when_enabled() {
+        let mut w = World::new("/r/pyproject.toml", vec![]);
+        w.files = vec!["/r/src/a.py".into()];
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.external.enabled = true;
+        let missing = MissingTool::new("pyscn", CheckKind::Slop, "pip install pyscn");
+        w.toolchain = w.toolchain.clone().with_missing(vec![missing.clone()]);
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
+        assert_eq!(run.outcome.notices, [Notice::MissingTool(missing)]);
+        assert_eq!(run.checks[0].tool, "pyscn");
+        assert_eq!(run.checks[0].status, CheckStatus::Skipped);
+    }
+
+    #[test]
+    fn run_detailed_with_policy_merges_and_deduplicates_finding_waivers() {
+        use hookah_domain::project::Manifest;
+
+        let mut w = World::new("/r/a/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        w.manifests
+            .push(Manifest::from_path(Path::new("/r/b/Cargo.toml")).unwrap());
+        w.files = vec!["/r/a/src/lib.rs".into(), "/r/b/src/lib.rs".into()];
+        let shared = FindingWaiver::rule("slop/*");
+        let b_only = FindingWaiver::rule("polyscan/complexity");
+        let mut policy_a = CheckPolicy::assist();
+        policy_a.finding_waivers.push(shared.clone());
+        let mut policy_b = CheckPolicy::assist();
+        policy_b.finding_waivers.push(shared.clone());
+        policy_b.finding_waivers.push(b_only.clone());
+        let policies = std::collections::BTreeMap::from([
+            (PathBuf::from("/r/a"), policy_a),
+            (PathBuf::from("/r/b"), policy_b),
+        ]);
+        let policy_for = |dir: &Path| policies.get(dir).cloned().unwrap_or_default();
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed_with_policy(&StopRequest::new("/r"), &policy_for);
+
+        assert_eq!(run.policy.finding_waivers, vec![shared, b_only]);
+    }
+
+    #[test]
+    fn stop_phase_records_failed_builtin_slop_check_for_finding_without_regression() {
+        use hookah_domain::slop::FileSlop;
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            findings: vec![finding(
+                CheckKind::Slop,
+                Severity::Warning,
+                "src/a.rs",
+                2,
+                "sloppy",
+            )],
+            ..Default::default()
+        }];
+
+        let detailed = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[0].findings_count, 1);
+    }
+
+    #[test]
+    fn stop_phase_records_failed_builtin_slop_check_for_regression_without_findings() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::{FileSlop, SlopSnapshot};
+
+        let mut w = world();
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_config.rules.complexity = false;
+        w.slop_project.files = vec![FileSlop {
+            path: "src/a.rs".into(),
+            sloc: 500,
+            escape_count: 100,
+            ..Default::default()
+        }];
+        w.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+        );
+        let request = StopRequest::new("/r").with_session(Some("s".into()));
+
+        let detailed =
+            CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
+
+        assert_eq!(detailed.checks[0].tool, "hookah-slop");
+        assert_eq!(detailed.checks[0].status, CheckStatus::Fail);
+        assert_eq!(detailed.checks[0].findings_count, 1);
     }
 }

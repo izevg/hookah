@@ -8,7 +8,11 @@
 //!   the check is skipped with a [`Skip`] notice instead of blocking the agent.
 
 pub mod budgets;
+pub mod policy;
 pub mod weight;
 
 pub use budgets::{Admission, Budgets, Skip};
+pub use policy::{
+    CheckPolicy, POLICY_RULE_ID, PolicyMode, PolicyWaiver, evaluate_policy, parse_check_kind,
+};
 pub use weight::TestWeight;

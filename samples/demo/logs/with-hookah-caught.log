@@ -1,0 +1,8 @@
+command: hookah hook claude (Stop payload)
+exit: 2
+--- stdout
+--- stderr
+hookah: 3 problems. Fix before finishing.
+src/lib.rs:6: [mutation] mutant survived: replace < with <= in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace < with == in discount_percent
+src/lib.rs:6: [mutation] mutant survived: replace || with && in discount_percent

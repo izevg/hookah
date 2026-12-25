@@ -2,7 +2,7 @@
 # SUMMARY.md are copied into target/site/src. This file is copied next to them.
 [book]
 title = "hookah"
-description = "Run project checks after an agent edit and before the agent finishes a turn."
+description = "Continuous verification for AI coding agents: deterministic quality checks, architecture enforcement, and mutation testing inside agent hooks."
 language = "en"
 src = "src"
 

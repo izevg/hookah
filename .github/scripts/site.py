@@ -57,6 +57,8 @@ DESCRIPTIONS = {
     "guides/architecture-enforcement.md": "enforcing dependency boundaries and unused-code checks inside agent hooks",
     "guides/comparisons/index.md": "tradeoffs of Hookah hooks vs CI-only pipelines, custom scripts, prompt rules, pre-commit hooks, and single linters",
     "benchmarks/index.md": "real-world wall-clock and token compaction benchmarks across four codebases (1.06M SLOC)",
+    "benchmarks/demo.md": "reproducible mutation-testing demo showing a green unit test suite with surviving boundary mutants caught at stop",
+    "benchmarks/experiment.md": "reproducible comparative experiment harness measuring agent outcomes with Hookah vs without Hookah",
     "configuration.md": "[policy] modes, per-project tool environment, models filter, slop tuning, budgets, shell guard, and cache",
     "slop/index.md": "native source quality rules, scoring math, heuristics, false positives, tuning, and the hookah slop command",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",

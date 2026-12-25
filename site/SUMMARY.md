@@ -42,6 +42,8 @@
 # Reference
 
 - [Benchmarks](benchmarks/index.md)
+  - [Demo: Your agent says it's done. Is it?](benchmarks/demo.md)
+  - [Comparative experiment protocol](benchmarks/experiment.md)
 - [Sloppiness analysis](slop/index.md)
 - [Shell guard](shell-guard/index.md)
 - [Configuration](configuration.md)

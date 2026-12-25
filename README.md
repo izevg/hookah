@@ -98,7 +98,7 @@ Measured sequentially on an **Apple M1 Pro** (10 cores, 16 GB RAM, macOS 26.5.2,
 
 Compact reporting cuts model-facing output by **5.4x to 148x** in the measured failing runs (for example, `4.6 KB` vs `678 KB` raw output on Service Pair B frontend). Full methodology, distributions, and threats to validity are in [docs/benchmarks/index.md](docs/benchmarks/index.md).
 
-**What these benchmarks measure (and what they do not):** these numbers measure wall-clock overhead and output compaction of scoped checks versus full-repo runs on a single local workstation. Measuring whether scoped agent hooks catch the same defects as a full CI suite across multi-turn coding tasks requires separate comparative agent-level evaluation.
+**What these benchmarks measure (and what they do not):** these numbers measure wall-clock overhead and output compaction of scoped checks versus full-repo runs on a single local workstation. Measuring whether scoped agent hooks catch the same defects as a full CI suite across multi-turn coding tasks requires comparative agent-level evaluation; see the [reproducible comparative experiment harness](docs/benchmarks/experiment.md) and the [reproducible mutation demo](docs/benchmarks/demo.md).
 
 ## Explicit limitations
 
@@ -207,6 +207,8 @@ Set `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` to run hooks for 
 | [Quality gates guide](docs/guides/quality-gates.md) | `[policy]` configuration, waivers, and machine-readable `hookah check --json` evidence |
 | [Architecture enforcement guide](docs/guides/architecture-enforcement.md) | running dependency-cruiser, import-linter, ArchUnit, Mago Guard, Deptrac, Knip, Unref, and Vulture |
 | [Verification comparisons](docs/guides/comparisons/index.md) | tradeoffs vs CI-only pipelines, custom shell scripts, prompt rules, pre-commit hooks, and single linters |
+| [Reproducible demo](docs/benchmarks/demo.md) | "Your agent says it's done. Is it?" fixture, real `hookah` + `cargo-mutants` logs, and commands |
+| [Comparative benchmark harness](docs/benchmarks/experiment.md) | protocol, metrics, JSON schema, and runner for agent-with-Hookah vs agent-without-Hookah trials |
 | [Sloppiness analysis](docs/slop/index.md) | native source quality analyzer, scoring math, heuristics, false positives, tuning, and `hookah slop` |
 | [Shell guard](docs/shell-guard/index.md) | terminal write-bypass detection, supported command vectors, upgrade steps, and `[shell_guard]` |
 | [Architecture](docs/architecture.md) | layers, request flow, baseline, failure handling |

@@ -133,7 +133,7 @@ its value.
 ### Remote servers and SSH hosts
 
 When a focused worktree lives on a remote SSH host or a paired Orca environment, the plugin resolves
-its transport automatically from `orca host list --json` (cached for 30 seconds with a 5-second
+its transport automatically from `orca host list --json` (cached for 30 seconds with an 8-second
 timeout) or from explicit **Remote hosts (SSH mapping)** overrides:
 
 - **Connected SSH hosts (`ssh:*`).** The plugin matches the worktree's `hostId` against connected
@@ -147,17 +147,25 @@ timeout) or from explicit **Remote hosts (SSH mapping)** overrides:
   the environment with a connected SSH host of the same name (or an explicit `Remote hosts` mapping
   when no matching SSH host is reported disconnected), and shows a `Remote: <name>` badge.
 
-Remote commands run over non-interactive SSH (`ssh -o BatchMode=yes -o ConnectTimeout=5 -T -- <target> ...`)
-with every remote path and argument POSIX-single-quoted and `$HOME/.local/bin` prepended to `PATH`.
-You need passwordless key-based SSH authentication to the target host and `hookah` installed on that
-host. Before rendering status or sloppiness data, the plugin verifies that the reported `root`
-matches the remote worktree path.
+Remote commands run over non-interactive SSH (`ssh -o BatchMode=yes -o ConnectTimeout=10`) with
+OpenSSH connection multiplexing on POSIX (`ControlMaster=auto`, `ControlPersist=60`, and a private
+user-owned `0700` `ControlPath` under `$XDG_RUNTIME_DIR`, `$HOME/.cache/hk-ssh`, or `/tmp/hk-<uid>`
+within Unix socket length limits; multiplexing is omitted on Windows or whenever a private socket
+directory cannot be guaranteed). Every remote path and argument is POSIX-single-quoted, and
+`$HOME/.local/bin`, `$HOME/.cargo/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` are prepended to
+`PATH`. Concurrent SSH commands per target are capped (at most 3 on POSIX, 2 on Windows) and cold
+host discovery and version probes are deduplicated so ProxyJump hops and multi-project monorepos
+stay below `sshd` `MaxStartups` and `MaxSessions` limits. You need passwordless key-based SSH
+authentication to the target host and `hookah` installed on that host. Before rendering status or
+sloppiness data, the plugin verifies that the reported `root` matches the remote worktree path.
 
 Per-host binary paths and short-lived unreachable failures are cached so an offline remote server
-never stalls status bar refreshes or local worktree polling. Clicking **Refresh** or saving
-settings clears the cache immediately. On-demand **Check**, sibling inspection, and manual
-**Setup project hooks** work on verified remote worktrees over SSH; `agent.launch.before` stays
-strictly local-only and never runs SSH or modifies remote configs automatically.
+never stalls status bar refreshes or local worktree polling. Clicking **Refresh** clears cached
+host discovery and short-lived unreachable entries immediately so reconnected or recovered hosts
+retry right away while keeping warm binary paths, and saving settings clears the full host cache.
+On-demand **Check**, sibling inspection, and manual **Setup project hooks** work on verified remote
+worktrees over SSH; `agent.launch.before` stays strictly local-only and never runs SSH or modifies
+remote configs automatically.
 
 ### Paired Orca Server in WSL (Windows)
 

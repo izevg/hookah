@@ -3,18 +3,51 @@ import { assert, test } from 'orca/testing'
 import type { Exec } from '../../src/hookah'
 import { BINARY_TTL_MS, createHostCache, HOST_LIST_TTL_MS, UNREACHABLE_TTL_MS } from '../../src/remote/cache'
 import {
-  buildRemoteCommand, isValidSshTarget, lookupRemoteHost, parseRemoteHostMapping, quotePosix, remoteCandidates, sshExec,
-  type RemoteHostMapping
+  buildRemoteCommand, isValidSshTarget, lookupRemoteHost, parseRemoteHostMapping, quotePosix, remoteCandidates, sshExec
 } from '../../src/remote/ssh'
 
-function assertRejected(parsed: RemoteHostMapping, pattern: RegExp): void {
-  assert.deepEqual(parsed.byHost, {})
-  assert.match(String(parsed.error), pattern)
-}
+type RecordedCall = { file: string; args: string[]; cwd: string; timeoutMs: number }
 
 const SAMPLE_HOSTS = [{
   kind: 'ssh', id: 's1', name: 'box', selector: null, connected: true, connectionStatus: 'connected', platform: 'linux'
 }]
+
+const REJECTED_MAPPINGS: readonly [string, string, RegExp][] = [
+  ['bare entries without hostId=sshTarget', 'dev@mybox.internal', /hostId=sshTarget/],
+  ['local as a mapped hostId', 'local=dev@mybox', /Invalid host ID/],
+  ['SSH targets with a leading hyphen', 'ssh:box=-oProxyCommand=evil', /Invalid SSH target/],
+  ['SSH targets with a leading hyphen after user@', 'ssh:box=dev@-evil', /Invalid SSH target/],
+  ['SSH targets containing shell metacharacters', 'ssh:box=box$(whoami)', /Invalid SSH target/],
+  ['SSH targets containing whitespace', 'ssh:box=my box', /Invalid SSH target/],
+  ['control characters in raw input', 'ssh:box=mybox\nssh:evil=other', /control characters/],
+  ['port 0 in host:port targets', 'ssh:box=prod-box:0', /Invalid SSH target/],
+  ['port 65536 in host:port targets', 'ssh:box=prod-box:65536', /Invalid SSH target/],
+  ['port above 65535 in host:port targets', 'ssh:box=prod-box:70000', /Invalid SSH target/],
+  ['non-numeric port in host:port targets', 'ssh:box=prod-box:abc', /Invalid SSH target/],
+  ['multiple colons in SSH targets', 'ssh:box=prod-box:22:22', /Invalid SSH target/],
+  ['empty host before :port in SSH targets', 'ssh:box=:2222', /Invalid SSH target/]
+]
+
+const VERSION_REMOTE_CMD = `cd '/' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' '--version'`
+
+async function runRecordedSsh(
+  target: string,
+  file = 'hookah',
+  args: string[] = ['--version'],
+  options: { cwd: string; timeoutMs: number } = { cwd: '/', timeoutMs: 5000 }
+): Promise<RecordedCall[]> {
+  const recorded: RecordedCall[] = []
+  const baseExec: Exec = async (bin, argv, opts) => {
+    recorded.push({ file: bin, args: argv, cwd: opts.cwd, timeoutMs: opts.timeoutMs })
+    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
+  }
+  await sshExec(baseExec, target)(file, args, options)
+  return recorded
+}
+
+function expectedSshArgs(targetArgs: string[], remoteCmd = VERSION_REMOTE_CMD): string[] {
+  return ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', ...targetArgs, remoteCmd]
+}
 
 test('parseRemoteHostMapping returns empty mapping for whitespace-only input', () => {
   const parsed = parseRemoteHostMapping('   ')
@@ -31,76 +64,13 @@ test('parseRemoteHostMapping parses comma- and semicolon-separated hostId=sshTar
   })
 })
 
-test('parseRemoteHostMapping rejects bare entries without hostId=sshTarget', () => {
-  const parsed = parseRemoteHostMapping('dev@mybox.internal')
+REJECTED_MAPPINGS.forEach(([label, raw, pattern]) => {
+  test(`parseRemoteHostMapping rejects ${label}`, () => {
+    const parsed = parseRemoteHostMapping(raw)
 
-  assertRejected(parsed, /hostId=sshTarget/)
-})
-
-test('parseRemoteHostMapping rejects local as a mapped hostId', () => {
-  const parsed = parseRemoteHostMapping('local=dev@mybox')
-
-  assertRejected(parsed, /Invalid host ID/)
-})
-
-test('parseRemoteHostMapping rejects SSH targets with a leading hyphen', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=-oProxyCommand=evil')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects SSH targets with a leading hyphen after user@', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=dev@-evil')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects SSH targets containing shell metacharacters', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=box$(whoami)')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects SSH targets containing whitespace', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=my box')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects control characters in raw input', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=mybox\nssh:evil=other')
-
-  assertRejected(parsed, /control characters/)
-})
-
-test('parseRemoteHostMapping rejects port 0 in host:port targets', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=prod-box:0')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects port above 65535 in host:port targets', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=prod-box:70000')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects non-numeric port in host:port targets', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=prod-box:abc')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects multiple colons in SSH targets', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=prod-box:22:22')
-
-  assertRejected(parsed, /Invalid SSH target/)
-})
-
-test('parseRemoteHostMapping rejects empty host before :port in SSH targets', () => {
-  const parsed = parseRemoteHostMapping('ssh:box=:2222')
-
-  assertRejected(parsed, /Invalid SSH target/)
+    assert.deepEqual(parsed.byHost, {})
+    assert.match(String(parsed.error), pattern)
+  })
 })
 
 test('isValidSshTarget accepts standard user@host and alias forms', () => {
@@ -151,62 +121,47 @@ test('buildRemoteCommand quotes cwd, executable, and arguments separately', () =
 })
 
 test('sshExec builds non-interactive BatchMode SSH argv and forwards timeoutMs', async () => {
-  const recorded: { file: string; args: string[]; cwd: string; timeoutMs: number }[] = []
-  const baseExec: Exec = async (file, args, options) => {
-    recorded.push({ file, args, cwd: options.cwd, timeoutMs: options.timeoutMs })
-    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
-  }
-  const exec = sshExec(baseExec, 'dev@mybox.internal')
-
-  await exec('hookah', ['status', '--root', '/srv/my repo'], { cwd: '/srv/my repo', timeoutMs: 8500 })
+  const recorded = await runRecordedSsh(
+    'dev@mybox.internal',
+    'hookah',
+    ['status', '--root', '/srv/my repo'],
+    { cwd: '/srv/my repo', timeoutMs: 8500 }
+  )
 
   assert.deepEqual(recorded, [{
     file: 'ssh',
     cwd: '.',
     timeoutMs: 8500,
-    args: [
-      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '--', 'dev@mybox.internal',
+    args: expectedSshArgs(
+      ['--', 'dev@mybox.internal'],
       `cd '/srv/my repo' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' 'status' '--root' '/srv/my repo'`
-    ]
+    )
   }])
 })
 
 test('sshExec passes validated host:port as -p port before -- and host', async () => {
-  const recorded: { file: string; args: string[]; cwd: string; timeoutMs: number }[] = []
-  const baseExec: Exec = async (file, args, options) => {
-    recorded.push({ file, args, cwd: options.cwd, timeoutMs: options.timeoutMs })
-    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
-  }
-  const exec = sshExec(baseExec, 'prod-box:2222')
+  const recorded = await runRecordedSsh('prod-box:2222')
 
-  await exec('hookah', ['--version'], { cwd: '/', timeoutMs: 5000 })
-
-  assert.deepEqual(recorded, [{
-    file: 'ssh',
-    cwd: '.',
-    timeoutMs: 5000,
-    args: [
-      '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '-p', '2222', '--', 'prod-box',
-      `cd '/' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' '--version'`
-    ]
-  }])
+  assert.deepEqual(recorded, [{ file: 'ssh', cwd: '.', timeoutMs: 5000, args: expectedSshArgs(['-p', '2222', '--', 'prod-box']) }])
   assert.equal(recorded[0].args.includes('prod-box:2222'), false)
 })
 
 test('sshExec passes user@host:port as -p port before -- and user@host', async () => {
-  const recorded: string[][] = []
-  const baseExec: Exec = async (_file, args) => {
-    recorded.push(args)
-    return { code: 0, stdout: 'ok\n', stderr: '', failed: null }
-  }
-  const exec = sshExec(baseExec, 'dev@prod-box.internal:2222')
+  const recorded = await runRecordedSsh('dev@prod-box.internal:2222')
 
-  await exec('hookah', ['--version'], { cwd: '/', timeoutMs: 5000 })
+  assert.deepEqual(recorded[0].args, expectedSshArgs(['-p', '2222', '--', 'dev@prod-box.internal']))
+})
 
-  assert.deepEqual(recorded[0], [
-    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-T', '-p', '2222', '--', 'dev@prod-box.internal',
-    `cd '/' && PATH="$HOME/.local/bin:$PATH" exec 'hookah' '--version'`
-  ])
+test('sshExec accepts boundary port 1 and passes -p 1 before -- and host', async () => {
+  const recorded = await runRecordedSsh('prod-box:1')
+
+  assert.deepEqual(recorded[0].args, expectedSshArgs(['-p', '1', '--', 'prod-box']))
+})
+
+test('sshExec accepts boundary port 65535 and passes -p 65535 before -- and host', async () => {
+  const recorded = await runRecordedSsh('prod-box:65535')
+
+  assert.deepEqual(recorded[0].args, expectedSshArgs(['-p', '65535', '--', 'prod-box']))
 })
 
 test('sshExec rejects an invalid SSH target immediately without invoking exec', () => {
@@ -276,24 +231,40 @@ test('HostCache caches unreachable diagnostics by hostKey and target until UNREA
   assert.deepEqual([cached, otherTarget, after], ['Connection timed out', null, null])
 })
 
+test('HostCache caches environment lookup errors until UNREACHABLE_TTL_MS', () => {
+  let clock = 5000
+  const cache = createHostCache(() => clock)
+  cache.setEnvironmentError('env-offline', 'timed out', cache.generation())
+
+  const cached = cache.getEnvironmentError('env-offline')
+  const otherEnv = cache.getEnvironmentError('env-ok')
+  clock += UNREACHABLE_TTL_MS
+  const after = cache.getEnvironmentError('env-offline')
+
+  assert.deepEqual([cached, otherEnv, after], ['timed out', null, null])
+})
+
 test('HostCache clear removes entries and ignores stale generation writes', () => {
   const cache = createHostCache(() => 1000)
   const staleGen = cache.generation()
   cache.setHosts({ ok: true, hosts: SAMPLE_HOSTS }, staleGen)
   cache.setBinary('ssh:a', 'box-1', 'hookah', 'hookah', staleGen)
   cache.setUnreachable('ssh:b', 'box-2', 'timeout', staleGen)
+  cache.setEnvironmentError('env-offline', 'timeout', staleGen)
 
   cache.clear()
   cache.setHosts({ ok: false, error: 'stale error' }, staleGen)
   cache.setBinary('ssh:a', 'box-1', 'hookah', '/stale/hookah', staleGen)
   cache.setUnreachable('ssh:b', 'box-2', 'stale failure', staleGen)
+  cache.setEnvironmentError('env-offline', 'stale env failure', staleGen)
   cache.invalidateHost('ssh:a', 'box-1', 'stale drop', staleGen)
   const hosts = cache.getHosts()
   const bin = cache.getBinary('ssh:a', 'box-1', 'hookah')
   const unreachableA = cache.getUnreachable('ssh:a', 'box-1')
   const unreachableB = cache.getUnreachable('ssh:b', 'box-2')
+  const envErr = cache.getEnvironmentError('env-offline')
 
-  assert.deepEqual([hosts, bin, unreachableA, unreachableB], [undefined, null, null, null])
+  assert.deepEqual([hosts, bin, unreachableA, unreachableB, envErr], [undefined, null, null, null, null])
 })
 
 test('HostCache invalidateHost clears cached binaries for that target and marks it unreachable', () => {

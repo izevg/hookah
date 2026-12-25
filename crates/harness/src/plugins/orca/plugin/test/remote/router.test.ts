@@ -54,6 +54,35 @@ const ENV_WORKTREES_JSON = JSON.stringify({
 const MAIN_ENTRY = { id: 'repo-a::/srv/repo-a/main', projectId: 'repo-a', name: 'main', branch: 'main', path: '/srv/repo-a/main' }
 const FIX_ENTRY = { id: 'repo-a::/srv/repo-a/fix', projectId: 'repo-a', name: 'fix', branch: 'fix', path: '/srv/repo-a/fix' }
 
+const MULTI_ENV_HOSTS_JSON = JSON.stringify({
+  ok: true,
+  result: {
+    hosts: [
+      { kind: 'environment', name: 'env-offline', id: 'env-off-id', platform: 'linux', selector: '--environment env-offline' },
+      { kind: 'environment', name: 'env-ok', id: 'env-ok-id', platform: 'linux', selector: '--environment env-ok' },
+      { kind: 'ssh', name: 'env-ok', id: 'ssh-ok-id', selector: '--host ssh:ssh-ok-id', connected: true, connectionStatus: 'connected' }
+    ]
+  }
+})
+
+function pairedFallbackExec(calls: string[]): Exec {
+  return keyedExec(new Map<string, ExecResult>([
+    ['orca host list --json', okResult(MULTI_ENV_HOSTS_JSON)],
+    ['orca worktree list --environment env-offline --json', { code: 1, stdout: '', stderr: 'timed out\n', failed: null }],
+    ['orca worktree list --environment env-ok --json', okResult(ENV_WORKTREES_JSON)]
+  ]), calls)
+}
+
+async function warmClientWithStatusFailure(statusResult: ExecResult) {
+  const calls: string[] = []
+  const cache = createHostCache(() => 1000)
+  cache.setBinary('ssh:1', 'strana-immers', 'hookah', 'hookah', cache.generation())
+  const statusKey = sshKey('strana-immers', '/srv/repo', 'hookah', 'status', '--json', '--root', '/srv/repo')
+  const exec = keyedExec(new Map([[statusKey, statusResult]]), calls)
+  const client = await probeRemoteHookah(exec, cache, 'strana-immers', 'ssh:1', 'hookah')
+  return { client, cache, calls, statusKey }
+}
+
 test('parseOrcaHosts extracts ssh and environment hosts from wrapped JSON', () => {
   const hosts = parseOrcaHosts(HOSTS_JSON)
 
@@ -282,6 +311,37 @@ test('resolvePairedEnvironmentFocus propagates discovery_error when orca host li
   assert.deepEqual(outcome, { kind: 'discovery_error', reason: 'Could not query Orca hosts: daemon unavailable' })
 })
 
+test('resolvePairedEnvironmentFocus caches failed paired environment within TTL and skips retrying it', async () => {
+  const calls: string[] = []
+  const cache = createHostCache(() => 1000)
+  const exec = pairedFallbackExec(calls)
+
+  const first = await resolvePairedEnvironmentFocus(exec, cache, EMPTY_MAP, 'repo-a::/srv/repo-a/main', null)
+  const second = await resolvePairedEnvironmentFocus(exec, cache, EMPTY_MAP, 'repo-a::/srv/repo-a/main', null)
+
+  assert.equal(first.kind, 'resolved')
+  assert.equal(second.kind, 'resolved')
+  assert.deepEqual(calls, [
+    'orca host list --json',
+    'orca worktree list --environment env-offline --json',
+    'orca worktree list --environment env-ok --json',
+    'orca worktree list --environment env-ok --json'
+  ])
+})
+
+test('resolvePairedEnvironmentFocus retries failed paired environment after cache clear', async () => {
+  const calls: string[] = []
+  const cache = createHostCache(() => 1000)
+  const exec = pairedFallbackExec(calls)
+
+  await resolvePairedEnvironmentFocus(exec, cache, EMPTY_MAP, 'repo-a::/srv/repo-a/main', null)
+  cache.clear()
+  await resolvePairedEnvironmentFocus(exec, cache, EMPTY_MAP, 'repo-a::/srv/repo-a/main', null)
+
+  const offlineCalls = calls.filter((call) => call === 'orca worktree list --environment env-offline --json')
+  assert.equal(offlineCalls.length, 2)
+})
+
 test('probeRemoteHookah caches resolved binary and skips redundant --version SSH probes', async () => {
   const calls: string[] = []
   const cache = createHostCache(() => 1000)
@@ -361,43 +421,30 @@ test('stale in-flight probeRemoteHookah failure after cache.clear does not poiso
 })
 
 test('warm client invalidates binary and short-circuits after mid-session SSH transport failure', async () => {
-  const calls: string[] = []
-  const cache = createHostCache(() => 1000)
-  cache.setBinary('ssh:1', 'strana-immers', 'hookah', 'hookah', cache.generation())
-  const statusKey = sshKey('strana-immers', '/srv/repo', 'hookah', 'status', '--json', '--root', '/srv/repo')
-  const exec = keyedExec(new Map([
-    [statusKey, { code: 255, stdout: '', stderr: 'Broken pipe\n', failed: null }]
-  ]), calls)
+  const { client, cache, calls, statusKey } = await warmClientWithStatusFailure(
+    { code: 255, stdout: '', stderr: 'Broken pipe\n', failed: null }
+  )
 
-  const client = await probeRemoteHookah(exec, cache, 'strana-immers', 'ssh:1', 'hookah')
   const firstError = await rejectionMessage(client.status('/srv/repo'))
   const secondError = await rejectionMessage(client.detect('/srv/repo'))
-  const binAfter = cache.getBinary('ssh:1', 'strana-immers', 'hookah')
-  const unreachableAfter = cache.getUnreachable('ssh:1', 'strana-immers')
 
   assert.match(String(firstError), /cannot reach SSH host strana-immers: Broken pipe/)
-  assert.equal(secondError, firstError)
-  assert.equal(binAfter, null)
-  assert.equal(unreachableAfter, firstError)
-  assert.deepEqual(calls, [statusKey])
+  assert.deepEqual(
+    [secondError, cache.getBinary('ssh:1', 'strana-immers', 'hookah'), cache.getUnreachable('ssh:1', 'strana-immers'), calls],
+    [firstError, null, firstError, [statusKey]]
+  )
 })
 
 test('warm client invalidates binary and caches transport failure on spawn ENOENT with null exit code', async () => {
-  const calls: string[] = []
-  const cache = createHostCache(() => 1000)
-  cache.setBinary('ssh:1', 'strana-immers', 'hookah', 'hookah', cache.generation())
-  const statusKey = sshKey('strana-immers', '/srv/repo', 'hookah', 'status', '--json', '--root', '/srv/repo')
-  const exec = keyedExec(new Map([
-    [statusKey, { code: null, stdout: '', stderr: '', failed: 'spawn ssh ENOENT' }]
-  ]), calls)
+  const { client, cache, calls, statusKey } = await warmClientWithStatusFailure(
+    { code: null, stdout: '', stderr: '', failed: 'spawn ssh ENOENT' }
+  )
 
-  const client = await probeRemoteHookah(exec, cache, 'strana-immers', 'ssh:1', 'hookah')
   const firstError = await rejectionMessage(client.status('/srv/repo'))
-  const binAfter = cache.getBinary('ssh:1', 'strana-immers', 'hookah')
-  const unreachableAfter = cache.getUnreachable('ssh:1', 'strana-immers')
 
   assert.match(String(firstError), /cannot reach SSH host strana-immers: spawn ssh ENOENT/)
-  assert.equal(binAfter, null)
-  assert.equal(unreachableAfter, firstError)
-  assert.deepEqual(calls, [statusKey])
+  assert.deepEqual(
+    [cache.getBinary('ssh:1', 'strana-immers', 'hookah'), cache.getUnreachable('ssh:1', 'strana-immers'), calls],
+    [null, firstError, [statusKey]]
+  )
 })

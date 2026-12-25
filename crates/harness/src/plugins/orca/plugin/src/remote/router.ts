@@ -225,18 +225,24 @@ export async function resolveRemoteHost(
   return { kind: 'unmatched' }
 }
 
+type PairedQuery = {
+  hosts: OrcaHost[]
+  mapping: RemoteHostMapping
+  workspaceId: string
+  hostId: string | null
+  generation: number
+}
+
 async function tryEnvironmentFocus(
   exec: Exec,
   env: OrcaHost,
-  hosts: OrcaHost[],
-  mapping: RemoteHostMapping,
-  workspaceId: string,
-  hostId: string | null
+  selector: string,
+  query: PairedQuery
 ): Promise<RemoteFocusOutcome> {
-  const entries = await listEnvironmentWorktrees(exec, environmentSelector(env))
-  const matched = matchWslWorktree(entries, workspaceId)
+  const entries = await listEnvironmentWorktrees(exec, selector)
+  const matched = matchWslWorktree(entries, query.workspaceId)
   if (matched === null) return { kind: 'unmatched' }
-  const transport = resolveEnvironmentSsh(env, hosts, mapping, hostId)
+  const transport = resolveEnvironmentSsh(env, query.hosts, query.mapping, query.hostId)
   if (transport.kind === 'disconnected' || transport.kind === 'error') {
     return { kind: 'diagnostic', reason: transport.reason }
   }
@@ -244,6 +250,24 @@ async function tryEnvironmentFocus(
   return {
     kind: 'resolved',
     match: { target: transport.target, hostKey: transport.hostKey, hostLabel: transport.hostLabel, ...matched }
+  }
+}
+
+async function queryEnvironmentCandidate(
+  exec: Exec,
+  cache: HostCache,
+  env: OrcaHost,
+  query: PairedQuery
+): Promise<RemoteFocusOutcome> {
+  const selector = environmentSelector(env)
+  const cachedError = cache.getEnvironmentError(selector)
+  if (cachedError !== null) return { kind: 'discovery_error', reason: cachedError }
+  try {
+    return await tryEnvironmentFocus(exec, env, selector, query)
+  } catch (e) {
+    const reason = `Could not query remote environment ${env.name}: ${errorMessage(e)}`
+    cache.setEnvironmentError(selector, reason, query.generation)
+    return { kind: 'discovery_error', reason }
   }
 }
 
@@ -263,14 +287,17 @@ export async function resolvePairedEnvironmentFocus(
     : environments
   if (candidates.length === 0) return { kind: 'unmatched' }
 
+  const query: PairedQuery = {
+    hosts: discovery.hosts, mapping, workspaceId, hostId, generation: cache.generation()
+  }
   let lastError: string | null = null
   for (const env of candidates) {
-    try {
-      const outcome = await tryEnvironmentFocus(exec, env, discovery.hosts, mapping, workspaceId, hostId)
-      if (outcome.kind !== 'unmatched') return outcome
-    } catch (e) {
-      lastError = `Could not query remote environment ${env.name}: ${errorMessage(e)}`
+    const outcome = await queryEnvironmentCandidate(exec, cache, env, query)
+    if (outcome.kind === 'discovery_error') {
+      lastError = outcome.reason
+      continue
     }
+    if (outcome.kind !== 'unmatched') return outcome
   }
   return lastError !== null ? { kind: 'discovery_error', reason: lastError } : { kind: 'unmatched' }
 }

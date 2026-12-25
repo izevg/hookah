@@ -9,6 +9,7 @@ docs/ stays the single source of truth. The book lives one level above it: docs/
 /X.html, so links are rewritten while copying (links to files outside docs/ become GitHub links).
 """
 
+import html
 import html.parser
 import os
 import re
@@ -16,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,16 +37,28 @@ OVERVIEW_SECTION = re.compile(
 DIAGRAM_MARKER = re.compile(r"<!-- hookah:(start|end) ([a-z-]+) -->")
 DIAGRAMS = {"workflow", "lane", "hookah-lane", "timeline", "outcomes", "mutation", "pipeline", "architecture", "slop"}
 
+BOOK_DESCRIPTION = (
+    "Continuous verification for AI coding agents: deterministic quality checks, "
+    "architecture enforcement, and mutation testing inside agent hooks."
+)
+
 DESCRIPTIONS = {
-    "README.md": "what hookah is, install commands, and a quick start",
+    "README.md": "continuous verification for AI coding agents, install commands, quick start, and honest limits",
     "setup/agents.md": "the exact procedure an agent follows to install and configure hookah",
     "setup/plugins/t3code.md": "run the Hookah dashboard inside the T3 Code Browser panel",
     "setup/editors/vscode.md": "install and use the shared Hookah dashboard extension in VS Code and Cursor",
     "setup/update.md": "how hookah updates itself from the official releases, hookah update, opting out, and the security model",
     "setup/uninstall.md": "hookah uninstall, the manual removal per harness, and how to verify that nothing is left",
+    "harnesses/matrix.md": "events, feedback channels, blocking semantics, loop guards, and limitations for all 11 agent harnesses and dashboards",
+    "harnesses/hooks.md": "how Hookah normalizes command hooks and bundled plugins behind the Harness trait",
+    "guides/continuous-verification.md": "edit vs stop phases, session baselines, Assist vs Strict policies, and machine-readable check evidence",
+    "guides/mutation-testing.md": "test-gated, change-scoped mutation testing across Rust, TypeScript, Python, Java, and PHP",
+    "guides/quality-gates.md": "configuring [policy] modes, waivers, explicit check statuses, and CI merge gates",
+    "guides/architecture-enforcement.md": "enforcing dependency boundaries and unused-code checks inside agent hooks",
+    "guides/comparisons/index.md": "tradeoffs of Hookah hooks vs CI-only pipelines, custom scripts, prompt rules, pre-commit hooks, and single linters",
     "benchmarks/index.md": "real-world wall-clock and token compaction benchmarks across four codebases (1.06M SLOC)",
-    "configuration.md": "per-project tool environment, budgets, shell guard, and the cache",
-    "slop/index.md": "native source quality rules, scoring, and the hookah slop command",
+    "configuration.md": "[policy] modes, per-project tool environment, models filter, slop tuning, budgets, shell guard, and cache",
+    "slop/index.md": "native source quality rules, scoring math, heuristics, false positives, tuning, and the hookah slop command",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",
     "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, and PHP",
     "architecture.md": "layers, request flow, baseline, and failure handling",
@@ -216,8 +230,64 @@ def style_diagrams():
         page.write_text(styled, encoding="utf-8")
 
 
+def canonical_url(rel_html):
+    return f"{SITE_URL}/" if rel_html == "index.html" else f"{SITE_URL}/{rel_html}"
+
+
+def page_description(rel_html):
+    if rel_html == "index.html":
+        return DESCRIPTIONS.get("README.md", BOOK_DESCRIPTION)
+    md_key = rel_html[:-5] + ".md" if rel_html.endswith(".html") else rel_html
+    return DESCRIPTIONS.get(md_key, BOOK_DESCRIPTION)
+
+
+def published_html_pages():
+    return [
+        page
+        for page in sorted(BOOK.rglob("*.html"))
+        if page.name not in ("404.html", "print.html", "toc.html")
+    ]
+
+
+def inject_seo_head(page):
+    rel_html = page.relative_to(BOOK).as_posix()
+    text = page.read_text(encoding="utf-8")
+    canonical = html.escape(canonical_url(rel_html), quote=True)
+    desc = html.escape(page_description(rel_html), quote=True)
+    # Remove any existing description meta or canonical link before injecting fresh ones.
+    text = re.sub(r'\s*<meta\s+name="description"\s+content="[^"]*"\s*/?>', "", text, flags=re.I)
+    text = re.sub(r'\s*<link\s+rel="canonical"\s+href="[^"]*"\s*/?>', "", text, flags=re.I)
+    tags = (
+        f'\n        <meta name="description" content="{desc}">'
+        f'\n        <link rel="canonical" href="{canonical}">'
+    )
+    if "</head>" not in text:
+        sys.exit(f"site: {rel_html}: missing </head> tag")
+    text = text.replace("</head>", f"{tags}\n    </head>", 1)
+    page.write_text(text, encoding="utf-8")
+
+
+def write_sitemap_and_robots(pages):
+    url_lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    for page in pages:
+        rel_html = page.relative_to(BOOK).as_posix()
+        loc = html.escape(canonical_url(rel_html), quote=False)
+        url_lines.append(f"  <url><loc>{loc}</loc></url>")
+    url_lines.append("</urlset>")
+    (BOOK / "sitemap.xml").write_text("\n".join(url_lines) + "\n", encoding="utf-8")
+    robots = f"User-agent: *\nAllow: /\n\nSitemap: {SITE_URL}/sitemap.xml\n"
+    (BOOK / "robots.txt").write_text(robots, encoding="utf-8")
+
+
 def finish():
     style_diagrams()
+    seo_pages = published_html_pages()
+    for page in seo_pages:
+        inject_seo_head(page)
+    write_sitemap_and_robots(seo_pages)
     for source in SRC.rglob("*.md"):
         rel = source.relative_to(SRC)
         if rel.name == "SUMMARY.md":
@@ -234,11 +304,13 @@ def finish():
     lines = [
         "# hookah",
         "",
-        "> Hookah runs configured project checks from coding agent hooks. The edit hook runs static "
-        "checks for the edited file. The stop hook checks the session's changed files, selects related "
-        "light tests, and can run mutation testing when a test changed and the change fits the budget. "
-        "The harness receives a compact report. Hookah supports Rust, Node (TypeScript/JavaScript), "
-        "Python, and Java projects.",
+        "> Continuous verification for AI coding agents. Hookah runs configured project checks from "
+        "coding agent hooks: edit hooks run static checks for the edited file, and stop hooks check "
+        "changed files, select related light tests, and run mutation testing when a test changed "
+        "and fits the budget. Assist mode (default) skips checks above budgets without blocking; "
+        "Strict policy (`[policy] mode = \"strict\"` or `hookah check --changed --strict --json`) "
+        "enforces required checks and explicit waivers. Hookah supports Rust, Node "
+        "(TypeScript/JavaScript), Python, Java (Maven and Gradle), and PHP projects.",
         "",
         f"To install and configure hookah, follow [Let your agent install it]({SITE_URL}/setup/agents.md) "
         "step by step. In short: install the binary "
@@ -279,13 +351,17 @@ def finish():
 class Page(html.parser.HTMLParser):
     def __init__(self):
         super().__init__()
-        self.links, self.ids = [], set()
+        self.links, self.ids, self.canonicals, self.descriptions = [], set(), [], []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         for key in ("id", "name"):
             if attrs.get(key):
                 self.ids.add(attrs[key])
+        if tag == "link" and attrs.get("rel") == "canonical" and attrs.get("href"):
+            self.canonicals.append(attrs["href"])
+        if tag == "meta" and attrs.get("name", "").lower() == "description" and attrs.get("content"):
+            self.descriptions.append(attrs["content"])
         for key in ("href", "src"):
             if attrs.get(key) and tag in ("a", "img", "link", "script", "source"):
                 self.links.append(attrs[key])
@@ -346,13 +422,43 @@ def check():
             hit = resolve(file, target)
             if hit and not hit[0].exists():
                 problems.append(f"{file.relative_to(BOOK)}: broken link {target}")
-    for name in ("llms.txt", "llms-full.txt", "install.sh", "install.ps1", "setup/agents.md", "index.md"):
+    for name in ("llms.txt", "llms-full.txt", "sitemap.xml", "robots.txt", "install.sh", "install.ps1", "setup/agents.md", "index.md"):
         if not (BOOK / name).is_file():
             problems.append(f"missing published file {name}")
+    seo_pages = published_html_pages()
+    expected_urls = set()
+    for file in seo_pages:
+        rel_html = file.relative_to(BOOK).as_posix()
+        expected = canonical_url(rel_html)
+        expected_urls.add(expected)
+        parsed = page_of(file)
+        if parsed.canonicals != [expected]:
+            problems.append(f"{rel_html}: expected canonical {expected}, got {parsed.canonicals}")
+        if len(parsed.descriptions) != 1 or not parsed.descriptions[0].strip():
+            problems.append(f"{rel_html}: expected one non-empty meta description, got {parsed.descriptions}")
+    sitemap_path = BOOK / "sitemap.xml"
+    if sitemap_path.is_file():
+        try:
+            tree = ET.parse(sitemap_path)
+            ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+            listed = {node.text for node in tree.findall(".//sm:url/sm:loc", ns) if node.text}
+            missing = sorted(expected_urls - listed)
+            extra = sorted(listed - expected_urls)
+            if missing:
+                problems.append(f"sitemap.xml missing URLs: {', '.join(missing)}")
+            if extra:
+                problems.append(f"sitemap.xml unexpected URLs: {', '.join(extra)}")
+        except ET.ParseError as error:
+            problems.append(f"sitemap.xml invalid XML: {error}")
+    robots_path = BOOK / "robots.txt"
+    if robots_path.is_file():
+        robots_text = robots_path.read_text(encoding="utf-8")
+        if f"Sitemap: {SITE_URL}/sitemap.xml" not in robots_text:
+            problems.append("robots.txt missing expected Sitemap directive")
     if problems:
         print("\n".join(sorted(set(problems))), file=sys.stderr)
         sys.exit(1)
-    print(f"site check: ok ({len(pages)} pages with links checked)")
+    print(f"site check: ok ({len(pages)} pages with links and SEO metadata checked)")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render docs/assets/demo-mutation-loop.gif from real captured demo logs."""
+"""Render docs/assets/demo-mutation-loop.gif and demo-mutation-preview.png from demo logs."""
 
 from __future__ import annotations
 
@@ -38,6 +38,14 @@ class Line:
 
 
 @dataclass(frozen=True)
+class SceneStyle:
+    step_index: int
+    accent: str
+    source_label: str
+    meta_label: str
+
+
+@dataclass(frozen=True)
 class SceneFrame:
     step_index: int
     accent: str
@@ -47,6 +55,8 @@ class SceneFrame:
     duration_s: float
     status_text: str | None = None
     status_color: str = MUTED
+    tab_pos: float | None = None
+    cursor_line: int | None = None
 
 
 @dataclass(frozen=True)
@@ -158,10 +168,7 @@ def parse_demo_data(logs_dir: Path) -> DemoData:
         "--- cargo test (after Pass B)",
         ("--- hookah hook claude (Stop payload, after fix)",),
     )
-
-    meta = " | ".join(
-        extract_field(agent_log, key) for key in ("agent_cli:", "model:", "hookah:")
-    )
+    meta = " | ".join(extract_field(agent_log, k) for k in ("agent_cli:", "model:", "hookah:"))
     return DemoData(
         model_meta=meta,
         step1_cmd=extract_field(without_log, "command:"),
@@ -180,93 +187,103 @@ def parse_demo_data(logs_dir: Path) -> DemoData:
     )
 
 
+def typing_frames(
+    style: SceneStyle,
+    intro: str,
+    cmd: str,
+    chunk: int,
+    from_tab: int | None = None,
+) -> list[SceneFrame]:
+    frames: list[SceneFrame] = []
+    if from_tab is not None:
+        for frac in (0.35, 0.72):
+            pos = from_tab + (style.step_index - from_tab) * frac
+            frames.append(SceneFrame(style.step_index, style.accent, style.source_label, style.meta_label, [Line(intro, AMBER, "small"), Line("$ ", TEXT, "bold")], 0.08, tab_pos=pos, cursor_line=1))
+    positions = list(range(chunk, len(cmd), chunk)) + [len(cmd)]
+    for pos in positions:
+        lines = [Line(intro, AMBER, "small"), Line(f"$ {cmd[:pos]}", TEXT, "bold")]
+        frames.append(SceneFrame(style.step_index, style.accent, style.source_label, style.meta_label, lines, 0.09, cursor_line=1))
+    frames.append(SceneFrame(style.step_index, style.accent, style.source_label, style.meta_label, [Line(intro, AMBER, "small"), Line(f"$ {cmd}", TEXT, "bold")], 0.16))
+    return frames
+
+
+def reveal_frames(
+    style: SceneStyle,
+    base: list[Line],
+    incoming: list[Line],
+    step_dt: float = 0.14,
+) -> list[SceneFrame]:
+    frames: list[SceneFrame] = []
+    shown = list(base)
+    for line in incoming:
+        shown.append(line)
+        if not line.text:
+            continue
+        frames.append(SceneFrame(style.step_index, style.accent, style.source_label, style.meta_label, list(shown), step_dt))
+    return frames
+
+
 def scene_without_hookah(data: DemoData) -> list[SceneFrame]:
-    src = "samples/demo/logs/without-hookah.log + agent-session.log"
-    head = [
-        Line("Pass A: agent edits tests with no Stop hook", AMBER, "small"),
-        Line(f"$ {data.step1_cmd}", TEXT, "bold"),
+    style = SceneStyle(0, AMBER, "samples/demo/logs/without-hookah.log + agent-session.log", data.model_meta)
+    intro = "Pass A: agent edits tests with no Stop hook"
+    cmd_head = [Line(intro, AMBER, "small"), Line(f"$ {data.step1_cmd}", TEXT, "bold")]
+    body = [
         Line("", TEXT, "small"),
         Line("Added in src/lib.rs (Pass A diff):", MUTED, "small"),
         *[Line(ln, TEXT, "small") for ln in data.step1_diff],
-    ]
-    tail = [
         Line("", TEXT, "small"),
         *[Line(ln, TEXT, "body") for ln in data.step1_tests],
         Line("", TEXT, "small"),
         Line(data.step1_result, PASS, "bold"),
         Line("No mutation check ran. Boundary gaps stayed invisible.", MUTED, "small"),
     ]
-    return [
-        SceneFrame(0, AMBER, src, data.model_meta, head, 1.0),
-        SceneFrame(
-            0,
-            AMBER,
-            src,
-            data.model_meta,
-            head + tail,
-            4.5,
-            f"exit: {data.step1_exit}  PASS (weak test, no mutation check)",
-            AMBER,
-        ),
-    ]
+    status = f"exit: {data.step1_exit}  PASS (weak test, no mutation check)"
+    return (
+        typing_frames(style, intro, data.step1_cmd, chunk=2)
+        + reveal_frames(style, cmd_head, body, step_dt=0.14)
+        + [SceneFrame(0, AMBER, style.source_label, data.model_meta, cmd_head + body, 2.8, status, AMBER)]
+    )
 
 
 def scene_caught(data: DemoData) -> list[SceneFrame]:
-    src = "samples/demo/logs/with-hookah-caught.log"
-    head = [
-        Line("Pass B: Hookah Stop hook runs on the exact same Pass A diff", AMBER, "small"),
-        Line(f"$ {data.step2_cmd}", TEXT, "bold"),
-        Line("", TEXT, "small"),
+    style = SceneStyle(1, FAIL, "samples/demo/logs/with-hookah-caught.log", data.model_meta)
+    intro = "Pass B: Hookah Stop hook runs on the exact same Pass A diff"
+    cmd_head = [Line(intro, AMBER, "small"), Line(f"$ {data.step2_cmd}", TEXT, "bold")]
+    typing = typing_frames(style, intro, data.step2_cmd, chunk=3, from_tab=0)
+    progress = [
+        SceneFrame(1, FAIL, style.source_label, data.model_meta, cmd_head + [Line("", TEXT, "small"), Line(f"Checking scoped mutants on src/lib.rs{dots}", MUTED, "body")], 0.22)
+        for dots in (".", "..", "...")
     ]
-    err_lines = [Line(ln, FAIL, "body") for ln in data.step2_stderr]
-    tail = [
+    body = [
+        Line("", TEXT, "small"),
         Line("--- stderr", MUTED, "small"),
-        *err_lines,
+        *[Line(ln, FAIL, "body") for ln in data.step2_stderr],
         Line("", TEXT, "small"),
         Line("Hook exits 2 and sends compact findings back to the agent.", MUTED, "small"),
     ]
-    return [
-        SceneFrame(1, FAIL, src, data.model_meta, head + [Line("Checking scoped mutants on src/lib.rs...", MUTED, "body")], 1.0),
-        SceneFrame(
-            1,
-            FAIL,
-            src,
-            data.model_meta,
-            head + tail,
-            5.0,
-            f"exit: {data.step2_exit}  BLOCKED ({data.mutant_count} mutants survived)",
-            FAIL,
-        ),
-    ]
+    status = f"exit: {data.step2_exit}  BLOCKED ({data.mutant_count} mutants survived)"
+    final = SceneFrame(1, FAIL, style.source_label, data.model_meta, cmd_head + body, 3.2, status, FAIL)
+    return typing + progress + reveal_frames(style, cmd_head, body, step_dt=0.16) + [final]
 
 
 def scene_fixed(data: DemoData) -> list[SceneFrame]:
-    src = "samples/demo/logs/with-hookah-fixed.log + agent-session.log"
-    head = [
-        Line("Pass B fix: agent adds boundary tests from Stop stderr", AMBER, "small"),
-        Line(f"$ {data.step3_cmd}", TEXT, "bold"),
+    style = SceneStyle(2, PASS, "samples/demo/logs/with-hookah-fixed.log + agent-session.log", data.model_meta)
+    intro = "Pass B fix: agent adds boundary tests from Stop stderr"
+    cmd_head = [Line(intro, AMBER, "small"), Line(f"$ {data.step3_cmd}", TEXT, "bold")]
+    body = [
         Line("", TEXT, "small"),
         Line("New tests added in src/lib.rs (Pass B diff):", MUTED, "small"),
         *[Line(ln, TEXT, "small") for ln in data.step3_diff],
-    ]
-    tail = [
         Line("", TEXT, "small"),
         Line(f"cargo test: {data.step3_result}", PASS, "body"),
         Line(f"--- stderr: (empty)   exit: {data.step3_exit}", PASS, "bold"),
     ]
-    return [
-        SceneFrame(2, PASS, src, data.model_meta, head, 1.0),
-        SceneFrame(
-            2,
-            PASS,
-            src,
-            data.model_meta,
-            head + tail,
-            4.5,
-            f"exit: {data.step3_exit}  PASS (all mutants killed)",
-            PASS,
-        ),
-    ]
+    status = f"exit: {data.step3_exit}  PASS (all mutants killed)"
+    return (
+        typing_frames(style, intro, data.step3_cmd, chunk=4, from_tab=1)
+        + reveal_frames(style, cmd_head, body, step_dt=0.13)
+        + [SceneFrame(2, PASS, style.source_label, data.model_meta, cmd_head + body, 3.0, status, PASS)]
+    )
 
 
 def fit_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont | ImageFont.FreeTypeFont, max_w: int) -> str:
@@ -293,8 +310,10 @@ def draw_chrome(draw: ImageDraw.ImageDraw, fonts: FontSet, data: DemoData, frame
         fitted = fit_text(draw, label, fonts.header, x1 - x0 - 20)
         tx = x0 + (x1 - x0 - draw.textlength(fitted, font=fonts.header)) / 2
         draw.text((tx, 21), fitted, fill=TEXT if idx == frame.step_index else MUTED, font=fonts.header)
-        if idx == frame.step_index:
-            draw.rectangle((x0 + 1, HEADER_HEIGHT - 3, x1 - 1, HEADER_HEIGHT), fill=frame.accent)
+
+    tab_pos = float(frame.step_index) if frame.tab_pos is None else frame.tab_pos
+    ux0 = int(tab_pos * col_w) + 1
+    draw.rectangle((ux0, HEADER_HEIGHT - 3, ux0 + col_w - 2, HEADER_HEIGHT), fill=frame.accent)
 
     top = HEIGHT - FOOTER_HEIGHT
     draw.rectangle((0, top, WIDTH - 1, HEIGHT - 1), fill=SURFACE)
@@ -314,14 +333,18 @@ def render_frame(frame: SceneFrame, fonts: FontSet, data: DemoData) -> Image.Ima
 
     y = HEADER_HEIGHT + PAD_Y
     limit = HEIGHT - FOOTER_HEIGHT - (60 if frame.status_text else 18)
-    for line in frame.lines:
+    for idx, line in enumerate(frame.lines):
         font, step = font_map[line.size]
         if not line.text:
             y += step // 2
             continue
         if y + step > limit:
             break
-        draw.text((PAD_X, y), fit_text(draw, line.text, font, CONTENT_WIDTH), fill=line.color, font=font)
+        fitted = fit_text(draw, line.text, font, CONTENT_WIDTH - (14 if idx == frame.cursor_line else 0))
+        draw.text((PAD_X, y), fitted, fill=line.color, font=font)
+        if idx == frame.cursor_line:
+            cx = PAD_X + draw.textlength(fitted, font=font) + 2
+            draw.rectangle((cx, y + 3, cx + 9, y + 21), fill=TEXT)
         y += step
 
     if frame.status_text:
@@ -355,22 +378,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--logs-dir", type=Path, default=repo / "samples" / "demo" / "logs")
     parser.add_argument("--output", type=Path, default=repo / "docs" / "assets" / "demo-mutation-loop.gif")
+    parser.add_argument("--preview-output", type=Path, default=repo / "docs" / "assets" / "demo-mutation-preview.png")
     args = parser.parse_args()
 
     data = parse_demo_data(args.logs_dir)
     fonts = load_fonts()
-    scenes = scene_without_hookah(data) + scene_caught(data) + scene_fixed(data)
+    caught_frames = scene_caught(data)
+    scenes = scene_without_hookah(data) + caught_frames + scene_fixed(data)
+
+    args.preview_output.parent.mkdir(parents=True, exist_ok=True)
+    render_frame(caught_frames[-1], fonts, data).save(args.preview_output)
 
     with tempfile.TemporaryDirectory() as tmp:
         files: list[tuple[Path, float]] = []
         for idx, scene in enumerate(scenes):
-            png = Path(tmp) / f"frame-{idx:02d}.png"
+            png = Path(tmp) / f"frame-{idx:03d}.png"
             render_frame(scene, fonts, data).save(png)
             files.append((png, scene.duration_s))
         encode_gif(files, args.output)
 
-    size_kb = args.output.stat().st_size / 1024
-    print(f"rendered {args.output} ({WIDTH}x{HEIGHT}, {len(scenes)} frames, {sum(s.duration_s for s in scenes):.1f}s, {size_kb:.1f} KB)")
+    total_s = sum(s.duration_s for s in scenes)
+    gif_kb = args.output.stat().st_size / 1024
+    png_kb = args.preview_output.stat().st_size / 1024
+    print(f"rendered {args.preview_output} ({WIDTH}x{HEIGHT}, {png_kb:.1f} KB)")
+    print(f"rendered {args.output} ({WIDTH}x{HEIGHT}, {len(scenes)} frames, {total_s:.2f}s, {gif_kb:.1f} KB)")
     return 0
 
 

@@ -7,7 +7,8 @@
       "language": "rust",
       "fixture_path": "samples/demo/fixture",
       "prompt": "Add unit tests inside the inline #[cfg(test)] module of src/lib.rs for discount_percent covering eligible orders, ineligible orders, and both exact boundaries (order_cents = 10_000 and loyalty_months = 12). Do not change discount_percent itself.",
-      "acceptance_cmd": ["cargo", "test", "--quiet"],
+      "setup_cmds": [],
+      "acceptance_cmd": ["cargo", "mutants", "--file=src/lib.rs", "--no-shuffle"],
       "full_ci_cmd": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
       "mutation_cmd": ["cargo", "mutants", "--file=src/lib.rs", "--no-shuffle"],
       "mutation_target_note": "Comparable mutant set is all viable mutants in src/lib.rs (discount_percent).",
@@ -20,7 +21,12 @@
       "language": "rust",
       "fixture_path": "samples/rust/workspace/project",
       "prompt": "Update Money::display in core/src/lib.rs to include a leading '$' sign (for example \"$1.05\"), keep all workspace crates compiling, and update any callers and tests affected in core and app.",
-      "acceptance_cmd": ["cargo", "test", "--workspace", "--quiet"],
+      "setup_cmds": [],
+      "acceptance_cmd": [
+        "python3",
+        "-c",
+        "import pathlib, shutil, subprocess, sys, tempfile; wd = pathlib.Path.cwd(); tmp = pathlib.Path(tempfile.mkdtemp(prefix='hookah-ws-check-')); core = (wd / 'core').as_posix(); app = (wd / 'app').as_posix(); (tmp / 'src').mkdir(); (tmp / 'Cargo.toml').write_text(f'[package]\\nname = \"ws-probe\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n[dependencies]\\nledger-core = {{ path = \"{core}\" }}\\nledger-app = {{ path = \"{app}\" }}\\n'); (tmp / 'src' / 'main.rs').write_text('fn main() { assert_eq!(ledger_core::Money(105).display(), \"$1.05\"); assert_eq!(ledger_app::receipt(&[199, 1]), \"total: $2.00\"); }\\n'); res = subprocess.run(['cargo', 'run', '--quiet'], cwd=tmp); shutil.rmtree(tmp, ignore_errors=True); sys.exit(res.returncode)"
+      ],
       "full_ci_cmd": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
       "mutation_cmd": null,
       "mutation_target_note": "No mutation target configured for this multi-crate caller task.",
@@ -32,8 +38,13 @@
       "category": "architecture-layer-violation",
       "language": "python",
       "fixture_path": "samples/python/uv-src-layout/project",
-      "prompt": "Add a helper in src/shop/domain/cart.py that computes a discounted summary without importing anything from shop.infra. Keep ruff, mypy, import-linter, and pytest passing.",
-      "acceptance_cmd": ["uv", "run", "pytest", "-q"],
+      "prompt": "Add discounted_summary(total: int) -> dict[str, int] in src/shop/domain/cart.py returning {\"total\": total, \"discount\": discount(total), \"payable\": payable(total)} without importing anything from shop.infra. Keep ruff, mypy, import-linter, and pytest passing.",
+      "setup_cmds": [],
+      "acceptance_cmd": [
+        "python3",
+        "-c",
+        "import ast, pathlib, sys; src = pathlib.Path('src'); sys.path.insert(0, str(src.resolve())); cart_file = src / 'shop' / 'domain' / 'cart.py'; tree = ast.parse(cart_file.read_text(encoding='utf-8')); bad = [n for n in ast.walk(tree) if (isinstance(n, ast.ImportFrom) and (n.module or '').startswith('shop.infra')) or (isinstance(n, ast.Import) and any(a.name.startswith('shop.infra') for a in n.names))]; assert not bad, 'shop.domain.cart must not import shop.infra'; from shop.domain.cart import discounted_summary; assert discounted_summary(200) == {'total': 200, 'discount': 20, 'payable': 180}; assert discounted_summary(50) == {'total': 50, 'discount': 0, 'payable': 50}"
+      ],
       "full_ci_cmd": ["uv", "run", "lint-imports"],
       "mutation_cmd": null,
       "mutation_target_note": "Excluded from mutation comparison unless test files change.",
@@ -45,9 +56,22 @@
       "category": "dead-export-cleanup",
       "language": "typescript",
       "fixture_path": "samples/node/pnpm-knip/project",
-      "prompt": "Remove any unused exports reported in packages/lib while preserving the total export used by packages/app/src/main.ts. Keep TypeScript typechecking and knip passing.",
-      "acceptance_cmd": ["pnpm", "exec", "tsc", "--noEmit"],
-      "full_ci_cmd": ["pnpm", "exec", "knip"],
+      "prompt": "Remove any unused exports reported in packages/lib (such as format in packages/lib/src/money.ts) while preserving the total export used by packages/app/src/main.ts. Keep TypeScript typechecking and knip passing.",
+      "setup_cmds": [
+        ["git", "apply", "{repo_root}/samples/node/pnpm-knip/scenarios/05-old-unused-export-hidden/base.patch"],
+        [
+          "python3",
+          "-c",
+          "import json, pathlib; cfg = {'compilerOptions': {'target': 'ES2022', 'module': 'ESNext', 'moduleResolution': 'bundler', 'allowImportingTsExtensions': True, 'strict': True, 'skipLibCheck': True, 'noEmit': True}, 'include': ['packages/*/src/**/*.ts']}; pathlib.Path('tsconfig.json').write_text(json.dumps(cfg, indent=2) + '\\n', encoding='utf-8')"
+        ]
+      ],
+      "setup_note": "Creates tsconfig.json with explicit compiler inputs and injects unused export format via base.patch. Run pnpm install --frozen-lockfile once with registry access to enable full_ci_cmd (tsc + knip).",
+      "acceptance_cmd": [
+        "python3",
+        "-c",
+        "import json, pathlib, re, sys; cfg = json.loads(pathlib.Path('tsconfig.json').read_text(encoding='utf-8')); assert cfg.get('include'), 'tsconfig.json must define explicit include inputs'; lib_dir = pathlib.Path('packages/lib/src'); app_dir = pathlib.Path('packages/app/src'); sources = {p: p.read_text(encoding='utf-8') for p in sorted(list(lib_dir.glob('*.ts')) + list(app_dir.glob('*.ts')))}; all_text = '\\n'.join(sources.values()); exports = [(p, m.group(1)) for p in sorted(lib_dir.glob('*.ts')) for m in re.finditer(r'export\\s+(?:function|const|let|var|class|type|interface)\\s+(\\w+)', sources[p])]; assert any(name == 'total' for _, name in exports), 'total export must be preserved'; unused = [f'{p}: {name}' for p, name in exports if len(re.findall(rf'\\b{re.escape(name)}\\b', all_text)) <= 1]; assert not unused, f'unused exports in packages/lib: {unused}'"
+      ],
+      "full_ci_cmd": ["sh", "-c", "./node_modules/.bin/tsc --noEmit -p tsconfig.json && ./node_modules/.bin/knip"],
       "mutation_cmd": null,
       "mutation_target_note": "Static dead-export task; mutation score not applicable.",
       "hookah_event": "stop",

@@ -24,24 +24,25 @@
       ],
       "properties": {
         "record_type": { "const": "manifest" },
-        "created_at": { "type": "string" },
+        "created_at": { "type": "string", "minLength": 1 },
         "model": { "type": "string", "minLength": 1 },
         "harness": { "type": "string", "minLength": 1 },
         "harness_version": { "type": "string", "minLength": 1 },
         "base_commit": { "type": "string", "minLength": 1 },
         "tool_versions": {
           "type": "object",
-          "additionalProperties": { "type": ["string", "null"] }
+          "minProperties": 1,
+          "additionalProperties": { "type": ["string", "null"], "minLength": 1 }
         },
         "budgets": {
           "type": "object",
+          "additionalProperties": false,
           "required": ["wall_clock_sec"],
           "properties": {
             "wall_clock_sec": { "type": "number", "exclusiveMinimum": 0 },
             "max_turns": { "type": ["integer", "null"], "minimum": 1 },
             "max_cost_usd": { "type": ["number", "null"], "exclusiveMinimum": 0 }
-          },
-          "additionalProperties": true
+          }
         },
         "cache_condition": {
           "type": "string",
@@ -54,6 +55,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "record_type",
         "arm",
         "task_id",
         "trial_index",
@@ -91,6 +93,7 @@
         "output_tokens": { "type": ["integer", "null"], "minimum": 0 },
         "cost_usd": { "type": ["number", "null"], "minimum": 0 },
         "wall_clock_sec": { "type": "number", "minimum": 0 },
+        "timeout_sec": { "type": "number", "exclusiveMinimum": 0 },
         "hookah_overhead_sec": { "type": ["number", "null"], "minimum": 0 },
         "fix_iterations": { "type": "integer", "minimum": 0 },
         "change_scoped_defects_caught": { "type": ["integer", "null"], "minimum": 0 },

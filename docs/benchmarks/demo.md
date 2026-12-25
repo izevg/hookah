@@ -10,11 +10,22 @@ two-pass local coding agent run (`agy 1.6.4`, model `gemini-helium-high`, `hooka
 `cargo-mutants 27.1.0`), checked into [`samples/demo/logs/`](../../samples/demo/logs/). Temporary
 directory paths are normalized to `<demo-root>`.
 
-<img src="../assets/demo-mutation-loop.gif" width="960" height="540" alt="Hookah stop hook catching three surviving boundary mutants in discount_percent after cargo test passes, followed by a clean pass once boundary assertions are added">
+<img src="../assets/demo-mutation-preview.png" width="960" height="540" alt="Static preview of Hookah Stop hook catching three surviving boundary mutants in discount_percent and exiting 2">
 
-The GIF above is generated directly from `samples/demo/logs/*.log` by
-[`samples/demo/render-gif.py`](../../samples/demo/render-gif.py) (`960x540`, `17.0s`, flat dark-slate
-palette with no window chrome).
+<details>
+<summary>Play animated terminal walkthrough (GIF, 15.9s)</summary>
+
+<img src="../assets/demo-mutation-loop.gif" width="960" height="540" loading="lazy" alt="Animated walkthrough of cargo test passing on a weak test, Hookah blocking with three surviving boundary mutants, and passing exit 0 after boundary tests are added">
+
+[Open demo-mutation-loop.gif directly](../assets/demo-mutation-loop.gif) (collapse this section to stop playback).
+
+</details>
+
+Both images are generated directly from `samples/demo/logs/*.log` by
+[`samples/demo/render-gif.py`](../../samples/demo/render-gif.py) (`960x540`, `60` frames, `15.88s`,
+`73.8 KB` GIF, `39.7 KB` PNG preview, flat dark-slate palette with no window chrome). Showing a
+static PNG on load with a collapsed `<details>` disclosure avoids autoplaying a looping animation
+longer than 5 seconds and respects users who prefer reduced motion.
 
 ## Fixture
 
@@ -35,7 +46,8 @@ mod tests {
 
     #[test]
     fn small_new_order_gets_no_discount() {
-        assert_eq!(discount_percent(0, 0), 0);
+        let actual = discount_percent(0, 0);
+        assert_eq!(actual, 0);
     }
 }
 ```
@@ -51,7 +63,8 @@ both thresholds:
 ```rust
 #[test]
 fn eligible_order_gets_discount() {
-    assert_eq!(discount_percent(25_000, 24), 10);
+    let actual = discount_percent(25_000, 24);
+    assert_eq!(actual, 10);
 }
 ```
 
@@ -76,7 +89,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 --- stderr
    Compiling demo-fixture v0.1.0 (<demo-root>)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
      Running unittests src/lib.rs (target/debug/build/demo-fixture/4f7f9e4d67266065/out/demo_fixture-4f7f9e4d67266065)
    Doc-tests demo_fixture
 ```
@@ -107,16 +120,31 @@ mutants instead of raw `cargo-mutants` logs.
 
 ## Step 3: After adding boundary assertions
 
-Adding exact boundary and single-condition cases to `eligible_order_gets_discount` fixes all three
-gaps:
+Adding three separate single-Act boundary tests inside `#[cfg(test)]` fixes all three gaps:
 
 ```rust
 #[test]
 fn eligible_order_gets_discount() {
-    assert_eq!(discount_percent(25_000, 24), 10);
-    assert_eq!(discount_percent(10_000, 12), 10);
-    assert_eq!(discount_percent(9_999, 12), 0);
-    assert_eq!(discount_percent(10_000, 11), 0);
+    let actual = discount_percent(25_000, 24);
+    assert_eq!(actual, 10);
+}
+
+#[test]
+fn exact_minimum_order_and_loyalty_gets_discount() {
+    let actual = discount_percent(10_000, 12);
+    assert_eq!(actual, 10);
+}
+
+#[test]
+fn order_below_minimum_gets_no_discount() {
+    let actual = discount_percent(9_999, 12);
+    assert_eq!(actual, 0);
+}
+
+#[test]
+fn loyalty_below_minimum_gets_no_discount() {
+    let actual = discount_percent(10_000, 11);
+    assert_eq!(actual, 0);
 }
 ```
 
@@ -181,10 +209,10 @@ In an earlier unisolated check where the user-installed Antigravity `Stop` hook 
 `agy` automatically entered the fix turn after the first edit and added equivalent boundary tests
 to kill all three surviving mutants before finishing in a single prompt.
 
-## Reproduce the GIF
+## Reproduce the preview and GIF
 
 ```sh
-uv run --with pillow python3 samples/demo/render-gif.py
+PYTHONDONTWRITEBYTECODE=1 uv run --with pillow python3 samples/demo/render-gif.py
 ```
 
 Requires `uv` (to run Pillow without global installs) and `ffmpeg` (`/opt/homebrew/bin/ffmpeg` or

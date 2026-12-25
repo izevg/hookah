@@ -11,10 +11,17 @@ Because this directory does not contain `project/` and `scenarios/`, `samples/ru
   results.
 - `tasks/tasks.json`: four benchmark tasks grounded in real sample fixtures in this repository
   (`samples/demo/fixture`, `samples/rust/workspace/project`, `samples/python/uv-src-layout/project`,
-  and `samples/node/pnpm-knip/project`).
+  and `samples/node/pnpm-knip/project`), each with a task-specific acceptance command that fails on
+  the pristine state and optional `setup_cmds` (used by the TypeScript task to write `tsconfig.json`
+  and apply the unused-export patch).
+- `validate.py`: validates manifest and trial JSONL records against the constraints in
+  `tasks/schema.json` (types, non-empty strings, nested required fields, and
+  `additionalProperties: false`).
 - `run-experiment.py`: validates tasks and results, prints dry-run plans in isolated temporary
   repositories, executes user-supplied agent CLIs across both arms, and summarizes raw JSONL
-  results into Markdown distribution tables.
+  results into Markdown distribution tables. Pass `--timeout-sec` to override per-task timeouts;
+  timeouts and missing mutation outcomes are recorded as explicit `notes` and `null` scores rather
+  than aborting the run or fabricating `100.0`.
 
 ## Commands
 

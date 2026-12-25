@@ -45,10 +45,14 @@ tasks anchored to real sample fixtures in this repository:
 
 | Task ID | Category | Language | Fixture | Acceptance & Full CI |
 | --- | --- | --- | --- | --- |
-| `rust-boundary-weak-tests` | Weak boundary tests | Rust | `samples/demo/fixture` | `cargo test`, `cargo clippy`, `cargo mutants --file=src/lib.rs` |
-| `rust-workspace-sibling-break` | Sibling caller regression | Rust | `samples/rust/workspace/project` | `cargo test --workspace`, `cargo clippy --workspace` |
-| `python-arch-layer-violation` | Architecture layer violation | Python | `samples/python/uv-src-layout/project` | `uv run pytest -q`, `uv run lint-imports` |
-| `ts-unused-export-cleanup` | Dead export cleanup | TypeScript | `samples/node/pnpm-knip/project` | `pnpm exec tsc --noEmit`, `pnpm exec knip` |
+| `rust-boundary-weak-tests` | Weak boundary tests | Rust | `samples/demo/fixture` | `cargo mutants --file=src/lib.rs --no-shuffle`, `cargo clippy` |
+| `rust-workspace-sibling-break` | Sibling caller regression | Rust | `samples/rust/workspace/project` | `python3` Rust probe verifying `$1.05` and `total: $2.00`, `cargo clippy --workspace` |
+| `python-arch-layer-violation` | Architecture layer violation | Python | `samples/python/uv-src-layout/project` | `python3` probe verifying `discounted_summary` and no `shop.infra` import, `uv run lint-imports` |
+| `ts-unused-export-cleanup` | Dead export cleanup | TypeScript | `samples/node/pnpm-knip/project` | `setup_cmds` (adds `base.patch` + `tsconfig.json`), `python3` unused-export probe, `tsc --noEmit -p tsconfig.json && knip` |
+
+Every acceptance command is designed to fail on its pristine fixture state and pass only when the
+task requirement is satisfied. The TypeScript task requires running `pnpm install --frozen-lockfile`
+once with registry access to enable `full_ci_cmd` (`tsc` + `knip`).
 
 ## Metrics and schema
 
@@ -61,17 +65,22 @@ draft 2020-12 and validates both the manifest line and each per-trial record:
 3. `false_completion` (`bool`): `true` when the agent exited `0` (declared completion) while
    `accepted` was `false`.
 4. `mutation_score_pct` (`number | null`): caught divided by caught-plus-missed viable mutants on
-   the comparable target set declared in `mutation_target_note` (`null` when not applicable or
-   when the mutation tool is unavailable).
+   the comparable target set declared in `mutation_target_note`. Stays `null` (never `100.0`) when
+   not applicable, when `cargo-mutants` fails to start or times out, or when `outcomes.json` is
+   missing, unreadable, or contains zero viable mutants.
 5. `input_tokens` (`int | null`): input tokens reported by the agent CLI, or `null` if unavailable.
 6. `output_tokens` (`int | null`): output tokens reported by the agent CLI, or `null` if unavailable.
 7. `cost_usd` (`number | null`): run cost reported by the agent CLI, or `null` if unavailable.
 8. `wall_clock_sec` (`number`): elapsed wall-clock time for the agent command.
-9. `hookah_overhead_sec` (`number | null`): elapsed wall-clock time of the `hookah` stop hook in
-   the `with_hookah` arm (`null` in `without_hookah`).
-10. `fix_iterations` (`int`): fix iterations reported by the agent CLI (defaults to `0` if not
+9. `timeout_sec` (`number`, optional): exact effective per-phase timeout used for the trial. When
+   `--timeout-sec` is passed on the CLI, it overrides per-task defaults and is recorded in both the
+   manifest `budgets.wall_clock_sec` and each trial record. Timeouts in any phase record a
+   diagnostic `notes` entry and keep the trial in the JSONL output instead of aborting the run.
+10. `hookah_overhead_sec` (`number | null`): elapsed wall-clock time of the `hookah` stop hook in
+    the `with_hookah` arm (`null` in `without_hookah`).
+11. `fix_iterations` (`int`): fix iterations reported by the agent CLI (defaults to `0` if not
     emitted).
-11. `change_scoped_defects_caught` vs `full_ci_defects_caught` (`int | null`): paired counts used
+12. `change_scoped_defects_caught` vs `full_ci_defects_caught` (`int | null`): paired counts used
     to compute the change-scoped defect capture ratio relative to full CI.
 
 ## Summary output format

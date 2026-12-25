@@ -276,12 +276,22 @@ test('a failed status read is distinct from a worktree without a result', async 
 
 test('an explicit non-local focus never substitutes a matching local name or branch', async () => {
   // setupWorker supplies "feat" as the context name and branch even for this remote ID.
-  const { worker, fake } = await setupWorker({}, 'w3')
+  const { worker } = await setupWorker({}, 'w3')
+
   const listed = await worker.request('hookah.list')
+
   assert.equal(listed.focusedWorkspaceId, null)
   assert.equal(listed.unsupportedWorkspace?.workspaceId, 'w3')
   assert.equal(listed.unsupportedWorkspace?.hostId, 'ssh:box')
-  assert.match(String(await worker.command('hookah.check')), /unbridged paired or remote server/)
+  await worker.deactivate()
+})
+
+test('hookah.check reports unbridged guidance without running check for an explicit non-local focus', async () => {
+  const { worker, fake } = await setupWorker({}, 'w3')
+
+  const message = String(await worker.command('hookah.check'))
+
+  assert.match(message, /unbridged paired or remote server/)
   assert.equal(fake.calls.some((call) => call.startsWith('check')), false)
   await worker.deactivate()
 })

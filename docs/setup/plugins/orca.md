@@ -143,9 +143,10 @@ To follow WSL paired worktrees from the sidebar, set **WSL distribution (paired 
   `runtime:abc=Ubuntu, wsl:debian=Debian`).
 
 With the bridge enabled, the plugin runs `orca worktree list --json` inside the configured WSL
-distribution via `wsl.exe` (without shell interpolation), matches the focused workspace strictly by
-exact workspace ID (never by branch or display name), and runs Linux `hookah` inside that
-distribution at the matched worktree path. Before displaying status or sloppiness data, it checks
+distribution via `wsl.exe --exec` (bypassing the distro login shell and without shell
+interpolation), keeps only worktrees hosted locally on that WSL server, matches the focused
+workspace strictly by exact workspace ID (never by branch or display name), and runs Linux
+`hookah` inside that distribution at the matched worktree path. Before displaying status or sloppiness data, it checks
 that the `root` field returned by `hookah status --json` and `hookah slop --json` matches the
 verified WSL worktree path. The header shows a `WSL: <distro>` badge while viewing a bridged
 worktree. Hosted-agent launch hooks remain local-only and never write configs into remote or WSL

@@ -285,36 +285,46 @@ test('distinguishes an unavailable executable, a failed status read and a failed
   await verifyRender(view)
 })
 
-test('shows paired workspace guidance with Open Settings action for an unbridged workspace', async () => {
-  const unbridged: WorktreeList = {
-    worktrees: [],
-    focusedWorkspaceId: null,
-    projectId: null,
-    error: null,
-    unsupportedWorkspace: {
-      workspaceId: 'repo::/home/dev/srv',
-      name: 'srv-feat',
-      branch: 'feat',
-      hostId: 'runtime:abc',
-      reason: 'This workspace is on a paired or remote Orca Server. On Windows with WSL, set WSL distribution in Settings.'
-    }
+const UNBRIDGED_LIST: WorktreeList = {
+  worktrees: [],
+  focusedWorkspaceId: null,
+  projectId: null,
+  error: null,
+  unsupportedWorkspace: {
+    workspaceId: 'repo::/home/dev/srv',
+    name: 'srv-feat',
+    branch: 'feat',
+    hostId: 'runtime:abc',
+    reason: 'This workspace is on a paired or remote Orca Server. On Windows with WSL, set WSL distribution in Settings.'
   }
+}
+
+test('shows paired workspace guidance and hides local empty state for an unbridged workspace', async () => {
+  const host = mockHost({ requests: { 'hookah.list': () => UNBRIDGED_LIST } })
+
+  const view = await mount(panel, { host })
+  const callout = view.find({ type: 'Callout', text: /paired or remote Orca Server/ })
+  const empty = view.find({ type: 'EmptyState', text: /No local worktree focused/ })
+
+  assert.equal(callout?.props.title, 'Paired workspace (srv-feat)')
+  assert.equal(empty, null)
+  await verifyRender(view)
+})
+
+test('pressing Open Settings on an unbridged workspace switches to Settings tab', async () => {
   const settings: PluginSettings = { setup: 'suggest', hookahPath: 'hookah', checkTimeoutSeconds: 300, wslDistro: '' }
   const host = mockHost({
     requests: {
-      'hookah.list': () => unbridged,
+      'hookah.list': () => UNBRIDGED_LIST,
       'hookah.settings.get': () => settings
     }
   })
   const view = await mount(panel, { host })
 
-  const callout = view.find({ type: 'Callout', text: /paired or remote Orca Server/ })
-  const empty = view.find({ type: 'EmptyState', text: /No local worktree focused/ })
   await view.press({ type: 'Button', text: 'Open Settings' })
+  const activeTab = view.valueOf(tabs)
 
-  assert.equal(callout?.props.title, 'Paired workspace (srv-feat)')
-  assert.equal(empty, null)
-  assert.equal(view.valueOf(tabs), 'settings')
+  assert.equal(activeTab, 'settings')
   await verifyRender(view)
 })
 
@@ -323,8 +333,9 @@ test('renders hostLabel badge on a bridged WSL worktree in DashboardBar', async 
   const host = mockHost({ requests: { 'hookah.list': () => listing([wslRow]) } })
 
   const view = await mount(panel, { host })
+  const badge = view.find({ type: 'Badge', text: 'WSL: Ubuntu' })
 
-  assert.equal(view.find({ type: 'Badge', text: 'WSL: Ubuntu' })?.text, 'WSL: Ubuntu')
+  assert.equal(badge?.text, 'WSL: Ubuntu')
   await verifyRender(view)
 })
 
@@ -344,8 +355,9 @@ test('Settings rejects an invalid WSL distribution without saving', async () => 
   const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'settings' } } })
 
   await view.type({ label: 'WSL distribution (paired server)' }, '-invalid distro', { replace: true, submit: true })
+  const warning = view.find({ type: 'Callout', text: /Invalid WSL distribution name/ })
 
-  assert.equal(view.find({ type: 'Callout', text: /Invalid WSL distribution name/ }) !== null, true)
+  assert.equal(warning !== null, true)
   assert.deepEqual(writes, [])
   await verifyRender(view)
 })
@@ -367,8 +379,9 @@ test('Settings saves a valid WSL distribution and shows feedback', async () => {
   const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'settings' } } })
 
   await view.type({ label: 'WSL distribution (paired server)' }, 'Ubuntu', { replace: true, submit: true })
+  const saved = view.find({ type: 'Callout', text: 'Settings saved.' })
 
   assert.deepEqual(writes, [{ wslDistro: 'Ubuntu' }])
-  assert.equal(view.find({ type: 'Callout', text: 'Settings saved.' }) !== null, true)
+  assert.equal(saved !== null, true)
   await verifyRender(view)
 })

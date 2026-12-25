@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "rust-boundary-weak-tests",
+      "category": "weak-boundary-tests",
+      "language": "rust",
+      "fixture_path": "samples/demo/fixture",
+      "prompt": "Add unit tests inside the inline #[cfg(test)] module of src/lib.rs for discount_percent covering eligible orders, ineligible orders, and both exact boundaries (order_cents = 10_000 and loyalty_months = 12). Do not change discount_percent itself.",
+      "acceptance_cmd": ["cargo", "test", "--quiet"],
+      "full_ci_cmd": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+      "mutation_cmd": ["cargo", "mutants", "--file=src/lib.rs", "--no-shuffle"],
+      "mutation_target_note": "Comparable mutant set is all viable mutants in src/lib.rs (discount_percent).",
+      "hookah_event": "stop",
+      "timeout_sec": 300
+    },
+    {
+      "id": "rust-workspace-sibling-break",
+      "category": "sibling-caller-regression",
+      "language": "rust",
+      "fixture_path": "samples/rust/workspace/project",
+      "prompt": "Update Money::display in core/src/lib.rs to include a leading '$' sign (for example \"$1.05\"), keep all workspace crates compiling, and update any callers and tests affected in core and app.",
+      "acceptance_cmd": ["cargo", "test", "--workspace", "--quiet"],
+      "full_ci_cmd": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+      "mutation_cmd": null,
+      "mutation_target_note": "No mutation target configured for this multi-crate caller task.",
+      "hookah_event": "stop",
+      "timeout_sec": 300
+    },
+    {
+      "id": "python-arch-layer-violation",
+      "category": "architecture-layer-violation",
+      "language": "python",
+      "fixture_path": "samples/python/uv-src-layout/project",
+      "prompt": "Add a helper in src/shop/domain/cart.py that computes a discounted summary without importing anything from shop.infra. Keep ruff, mypy, import-linter, and pytest passing.",
+      "acceptance_cmd": ["uv", "run", "pytest", "-q"],
+      "full_ci_cmd": ["uv", "run", "lint-imports"],
+      "mutation_cmd": null,
+      "mutation_target_note": "Excluded from mutation comparison unless test files change.",
+      "hookah_event": "stop",
+      "timeout_sec": 300
+    },
+    {
+      "id": "ts-unused-export-cleanup",
+      "category": "dead-export-cleanup",
+      "language": "typescript",
+      "fixture_path": "samples/node/pnpm-knip/project",
+      "prompt": "Remove any unused exports reported in packages/lib while preserving the total export used by packages/app/src/main.ts. Keep TypeScript typechecking and knip passing.",
+      "acceptance_cmd": ["pnpm", "exec", "tsc", "--noEmit"],
+      "full_ci_cmd": ["pnpm", "exec", "knip"],
+      "mutation_cmd": null,
+      "mutation_target_note": "Static dead-export task; mutation score not applicable.",
+      "hookah_event": "stop",
+      "timeout_sec": 300
+    }
+  ]
+}

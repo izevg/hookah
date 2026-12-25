@@ -1,0 +1,20 @@
+command: cargo test
+exit: 0
+--- stdout
+
+running 2 tests
+test tests::eligible_order_gets_discount ... ok
+test tests::small_new_order_gets_no_discount ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--- stderr
+   Compiling demo-fixture v0.1.0 (<demo-root>)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running unittests src/lib.rs (target/debug/build/demo-fixture/4f7f9e4d67266065/out/demo_fixture-4f7f9e4d67266065)
+   Doc-tests demo_fixture

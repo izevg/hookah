@@ -116,16 +116,16 @@ toolchain with mise can prefix the command with `mise exec --` so the pinned too
 
 ## Dogfooding
 
-This repository runs `hookah` on itself. Install the binary into `~/.local`:
+To run `hookah` on this repository from a local build, install the binary into `~/.local` and
+register the hook:
 
 ```sh
 cargo install --path crates/cli --root ~/.local --locked
+hookah setup claude
 ```
 
-The committed [`.claude/settings.json`](../../../../.claude/settings.json) calls
-`$HOME/.local/bin/mise exec -- $HOME/.local/bin/hookah hook claude` on `SessionStart`
-(timeout 30), `PostToolUse` (timeout 180), and `Stop` (timeout 900). Re-run the install after changing `hookah` to pick up
-the new build.
+If you pin toolchains with mise, pass `--command "mise exec -- hookah"` to `hookah setup claude`.
+Re-run the install after changing `hookah` to pick up the new build.
 
 ## Limitations
 

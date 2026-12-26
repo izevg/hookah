@@ -10,7 +10,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 git ls-files | awk '
 BEGIN {
-  split("LICENSE README.md AGENTS.md CLAUDE.md Cargo.toml Cargo.lock", allowed, " ")
+  split("LICENSE README.md AGENTS.md Cargo.toml Cargo.lock", allowed, " ")
   for (i in allowed) root_ok[allowed[i]] = 1
 }
 {

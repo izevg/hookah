@@ -57,7 +57,7 @@ Keeps the tree shallow enough to read and deep enough to mean something.
 - Counted: tracked, non-hidden files. Dotfiles and dot-directories (`.gitignore`, `.github/`,
   `.hookah.toml`) are not counted.
 - Only exception: the repository root may also hold files that the ecosystem requires to live
-  there: `LICENSE`, `README.md`, `AGENTS.md`, `CLAUDE.md`, `Cargo.toml`, `Cargo.lock`.
+  there: `LICENSE`, `README.md`, `AGENTS.md`, `Cargo.toml`, `Cargo.lock`.
   No other root files.
 - If a change would break a limit, split by meaning: extract a submodule, a sub-aggregate, or a
   sibling crate. Don't merge files to save slots, don't name things `misc`/`utils`/`common`, and

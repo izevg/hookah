@@ -1,9 +1,6 @@
 <div align="center">
-<img src="docs/assets/logo.svg" width="180" alt="hookah logo: a caterpillar smoking a hookah on a mushroom">
 
-# hookah
-
-**Continuous verification for AI coding agents.**
+<img src="docs/assets/banner.svg" width="887" alt="hookah: Continuous verification for AI coding agents.">
 
 Deterministic quality checks, architecture rules, and mutation testing inside agent hooks.
 

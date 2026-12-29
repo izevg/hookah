@@ -43,11 +43,7 @@ pub(crate) fn detect_with_host_and_path(
 ) -> Toolchain {
     let (cfg, cfg_warnings) = env::resolve_cpp(&project.root, host);
     let mut state = DetectState::default();
-    let mut skipped_test_mapping = false;
     for warning in cfg_warnings {
-        if warning.contains("skipping mapping") {
-            skipped_test_mapping = true;
-        }
         let note = ToolNote::new(CheckKind::Lint, warning);
         if !state.notes.contains(&note) {
             state.notes.push(note);
@@ -55,13 +51,7 @@ pub(crate) fn detect_with_host_and_path(
     }
     detect_format(&project.root, path_dirs, &mut state);
     detect_semantic(&project.root, &cfg, path_dirs, &mut state);
-    detect_ctest(
-        &project.root,
-        &cfg,
-        skipped_test_mapping,
-        path_dirs,
-        &mut state,
-    );
+    detect_ctest(&project.root, &cfg, path_dirs, &mut state);
     Toolchain::new(state.tools)
         .with_missing(state.missing)
         .with_notes(state.notes)
@@ -259,27 +249,14 @@ fn detect_clang_driver_for_db(db: &CompilationDatabase, path_dirs: &[PathBuf]) -
     }
 }
 
-fn detect_ctest(
-    root: &Path,
-    cfg: &CppConfig,
-    skipped_test_mapping: bool,
-    path_dirs: &[PathBuf],
-    state: &mut DetectState,
-) {
+fn detect_ctest(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &mut DetectState) {
     if cfg.tests != Some(CppTestRunner::Ctest) {
         return;
     }
+    if let Some(note) = invalid_ctest_note(cfg) {
+        state.notes.push(note);
+    }
     if cfg.test.is_empty() {
-        if skipped_test_mapping {
-            state.notes.push(
-                ToolNote::skipped_tool(
-                    CheckKind::Test,
-                    CTEST,
-                    "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
-                )
-                .always_in_phase(),
-            );
-        }
         return;
     }
     let cmake = find_on_path(path_dirs, CMAKE);
@@ -304,6 +281,30 @@ fn detect_ctest(
         }),
         Some(_) => {}
     }
+}
+
+fn invalid_ctest_note(cfg: &CppConfig) -> Option<ToolNote> {
+    if let Some(global_invalid) = cfg.invalid_tests.iter().find(|inv| inv.applies_to_all) {
+        return Some(
+            ToolNote::skipped_tool(
+                CheckKind::Test,
+                CTEST,
+                format!("ctest skipped: {}", global_invalid.reason),
+            )
+            .always_in_phase(),
+        );
+    }
+    if cfg.test.is_empty() && !cfg.invalid_tests.is_empty() {
+        return Some(
+            ToolNote::skipped_tool(
+                CheckKind::Test,
+                CTEST,
+                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
+            )
+            .always_in_phase(),
+        );
+    }
+    None
 }
 
 pub(crate) fn path_dirs_from_host(host: &Host) -> Vec<PathBuf> {

@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ParseOutcome, ProcessOutput, ToolchainDetector};
+use hookah_application::ports::{
+    ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
+};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
@@ -186,7 +188,19 @@ impl ToolchainDetector for Ecosystems {
             .select_tests(project, changed)
     }
 
+    fn select_tests_with_coverage(
+        &self,
+        project: &Project,
+        changed: &[PathBuf],
+    ) -> Result<TestSelectionOutcome, PortError> {
+        self.detector(project.ecosystem)
+            .select_tests_with_coverage(project, changed)
+    }
+
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+        if project.ecosystem == Ecosystem::Cpp {
+            return self.cpp.baseline_targets(project, tool);
+        }
         baseline::targets_with_host(project, tool, &self.host)
     }
 

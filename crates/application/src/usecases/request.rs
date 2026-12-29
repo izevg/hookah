@@ -737,6 +737,32 @@ impl RunLog {
         }
     }
 
+    /// Moves everything from `other` into `self`, deduplicating root-wide `slop/regression`
+    /// findings emitted when sibling ecosystems share one project root.
+    pub fn absorb_sibling_root(&mut self, other: RunLog) {
+        let base = self.checks.len();
+        self.checks.extend(other.checks);
+        let mut owners = other.finding_checks;
+        owners.resize(other.findings.len(), None);
+        for (finding, owner) in other.findings.into_iter().zip(owners) {
+            let duplicate_regression = finding.rule.as_deref() == Some("slop/regression")
+                && self.findings.contains(&finding);
+            if duplicate_regression {
+                continue;
+            }
+            self.findings.push(finding);
+            self.finding_checks.push(owner.map(|i| i + base));
+        }
+        for n in other.notices {
+            if !self.notices.contains(&n) {
+                self.notices.push(n);
+            }
+        }
+        for f in other.failures {
+            self.fail(f);
+        }
+    }
+
     /// Moves everything from `other` into `self`.
     pub fn absorb(&mut self, other: RunLog) {
         let base = self.checks.len();

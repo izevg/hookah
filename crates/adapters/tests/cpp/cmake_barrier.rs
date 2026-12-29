@@ -1199,4 +1199,376 @@ names = ["Valid"]
             "cmake_check_build_system must remain rejected: {housekeeping_run:?}"
         );
     }
+
+    #[test]
+    fn real_ninja_rejects_phony_dependency_pointing_to_input_only_stale_file() {
+        if !has_real_cmake_toolchain() || !has_ninja() {
+            return;
+        }
+        // Negative control: stale build/unit with alias DEPENDS "${CMAKE_BINARY_DIR}/unit" and no producer.
+        let stale = Tree::new("r4-b1-ninja-stale-phony");
+        stale.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(ninja_phony LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let src = stale.write("a.cpp", "int main() { return 0; }\n");
+        run_checked_cmake(&stale.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+        run_checked_cmake(&stale.0, &["--build", "build", "--target", "unit"]);
+        assert!(stale.0.join("build/unit").is_file());
+
+        stale.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(ninja_phony LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_custom_target(alias DEPENDS \"${CMAKE_BINARY_DIR}/unit\")\n",
+                "add_executable(replacement a.cpp)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        run_checked_cmake(&stale.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+        fs::write(&src, "int main() { return 1; }\n").unwrap();
+        stale.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "alias"
+executable = "build/unit"
+names = ["One"]
+"#,
+        );
+        let stale_run = run_strict_test_session(&stale, vec![src], true);
+        assert!(
+            matches!(stale_run.outcome.verdict, Verdict::Fail(_)),
+            "R4-B1: phony alias depending on input-only stale unit must fail closed: {stale_run:?}"
+        );
+        assert!(
+            stale_run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("no concrete Ninja producing rule"))
+            }),
+            "R4-B1: expected concrete producing rule rejection, got: {:?}",
+            stale_run.checks
+        );
+
+        // Positive control: genuine alias depending on concrete linker target unit still rebuilds and runs.
+        let genuine = Tree::new("r4-b1-ninja-genuine-alias");
+        genuine.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(ninja_genuine LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_custom_target(alias DEPENDS unit)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let g_src = genuine.write("a.cpp", "int main() { return 1; }\n");
+        genuine.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "alias"
+executable = "build/unit"
+names = ["One"]
+"#,
+        );
+        run_checked_cmake(&genuine.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+        let genuine_run = run_strict_test_session(&genuine, vec![g_src], true);
+        assert!(
+            matches!(
+                genuine_run.outcome.verdict,
+                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            ),
+            "R4-B1: genuine alias to concrete linker target must rebuild and expose ctest/One: {genuine_run:?}"
+        );
+    }
+
+    #[test]
+    fn real_makefiles_rejects_phony_utility_target_masquerading_as_executable() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        let tree = Tree::new("r4-b2-make-phony");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(make_phony LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let src = tree.write("a.cpp", "int main() { return 0; }\n");
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+        assert!(tree.0.join("build/unit").is_file());
+
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(make_phony LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_custom_target(unit)\n",
+                "add_executable(replacement a.cpp)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        fs::write(&src, "int main() { return 1; }\n").unwrap();
+        tree.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "unit"
+executable = "build/unit"
+names = ["One"]
+"#,
+        );
+
+        let run = run_strict_test_session(&tree, vec![src], true);
+
+        assert!(
+            matches!(run.outcome.verdict, Verdict::Fail(_)),
+            "R4-B2: phony Makefile custom target must never run stale build/unit: {run:?}"
+        );
+        assert!(
+            run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("no verifiable non-phony artifact"))
+            }),
+            "R4-B2: expected non-phony artifact rejection, got: {:?}",
+            run.checks
+        );
+    }
+
+    #[test]
+    fn real_cmake_regeneration_during_build_rejects_output_name_drift_on_ninja_and_make() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        let mut generators = vec!["Unix Makefiles"];
+        if has_ninja() {
+            generators.push("Ninja");
+        }
+        for generator in generators {
+            let slug = generator.replace(' ', "-").to_ascii_lowercase();
+            let tree = Tree::new(&format!("r4-b3-regen-{slug}"));
+            let cmake_path = tree.write(
+                "CMakeLists.txt",
+                concat!(
+                    "cmake_minimum_required(VERSION 3.21)\n",
+                    "project(regen_drift LANGUAGES CXX)\n",
+                    "enable_testing()\n",
+                    "add_executable(unit a.cpp)\n",
+                    "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+                ),
+            );
+            let src = tree.write("a.cpp", "int main() { return 0; }\n");
+            tree.write(
+                ".hookah.toml",
+                r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "unit"
+executable = "build/unit"
+names = ["One"]
+"#,
+            );
+            run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", generator]);
+            run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+            // Backdate generated build files so Make/Ninja always detect the CMakeLists.txt edit.
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
+            for rel in [
+                "build/unit",
+                "build/CMakeCache.txt",
+                "build/Makefile",
+                "build/build.ninja",
+                "build/CMakeFiles/unit.dir/build.make",
+                "build/CMakeFiles/unit.dir/a.cpp.o",
+            ] {
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(tree.0.join(rel)) {
+                    let _ = file.set_modified(past);
+                }
+            }
+
+            // Edit source to fail and change OUTPUT_NAME without manual reconfigure.
+            fs::write(&src, "int main() { return 1; }\n").unwrap();
+            fs::write(
+                &cmake_path,
+                concat!(
+                    "cmake_minimum_required(VERSION 3.21)\n",
+                    "project(regen_drift LANGUAGES CXX)\n",
+                    "enable_testing()\n",
+                    "add_executable(unit a.cpp)\n",
+                    "set_target_properties(unit PROPERTIES OUTPUT_NAME replacement)\n",
+                    "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+                ),
+            )
+            .unwrap();
+
+            let first_run = run_strict_test_session(&tree, vec![src], true);
+
+            assert!(
+                matches!(first_run.outcome.verdict, Verdict::Fail(_)),
+                "R4-B3 ({generator}): first strict check after OUTPUT_NAME change must fail closed: {first_run:?}"
+            );
+            assert!(
+                first_run.checks.iter().any(|c| {
+                    c.status == hookah_domain::verdict::CheckStatus::Error
+                        && c.reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("instead of mapped executable"))
+                }),
+                "R4-B3 ({generator}): expected post-build artifact mismatch rejection, got: {:?}",
+                first_run.checks
+            );
+        }
+    }
+
+    #[test]
+    fn strict_stop_with_default_required_checks_handles_partially_invalid_and_malformed_ctest_configs()
+     {
+        use hookah_domain::toolchain::CheckKind;
+        use hookah_domain::verdict::CheckStatus;
+
+        // 1. Invalid a.o mapping for a.cpp + unrelated valid b.cpp mapping.
+        let mixed = Tree::new("r4-m1-mixed");
+        mixed.write("CMakeLists.txt", "project(m1_mixed)\n");
+        let a_mixed = mixed.write("a.cpp", "int main() { return 0; }\n");
+        mixed.write("b.cpp", "int b() { return 0; }\n");
+        mixed.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "a.o"
+names = ["One"]
+[[cpp.test]]
+sources = ["b.cpp"]
+target = "unit_b"
+names = ["Two"]
+"#,
+        );
+        let mixed_run = run_strict_test_session(&mixed, vec![a_mixed], false);
+        assert!(
+            matches!(mixed_run.outcome.verdict, Verdict::Fail(_)),
+            "R4-M1 case 1: invalid mapping alongside valid sibling must fail strict mode: {mixed_run:?}"
+        );
+        assert!(
+            mixed_run.checks.iter().any(|c| {
+                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
+            }),
+            "R4-M1 case 1: expected skipped ctest record, got: {:?}",
+            mixed_run.checks
+        );
+
+        // 2. Single mapping with empty names = [""].
+        let empty_names = Tree::new("r4-m1-empty-names");
+        empty_names.write("CMakeLists.txt", "project(m1_empty_names)\n");
+        let a_empty = empty_names.write("a.cpp", "int main() { return 0; }\n");
+        empty_names.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+target = "unit"
+names = [""]
+"#,
+        );
+        let empty_names_run = run_strict_test_session(&empty_names, vec![a_empty], false);
+        assert!(
+            matches!(empty_names_run.outcome.verdict, Verdict::Fail(_)),
+            "R4-M1 case 2: names = [\"\"] must fail strict mode: {empty_names_run:?}"
+        );
+        assert!(
+            empty_names_run.checks.iter().any(|c| {
+                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
+            }),
+            "R4-M1 case 2: expected skipped ctest record, got: {:?}",
+            empty_names_run.checks
+        );
+
+        // 3. Non-table entry test = ["not-a-table"].
+        let bad_table = Tree::new("r4-m1-not-a-table");
+        bad_table.write("CMakeLists.txt", "project(m1_bad_table)\n");
+        let a_bad = bad_table.write("a.cpp", "int main() { return 0; }\n");
+        bad_table.write(
+            ".hookah.toml",
+            "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\ntest = [\"not-a-table\"]\n",
+        );
+        let bad_table_run = run_strict_test_session(&bad_table, vec![a_bad], false);
+        assert!(
+            matches!(bad_table_run.outcome.verdict, Verdict::Fail(_)),
+            "R4-M1 case 3: test = [\"not-a-table\"] must fail strict mode: {bad_table_run:?}"
+        );
+        assert!(
+            bad_table_run.checks.iter().any(|c| {
+                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
+            }),
+            "R4-M1 case 3: expected skipped ctest record, got: {:?}",
+            bad_table_run.checks
+        );
+
+        // 4. Control: valid unrelated mapping stays completely silent on unrelated edit.
+        let control = Tree::new("r4-m1-control");
+        control.write("CMakeLists.txt", "project(m1_ctrl)\n");
+        let a_ctrl = control.write("a.cpp", "int main() { return 0; }\n");
+        control.write("b.cpp", "int b() { return 0; }\n");
+        control.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["b.cpp"]
+target = "unit_b"
+names = ["Two"]
+"#,
+        );
+        let ctrl_run = run_strict_test_session(&control, vec![a_ctrl], false);
+        assert_eq!(ctrl_run.outcome.verdict, Verdict::Pass);
+        assert!(
+            ctrl_run.checks.iter().all(|c| c.kind != CheckKind::Test),
+            "R4-M1 control: valid unrelated mapping must emit no test records: {:?}",
+            ctrl_run.checks
+        );
+    }
 }

@@ -137,12 +137,9 @@ fn verify_from_target_directories(
             return verify_build_make_artifact(abs_build, &make_text, target, expected_exe);
         }
         if let Some(ninja_path) = ninja_manifest_path(abs_build, configuration) {
-            let ninja_text = fs::read_to_string(&ninja_path).map_err(|err| {
-                PortError::new(format!("cannot read {}: {err}", ninja_path.display()))
-            })?;
-            return verify_ninja_artifact(
+            return verify_ninja_artifact_file(
                 abs_build,
-                &ninja_text,
+                &ninja_path,
                 target,
                 expected_exe,
                 configuration,
@@ -162,21 +159,57 @@ fn verify_build_make_artifact(
     target: &str,
     expected_abs: &Path,
 ) -> Result<(), PortError> {
-    let marker = format!("CMakeFiles/{target}.dir/build:");
-    let mut outputs = Vec::new();
+    let build_marker = format!("CMakeFiles/{target}.dir/build");
+    let mut phony_targets: Vec<String> = Vec::new();
+    let mut recipe_targets: Vec<String> = Vec::new();
+    let mut candidate_outputs: Vec<String> = Vec::new();
+    let mut current_rule_targets: Vec<String> = Vec::new();
+
     for line in join_make_continuations(make_text) {
-        let Some((_, rhs)) = line.split_once(&marker) else {
+        if line.starts_with('\t') {
+            for rule_target in &current_rule_targets {
+                if !recipe_targets.contains(rule_target) {
+                    recipe_targets.push(rule_target.clone());
+                }
+            }
             continue;
-        };
-        outputs.extend(split_make_words(rhs));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(after_phony) = trimmed.strip_prefix(".PHONY")
+            && let Some(rhs) = after_phony.trim_start().strip_prefix(':')
+        {
+            phony_targets.extend(split_make_words(rhs));
+            current_rule_targets.clear();
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_make_rule_header(&line) {
+            let lhs_words = split_make_words(lhs);
+            if lhs_words.iter().any(|word| word == &build_marker) {
+                candidate_outputs.extend(split_make_words(rhs));
+            }
+            current_rule_targets = lhs_words;
+        } else {
+            current_rule_targets.clear();
+        }
     }
-    if outputs.is_empty() {
+
+    let concrete_outputs: Vec<String> = candidate_outputs
+        .into_iter()
+        .filter(|out| {
+            !make_token_matches_any(abs_build, out, &phony_targets)
+                && make_token_matches_any(abs_build, out, &recipe_targets)
+        })
+        .collect();
+    if concrete_outputs.is_empty() {
         return Err(PortError::new(format!(
-            "CMake target {target:?} produces no verifiable artifact for mapped executable {}",
+            "CMake target {target:?} produces no verifiable non-phony artifact for mapped executable {}",
             expected_abs.display()
         )));
     }
-    if outputs
+    if concrete_outputs
         .iter()
         .any(|out| artifact_matches_abs(abs_build, out, expected_abs))
     {
@@ -184,9 +217,68 @@ fn verify_build_make_artifact(
     }
     Err(PortError::new(format!(
         "CMake target {target:?} produces {} instead of mapped executable {}",
-        outputs.join(", "),
+        concrete_outputs.join(", "),
         expected_abs.display()
     )))
+}
+
+fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'=' {
+            return None;
+        }
+        if bytes[i] == b':' {
+            let is_win_drive = i >= 1
+                && bytes[i - 1].is_ascii_alphabetic()
+                && (i == 1 || bytes[i - 2].is_ascii_whitespace())
+                && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'));
+            if is_win_drive {
+                i += 1;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'=') {
+                return None;
+            }
+            let rhs_start = if bytes.get(i + 1) == Some(&b':') {
+                if bytes.get(i + 2) == Some(&b'=') {
+                    return None;
+                }
+                i + 2
+            } else {
+                i + 1
+            };
+            let lhs = line[..i].trim();
+            if lhs.is_empty() || lhs.starts_with('.') {
+                return None;
+            }
+            return Some((lhs, &line[rhs_start..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn make_token_matches_any(abs_build: &Path, candidate: &str, list: &[String]) -> bool {
+    let candidate_abs = resolve_build_artifact(abs_build, candidate);
+    list.iter().any(|item| {
+        same_target_token(&item.replace('\\', "/"), &candidate.replace('\\', "/"))
+            || artifact_matches_abs(abs_build, item, &candidate_abs)
+    })
+}
+
+fn resolve_build_artifact(abs_build: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        normalize(path)
+    } else {
+        normalize(&abs_build.join(path))
+    }
 }
 
 fn join_make_continuations(text: &str) -> Vec<String> {
@@ -297,9 +389,7 @@ fn verify_ninja_target(
     expected_abs: Option<&Path>,
     configuration: Option<&str>,
 ) -> Result<(), PortError> {
-    let text = fs::read_to_string(ninja_path)
-        .map_err(|err| PortError::new(format!("cannot read {}: {err}", ninja_path.display())))?;
-    let edges = parse_ninja_build_edges(&text);
+    let edges = load_ninja_build_edges(abs_build, ninja_path)?;
     let has_target_dir = abs_build
         .join("CMakeFiles")
         .join(format!("{target}.dir"))
@@ -329,12 +419,44 @@ struct NinjaBuildEdge {
     inputs: Vec<String>,
 }
 
-fn parse_ninja_build_edges(ninja_text: &str) -> Vec<NinjaBuildEdge> {
+fn load_ninja_build_edges(
+    abs_build: &Path,
+    ninja_path: &Path,
+) -> Result<Vec<NinjaBuildEdge>, PortError> {
+    const MAX_NINJA_FILES: usize = 64;
+    let build_key = canonical_key(abs_build);
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let initial_key = canonical_key(ninja_path);
+    visited.insert(initial_key);
+    queue.push_back(ninja_path.to_path_buf());
     let mut edges = Vec::new();
+    while let Some(path) = queue.pop_front() {
+        let text = fs::read_to_string(&path)
+            .map_err(|err| PortError::new(format!("cannot read {}: {err}", path.display())))?;
+        let includes = parse_ninja_manifest_into(&text, &mut edges);
+        for inc in includes {
+            if visited.len() >= MAX_NINJA_FILES {
+                break;
+            }
+            let resolved = resolve_build_artifact(abs_build, &inc);
+            let key = canonical_key(&resolved);
+            if key.starts_with(&build_key) && resolved.is_file() && visited.insert(key) {
+                queue.push_back(resolved);
+            }
+        }
+    }
+    Ok(edges)
+}
+
+fn parse_ninja_manifest_into(ninja_text: &str, edges: &mut Vec<NinjaBuildEdge>) -> Vec<String> {
+    let mut includes = Vec::new();
     let mut lines = ninja_text.lines().peekable();
     while let Some(raw_line) = lines.next() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if !line.starts_with("build ") {
+        let is_build = line.starts_with("build ");
+        let is_include = line.starts_with("include ") || line.starts_with("subninja ");
+        if !is_build && !is_include {
             continue;
         }
         let mut stmt = line.to_owned();
@@ -346,11 +468,19 @@ fn parse_ninja_build_edges(ninja_text: &str) -> Vec<NinjaBuildEdge> {
             let next_clean = next.strip_suffix('\r').unwrap_or(next).trim_start();
             stmt.push_str(next_clean);
         }
-        if let Some(edge) = parse_one_ninja_edge(&stmt) {
-            edges.push(edge);
+        if is_build {
+            if let Some(edge) = parse_one_ninja_edge(&stmt) {
+                edges.push(edge);
+            }
+        } else if let Some(rest) = stmt
+            .strip_prefix("include ")
+            .or_else(|| stmt.strip_prefix("subninja "))
+            && let Some(path) = split_ninja_words(rest).into_iter().next()
+        {
+            includes.push(path);
         }
     }
-    edges
+    includes
 }
 
 fn ends_with_unescaped_dollar(line: &str) -> bool {
@@ -435,14 +565,14 @@ fn same_target_token(actual: &str, expected: &str) -> bool {
     }
 }
 
-fn verify_ninja_artifact(
+fn verify_ninja_artifact_file(
     abs_build: &Path,
-    ninja_text: &str,
+    ninja_path: &Path,
     target: &str,
     expected_abs: &Path,
     configuration: Option<&str>,
 ) -> Result<(), PortError> {
-    let edges = parse_ninja_build_edges(ninja_text);
+    let edges = load_ninja_build_edges(abs_build, ninja_path)?;
     verify_ninja_artifact_edges(abs_build, &edges, target, expected_abs, configuration)
 }
 
@@ -473,16 +603,12 @@ fn verify_ninja_artifact_edges(
             if !edge
                 .outputs
                 .iter()
-                .any(|out| same_target_token(&out.replace('\\', "/"), &node))
+                .any(|out| ninja_edge_output_matches_node(abs_build, out, &node))
             {
                 continue;
             }
             if edge.rule == "phony" {
                 for dep in &edge.inputs {
-                    if artifact_matches_abs(abs_build, dep, expected_abs) {
-                        return Ok(());
-                    }
-                    observed.insert(dep.clone());
                     if depth < MAX_ALIAS_DEPTH && visited.insert(dep.clone()) {
                         queue.push_back((dep.clone(), depth + 1));
                     }
@@ -499,7 +625,7 @@ fn verify_ninja_artifact_edges(
     }
     if observed.is_empty() {
         return Err(PortError::new(format!(
-            "CMake target {target:?} has no verifiable Ninja output matching mapped executable {}",
+            "CMake target {target:?} has no concrete Ninja producing rule matching mapped executable {}",
             expected_abs.display()
         )));
     }
@@ -509,6 +635,19 @@ fn verify_ninja_artifact_edges(
         list.join(", "),
         expected_abs.display()
     )))
+}
+
+fn ninja_edge_output_matches_node(abs_build: &Path, out: &str, node: &str) -> bool {
+    let out_norm = out.replace('\\', "/");
+    let node_norm = node.replace('\\', "/");
+    if same_target_token(&out_norm, &node_norm) {
+        return true;
+    }
+    if node.contains(':') && !Path::new(node).is_absolute() {
+        return false;
+    }
+    let node_abs = resolve_build_artifact(abs_build, node);
+    artifact_matches_abs(abs_build, out, &node_abs)
 }
 
 fn artifact_matches_abs(abs_build: &Path, raw_output: &str, expected_abs: &Path) -> bool {
@@ -957,7 +1096,11 @@ mod tests {
         fs::create_dir_all(&ninja_build).unwrap();
         fs::write(
             ninja_build.join("build.ninja"),
-            "build math_test: phony bin/math_test\n",
+            concat!(
+                "build bin/math_test: CXX_EXECUTABLE_LINKER__math_test_ math.o\n",
+                "build math_test: phony bin/math_test\n",
+                "build stale_alias: phony bin/stale_only\n",
+            ),
         )
         .unwrap();
 
@@ -992,6 +1135,16 @@ mod tests {
                 &ninja_build,
                 "math_test",
                 Some(Path::new("ninja_build/bin/other_exe")),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            verify_configured_build_target(
+                &proj,
+                &ninja_build,
+                "stale_alias",
+                Some(Path::new("ninja_build/bin/stale_only")),
                 None
             )
             .is_err()
@@ -1107,10 +1260,24 @@ mod tests {
         .unwrap();
         fs::write(
             unit_dir.join("build.make"),
-            "CMakeFiles/unit.dir/build: my\\ bin/unit\n",
+            concat!(
+                "my\\ bin/unit: CMakeFiles/unit.dir/a.cpp.o\n",
+                "\t$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/unit.dir/link.txt\n",
+                "CMakeFiles/unit.dir/build: my\\ bin/unit\n",
+                ".PHONY : CMakeFiles/unit.dir/build\n",
+            ),
         )
         .unwrap();
-        fs::write(noop_dir.join("build.make"), "CMakeFiles/noop.dir/build:\n").unwrap();
+        fs::write(
+            noop_dir.join("build.make"),
+            concat!(
+                "noop: CMakeFiles/noop\n",
+                ".PHONY : noop\n",
+                "CMakeFiles/noop.dir/build: noop\n",
+                ".PHONY : CMakeFiles/noop.dir/build\n",
+            ),
+        )
+        .unwrap();
 
         assert!(
             verify_configured_build_target(
@@ -1121,6 +1288,16 @@ mod tests {
                 None
             )
             .is_ok()
+        );
+        assert!(
+            verify_configured_build_target(
+                &proj,
+                &make_build,
+                "noop",
+                Some(Path::new("make_build/noop")),
+                None
+            )
+            .is_err()
         );
         assert!(
             verify_configured_build_target(

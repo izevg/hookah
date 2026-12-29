@@ -1588,3 +1588,654 @@ fn real_clang_format_ignore_matches_native_brackets_and_dotslash() {
         );
     }
 }
+
+#[test]
+fn real_clang_external_depfile_from_different_env_never_overrides_project_env_probe() {
+    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    use std::process::Command;
+
+    use hookah_adapters::config::env::ProjectEnvRunner;
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::fs::FsLocator;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_application::ports::Ports;
+    use hookah_application::usecases::check_session::CheckSession;
+    use hookah_application::usecases::request::StopRequest;
+    use hookah_domain::light::CheckPolicy;
+    use hookah_domain::verdict::{CheckStatus, Verdict};
+
+    let tree = Tree::new("r4-m2-depfile-env");
+    tree.write("CMakeLists.txt", "project(r4m2)\n");
+    tree.write(
+        ".hookah.toml",
+        "[cpp]\ntypecheck = \"clang\"\n[env]\nCPLUS_INCLUDE_PATH = \"{root}/selected\"\n",
+    );
+    tree.write("selected/gate.hpp", "// present only under project env\n");
+    let hdr = tree.write("a.hpp", "int ok_h = 1;\n");
+    let tu = tree.write(
+        "a.cpp",
+        "#if !__has_include(<gate.hpp>)\n#include \"a.hpp\"\n#endif\nint ok() { return 0; }\n",
+    );
+    let dep = tree.0.join("a.d");
+    tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": [
+                clangxx_bin.to_string_lossy(),
+                "-MMD", "-MF", dep.to_string_lossy(),
+                "-c", tu.to_string_lossy()
+            ]
+        }])
+        .to_string(),
+    );
+
+    // Run an external build AFTER writing config and compile_commands.json WITHOUT project [env].
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let status = Command::new(&clangxx_bin)
+        .args(["-MMD", "-MF"])
+        .arg(&dep)
+        .args(["-c", "-o"])
+        .arg(tree.0.join("a.o"))
+        .arg(&tu)
+        .env_remove("CPLUS_INCLUDE_PATH")
+        .current_dir(&tree.0)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::fs::read_to_string(&dep).unwrap().contains("a.hpp"));
+
+    // Break a.hpp: project-aware -M omits a.hpp, so strict typecheck must skip/fail rather than trust a.d.
+    std::fs::write(&hdr, "#error BROKEN_HEADER\n").unwrap();
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(&clangxx_bin),
+    );
+    let runner = ProjectEnvRunner::new(ProcessRunner, llvm_host_path(&clangxx_bin));
+    let locator = FsLocator::with_home(None);
+    let changes = super::StaticChanges { files: vec![hdr] };
+    let noop = super::NoopPorts;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &noop,
+    };
+    let mut strict = CheckPolicy::strict();
+    strict.required_checks = vec![CheckKind::Typecheck];
+    let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+    assert!(
+        matches!(run.outcome.verdict, Verdict::Fail(_)),
+        "R4-M2: external a.d without project [env] must not falsely certify broken a.hpp: {run:?}"
+    );
+    assert!(
+        run.checks
+            .iter()
+            .any(|c| c.kind == CheckKind::Typecheck && c.status == CheckStatus::Skipped),
+        "R4-M2: expected skipped typecheck record, got: {:?}",
+        run.checks
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_clang_timed_out_candidate_marks_ambiguous_header_uncovered() {
+    let Some(real_clangxx) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+
+    let tree = Tree::new("r4-m3-timeout-ambig");
+    tree.write("CMakeLists.txt", "project(r4m3)\n");
+    tree.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+    tree.write(
+        "a.hpp",
+        "#ifdef BAD\nint broken = missing_ident;\n#else\nint ok_h = 0;\n#endif\n",
+    );
+    let bar = tree.write(
+        "bar/a.cpp",
+        "#include \"../a.hpp\"\nint b() { return 0; }\n",
+    );
+    let foo = tree.write(
+        "foo/a.cpp",
+        "#include \"../a.hpp\"\nint f() { return 0; }\n",
+    );
+
+    // Wrapper delays ONLY bar/a.cpp during -M so bar/a.cpp times out while foo/a.cpp succeeds quickly.
+    let wrapper = tree.write(
+        "tools/clang++",
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *bar/a.cpp) sleep 3 ;;\n  esac\ndone\nexec {:?} \"$@\"\n",
+            real_clangxx
+        ),
+    );
+    super::mark_executable(&wrapper);
+    tree.write(
+        "compile_commands.json",
+        &serde_json::json!([
+            {
+                "directory": tree.0.to_string_lossy(),
+                "file": bar.to_string_lossy(),
+                "arguments": ["tools/clang++", "-DBAD=1", "-c", bar.to_string_lossy()]
+            },
+            {
+                "directory": tree.0.to_string_lossy(),
+                "file": foo.to_string_lossy(),
+                "arguments": ["tools/clang++", "-DBAD=0", "-c", foo.to_string_lossy()]
+            }
+        ])
+        .to_string(),
+    );
+
+    let det = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(&real_clangxx),
+    );
+    let clang_tool = Tool {
+        name: "clang".into(),
+        kind: CheckKind::Typecheck,
+        command: CommandSpec::new(
+            wrapper.to_string_lossy(),
+            vec![Arg::Targets],
+            &tree.0,
+            Duration::from_millis(400),
+        ),
+    };
+    let spec = det.specialize_with_coverage(&tree.project(), &clang_tool, &["a.hpp".into()]);
+
+    assert!(
+        spec.commands.is_empty(),
+        "R4-M3: timed-out candidate must prevent certifying a.hpp via foo/a.cpp alone: {spec:?}"
+    );
+    assert_eq!(spec.skipped.len(), 1);
+    assert_eq!(spec.skipped[0].targets, vec!["a.hpp"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_clang_and_tidy_share_dep_probe_cache_across_tools_and_baseline() {
+    let Some(real_clangxx) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+        return;
+    };
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::fs::FsLocator;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_adapters::store::baseline::FileBaselineStore;
+    use hookah_application::ports::Ports;
+    use hookah_application::usecases::baseline::ComputeBaseline;
+    use hookah_application::usecases::check_session::CheckSession;
+    use hookah_application::usecases::request::StopRequest;
+    use hookah_domain::light::CheckPolicy;
+
+    let tree = Tree::new("r4-m4-shared-cache");
+    tree.write("CMakeLists.txt", "project(r4m4)\n");
+    tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let log_file = tree.0.join("probe.log");
+    let wrapper = tree.write(
+        "tools/clang++",
+        &format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-M\" ]; then\n    echo probe >> {:?}\n    break\n  fi\ndone\nexec {:?} \"$@\"\n",
+            log_file, real_clangxx
+        ),
+    );
+    super::mark_executable(&wrapper);
+    let hdr = tree.write("a.hpp", "inline int a_val = 1;\n");
+    let tu = tree.write("a.cpp", "#include \"a.hpp\"\nint f() { return a_val; }\n");
+    tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": ["tools/clang++", "-std=c++17", "-c", tu.to_string_lossy()]
+        }])
+        .to_string(),
+    );
+
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(&tidy_bin),
+    );
+    let locator = FsLocator::with_home(None);
+    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+    let changes = super::StaticChanges {
+        files: vec![hdr.clone()],
+    };
+    let noop = super::NoopPorts;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &ProcessRunner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &baselines,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &noop,
+    };
+
+    // 1. Baseline runs discovery + tidy specialization -> must probe at most ONCE.
+    ComputeBaseline::new(ports).run(&tree.0, "s-r4m4").unwrap();
+    let baseline_probes = std::fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        baseline_probes, 1,
+        "R4-M4: baseline discovery + specialization must probe a.cpp once, got {baseline_probes}"
+    );
+
+    // 2. Fresh adapter running BOTH clang-tidy AND clang on a.hpp -> must probe at most ONCE total.
+    let _ = std::fs::remove_file(&log_file);
+    let detector2 = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(&tidy_bin),
+    );
+    let ports2 = Ports {
+        detector: &detector2,
+        ..ports
+    };
+    let run = CheckSession::new(ports2, 20)
+        .run_detailed(&StopRequest::new(&tree.0), &CheckPolicy::strict());
+    assert_eq!(
+        run.outcome.verdict,
+        hookah_domain::verdict::Verdict::Pass,
+        "unexpected run: {run:?}"
+    );
+    let check_probes = std::fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        check_probes, 1,
+        "R4-M4: combined clang-tidy + clang check on a.hpp must probe a.cpp once, got {check_probes}"
+    );
+}
+
+#[test]
+fn real_clang_fallback_rejects_c17_if_true_and_cpp23_elifdef() {
+    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+        return;
+    };
+    let Some(clang_bin) = find_real_llvm_bin("clang") else {
+        return;
+    };
+    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::fs::FsLocator;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_application::ports::Ports;
+    use hookah_application::usecases::check_session::CheckSession;
+    use hookah_application::usecases::request::StopRequest;
+    use hookah_domain::light::CheckPolicy;
+    use hookah_domain::verdict::{CheckStatus, Verdict};
+
+    let run_case = |label: &str,
+                    driver: &std::path::Path,
+                    std_flag: &str,
+                    hdr_rel: &str,
+                    tu_rel: &str,
+                    tu_code: &str| {
+        let tree = Tree::new(label);
+        tree.write("CMakeLists.txt", "project(r4m5)\n");
+        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+        let hdr = tree.write(hdr_rel, "#error BROKEN_INACTIVE_HEADER\n");
+        let tu = tree.write(tu_rel, tu_code);
+        tree.write(
+            "compile_commands.json",
+            &serde_json::json!([{
+                "directory": tree.0.to_string_lossy(),
+                "file": tu.to_string_lossy(),
+                "arguments": [
+                    driver.to_string_lossy(),
+                    std_flag,
+                    "-fno-sanitize=all",
+                    "-c",
+                    tu.to_string_lossy()
+                ]
+            }])
+            .to_string(),
+        );
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            llvm_host_path(&tidy_bin),
+        );
+        let locator = FsLocator::with_home(None);
+        let changes = super::StaticChanges { files: vec![hdr] };
+        let noop = super::NoopPorts;
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &ProcessRunner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &noop,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &noop,
+        };
+        let mut strict = CheckPolicy::strict();
+        strict.required_checks = vec![CheckKind::Lint];
+        CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+    };
+
+    let c17 = run_case(
+        "r4-m5-c17",
+        &clang_bin,
+        "-std=c17",
+        "a.h",
+        "a.c",
+        "#if true\n#include \"a.h\"\n#endif\nint ok(void) { return 0; }\n",
+    );
+    let cpp23 = run_case(
+        "r4-m5-cpp23",
+        &clangxx_bin,
+        "-std=c++23",
+        "a.hpp",
+        "a.cpp",
+        "#if 1\nint ok = 1;\n#elifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#endif\n",
+    );
+
+    for (label, run) in [("C17 #if true", c17), ("C++23 #elifdef", cpp23)] {
+        assert!(
+            matches!(run.outcome.verdict, Verdict::Fail(_)),
+            "R4-M5 ({label}): inactive conditional include must stay uncovered: {run:?}"
+        );
+        assert!(
+            run.checks
+                .iter()
+                .any(|c| c.kind == CheckKind::Lint && c.status == CheckStatus::Skipped),
+            "R4-M5 ({label}): expected skipped lint record, got: {:?}",
+            run.checks
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn real_tidy_captures_transitive_dot_segment_and_symlink_header_findings() {
+    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+        return;
+    };
+    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    use std::os::unix::fs::symlink;
+
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::fs::FsLocator;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_application::ports::Ports;
+    use hookah_application::usecases::check_session::CheckSession;
+    use hookah_application::usecases::request::StopRequest;
+    use hookah_domain::light::CheckPolicy;
+    use hookah_domain::verdict::Verdict;
+
+    for (label, tidy_cfg, include_line) in [
+        (
+            "r4-m6-transitive-default",
+            "Checks: '-*,modernize-use-nullptr'\n",
+            "#include \"../mid/m.hpp\"\n",
+        ),
+        (
+            "r4-m6-transitive-empty-hfr",
+            "Checks: '-*,modernize-use-nullptr'\nHeaderFilterRegex: ''\n",
+            "#include \"../mid/m.hpp\"\n",
+        ),
+        (
+            "r4-m6-dot-segment",
+            "Checks: '-*,modernize-use-nullptr'\nHeaderFilterRegex: ''\n",
+            "#include \"../include/./a.hpp\"\n",
+        ),
+        (
+            "r4-m6-symlink",
+            "Checks: '-*,modernize-use-nullptr'\nHeaderFilterRegex: ''\n",
+            "#include \"../include/alias.hpp\"\n",
+        ),
+    ] {
+        let tree = Tree::new(label);
+        tree.write("CMakeLists.txt", "project(r4m6)\n");
+        tree.write(".clang-tidy", tidy_cfg);
+        let hdr = tree.write("include/a.hpp", "inline int* a = 0;\n");
+        tree.write("include/unrelated.hpp", "inline int* ignored = 0;\n");
+        tree.write("mid/m.hpp", "#include \"../include/a.hpp\"\n");
+        symlink(&hdr, tree.0.join("include/alias.hpp")).unwrap();
+        let tu = tree.write(
+            "src/a.cpp",
+            &format!(
+                "{include_line}#include \"../include/unrelated.hpp\"\nint f() {{ return a != nullptr; }}\n"
+            ),
+        );
+        tree.write(
+            "compile_commands.json",
+            &serde_json::json!([{
+                "directory": tree.0.to_string_lossy(),
+                "file": tu.to_string_lossy(),
+                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", tu.to_string_lossy()]
+            }])
+            .to_string(),
+        );
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            llvm_host_path(&tidy_bin),
+        );
+        let locator = FsLocator::with_home(None);
+        let changes = super::StaticChanges { files: vec![hdr] };
+        let noop = super::NoopPorts;
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &ProcessRunner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &noop,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &noop,
+        };
+        let mut strict = CheckPolicy::strict();
+        strict.required_checks = vec![CheckKind::Lint];
+        let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+        assert!(
+            matches!(
+                run.outcome.verdict,
+                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                    f.location.path == std::path::Path::new("include/a.hpp")
+                        && f.location.line == Some(1)
+                        && f.rule.as_deref() == Some("modernize-use-nullptr")
+                })
+            ),
+            "R4-M6 ({label}): expected include/a.hpp:1 modernize-use-nullptr, got: {run:?}"
+        );
+        if tidy_cfg.contains("HeaderFilterRegex: ''")
+            && let Verdict::Fail(ref rep) = run.outcome.verdict
+        {
+            assert!(
+                !rep.findings()
+                    .iter()
+                    .any(|f| f.location.path == std::path::Path::new("include/unrelated.hpp")),
+                "R4-M6 ({label}): empty HeaderFilterRegex must not leak unrelated.hpp: {rep:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn real_tidy_valid_yaml_forms_preserve_baseline_parity() {
+    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+        return;
+    };
+    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+        return;
+    };
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::fs::FsLocator;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_adapters::store::baseline::FileBaselineStore;
+    use hookah_application::ports::{ChangeSource, Ports};
+    use hookah_application::usecases::baseline::ComputeBaseline;
+    use hookah_application::usecases::check_edit::CheckEdit;
+    use hookah_application::usecases::request::EditRequest;
+    use hookah_domain::session::{ChangedLines, LineRange};
+    use hookah_domain::verdict::Verdict;
+
+    struct LineThreeChanges(std::path::PathBuf);
+    impl ChangeSource for LineThreeChanges {
+        fn changed_lines(
+            &self,
+            _: &std::path::Path,
+            _: &std::path::Path,
+        ) -> Result<ChangedLines, hookah_application::error::PortError> {
+            Ok(ChangedLines::Ranges(vec![LineRange::new(3, 3).unwrap()]))
+        }
+        fn line_count(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<usize, hookah_application::error::PortError> {
+            Ok(4)
+        }
+        fn changed_files(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Vec<std::path::PathBuf>, hookah_application::error::PortError> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    for (label, yaml) in [
+        (
+            "r4-m7-indented",
+            "  Checks: '-*,modernize-use-nullptr'\n  HeaderFilterRegex: '.*'\n",
+        ),
+        (
+            "r4-m7-flow",
+            "{Checks: '-*,modernize-use-nullptr', HeaderFilterRegex: '.*'}\n",
+        ),
+        (
+            "r4-m7-hex-escape",
+            "Checks: '-*,modernize-use-nullptr'\nHeaderFilterRegex: \"\\x2e*\"\n",
+        ),
+    ] {
+        let tree = Tree::new(label);
+        tree.write("CMakeLists.txt", "project(r4m7)\n");
+        tree.write(".clang-tidy", yaml);
+        tree.write("a.hpp", "inline int a_val = 1;\n");
+        tree.write("other.hpp", "inline int* old_ptr = 0;\n");
+        let tu = tree.write(
+            "a.cpp",
+            "#include \"a.hpp\"\n#include \"other.hpp\"\nint f() { return a_val; }\n",
+        );
+        tree.write(
+            "compile_commands.json",
+            &serde_json::json!([{
+                "directory": tree.0.to_string_lossy(),
+                "file": tu.to_string_lossy(),
+                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", tu.to_string_lossy()]
+            }])
+            .to_string(),
+        );
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            llvm_host_path(&tidy_bin),
+        );
+        let locator = FsLocator::with_home(None);
+        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+        let changes = LineThreeChanges(tu.clone());
+        let noop = super::NoopPorts;
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &ProcessRunner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &baselines,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &noop,
+        };
+
+        ComputeBaseline::new(ports).run(&tree.0, label).unwrap();
+        tree.write(
+            "a.cpp",
+            "#include \"a.hpp\"\n#include \"other.hpp\"\n// comment-only edit\nint f() { return a_val; }\n",
+        );
+        let edit = CheckEdit::new(ports, 20)
+            .run(&EditRequest::new(&tu, &tree.0).with_session(Some(label.into())));
+
+        assert_eq!(
+            edit.verdict,
+            Verdict::Pass,
+            "R4-M7 ({label}): valid YAML must preserve baseline parity on comment-only edit: {edit:?}"
+        );
+    }
+}
+
+#[test]
+fn real_clang_format_ignore_matches_native_caret_and_leading_slash_patterns() {
+    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
+        return;
+    };
+    use std::process::Command;
+
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+
+    for (label, ignore_text, expect_foo_formatted) in [
+        ("r4-n1-caret", "f[^z]o.cpp\n", true),
+        ("r4-n1-bang", "f[!z]o.cpp\n", false),
+        ("r4-n2-slash-literal", "/foo.cpp\n", true),
+        ("r4-n2-slash-bracket", "/f[o]o.cpp\n", true),
+        ("r4-n2-dotslash-neg", "*.cpp\n!./foo.cpp\n", true),
+    ] {
+        let native = Tree::new(&format!("{label}-native"));
+        native.write(".clang-format", "BasedOnStyle: LLVM\n");
+        native.write(".clang-format-ignore", ignore_text);
+        native.write("foo.cpp", "int  x=1;\n");
+        let status = Command::new(&fmt_bin)
+            .args(["-i", "--style=file", "--fallback-style=none", "foo.cpp"])
+            .current_dir(&native.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let native_formatted =
+            std::fs::read_to_string(native.0.join("foo.cpp")).unwrap() != "int  x=1;\n";
+
+        let hookah = Tree::new(&format!("{label}-hookah"));
+        hookah.write(".clang-format", "BasedOnStyle: LLVM\n");
+        hookah.write(".clang-format-ignore", ignore_text);
+        hookah.write("foo.cpp", "int  x=1;\n");
+        let det = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            llvm_host_path(&fmt_bin),
+        );
+        let fmt_tool = cpp_tool(&hookah, "clang-format", CheckKind::Format);
+        let spec = det.specialize_with_coverage(&hookah.project(), &fmt_tool, &["foo.cpp".into()]);
+        let hookah_formatted = !spec.commands.is_empty();
+
+        assert_eq!(
+            native_formatted, expect_foo_formatted,
+            "{label}: unexpected native clang-format behavior"
+        );
+        assert_eq!(
+            hookah_formatted, native_formatted,
+            "{label}: Hookah diverged from native clang-format"
+        );
+    }
+}

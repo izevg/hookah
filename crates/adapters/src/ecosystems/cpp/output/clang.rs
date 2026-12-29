@@ -9,7 +9,9 @@ use hookah_domain::project::Project;
 use hookah_domain::toolchain::{Arg, CheckKind, Tool};
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
-use crate::ecosystems::cpp::specialize::TargetAliasCache;
+use crate::ecosystems::cpp::specialize::{
+    TargetAliasCache, TargetRunContext, TidyHeaderFilterMode,
+};
 use crate::ecosystems::output::{cap, normalize, relative, strip_ansi};
 
 use super::compact_tool_error;
@@ -38,7 +40,13 @@ pub(crate) fn parse_clang_format(
     if output.exit_code == Some(0) {
         return Ok(Vec::new());
     }
-    let findings = extract_diagnostics(project, &tool.command.cwd, CheckKind::Format, output, &[]);
+    let findings = extract_diagnostics(
+        project,
+        &tool.command.cwd,
+        CheckKind::Format,
+        output,
+        &TargetRunContext::default(),
+    );
     if !findings.is_empty() {
         return Ok(findings);
     }
@@ -70,14 +78,8 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
     output: &ProcessOutput,
     aliases: Option<&TargetAliasCache>,
 ) -> Result<ParseOutcome, PortError> {
-    let canonical_aliases = build_canonical_aliases(project, tool, aliases);
-    let findings = extract_diagnostics(
-        project,
-        &tool.command.cwd,
-        tool.kind,
-        output,
-        &canonical_aliases,
-    );
+    let run_ctx = build_run_context(project, tool, aliases);
+    let findings = extract_diagnostics(project, &tool.command.cwd, tool.kind, output, &run_ctx);
     if tool.name == "clang-tidy"
         && let Some(skip_msg) = tidy_skipped_command_line(output)
     {
@@ -99,12 +101,12 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
     })
 }
 
-fn build_canonical_aliases(
+fn build_run_context(
     project: &Project,
     tool: &Tool,
     aliases: Option<&TargetAliasCache>,
-) -> Vec<(PathBuf, PathBuf)> {
-    let mut pairs = aliases
+) -> TargetRunContext {
+    let mut ctx = aliases
         .map(|cache| cache.lookup_for_tool(tool))
         .unwrap_or_default();
     if let Some(Arg::Literal(last)) = tool.command.args.last()
@@ -114,13 +116,13 @@ fn build_canonical_aliases(
         let path = Path::new(last);
         if dunce::canonicalize(path).is_ok() {
             let key = canonical_key(path);
-            if !pairs.iter().any(|(existing, _)| existing == &key) {
+            if !ctx.aliases.iter().any(|(existing, _)| existing == &key) {
                 let rel = resolve_diag_path(&project.root, &tool.command.cwd, last, &[]);
-                pairs.push((key, rel));
+                ctx.aliases.push((key, rel));
             }
         }
     }
-    pairs
+    ctx
 }
 
 fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
@@ -145,14 +147,13 @@ fn extract_diagnostics(
     cwd: &Path,
     kind: CheckKind,
     output: &ProcessOutput,
-    canonical_aliases: &[(PathBuf, PathBuf)],
+    run_ctx: &TargetRunContext,
 ) -> Vec<Finding> {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     let mut findings = Vec::new();
     for line in stderr.lines().chain(stdout.lines()) {
-        if let Some(finding) =
-            parse_diagnostic_line(line, &project.root, cwd, kind, canonical_aliases)
+        if let Some(finding) = parse_diagnostic_line(line, &project.root, cwd, kind, run_ctx)
             && !findings.contains(&finding)
         {
             findings.push(finding);
@@ -166,7 +167,7 @@ fn parse_diagnostic_line(
     project_root: &Path,
     cwd: &Path,
     kind: CheckKind,
-    canonical_aliases: &[(PathBuf, PathBuf)],
+    run_ctx: &TargetRunContext,
 ) -> Option<Finding> {
     if is_non_diagnostic_line(line) {
         return None;
@@ -182,7 +183,18 @@ fn parse_diagnostic_line(
     if message.is_empty() {
         return None;
     }
-    let rel_path = resolve_diag_path(project_root, cwd, raw_path, canonical_aliases);
+    if run_ctx.filter_mode == TidyHeaderFilterMode::OnlyCoveredAndTu {
+        let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
+        let diag_key = canonical_key(&abs_diag);
+        if !run_ctx
+            .aliases
+            .iter()
+            .any(|(alias_key, _)| *alias_key == diag_key)
+        {
+            return None;
+        }
+    }
+    let rel_path = resolve_diag_path(project_root, cwd, raw_path, &run_ctx.aliases);
     let location = match col_num {
         Some(col) => Location::at(rel_path, line_num, col),
         None => Location::line(rel_path, line_num),

@@ -18,7 +18,7 @@
 //! lacks become non-blocking `MissingTool` notices. Finding paths are rendered relative to the
 //! request's display root, so projects in a monorepo stay distinguishable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Severity;
@@ -174,11 +174,18 @@ impl<'a> CheckSession<'a> {
             } else {
                 CheckPolicy::assist()
             };
-        for group in groups {
-            let project_policy = policy_for(&group.project.root);
-            let log = self.run_project(group, request, &project_policy);
+        let mut by_root: BTreeMap<&Path, Vec<&ProjectChanges>> = BTreeMap::new();
+        for group in &groups {
+            by_root
+                .entry(group.project.root.as_path())
+                .or_default()
+                .push(*group);
+        }
+        for (root, root_groups) in by_root {
+            let project_policy = policy_for(root);
+            let root_log = self.run_root_groups(root, &root_groups, request, &project_policy);
             merge_policy(&mut combined_policy, project_policy);
-            total.absorb(log);
+            total.absorb(root_log);
         }
         let manifestless_failed = !manifestless.log.findings.is_empty();
         merge_policy(&mut combined_policy, manifestless.policy);
@@ -246,17 +253,44 @@ impl<'a> CheckSession<'a> {
         (set, scope)
     }
 
+    fn run_root_groups(
+        &self,
+        root: &Path,
+        root_groups: &[&ProjectChanges],
+        request: &StopRequest,
+        policy: &CheckPolicy,
+    ) -> RunLog {
+        let root_display = display_path(root, &request.display_root);
+        let mut root_log = RunLog::for_project(root_display);
+        let mut root_slop_index = None;
+        for group in root_groups {
+            let (log, slop_index) = self.run_project(group, request, policy);
+            root_log.absorb_sibling_root(log);
+            root_slop_index = root_slop_index.or(slop_index);
+        }
+        root_log.apply_policy(policy, Phase::Stop);
+        let root_outcome = root_log.clone().finish(self.report_limit);
+        record(
+            &self.ports,
+            root,
+            Phase::Stop,
+            &root_outcome.verdict,
+            root_slop_index,
+        );
+        root_log
+    }
+
     fn run_project(
         &self,
         group: &ProjectChanges,
         request: &StopRequest,
         policy: &CheckPolicy,
-    ) -> RunLog {
+    ) -> (RunLog, Option<u8>) {
         let project = &group.project;
         let project_display = display_path(&project.root, &request.display_root);
         let mut log = RunLog::for_project(project_display);
-        let Some(toolchain) = self.detect_project_toolchain(project, policy, &mut log) else {
-            return log;
+        let Some(toolchain) = self.detect_project_toolchain(project, &mut log) else {
+            return (log, None);
         };
         let prep = prepare_project(
             &self.ports,
@@ -304,24 +338,10 @@ impl<'a> CheckSession<'a> {
             report_limit: self.report_limit,
         };
         let slop_index = run_slop(&slop_input, &mut log);
-        log.apply_policy(policy, Phase::Stop);
-        let project_outcome = log.clone().finish(self.report_limit);
-        record(
-            &self.ports,
-            &project.root,
-            Phase::Stop,
-            &project_outcome.verdict,
-            slop_index,
-        );
-        log
+        (log, slop_index)
     }
 
-    fn detect_project_toolchain(
-        &self,
-        project: &Project,
-        policy: &CheckPolicy,
-        log: &mut RunLog,
-    ) -> Option<Toolchain> {
+    fn detect_project_toolchain(&self, project: &Project, log: &mut RunLog) -> Option<Toolchain> {
         let toolchain = match self.ports.detector.detect(project) {
             Ok(t) => t,
             Err(e) => {
@@ -331,7 +351,6 @@ impl<'a> CheckSession<'a> {
                     Vec::new(),
                     format!("detecting toolchain: {e}"),
                 );
-                log.apply_policy(policy, Phase::Stop);
                 return None;
             }
         };

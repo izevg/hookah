@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::project::Project;
+use crate::project::{Ecosystem, Project};
 
 /// An inclusive range of 1-based line numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +73,10 @@ pub struct ProjectChanges {
     pub files: BTreeSet<PathBuf>,
 }
 
-/// Changed files grouped by project.
+/// Changed files grouped by project root and ecosystem.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeSet {
-    groups: BTreeMap<PathBuf, ProjectChanges>,
+    groups: BTreeMap<(PathBuf, Ecosystem), ProjectChanges>,
 }
 
 impl ChangeSet {
@@ -88,7 +88,7 @@ impl ChangeSet {
     /// Records `file` as changed in `project`. Repeated calls are idempotent.
     pub fn add(&mut self, project: &Project, file: &Path) {
         self.groups
-            .entry(project.root.clone())
+            .entry((project.root.clone(), project.ecosystem))
             .or_insert_with(|| ProjectChanges {
                 project: project.clone(),
                 files: BTreeSet::new(),
@@ -97,7 +97,7 @@ impl ChangeSet {
             .insert(file.to_path_buf());
     }
 
-    /// The groups, ordered by project root.
+    /// The groups, ordered by project root and ecosystem.
     pub fn groups(&self) -> impl Iterator<Item = &ProjectChanges> {
         self.groups.values()
     }
@@ -159,5 +159,35 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].files.len(), 2);
         assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn change_set_keeps_colocated_ecosystems_at_same_root_separate() {
+        let node = Project {
+            root: "/repo".into(),
+            ecosystem: Ecosystem::Node,
+            manifests: vec![],
+        };
+        let cpp = Project {
+            root: "/repo".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let mut s = ChangeSet::new();
+        s.add(&node, Path::new("/repo/a.js"));
+        s.add(&cpp, Path::new("/repo/t.cpp"));
+
+        let g: Vec<_> = s.groups().collect();
+        assert_eq!(g.len(), 2);
+        assert!(g.iter().any(|group| {
+            group.project.ecosystem == Ecosystem::Node
+                && group.files.contains(Path::new("/repo/a.js"))
+                && group.files.len() == 1
+        }));
+        assert!(g.iter().any(|group| {
+            group.project.ecosystem == Ecosystem::Cpp
+                && group.files.contains(Path::new("/repo/t.cpp"))
+                && group.files.len() == 1
+        }));
     }
 }

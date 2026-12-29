@@ -11,7 +11,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 use hookah_application::ports::CheckRunner;
 use hookah_domain::toolchain::{Arg, CommandSpec};
@@ -33,40 +34,150 @@ const MAX_VISITED_INCLUDES: usize = 256;
 const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(5);
 
+type FileStamp = Option<(SystemTime, u64)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HeaderProbeKey {
+    tu: PathBuf,
+    cwd: PathBuf,
+    driver: PathBuf,
+    sanitized_args: Vec<String>,
+    effective_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedProbeEntry {
+    probe: CompilerDepProbe,
+    tu_stamp: FileStamp,
+    dep_stamps: Vec<(PathBuf, FileStamp)>,
+    recorded_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ProjectDeadline {
+    started_at: Instant,
+}
+
+/// Shared, thread-safe cache and phase-budget tracker for compiler `-M` dependency probes across
+/// baseline discovery and all semantic tool specializations in a single process.
+#[derive(Default)]
+pub(crate) struct HeaderProbeCache {
+    entries: Mutex<BTreeMap<HeaderProbeKey, CachedProbeEntry>>,
+    deadlines: Mutex<BTreeMap<PathBuf, ProjectDeadline>>,
+}
+
+impl HeaderProbeCache {
+    fn get_fresh(&self, key: &HeaderProbeKey, tu_path: &Path) -> Option<CompilerDepProbe> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get(key)?;
+        if is_cached_probe_fresh(entry, tu_path) {
+            return Some(entry.probe.clone());
+        }
+        guard.remove(key);
+        None
+    }
+
+    fn insert(&self, key: HeaderProbeKey, entry: CachedProbeEntry) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, entry);
+    }
+
+    fn deadline_for(&self, project_root: &Path, budget: Duration) -> Instant {
+        let root_key = canonical_key(project_root);
+        let now = Instant::now();
+        let mut guard = self
+            .deadlines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&root_key)
+            && now.saturating_duration_since(existing.started_at) < MAX_TOTAL_PROBE_BUDGET * 2
+        {
+            return existing.started_at + budget;
+        }
+        guard.insert(root_key, ProjectDeadline { started_at: now });
+        now + budget
+    }
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+fn is_cached_probe_fresh(entry: &CachedProbeEntry, tu_path: &Path) -> bool {
+    if file_stamp(tu_path) != entry.tu_stamp {
+        return false;
+    }
+    match &entry.probe {
+        CompilerDepProbe::Verified(_) => entry
+            .dep_stamps
+            .iter()
+            .all(|(path, stamp)| file_stamp(path) == *stamp),
+        CompilerDepProbe::Inconclusive => entry.recorded_at.elapsed() < MAX_TOTAL_PROBE_BUDGET,
+        CompilerDepProbe::Unavailable => true,
+    }
+}
+
 /// Per-run bounded context and cache for compiler `-M` dependency probes.
 pub(crate) struct HeaderProbeContext<'a> {
+    project_root: PathBuf,
     host: &'a Host,
     path_dirs: &'a [PathBuf],
     base_env: &'a [(String, String)],
     per_probe_timeout: Duration,
     deadline: Instant,
-    cache: RefCell<BTreeMap<PathBuf, CompilerDepProbe>>,
+    shared: Option<&'a HeaderProbeCache>,
+    local_cache: RefCell<BTreeMap<HeaderProbeKey, CompilerDepProbe>>,
 }
 
 #[derive(Debug, Clone)]
 enum CompilerDepProbe {
-    Verified(BTreeSet<PathBuf>),
+    /// Canonical dependency key -> raw lexical spellings emitted by `clang -M`.
+    Verified(BTreeMap<PathBuf, Vec<String>>),
     Inconclusive,
     Unavailable,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IncludeStatus {
+    Included(Vec<String>),
+    Excluded,
+    Inconclusive,
+}
+
 impl<'a> HeaderProbeContext<'a> {
-    /// Creates a bounded probe context honoring `host` `[env]`, `base_env`, and `tool_timeout`.
+    /// Creates a bounded probe context honoring `host` `[env]`, `base_env`, `tool_timeout`, and
+    /// an optional shared cross-tool [`HeaderProbeCache`].
     pub(crate) fn new(
+        project_root: &Path,
         host: &'a Host,
         path_dirs: &'a [PathBuf],
         base_env: &'a [(String, String)],
         tool_timeout: Duration,
+        shared: Option<&'a HeaderProbeCache>,
     ) -> Self {
         let per_probe_timeout = tool_timeout.min(MAX_PROBE_TIMEOUT);
         let total_budget = tool_timeout.min(MAX_TOTAL_PROBE_BUDGET);
+        let deadline = match shared {
+            Some(cache) => cache.deadline_for(project_root, total_budget),
+            None => Instant::now() + total_budget,
+        };
         Self {
+            project_root: project_root.to_path_buf(),
             host,
             path_dirs,
             base_env,
             per_probe_timeout,
-            deadline: Instant::now() + total_budget,
-            cache: RefCell::new(BTreeMap::new()),
+            deadline,
+            shared,
+            local_cache: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -128,9 +239,9 @@ pub(crate) fn resolve_target(
     }
 
     match resolve_header_tu(root, target_rel, &abs_target, cfg, db, probe) {
-        Ok(entry) => TargetResolution::Resolved(ResolvedTarget {
+        Ok((entry, raw_spellings)) => TargetResolution::Resolved(ResolvedTarget {
             tu_path: entry.file.clone(),
-            header_filter: Some(build_header_filter(&abs_target, entry)),
+            header_filter: Some(build_header_filter(&abs_target, entry, &raw_spellings)),
         }),
         Err(reason) => TargetResolution::Uncovered(reason),
     }
@@ -143,16 +254,28 @@ fn resolve_header_tu<'a>(
     cfg: &CppConfig,
     db: &'a CompilationDatabase,
     probe: &HeaderProbeContext<'_>,
-) -> Result<&'a CompileEntry, String> {
+) -> Result<(&'a CompileEntry, Vec<String>), String> {
     let header_key = canonical_key(abs_header);
     let db_path = &db.location.db_path;
     let (prod_candidates, test_candidates) = mapping_candidates(root, target_rel, cfg, db);
     if !prod_candidates.is_empty() || !test_candidates.is_empty() {
-        let verified_prod = filter_including(root, prod_candidates, db_path, &header_key, probe);
+        let (verified_prod, inc_prod) =
+            partition_including(root, prod_candidates, db_path, &header_key, probe);
+        if inc_prod {
+            return Err(format!(
+                "could not verify all mapped candidate translation units for {target_rel}"
+            ));
+        }
         if !verified_prod.is_empty() {
             return pick_unique_candidate(verified_prod, abs_header, target_rel);
         }
-        let verified_test = filter_including(root, test_candidates, db_path, &header_key, probe);
+        let (verified_test, inc_test) =
+            partition_including(root, test_candidates, db_path, &header_key, probe);
+        if inc_test {
+            return Err(format!(
+                "could not verify all mapped test translation units for {target_rel}"
+            ));
+        }
         if !verified_test.is_empty() {
             return pick_unique_candidate(verified_test, abs_header, target_rel);
         }
@@ -162,7 +285,13 @@ fn resolve_header_tu<'a>(
     }
 
     let same_stem = same_stem_candidates(root, abs_header, db);
-    let verified = filter_including(root, same_stem, db_path, &header_key, probe);
+    let (verified, has_inconclusive) =
+        partition_including(root, same_stem, db_path, &header_key, probe);
+    if has_inconclusive {
+        return Err(format!(
+            "could not verify all candidate translation units for {target_rel}"
+        ));
+    }
     if verified.is_empty() {
         return Err(format!(
             "no compiled translation unit is verified to include {target_rel}"
@@ -236,35 +365,40 @@ fn same_stem_candidates<'a>(
         .collect()
 }
 
-fn filter_including<'a>(
+fn partition_including<'a>(
     root: &Path,
     candidates: Vec<&'a CompileEntry>,
     db_path: &Path,
     header_key: &Path,
     probe: &HeaderProbeContext<'_>,
-) -> Vec<&'a CompileEntry> {
-    candidates
-        .into_iter()
-        .filter(|entry| entry_includes_header(root, entry, db_path, header_key, probe))
-        .collect()
+) -> (Vec<(&'a CompileEntry, Vec<String>)>, bool) {
+    let mut included = Vec::new();
+    let mut has_inconclusive = false;
+    for entry in candidates {
+        match entry_includes_header(root, entry, db_path, header_key, probe) {
+            IncludeStatus::Included(raw_spellings) => included.push((entry, raw_spellings)),
+            IncludeStatus::Excluded => {}
+            IncludeStatus::Inconclusive => has_inconclusive = true,
+        }
+    }
+    (included, has_inconclusive)
 }
 
 fn pick_unique_candidate<'a>(
-    candidates: Vec<&'a CompileEntry>,
+    mut candidates: Vec<(&'a CompileEntry, Vec<String>)>,
     abs_header: &Path,
     target_rel: &str,
-) -> Result<&'a CompileEntry, String> {
+) -> Result<(&'a CompileEntry, Vec<String>), String> {
     if candidates.len() == 1 {
-        return Ok(candidates[0]);
+        return Ok(candidates.swap_remove(0));
     }
     if let Some(stem) = abs_header.file_stem() {
-        let same_stem: Vec<_> = candidates
-            .iter()
-            .copied()
-            .filter(|entry| entry.file.file_stem() == Some(stem))
+        let mut same_stem: Vec<_> = candidates
+            .into_iter()
+            .filter(|(entry, _)| entry.file.file_stem() == Some(stem))
             .collect();
         if same_stem.len() == 1 {
-            return Ok(same_stem[0]);
+            return Ok(same_stem.swap_remove(0));
         }
     }
     Err(format!(
@@ -278,18 +412,48 @@ fn entry_includes_header(
     db_path: &Path,
     header_key: &Path,
     probe: &HeaderProbeContext<'_>,
-) -> bool {
-    if let Some(from_depfile) = depfile_includes_header(root, entry, db_path, header_key) {
-        return from_depfile;
-    }
+) -> IncludeStatus {
     match probe_compiler_deps(entry, probe) {
-        CompilerDepProbe::Verified(deps) => return deps.contains(header_key),
-        CompilerDepProbe::Inconclusive => return false,
+        CompilerDepProbe::Verified(deps) => {
+            return match deps.get(header_key) {
+                Some(raw_spellings) => IncludeStatus::Included(raw_spellings.clone()),
+                None => IncludeStatus::Excluded,
+            };
+        }
+        CompilerDepProbe::Inconclusive => return IncludeStatus::Inconclusive,
         CompilerDepProbe::Unavailable => {}
+    }
+    let effective_env = effective_env_for_entry(entry, probe);
+    if effective_env.is_empty()
+        && let Some(from_depfile) = depfile_includes_header(root, entry, db_path, header_key)
+    {
+        return if from_depfile {
+            IncludeStatus::Included(Vec::new())
+        } else {
+            IncludeStatus::Excluded
+        };
     }
     let search = extract_include_dirs(&entry.directory, &entry.arguments);
     let mut visited = BTreeSet::new();
-    scan_file_includes(&entry.file, header_key, &search, 0, &mut visited)
+    if scan_file_includes(&entry.file, header_key, &search, 0, &mut visited) {
+        IncludeStatus::Included(Vec::new())
+    } else {
+        IncludeStatus::Excluded
+    }
+}
+
+fn effective_env_for_entry(
+    entry: &CompileEntry,
+    probe: &HeaderProbeContext<'_>,
+) -> Vec<(String, String)> {
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in probe.base_env {
+        merged.insert(k.clone(), v.clone());
+    }
+    for (k, v) in env::resolve(&entry.directory, probe.host).pairs() {
+        merged.insert(k, v);
+    }
+    merged.into_iter().collect()
 }
 
 fn depfile_includes_header(
@@ -339,20 +503,6 @@ fn depfile_includes_header(
 }
 
 fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> CompilerDepProbe {
-    let tu_key = canonical_key(&entry.file);
-    if let Some(cached) = probe.cache.borrow().get(&tu_key) {
-        return cached.clone();
-    }
-    let result = run_compiler_dep_probe(entry, &tu_key, probe);
-    probe.cache.borrow_mut().insert(tu_key, result.clone());
-    result
-}
-
-fn run_compiler_dep_probe(
-    entry: &CompileEntry,
-    tu_key: &Path,
-    probe: &HeaderProbeContext<'_>,
-) -> CompilerDepProbe {
     let Some(prog) = entry.arguments.first() else {
         return CompilerDepProbe::Unavailable;
     };
@@ -363,31 +513,90 @@ fn run_compiler_dep_probe(
     else {
         return CompilerDepProbe::Unavailable;
     };
+    let tu_key = canonical_key(&entry.file);
+    let effective_env = effective_env_for_entry(entry, probe);
+    let key = HeaderProbeKey {
+        tu: tu_key.clone(),
+        cwd: canonical_key(&entry.directory),
+        driver: canonical_key(&driver),
+        sanitized_args: dep_args.clone(),
+        effective_env: effective_env.clone(),
+    };
+    if let Some(cached) = probe.local_cache.borrow().get(&key) {
+        return cached.clone();
+    }
+    if let Some(shared) = probe.shared
+        && let Some(cached) = shared.get_fresh(&key, &entry.file)
+    {
+        probe.local_cache.borrow_mut().insert(key, cached.clone());
+        return cached;
+    }
+    let result = run_compiler_dep_probe(entry, &tu_key, &driver, dep_args, effective_env, probe);
+    probe
+        .local_cache
+        .borrow_mut()
+        .insert(key.clone(), result.clone());
+    if let Some(shared) = probe.shared {
+        let dep_stamps = collect_dep_stamps(&result, &probe.project_root);
+        shared.insert(
+            key,
+            CachedProbeEntry {
+                probe: result.clone(),
+                tu_stamp: file_stamp(&entry.file),
+                dep_stamps,
+                recorded_at: Instant::now(),
+            },
+        );
+    }
+    result
+}
+
+fn collect_dep_stamps(probe: &CompilerDepProbe, project_root: &Path) -> Vec<(PathBuf, FileStamp)> {
+    let CompilerDepProbe::Verified(deps) = probe else {
+        return Vec::new();
+    };
+    let root_key = canonical_key(project_root);
+    deps.keys()
+        .filter(|path| path.starts_with(&root_key))
+        .map(|path| (path.clone(), file_stamp(path)))
+        .collect()
+}
+
+fn run_compiler_dep_probe(
+    entry: &CompileEntry,
+    tu_key: &Path,
+    driver: &Path,
+    dep_args: Vec<String>,
+    effective_env: Vec<(String, String)>,
+    probe: &HeaderProbeContext<'_>,
+) -> CompilerDepProbe {
     let remaining = probe.deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return CompilerDepProbe::Inconclusive;
     }
     let timeout = remaining.min(probe.per_probe_timeout);
-    let mut merged_env = probe.base_env.to_vec();
-    merged_env.extend(env::resolve(&entry.directory, probe.host).pairs());
     let spec = CommandSpec::new(
         driver.to_string_lossy(),
         dep_args.into_iter().map(Arg::Literal).collect(),
         &entry.directory,
         timeout,
     )
-    .with_env(merged_env);
+    .with_env(effective_env);
     let Ok(output) = ProcessRunner.run(&spec, &[]) else {
         return CompilerDepProbe::Inconclusive;
     };
     if output.timed_out {
         return CompilerDepProbe::Inconclusive;
     }
-    let deps: BTreeSet<PathBuf> = parse_depfile_paths(&output.stdout)
-        .into_iter()
-        .map(|raw| canonical_key(&resolve_entry_file(&entry.directory, &raw)))
-        .collect();
-    if deps.contains(tu_key) {
+    let mut deps: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for raw in parse_depfile_paths(&output.stdout) {
+        let key = canonical_key(&resolve_entry_file(&entry.directory, &raw));
+        let spellings = deps.entry(key).or_default();
+        if !spellings.contains(&raw) {
+            spellings.push(raw);
+        }
+    }
+    if deps.contains_key(tu_key) {
         CompilerDepProbe::Verified(deps)
     } else {
         CompilerDepProbe::Inconclusive
@@ -549,36 +758,63 @@ struct CondFrame {
 }
 
 /// Extracts only unconditionally active `#include` directives when compiler `-M` evidence is
-/// unavailable. Only literal `#if 1` / `#if 0` conditions are resolved; any `#ifdef`, `#ifndef`,
-/// or non-literal `#if` expression is treated as uncertain so neither branch is certified.
+/// unavailable. Only numeric integer literal `#if 1` / `#if 0` conditions are resolved; any
+/// `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, non-numeric `#if` (including `#if true` /
+/// `#if false`), or unrecognized conditional directive is treated as uncertain so neither branch
+/// is certified.
 fn parse_active_includes(text: &str) -> Vec<(bool, String)> {
     let logical_lines = extract_logical_directive_lines(text);
     let mut out = Vec::new();
     let mut stack: Vec<CondFrame> = Vec::new();
     for line in logical_lines {
-        let active = stack.last().is_none_or(|f| f.branch_active);
         let Some(after_hash) = line.trim_start().strip_prefix('#') else {
             continue;
         };
-        let rest = after_hash.trim_start();
-        let (kw, tail) = split_directive_kw(rest);
-        match kw {
-            "if" => push_cond(&mut stack, active, eval_literal_if_expr(tail)),
-            "ifdef" | "ifndef" => push_cond(&mut stack, active, TriBool::Uncertain),
-            "elif" => handle_elif(&mut stack, eval_literal_if_expr(tail)),
-            "else" => handle_else(&mut stack),
-            "endif" => {
-                stack.pop();
-            }
-            "include" | "include_next" if active => {
-                if let Some(inc) = parse_include_target(tail) {
-                    out.push(inc);
-                }
-            }
-            _ => {}
+        let (kw, tail) = split_directive_kw(after_hash.trim_start());
+        if !step_directive(kw, tail, &mut stack, &mut out) {
+            return Vec::new();
         }
     }
     out
+}
+
+fn step_directive(
+    kw: &str,
+    tail: &str,
+    stack: &mut Vec<CondFrame>,
+    out: &mut Vec<(bool, String)>,
+) -> bool {
+    let active = stack.last().is_none_or(|f| f.branch_active);
+    match kw {
+        "if" => push_cond(stack, active, eval_literal_if_expr(tail)),
+        "ifdef" | "ifndef" => push_cond(stack, active, TriBool::Uncertain),
+        "elif" => return apply_elif(stack, eval_literal_if_expr(tail)),
+        "elifdef" | "elifndef" => return apply_elif(stack, TriBool::Uncertain),
+        "else" => {
+            if stack.is_empty() {
+                return false;
+            }
+            handle_else(stack);
+        }
+        "endif" => return stack.pop().is_some(),
+        "include" | "include_next" if active => {
+            if let Some(inc) = parse_include_target(tail) {
+                out.push(inc);
+            }
+        }
+        other if other.starts_with("elif") => return apply_elif(stack, TriBool::Uncertain),
+        other if other.starts_with("if") => push_cond(stack, active, TriBool::Uncertain),
+        _ => {}
+    }
+    true
+}
+
+fn apply_elif(stack: &mut [CondFrame], cond: TriBool) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    handle_elif(stack, cond);
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -633,8 +869,8 @@ fn handle_else(stack: &mut [CondFrame]) {
 
 fn eval_literal_if_expr(tail: &str) -> TriBool {
     match tail.trim() {
-        "0" | "false" => TriBool::False,
-        "1" | "true" => TriBool::True,
+        "0" => TriBool::False,
+        "1" => TriBool::True,
         _ => TriBool::Uncertain,
     }
 }
@@ -834,9 +1070,13 @@ fn normalized_rel(path: &Path) -> String {
 
 /// Builds a `clang-tidy --header-filter=...` regex that matches canonical absolute, normalized
 /// absolute, unnormalized absolute (`<tu_dir>/../include/a.hpp` and `<entry_dir>/../include/a.hpp`),
-/// and `entry.directory`-relative spellings (including `./` prefixes and TU-relative paths) for
-/// `abs_header`.
-pub(crate) fn build_header_filter(abs_header: &Path, entry: &CompileEntry) -> String {
+/// `entry.directory`-relative spellings, and any raw dependency spellings reported by `clang -M`
+/// (preserving transitive `../mid/../include/a.hpp`, dot-segment `./`, and symlink alias chains).
+pub(crate) fn build_header_filter(
+    abs_header: &Path,
+    entry: &CompileEntry,
+    raw_spellings: &[String],
+) -> String {
     let canon_header = dunce::canonicalize(abs_header).unwrap_or_else(|_| normalize(abs_header));
     let norm_header = normalize(abs_header);
     let canon_dir =
@@ -846,6 +1086,15 @@ pub(crate) fn build_header_filter(abs_header: &Path, entry: &CompileEntry) -> St
     let norm_tu = normalize(&entry.file);
     let mut patterns = BTreeSet::new();
 
+    for raw in raw_spellings {
+        let raw_path = Path::new(raw);
+        push_exact_path_pattern(&mut patterns, raw_path);
+        if raw_path.is_relative() {
+            push_relative_path_pattern(&mut patterns, raw_path);
+            push_exact_path_pattern(&mut patterns, &canon_dir.join(raw_path));
+            push_exact_path_pattern(&mut patterns, &norm_dir.join(raw_path));
+        }
+    }
     push_exact_path_pattern(&mut patterns, &canon_header);
     push_exact_path_pattern(&mut patterns, &norm_header);
     push_dir_and_tu_patterns(&mut patterns, &canon_dir, &canon_tu, &canon_header, true);
@@ -1033,7 +1282,7 @@ mod tests {
         db: &CompilationDatabase,
     ) -> TargetResolution {
         let host = empty_host();
-        let probe = HeaderProbeContext::new(&host, &[], &[], Duration::from_secs(5));
+        let probe = HeaderProbeContext::new(root, &host, &[], &[], Duration::from_secs(5), None);
         resolve_target(root, target_rel, cfg, db, &probe)
     }
 
@@ -1294,6 +1543,10 @@ mod tests {
             "#ifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
             "#if !defined(__clang__)\n#include \"a.hpp\"\n#endif\n",
             "#if !__has_include(<gate.hpp>)\n#include \"a.hpp\"\n#endif\n",
+            "#if true\n#include \"a.hpp\"\n#endif\n",
+            "#if false\n#include \"nope.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
+            "#if 1\nint ok = 1;\n#elifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#endif\n",
+            "#if 0\n#include \"nope.hpp\"\n#elifndef UNKNOWN_MACRO\n#include \"a.hpp\"\n#endif\n",
         ];
         for (idx, body) in guarded_cases.iter().enumerate() {
             let tu = dir.write(&format!("src/case{idx}.cpp"), body);
@@ -1348,7 +1601,7 @@ mod tests {
             directory_was_relative: false,
         };
 
-        let filter = build_header_filter(&hdr, &entry);
+        let filter = build_header_filter(&hdr, &entry, &[]);
         let expected_unnorm = dir.0.join("src").join("../include/a.hpp");
         let expected_pat = escape_path_regex_for(&expected_unnorm.to_string_lossy(), cfg!(windows));
 

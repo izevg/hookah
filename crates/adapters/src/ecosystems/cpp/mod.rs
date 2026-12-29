@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ParseOutcome, ProcessOutput, ToolchainDetector};
+use hookah_application::ports::{
+    ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
+};
 use hookah_domain::finding::Finding;
-use hookah_domain::project::{Manifest, Project};
+use hookah_domain::project::Project;
 use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::ExternalSlopEngine;
 use hookah_domain::toolchain::{
@@ -31,7 +33,9 @@ use crate::config::env::{self, Host};
 use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
-use compilation::headers::{HeaderProbeContext, TargetResolution, is_header, resolve_target};
+use compilation::headers::{
+    HeaderProbeCache, HeaderProbeContext, TargetResolution, is_header, resolve_target,
+};
 use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
 const BASELINE_TU_LIMIT: usize = 32;
@@ -42,6 +46,8 @@ pub struct CppEcosystem {
     snapshots: tests::TestConfigSnapshots,
     role_cache: tests::TestRoleCache,
     aliases: specialize::TargetAliasCache,
+    probe_cache: HeaderProbeCache,
+    tidy_configs: specialize::TidyConfigCache,
 }
 
 impl std::fmt::Debug for CppEcosystem {
@@ -69,7 +75,15 @@ impl CppEcosystem {
             snapshots: tests::TestConfigSnapshots::default(),
             role_cache: tests::TestRoleCache::default(),
             aliases: specialize::TargetAliasCache::default(),
+            probe_cache: HeaderProbeCache::default(),
+            tidy_configs: specialize::TidyConfigCache::default(),
         }
+    }
+
+    /// Returns bounded baseline targets while sharing this adapter's dependency probe cache so
+    /// subsequent baseline specialization reuses verified `-M` dependency evidence.
+    pub(crate) fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+        Self::baseline_targets_inner(project, tool, &self.host, Some(&self.probe_cache))
     }
 
     /// Returns bounded project-relative TUs (plus uniquely resolvable project headers for
@@ -80,6 +94,15 @@ impl CppEcosystem {
         project: &Project,
         tool: &Tool,
         host: &Host,
+    ) -> Vec<String> {
+        Self::baseline_targets_inner(project, tool, host, None)
+    }
+
+    fn baseline_targets_inner(
+        project: &Project,
+        tool: &Tool,
+        host: &Host,
+        probe_cache: Option<&HeaderProbeCache>,
     ) -> Vec<String> {
         if tool.name == ExternalSlopEngine::Polyscan.name() {
             let (cfg, _) = env::resolve_cpp(&project.root, host);
@@ -102,8 +125,14 @@ impl CppEcosystem {
         };
         if tool.name == CLANG_TIDY && !tus.is_empty() {
             let path_dirs = path_dirs_from_host(host);
-            let probe =
-                HeaderProbeContext::new(host, &path_dirs, &tool.command.env, tool.command.timeout);
+            let probe = HeaderProbeContext::new(
+                &project.root,
+                host,
+                &path_dirs,
+                &tool.command.env,
+                tool.command.timeout,
+                probe_cache,
+            );
             append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
         }
         tus
@@ -155,17 +184,11 @@ pub(crate) fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf
     (build_key != root_key && build_key.starts_with(&root_key)).then_some(build_key)
 }
 
-/// Returns `true` when `dir` directly contains any recognized project manifest.
+/// Returns `true` when `dir` directly contains any validated project manifest recognized by
+/// [`crate::fs::FsLocator`] (including `CMakeLists.txt` / `meson.build` with `project(...)` and
+/// standalone `.hookah.toml` with a `[cpp]` section).
 pub(crate) fn is_nested_project_dir(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_file() || ft.is_symlink())
-            && Manifest::from_path(&entry.path()).is_some()
-    })
+    !crate::fs::manifest::manifests_in(dir).is_empty()
 }
 
 fn discover_project_files(
@@ -233,6 +256,18 @@ impl ToolchainDetector for CppEcosystem {
         tests::select_tests_with_host(project, changed, &self.host, &self.snapshots)
     }
 
+    fn select_tests_with_coverage(
+        &self,
+        project: &Project,
+        changed: &[PathBuf],
+    ) -> Result<TestSelectionOutcome, PortError> {
+        tests::select_tests_with_coverage_and_host(project, changed, &self.host, &self.snapshots)
+    }
+
+    fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+        self.baseline_targets(project, tool)
+    }
+
     fn select_mutants(
         &self,
         _project: &Project,
@@ -262,6 +297,8 @@ impl ToolchainDetector for CppEcosystem {
             tool,
             targets,
             Some(&self.aliases),
+            Some(&self.probe_cache),
+            Some(&self.tidy_configs),
         )
     }
 

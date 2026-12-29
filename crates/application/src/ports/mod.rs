@@ -11,7 +11,10 @@ pub mod slop;
 pub mod storage;
 pub mod update;
 
-pub use discovery::{ChangeSource, ParseOutcome, ProjectLocator, ToolchainDetector};
+pub use discovery::{
+    ChangeSource, ParseOutcome, ProjectLocator, TestSelectionOutcome, TestSelectionSkip,
+    ToolchainDetector,
+};
 pub use execution::{CheckRunner, ContentHasher, ProcessOutput};
 pub use slop::{SlopAnalyzer, SlopTarget};
 pub use storage::{BaselineSpawner, BaselineState, BaselineStore, StatusStore};

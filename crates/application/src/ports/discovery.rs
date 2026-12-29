@@ -20,6 +20,27 @@ use hookah_domain::toolchain::{
 use super::execution::ProcessOutput;
 use crate::error::PortError;
 
+/// One test-selection gap (such as an invalid test mapping affecting a changed file) recorded
+/// as a skipped test check without discarding valid sibling test selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelectionSkip {
+    /// Test tool name (for example `ctest`).
+    pub tool: String,
+    /// Project-relative targets affected by the skip.
+    pub targets: Vec<String>,
+    /// Human-readable reason explaining why tests were skipped.
+    pub reason: String,
+}
+
+/// Result of selecting related tests, carrying selected targets alongside any selection skips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelectionOutcome {
+    /// Selected test targets to execute.
+    pub selection: TestSelection,
+    /// Targets whose test selection was skipped due to invalid configuration.
+    pub skipped: Vec<TestSelectionSkip>,
+}
+
 /// Parsed output of one tool invocation, preserving verified findings alongside any
 /// incomplete-coverage reason (for example when one requested test failed while a sibling test
 /// was disabled or skipped).
@@ -106,6 +127,20 @@ pub trait ToolchainDetector {
         project: &Project,
         changed: &[PathBuf],
     ) -> Result<TestSelection, PortError>;
+
+    /// Chooses the tests related to `changed` while also surfacing any changed files affected by
+    /// invalid test configuration as skipped test records. Default wraps
+    /// [`ToolchainDetector::select_tests`] with no skips.
+    fn select_tests_with_coverage(
+        &self,
+        project: &Project,
+        changed: &[PathBuf],
+    ) -> Result<TestSelectionOutcome, PortError> {
+        Ok(TestSelectionOutcome {
+            selection: self.select_tests(project, changed)?,
+            skipped: Vec::new(),
+        })
+    }
 
     /// The targets that make `tool` (a lint, typecheck, or architecture tool) cover the whole
     /// project, for the session baseline. Tools whose command already names the whole project

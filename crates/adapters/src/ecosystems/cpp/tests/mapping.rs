@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::TestSelectionSkip;
 use hookah_domain::project::Project;
 
 use crate::config::cpp::{CppConfig, CppTestMapping, CppTestRunner, is_safe_build_target};
@@ -138,6 +139,52 @@ pub(crate) fn select_test_names(
     cfg: &CppConfig,
 ) -> Vec<String> {
     select_tests_with_sources(project, changed, cfg).names
+}
+
+/// Returns skipped CTest selection records for changed files matching source-scoped invalid
+/// `[[cpp.test]]` mappings when valid sibling mappings remain (so `detect_ctest` did not already
+/// emit a project-wide skipped note).
+pub(crate) fn invalid_mapping_skips(
+    project: &Project,
+    changed: &[PathBuf],
+    cfg: &CppConfig,
+) -> Vec<TestSelectionSkip> {
+    if cfg.tests != Some(CppTestRunner::Ctest)
+        || cfg.test.is_empty()
+        || cfg.invalid_tests.iter().any(|inv| inv.applies_to_all)
+    {
+        return Vec::new();
+    }
+    let changed_rels: Vec<String> = changed
+        .iter()
+        .map(|file| {
+            let rel = project
+                .relative(file)
+                .unwrap_or_else(|_| file.to_path_buf());
+            normalized_rel(&rel)
+        })
+        .collect();
+    let mut skips = Vec::new();
+    for invalid in &cfg.invalid_tests {
+        let matched: Vec<String> = changed_rels
+            .iter()
+            .filter(|norm| {
+                invalid
+                    .sources
+                    .iter()
+                    .any(|src| normalized_rel(src) == **norm)
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            skips.push(TestSelectionSkip {
+                tool: "ctest".into(),
+                targets: matched,
+                reason: format!("ctest skipped: {}", invalid.reason),
+            });
+        }
+    }
+    skips
 }
 
 fn mapping_matches(mapping: &CppTestMapping, norm_rel: &str) -> bool {

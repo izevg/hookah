@@ -197,6 +197,14 @@ impl ToolchainDetector for CtestInjectedDetector {
         self.inner.select_tests(p, c)
     }
 
+    fn select_tests_with_coverage(
+        &self,
+        p: &Project,
+        c: &[PathBuf],
+    ) -> Result<hookah_application::ports::TestSelectionOutcome, PortError> {
+        self.inner.select_tests_with_coverage(p, c)
+    }
+
     fn select_mutants(&self, p: &Project, t: &[PathBuf], s: &[PathBuf]) -> MutationSelection {
         self.inner.select_mutants(p, t, s)
     }
@@ -1769,5 +1777,313 @@ fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_m
             !argv.iter().any(|arg| arg.contains("generated/obj")),
             "call {idx} leaked child generated/obj/a.cpp: {argv:?}"
         );
+    }
+}
+
+#[test]
+fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() {
+    use std::cell::RefCell;
+
+    use hookah_adapters::config::env::Host;
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::process::ProcessRunner;
+    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
+    use hookah_domain::light::CheckPolicy;
+
+    let Some(clangxx) = [
+        "/opt/homebrew/opt/llvm/bin/clang++",
+        "/usr/local/opt/llvm/bin/clang++",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .or_else(|| {
+        std::env::var_os("PATH").and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| {
+                    d.join(if cfg!(windows) {
+                        "clang++.exe"
+                    } else {
+                        "clang++"
+                    })
+                })
+                .find(|p| p.is_file())
+        })
+    }) else {
+        return;
+    };
+
+    struct DispatchRunner {
+        polyscan_calls: RefCell<Vec<Vec<String>>>,
+        clang_calls: RefCell<Vec<Vec<String>>>,
+    }
+    impl CheckRunner for DispatchRunner {
+        fn run(
+            &self,
+            spec: &CommandSpec,
+            targets: &[String],
+        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+            let args = spec.expand_args(targets);
+            if spec.program.contains("polyscan") {
+                self.polyscan_calls.borrow_mut().push(args);
+                return Ok(hookah_application::ports::ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+            self.clang_calls.borrow_mut().push(args);
+            ProcessRunner.run(spec, targets)
+        }
+    }
+
+    for (label, js_name) in [("first", "a.js"), ("last", "z.js")] {
+        let tree = Tree::new(&format!("r4-b4-{label}"));
+        tree.write("package.json", "{ \"name\": \"mixed\" }\n");
+        tree.write("CMakeLists.txt", "project(mixed LANGUAGES CXX)\n");
+        tree.write("polyscan.toml", "[thresholds]\n");
+        tree.write(
+            ".hookah.toml",
+            concat!(
+                "[cpp]\n",
+                "typecheck = \"clang\"\n",
+                "[slop]\n",
+                "mode = \"warn\"\n",
+                "[slop.external]\n",
+                "enabled = true\n",
+                "engines = [\"polyscan\"]\n",
+            ),
+        );
+        let js_file = tree.write(js_name, "export function ok() { return 1; }\n");
+        let cpp_file = tree.write("t.cpp", "int n = missing;\n");
+        tree.write(
+            "compile_commands.json",
+            &serde_json::json!([{
+                "directory": tree.0.to_string_lossy(),
+                "file": cpp_file.to_string_lossy(),
+                "arguments": [clangxx.to_string_lossy(), "-c", cpp_file.to_string_lossy()]
+            }])
+            .to_string(),
+        );
+        let _ = tree.bin("polyscan");
+        let bin_dir = tree.0.join("bin");
+        let llvm_dir = clangxx.parent().unwrap().to_path_buf();
+        let combined_path = std::env::join_paths([bin_dir, llvm_dir])
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let make_host = || {
+            let p = combined_path.clone();
+            Host {
+                var: Box::new(move |k| (k == "PATH").then(|| p.clone())),
+                windows: cfg!(windows),
+            }
+        };
+
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            make_host(),
+        );
+        let slop = ConfiguredSlopAnalyzer::new(make_host());
+        let locator = FsLocator::with_home(None);
+        let changes = StaticChanges {
+            files: vec![js_file, cpp_file],
+        };
+        let noop = NoopPorts;
+        let runner = DispatchRunner {
+            polyscan_calls: RefCell::new(Vec::new()),
+            clang_calls: RefCell::new(Vec::new()),
+        };
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &runner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &noop,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &slop,
+        };
+
+        let run = CheckSession::new(ports, 20)
+            .run_detailed(&StopRequest::new(&tree.0), &CheckPolicy::strict());
+
+        assert!(
+            matches!(
+                run.outcome.verdict,
+                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                    f.location.path == Path::new("t.cpp")
+                        && f.location.line == Some(1)
+                        && f.message.contains("missing")
+                })
+            ),
+            "R4-B4 ({js_name}): expected t.cpp:1 missing finding in strict stop, got: {run:?}"
+        );
+        let clang_calls = runner.clang_calls.borrow();
+        assert_eq!(
+            clang_calls.len(),
+            1,
+            "R4-B4 ({js_name}): clang must run once for t.cpp only: {clang_calls:?}"
+        );
+        assert!(
+            !clang_calls[0].iter().any(|a| a.contains(js_name)),
+            "R4-B4 ({js_name}): clang must not inspect {js_name}: {clang_calls:?}"
+        );
+        let poly_args: Vec<String> = runner
+            .polyscan_calls
+            .borrow()
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        assert!(
+            poly_args.iter().any(|a| a == js_name),
+            "R4-B4 ({js_name}): Polyscan must cover {js_name}: {poly_args:?}"
+        );
+        assert!(
+            poly_args.iter().any(|a| a == "t.cpp"),
+            "R4-B4 ({js_name}): Polyscan must cover t.cpp: {poly_args:?}"
+        );
+    }
+}
+
+#[test]
+fn polyscan_ownership_matches_fs_locator_for_standalone_child_and_build_fragments() {
+    use std::cell::RefCell;
+
+    use hookah_adapters::config::env::Host;
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
+    use hookah_adapters::store::baseline::FileBaselineStore;
+    use hookah_application::usecases::baseline::ComputeBaseline;
+    use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
+
+    struct RecordingPolyscan {
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+    impl CheckRunner for RecordingPolyscan {
+        fn run(
+            &self,
+            spec: &CommandSpec,
+            targets: &[String],
+        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+            self.calls.borrow_mut().push(spec.expand_args(targets));
+            Ok(hookah_application::ports::ProcessOutput {
+                exit_code: Some(0),
+                stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    let run_four_modes = |tree: &Tree, changed_files: Vec<PathBuf>| -> Vec<Vec<String>> {
+        let _ = tree.bin("polyscan");
+        let make_host = || {
+            let dir = tree.0.join("bin").to_string_lossy().into_owned();
+            Host {
+                var: Box::new(move |k| (k == "PATH").then(|| dir.clone())),
+                windows: cfg!(windows),
+            }
+        };
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            make_host(),
+        );
+        let slop = ConfiguredSlopAnalyzer::new(make_host());
+        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+        let locator = FsLocator::with_home(None);
+        let changes = StaticChanges {
+            files: changed_files,
+        };
+        let noop = NoopPorts;
+        let runner = RecordingPolyscan {
+            calls: RefCell::new(Vec::new()),
+        };
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &runner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &baselines,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &slop,
+        };
+        AuditSlop::new(ports)
+            .run(&SlopRequest {
+                root: tree.0.clone(),
+                ..SlopRequest::default()
+            })
+            .unwrap();
+        AuditSlop::new(ports)
+            .run(&SlopRequest {
+                root: tree.0.clone(),
+                changed: true,
+                ..SlopRequest::default()
+            })
+            .unwrap();
+        CheckSession::new(ports, 20).run(&StopRequest::new(&tree.0));
+        ComputeBaseline::new(ports).run(&tree.0, "s-r4-m8").unwrap();
+        runner.calls.into_inner()
+    };
+
+    // Counterexample 1: standalone child/.hookah.toml with [cpp] build_dir = "generated/obj" (no CMakeLists.txt).
+    let standalone = Tree::new("r4-m8-standalone");
+    standalone.write("CMakeLists.txt", "project(parent)\n");
+    standalone.write("polyscan.toml", "[thresholds]\n");
+    standalone.write(
+        ".hookah.toml",
+        "[slop]\nmode = \"warn\"\n[slop.external]\nenabled = true\nengines = [\"polyscan\"]\n",
+    );
+    let parent_a = standalone.write("a.cpp", "int a() { return 1; }\n");
+    standalone.write(
+        "child/.hookah.toml",
+        "[cpp]\nbuild_dir = \"generated/obj\"\n",
+    );
+    let child_gen = standalone.write("child/generated/obj/a.cpp", "int g() { return 2; }\n");
+    let standalone_calls = run_four_modes(&standalone, vec![parent_a, child_gen]);
+    assert_eq!(
+        standalone_calls.len(),
+        4,
+        "standalone: {standalone_calls:?}"
+    );
+    for (idx, argv) in standalone_calls.iter().enumerate() {
+        assert!(
+            argv.contains(&"a.cpp".to_owned()),
+            "R4-M8 standalone call {idx} missing a.cpp: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|arg| arg.contains("generated/obj")),
+            "R4-M8 standalone call {idx} leaked child/generated/obj/a.cpp: {argv:?}"
+        );
+    }
+
+    // Counterexample 2: child CMakeLists.txt fragment (add_library only) and meson.build fragment.
+    let fragments = Tree::new("r4-m8-fragments");
+    fragments.write("CMakeLists.txt", "project(parent)\n");
+    fragments.write("polyscan.toml", "[thresholds]\n");
+    fragments.write(
+        ".hookah.toml",
+        "[slop]\nmode = \"warn\"\n[slop.external]\nenabled = true\nengines = [\"polyscan\"]\n",
+    );
+    let frag_a = fragments.write("a.cpp", "int a() { return 1; }\n");
+    fragments.write("sub_cmake/CMakeLists.txt", "add_library(b b.cpp)\n");
+    let frag_b = fragments.write("sub_cmake/b.cpp", "int b() { return 2; }\n");
+    fragments.write("sub_meson/meson.build", "executable('c', 'c.cpp')\n");
+    let frag_c = fragments.write("sub_meson/c.cpp", "int c() { return 3; }\n");
+    let frag_calls = run_four_modes(&fragments, vec![frag_a, frag_b, frag_c]);
+    assert_eq!(frag_calls.len(), 4, "fragments: {frag_calls:?}");
+    for (idx, argv) in frag_calls.iter().enumerate() {
+        let norm: Vec<String> = argv.iter().map(|s| s.replace('\\', "/")).collect();
+        for expected in ["a.cpp", "sub_cmake/b.cpp", "sub_meson/c.cpp"] {
+            assert!(
+                norm.contains(&expected.to_owned()),
+                "R4-M8 fragment call {idx} omitted {expected}: {norm:?}"
+            );
+        }
     }
 }

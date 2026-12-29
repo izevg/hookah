@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::ProcessOutput;
+use hookah_application::ports::{ProcessOutput, TestSelectionOutcome};
 use hookah_domain::project::Project;
 use hookah_domain::session::FileRole;
 use hookah_domain::toolchain::{TestPreparation, TestSelection, Tool};
@@ -185,14 +185,28 @@ pub(crate) fn select_tests_with_host(
     host: &Host,
     snapshots: &TestConfigSnapshots,
 ) -> Result<TestSelection, PortError> {
+    select_tests_with_coverage_and_host(project, changed, host, snapshots)
+        .map(|outcome| outcome.selection)
+}
+
+/// Selects exact CTest names mapped to `changed` while also surfacing skipped test records for
+/// changed files covered by source-scoped invalid `[[cpp.test]]` mappings.
+pub(crate) fn select_tests_with_coverage_and_host(
+    project: &Project,
+    changed: &[PathBuf],
+    host: &Host,
+    snapshots: &TestConfigSnapshots,
+) -> Result<TestSelectionOutcome, PortError> {
     let (cfg, _) = env::resolve_cpp(&project.root, host);
+    let skipped = mapping::invalid_mapping_skips(project, changed, &cfg);
     let selected = mapping::select_tests_with_sources(project, changed, &cfg);
-    if selected.names.is_empty() {
-        Ok(TestSelection::None)
+    let selection = if selected.names.is_empty() {
+        TestSelection::None
     } else {
         snapshots.record(&project.root, cfg, selected.sources_by_name);
-        Ok(TestSelection::Targets(selected.names))
-    }
+        TestSelection::Targets(selected.names)
+    };
+    Ok(TestSelectionOutcome { selection, skipped })
 }
 
 /// Prepares the ordered build and filtered post-build inspection barrier for CTest runs.
@@ -219,19 +233,7 @@ pub(crate) fn prepare_tests_with_host(
     let abs_build = project.root.join(&build_dir);
     let mappings = mapping::mappings_for_targets(&cfg, targets)?;
     let config = cfg.configuration.as_deref();
-    let mut verified_pairs = std::collections::BTreeSet::new();
-    for entry in &mappings {
-        let pair = (entry.target.as_str(), entry.executable.as_deref());
-        if verified_pairs.insert(pair) {
-            cmake::verify_configured_build_target(
-                &project.root,
-                &abs_build,
-                pair.0,
-                pair.1,
-                config,
-            )?;
-        }
-    }
+    verify_mapping_targets(&project.root, &abs_build, &mappings, config)?;
     let build_targets = mapping::unique_build_targets(&mappings)?;
     let unique_names = cmake::deduplicate_targets(targets)?;
     let regex = cmake::anchored_exact_regex(&unique_names);
@@ -273,6 +275,10 @@ pub(crate) fn finalize_tests_with_host(
         ));
     }
     let build_dir = cmake::validated_build_dir(&project.root, &cfg)?;
+    let abs_build = project.root.join(&build_dir);
+    let mappings = mapping::mappings_for_targets(&cfg, targets)?;
+    let config = cfg.configuration.as_deref();
+    verify_mapping_targets(&project.root, &abs_build, &mappings, config)?;
     let inspect = inspect_outputs
         .first()
         .ok_or_else(|| PortError::new("missing ctest --show-only=json-v1 output"))?;
@@ -284,11 +290,27 @@ pub(crate) fn finalize_tests_with_host(
         &tool.command.program,
         &project.root,
         &build_dir,
-        cfg.configuration.as_deref(),
+        config,
         &regex,
         &junit_path,
     );
     Ok(vec![finalized])
+}
+
+fn verify_mapping_targets(
+    project_root: &Path,
+    abs_build: &Path,
+    mappings: &[&crate::config::cpp::CppTestMapping],
+    config: Option<&str>,
+) -> Result<(), PortError> {
+    let mut verified_pairs = std::collections::BTreeSet::new();
+    for entry in mappings {
+        let pair = (entry.target.as_str(), entry.executable.as_deref());
+        if verified_pairs.insert(pair) {
+            cmake::verify_configured_build_target(project_root, abs_build, pair.0, pair.1, config)?;
+        }
+    }
+    Ok(())
 }
 
 fn resolve_cmake_program(ctest_program: &str, host: &Host) -> String {

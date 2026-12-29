@@ -80,10 +80,27 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   ]);
 });
 
-test('formats standings and the recorded slop score in the status bar', () => {
-  assert.equal(statusText({ status: { overall: 'pass' }, slop_index: 24 }), '$(pass) Hookah · 24/100');
-  assert.equal(statusText({ status: { overall: 'fail', problems: 3 }, slop_index: 0 }), '$(error) Hookah: 3 · 0/100');
-  assert.equal(statusText({ status: { overall: 'degraded' }, slop_index: null }), '$(warning) Hookah');
+test('formats clean, debt, partial and findings-only evidence in the status bar', () => {
+  const slop = {
+    structural_excess: 0, over_limit_entities: 0, duplicated_lines: 0,
+    review_sites: 0, findings_count: 0, partial: false,
+  };
+  const status = { overall: 'pass' };
+  assert.equal(statusText({ status, slop, slop_index: 24 }), '$(pass) Hookah · clean');
+  assert.equal(statusText({
+    status: { overall: 'fail', problems: 3 },
+    slop: { ...slop, structural_excess: 2, duplicated_lines: 8, review_sites: 1 },
+  }), '$(error) Hookah: 3 · 11 debt');
+  assert.equal(statusText({ status, slop: { ...slop, partial: true } }), '$(pass) Hookah · 0 debt (partial)');
+  assert.equal(statusText({ status, slop: { ...slop, findings_count: 2 } }), '$(pass) Hookah · 2 notes');
+});
+
+test('labels legacy evidence and leaves absent evidence out of the status bar', () => {
+  const status = { overall: 'degraded' };
+  assert.equal(statusText({ status, slop_index: 24 }), '$(warning) Hookah · 24/100 (v1)');
+  assert.equal(statusText({ status, slop: null, slop_index: 0 }), '$(warning) Hookah · 0/100 (v1)');
+  assert.equal(statusText({ status, slop: null, slop_index: null }), '$(warning) Hookah');
+  assert.equal(statusText({ status }), '$(warning) Hookah');
   assert.equal(statusText({ status: {}, check: { running: true } }), '$(sync~spin) Hookah');
 });
 

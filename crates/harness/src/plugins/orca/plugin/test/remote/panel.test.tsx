@@ -1,5 +1,6 @@
 // Panel tests for remote SSH host badges, disconnected callouts, Refresh, and Remote hosts settings.
 import { assert, mockHost, mount, test } from 'orca/testing'
+import { parseSlop } from '../../src/hookah'
 import * as panel from '../../src/panel'
 import type { PluginSettings, WorktreeList, WorktreeRow } from '../../src/protocol'
 
@@ -56,6 +57,25 @@ test('DashboardBar renders SSH host badge for a remote SSH worktree', async () =
   const badge = view.find({ type: 'Badge', text: 'SSH: strana-immers' })
 
   assert.equal(badge?.text, 'SSH: strana-immers')
+  await verifyClean(view)
+})
+
+test('Overview, Slop and Worktrees label an older SSH report as v1', async () => {
+  const listing = remoteList('SSH: strana-immers')
+  const legacy = parseSlop('{"v":1,"root":"/srv/repo/main","index":37,"files":[]}')
+  listing.worktrees[0].slop = { overall: legacy, changed: legacy }
+  const host = mockHost({ requests: { 'hookah.list': () => listing } })
+  const view = await mount(panel, { host })
+  const tabs = { type: 'Tabs', label: 'Sections' }
+
+  assert.ok(view.find({ type: 'Text', text: '37/100 (v1)' }))
+  assert.ok(view.find({ type: 'Text', text: 'Changed: 37/100 (v1)' }))
+  await view.select(tabs, 'slop')
+  assert.ok(view.find({ type: 'Text', text: 'Legacy index: 37/100 (v1)' }))
+  assert.equal(view.find({ type: 'Progress' }), null)
+  assert.equal(view.find({ text: 'Working tree clean' }), null)
+  await view.select(tabs, 'worktrees')
+  assert.match(String(view.find({ type: 'ListItem', label: 'main' })?.props.description), /37\/100 \(v1\)/)
   await verifyClean(view)
 })
 

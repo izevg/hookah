@@ -31,33 +31,62 @@ export type ToolHealthRow = Tool & {
   hint: string | null
 }
 
-export type SlopDimensionRow = {
-  dimension: string
-  points: number
-  normalized: number
-  degraded: boolean
+export type ExtensiveDebt = {
+  structuralExcess: number
+  duplicatedLines: number
+  reviewSites: number
+}
+
+export type EvidenceSummary = ExtensiveDebt & {
+  overLimitEntities: number
+  findingsCount: number
+  partial: boolean
+}
+
+export type EvidenceFamily = {
+  family: 'structural' | 'duplication' | 'review'
+  status: 'complete' | 'empty' | 'disabled' | 'unsupported' | 'incomplete' | 'unavailable'
+  reasons: string[]
+  extensive: Record<string, number>
+  context: Record<string, number | boolean | null>
   summary: string
 }
 
-export type SlopFileRow = {
+export type SlopFileRow = ExtensiveDebt & {
   path: string
-  score: number
+  language: string
+  status: 'complete' | 'incomplete' | 'unsupported' | 'not_applicable'
   sloc: number
   maxCc: number
+  decisionLoad: number
   findings: number
   isTest: boolean
 }
 
-export type SlopSummary = {
-  index: number
+export type SlopEvidence = {
+  version: 2
+  schemaVersion: '2.0.0-evidence'
+  legacy: false
   partial: boolean
-  scoringVersion: string
-  dimensions: SlopDimensionRow[]
+  summary: EvidenceSummary
+  families: EvidenceFamily[]
+  reasons: string[]
   topFiles: SlopFileRow[]
   filesCount: number
   findings: string[]
   findingsCount: number
 }
+
+export type LegacySlop = {
+  version: 1
+  legacy: true
+  index: number
+  partial: boolean
+  filesCount: number | null
+}
+
+export type SlopSummary = SlopEvidence | LegacySlop
+export type SlopDisplay = Pick<SlopEvidence, 'legacy' | 'summary' | 'partial' | 'filesCount'> | LegacySlop
 
 export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; health: ToolHealthRow[] }
 

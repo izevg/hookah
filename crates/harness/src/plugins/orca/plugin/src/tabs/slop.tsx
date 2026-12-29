@@ -1,84 +1,102 @@
-import { atom, Badge, Box, Button, Card, Code, Collapsible, EmptyState, Heading, Progress, read, Row, set, Stack, Table, Text } from 'orca'
-import type { WorktreeRow } from '../protocol'
+import { atom, Badge, Box, Button, Card, Code, Collapsible, EmptyState, Heading, read, Row, set, Stack, Table, Text } from 'orca'
+import type { EvidenceFamily, SlopEvidence, WorktreeRow } from '../protocol'
+import { debt, formatEvidence, isCleanEvidence } from '../slop/evidence'
 
 const scope = atom<'project' | 'changed'>('project')
-const DIMENSIONS: Record<string, string> = {
-  complexity: 'Complexity & Erosion',
-  complexityerosion: 'Complexity & Erosion',
-  complexityanderosion: 'Complexity & Erosion',
+const familyNames = {
+  structural: 'Structural',
   duplication: 'Duplication',
-  aihygiene: 'AI Hygiene',
-  safetyescapes: 'Safety Escapes'
+  review: 'Review'
 }
 
-export default function Slop({ slop: { overall, changed } }: { slop: WorktreeRow['slop'] }) {
-  const choice = read(scope)
-  const report = choice === 'changed' ? changed ?? overall : overall ?? changed
-  if (report === null) {
-    return <EmptyState icon="bar-chart-3" title="Sloppiness data unavailable"
-      description="Upgrade hookah to 0.6+ to view sloppiness metrics." />
+function familyExposure({ family, context }: EvidenceFamily): string {
+  switch (family) {
+    case 'structural': return `${context.functions} functions across ${context.files} files`
+    case 'duplication': return `${context.eligible_lines} eligible lines`
+    case 'review': return `${context.sloc} source lines`
   }
+}
+
+function Reasons({ reasons }: { reasons: string[] }) {
+  return <>{[...new Set(reasons)].map((reason) => <Text key={reason} size="xs">{reason}</Text>)}</>
+}
+
+function EvidenceDetails({ report, choice }: { report: SlopEvidence; choice: string }) {
+  const hotspots = report.topFiles.filter((file) => debt(file) > 0 || file.findings > 0)
   return (
-    <Stack gap="sm">
-      {((overall !== null && changed !== null) || changed?.filesCount === 0) && (
-        <Row wrap align="center" gap="xs">
-          {overall !== null && changed !== null && (
-            <>
-              <Button size="sm" variant={choice === 'project' ? 'solid' : 'outline'} onPress={() => set(scope, 'project')}>
-                {`Project (${overall.index})`}
-              </Button>
-              <Button size="sm" variant={choice === 'changed' ? 'solid' : 'outline'} onPress={() => set(scope, 'changed')}>
-                {`Changed (${changed.index})`}
-              </Button>
-            </>
-          )}
-          {changed?.filesCount === 0 && <Badge>Working tree clean (0/100)</Badge>}
-        </Row>
-      )}
-      <Card>
-        <Stack gap="xs">
+    <>
+      {report.families.map((family) => (
+        <Box key={family.family} border background="card" radius="md" padding="sm" gap="xs">
           <Row align="center" gap="xs" wrap>
-            <Text weight="semibold">{`Index: ${report.index}/100 (lower is better)`}</Text>
-            {report.partial && <Badge tone="warning">partial</Badge>}
+            <Text weight="semibold" size="sm">{familyNames[family.family]}</Text>
+            {family.status !== 'complete' && (
+              <Badge tone={family.status === 'incomplete' || family.status === 'unavailable' ? 'warning' : 'neutral'}>
+                {family.status}
+              </Badge>
+            )}
           </Row>
-          <Progress label="Sloppiness index" labelHidden value={report.index} />
-        </Stack>
-      </Card>
-      {report.dimensions.map(({ dimension, points, normalized, summary, degraded }) => {
-        const label = DIMENSIONS[dimension.toLowerCase().replace(/[^a-z]/g, '')] ?? dimension
-        return (
-          <Box key={dimension} border background="card" radius="md" padding="sm" gap="xs">
-            <Row justify="between" gap="xs" align="center" wrap>
-              <Text weight="semibold" size="sm">{label}</Text>
-              <Text size="xs">{`${points} pts \u00b7 ${normalized}%`}</Text>
-              {degraded && <Badge tone="warning">degraded</Badge>}
-            </Row>
-            <Progress label={label} labelHidden value={normalized} />
-            {summary !== '' && <Text muted size="xs">{summary}</Text>}
-          </Box>
-        )
-      })}
-      {report.topFiles.length > 0 && (
+          <Text size="xs">{family.summary}</Text>
+          <Text muted size="xs">{familyExposure(family)}</Text>
+          <Reasons reasons={family.reasons} />
+        </Box>
+      ))}
+      {hotspots.length > 0 && (
         <Stack gap="xs">
-          <Heading level={3}>Hotspots</Heading>
+          <Heading level={3}>{hotspots[0].isTest ? 'Test hotspots' : 'Hotspots'}</Heading>
           <Table label="Hotspot files" maxHeight="md"
             columns={[
               { key: 'file', label: 'File' },
-              { key: 'score', label: 'Score', width: 'xs', align: 'end' },
+              { key: 'debt', label: 'Debt', width: 'xs', align: 'end' },
               { key: 'maxCc', label: 'Max CC', width: 'xs', align: 'end', hideBelow: 'sm' },
-              { key: 'issues', label: 'Issues', width: 'xs', align: 'end' }
+              { key: 'findings', label: 'Findings', width: 'xs', align: 'end' }
             ]}
-            rows={report.topFiles.map(({ path, score, maxCc, findings }) => ({
-              key: path, cells: { file: path, score, maxCc, issues: findings }
+            rows={hotspots.map((file) => ({
+              key: file.path, cells: { file: file.path, debt: debt(file), maxCc: file.maxCc, findings: file.findings }
             }))}
           />
         </Stack>
       )}
       {report.findings.length > 0 && (
-        <Collapsible key={choice} title={`Findings (${report.findings.length})`} defaultOpen={false}>
+        <Collapsible key={choice} title={`Findings (${report.findingsCount})`} defaultOpen={false}>
           <Code block>{report.findings.join('\n')}</Code>
         </Collapsible>
       )}
+    </>
+  )
+}
+
+export default function Slop({ slop: { overall, changed } }: { slop: WorktreeRow['slop'] }) {
+  const choice = read(scope)
+  const report = choice === 'changed' ? changed ?? overall : overall ?? changed
+  if (report === null) return <EmptyState icon="bar-chart-3" title="Sloppiness data unavailable" />
+
+  const workingTreeClean = changed?.filesCount === 0 && isCleanEvidence(changed)
+  const both = overall !== null && changed !== null
+  return (
+    <Stack gap="sm">
+      {(both || workingTreeClean) && (
+        <Row wrap align="center" gap="xs">
+          {both && (
+            <>
+              <Button size="sm" variant={choice === 'project' ? 'solid' : 'outline'} onPress={() => set(scope, 'project')}>
+                {`Project (${formatEvidence(overall)})`}
+              </Button>
+              <Button size="sm" variant={choice === 'changed' ? 'solid' : 'outline'} onPress={() => set(scope, 'changed')}>
+                {`Changed (${formatEvidence(changed)})`}
+              </Button>
+            </>
+          )}
+          {workingTreeClean && <Badge>Working tree clean</Badge>}
+        </Row>
+      )}
+      <Card>
+        <Stack gap="xs">
+          {overall === null && <Text muted size="xs">Changed files</Text>}
+          <Text weight="semibold">{report.legacy ? `Legacy index: ${formatEvidence(report)}` : formatEvidence(report)}</Text>
+          {!report.legacy && <Reasons reasons={report.reasons} />}
+        </Stack>
+      </Card>
+      {!report.legacy && <EvidenceDetails report={report} choice={choice} />}
     </Stack>
   )
 }

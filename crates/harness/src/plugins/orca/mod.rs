@@ -40,6 +40,10 @@ pub const PLUGIN_FILES: &[PluginFile] = &[
         text: include_str!("plugin/src/protocol.ts"),
     },
     PluginFile {
+        path: "src/slop/evidence.ts",
+        text: include_str!("plugin/src/slop/evidence.ts"),
+    },
+    PluginFile {
         path: "src/worker.ts",
         text: include_str!("plugin/src/worker.ts"),
     },

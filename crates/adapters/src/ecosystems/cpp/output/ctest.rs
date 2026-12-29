@@ -968,30 +968,47 @@ names = ["Math.Adds"]
         assert!(outcome.incomplete.as_deref().unwrap().contains("Two"));
     }
 
-    #[test]
-    fn parse_junit_rejects_overflowing_and_excess_counts_on_testsuite_and_testsuites() {
-        let max = usize::MAX;
-        let cases = [
-            format!(
-                r#"<testsuite tests="1" skipped="{max}" disabled="1"><testcase name="One" status="run"/></testsuite>"#
-            ),
-            format!(
-                r#"<testsuites tests="1" skipped="{max}" disabled="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
-            ),
-            format!(
-                r#"<testsuite tests="1" failures="{max}" errors="1"><testcase name="One" status="run"/></testsuite>"#
-            ),
-            format!(
-                r#"<testsuites tests="1" failures="{max}" errors="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
-            ),
-        ];
+    fn assert_junit_count_rejected(xml: &str) {
+        let err = parse_junit_xml(xml).unwrap_err();
+        assert!(
+            err.contains("exceeding observed cases") || err.contains("overflows"),
+            "expected overflow/excess rejection for {xml}, got: {err}"
+        );
+    }
 
-        for xml in &cases {
-            let err = parse_junit_xml(xml).unwrap_err();
-            assert!(
-                err.contains("exceeding observed cases") || err.contains("overflows"),
-                "expected overflow/excess rejection for {xml}, got: {err}"
-            );
-        }
+    #[test]
+    fn parse_junit_rejects_overflowing_skipped_on_testsuite() {
+        let max = usize::MAX;
+        let xml = format!(
+            r#"<testsuite tests="1" skipped="{max}" disabled="1"><testcase name="One" status="run"/></testsuite>"#
+        );
+        assert_junit_count_rejected(&xml);
+    }
+
+    #[test]
+    fn parse_junit_rejects_overflowing_skipped_on_testsuites() {
+        let max = usize::MAX;
+        let xml = format!(
+            r#"<testsuites tests="1" skipped="{max}" disabled="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
+        );
+        assert_junit_count_rejected(&xml);
+    }
+
+    #[test]
+    fn parse_junit_rejects_overflowing_failures_on_testsuite() {
+        let max = usize::MAX;
+        let xml = format!(
+            r#"<testsuite tests="1" failures="{max}" errors="1"><testcase name="One" status="run"/></testsuite>"#
+        );
+        assert_junit_count_rejected(&xml);
+    }
+
+    #[test]
+    fn parse_junit_rejects_overflowing_failures_on_testsuites() {
+        let max = usize::MAX;
+        let xml = format!(
+            r#"<testsuites tests="1" failures="{max}" errors="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
+        );
+        assert_junit_count_rejected(&xml);
     }
 }

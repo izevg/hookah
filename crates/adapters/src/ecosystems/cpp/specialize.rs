@@ -1897,38 +1897,36 @@ mod tests {
         assert!(a.is_file());
     }
 
+    struct FixedDepRunner(String, PathBuf);
+    impl CheckRunner for FixedDepRunner {
+        fn run(
+            &self,
+            spec: &CommandSpec,
+            targets: &[String],
+        ) -> Result<hookah_application::ports::ProcessOutput, hookah_application::error::PortError>
+        {
+            let args = spec.expand_args(targets);
+            if let Some(mf_idx) = args.iter().position(|a| a == "-MF")
+                && let Some(mf_path) = args.get(mf_idx + 1)
+            {
+                let _ = fs::write(mf_path, format!("probe: {}\n", self.1.display()));
+            }
+            let hdr_str = self.1.to_string_lossy();
+            let tu = args.last().cloned().unwrap_or_default();
+            Ok(hookah_application::ports::ProcessOutput {
+                exit_code: Some(0),
+                stdout: format!(
+                    "#include \"{hdr_str}\" /* clang -E -dI */\n# 1 \"{tu}\"\n# 1 \"{hdr_str}\" 1\n"
+                ),
+                stderr: self.0.clone(),
+                timed_out: false,
+                output_incomplete: false,
+            })
+        }
+    }
+
     #[test]
     fn specialize_tidy_groups_source_and_header_into_one_tu_run_and_records_skipped() {
-        use hookah_application::error::PortError;
-        use hookah_application::ports::ProcessOutput;
-
-        struct FixedDepRunner(String, PathBuf);
-        impl CheckRunner for FixedDepRunner {
-            fn run(
-                &self,
-                spec: &CommandSpec,
-                targets: &[String],
-            ) -> Result<ProcessOutput, PortError> {
-                let args = spec.expand_args(targets);
-                if let Some(mf_idx) = args.iter().position(|a| a == "-MF")
-                    && let Some(mf_path) = args.get(mf_idx + 1)
-                {
-                    let _ = fs::write(mf_path, format!("probe: {}\n", self.1.display()));
-                }
-                let hdr_str = self.1.to_string_lossy();
-                let tu = args.last().cloned().unwrap_or_default();
-                Ok(ProcessOutput {
-                    exit_code: Some(0),
-                    stdout: format!(
-                        "#include \"{hdr_str}\" /* clang -E -dI */\n# 1 \"{tu}\"\n# 1 \"{hdr_str}\" 1\n"
-                    ),
-                    stderr: self.0.clone(),
-                    timed_out: false,
-                    output_incomplete: false,
-                })
-            }
-        }
-
         let dir = Dir::new("tidy-group");
         let hdr = dir.write("include/a.hpp", "int a();\n");
         let a = dir.write("src/a.cpp", "#include \"a.hpp\"\nint a() { return 1; }\n");

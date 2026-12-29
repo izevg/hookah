@@ -465,18 +465,22 @@ mod unit_tests {
         assert!(removed.is_err());
     }
 
+    fn build_many_test_mappings_toml(count: usize) -> String {
+        let mut toml = String::from("[cpp]\ntests = \"ctest\"\n");
+        for i in 0..count {
+            toml.push_str(&format!(
+                "[[cpp.test]]\nsources = [\"src/s{i}.cpp\"]\ntest_sources = [\"src/t{i}.cpp\"]\ntarget = \"u{i}\"\nnames = [\"N{i}\"]\n"
+            ));
+        }
+        toml
+    }
+
     #[test]
     fn test_role_cache_resolves_project_config_once_across_many_files() {
         let dir =
             std::env::temp_dir().join(format!("hookah-cpp-role-cache-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        let mut toml = String::from("[cpp]\ntests = \"ctest\"\n");
-        for i in 0..50 {
-            toml.push_str(&format!(
-                "[[cpp.test]]\nsources = [\"src/s{i}.cpp\"]\ntest_sources = [\"src/t{i}.cpp\"]\ntarget = \"u{i}\"\nnames = [\"N{i}\"]\n"
-            ));
-        }
-        std::fs::write(dir.join(".hookah.toml"), toml).unwrap();
+        std::fs::write(dir.join(".hookah.toml"), build_many_test_mappings_toml(50)).unwrap();
         let proj = Project {
             root: dir.clone(),
             ecosystem: Ecosystem::Cpp,
@@ -485,19 +489,22 @@ mod unit_tests {
         let cache = TestRoleCache::default();
         let host = empty_host();
 
-        for i in 0..50 {
-            assert_eq!(
-                classify_with_cache(&proj, &dir.join(format!("src/s{i}.cpp")), &host, &cache),
-                FileRole::Source
-            );
-            assert_eq!(
-                classify_with_cache(&proj, &dir.join(format!("src/t{i}.cpp")), &host, &cache),
-                FileRole::Test
-            );
-        }
+        let roles: Vec<(FileRole, FileRole)> = (0..50)
+            .map(|i| {
+                (
+                    classify_with_cache(&proj, &dir.join(format!("src/s{i}.cpp")), &host, &cache),
+                    classify_with_cache(&proj, &dir.join(format!("src/t{i}.cpp")), &host, &cache),
+                )
+            })
+            .collect();
         let count = cache.resolution_count();
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(
+            roles
+                .iter()
+                .all(|&(src, test)| src == FileRole::Source && test == FileRole::Test)
+        );
         assert_eq!(count, 1);
     }
 }

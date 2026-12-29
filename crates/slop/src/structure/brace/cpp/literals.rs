@@ -28,24 +28,44 @@ pub(super) fn parse_cpp_literal(raw: &str) -> Option<ExprVal> {
     }
 }
 
-fn parse_cpp_char_literal(raw: &str) -> Option<CppVal> {
-    let unspliced = unsplice_cpp(raw);
-    let (unsigned, rest) = strip_char_prefix(&unspliced)?;
-    let body = rest.strip_suffix('\'')?;
-    let bits = parse_char_body(body)?;
-    Some(CppVal { bits, unsigned })
+enum CharKind {
+    Ordinary,
+    Wide,
+    Unsigned,
 }
 
-fn strip_char_prefix(s: &str) -> Option<(bool, &str)> {
-    for (prefix, unsigned) in [
-        ("u8'", true),
-        ("u'", true),
-        ("U'", true),
-        ("L'", false),
-        ("'", false),
+fn parse_cpp_char_literal(raw: &str) -> Option<CppVal> {
+    let unspliced = unsplice_cpp(raw);
+    let (kind, rest) = strip_char_prefix(&unspliced)?;
+    let body = rest.strip_suffix('\'')?;
+    let bits = parse_char_body(body)?;
+    match kind {
+        // Signedness of ordinary `char` (`-fsigned-char` vs `-funsigned-char`) is target-dependent
+        // for values >= 0x80; abstain cleanly so `#if` evidence is marked incomplete.
+        CharKind::Ordinary if bits >= 0x80 => None,
+        // `wchar_t` width and signedness are target-dependent above 15-bit range.
+        CharKind::Wide if bits >= 0x8000 => None,
+        CharKind::Ordinary | CharKind::Wide => Some(CppVal {
+            bits,
+            unsigned: false,
+        }),
+        CharKind::Unsigned => Some(CppVal {
+            bits,
+            unsigned: true,
+        }),
+    }
+}
+
+fn strip_char_prefix(s: &str) -> Option<(CharKind, &str)> {
+    for (prefix, kind) in [
+        ("u8'", CharKind::Unsigned),
+        ("u'", CharKind::Unsigned),
+        ("U'", CharKind::Unsigned),
+        ("L'", CharKind::Wide),
+        ("'", CharKind::Ordinary),
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
-            return Some((unsigned, rest));
+            return Some((kind, rest));
         }
     }
     None

@@ -152,8 +152,8 @@ fn cpp_spliced_line_comment_nolintnextline_targets_continuation_line_not_next_co
 }
 
 #[test]
-fn cpp_form_feed_spliced_comment_nolint_preserves_directive_physical_line() {
-    let source = "// NOLINT\\\x0c\nNEXTLINE(modernize-use-nullptr)\nint *p = 0;\n";
+fn cpp_form_feed_spliced_comment_nolint_matches_clang_tidy_line_scope() {
+    let source = "int *a = 0; // NOLINT\\\x0c\nNEXTLINE(modernize-use-nullptr)\nint *p = 0;\n";
     let files = [input("src/spliced_ff.cpp", Language::Cpp, source)];
 
     let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
@@ -163,5 +163,39 @@ fn cpp_form_feed_spliced_comment_nolint_preserves_directive_physical_line() {
         .sites;
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].line, 1);
-    assert_eq!(sites[0].scope, SuppressionScope::Line(2));
+    assert_eq!(sites[0].directive, "NOLINT");
+    assert_eq!(sites[0].breadth, SuppressionBreadth::Blanket);
+    assert_eq!(sites[0].scope, SuppressionScope::Line(1));
+}
+
+#[test]
+fn cpp_split_nolintnextline_word_across_continuation_produces_no_suppression() {
+    let source = "/** NOLINTNEXT\\\nLINE(modernize-use-nullptr) */ int *p = 0;\nint *q = 0;\n";
+    let files = [input("src/split_word.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    assert_eq!(project.files[0].escape_count, 0);
+    assert!(
+        evidence.files[Path::new("src/split_word.cpp")]
+            .suppressions
+            .sites
+            .is_empty()
+    );
+}
+
+#[test]
+fn cpp_split_no_lint_word_across_continuation_produces_no_suppression() {
+    let source = "/** NO\\\nLINTNEXTLINE(modernize-use-nullptr) */ int *p = 0;\nint *q = 0;\n";
+    let files = [input("src/split_no.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    assert_eq!(project.files[0].escape_count, 0);
+    assert!(
+        evidence.files[Path::new("src/split_no.cpp")]
+            .suppressions
+            .sites
+            .is_empty()
+    );
 }

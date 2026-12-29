@@ -1002,22 +1002,45 @@ mod tests {
         assert_eq!(resolved, crate::ecosystems::output::normalize(&local_drv));
     }
 
-    #[test]
-    fn working_directory_flags_in_all_forms_are_rejected_for_syntax_and_sole_input() {
+    fn assert_working_dir_flag_rejected(raw: &[&str]) {
         let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/a.cpp");
-        let cases = [
-            vec_s(&["clang++", "-working-directory", "other", "-c", "a.cpp"]),
-            vec_s(&["clang++", "-working-directory=other", "-c", "a.cpp"]),
-            vec_s(&["clang++", "--working-directory", "other", "-c", "a.cpp"]),
-            vec_s(&["clang++", "--working-directory=other", "-c", "a.cpp"]),
-        ];
+        let args = vec_s(raw);
+        assert!(has_unsafe_flags(&args), "expected unsafe: {args:?}");
+        assert!(!validate_sole_input(&dir, &args, &tu));
+        assert!(sanitize_syntax_args(&dir, &args, &tu).is_none());
+        assert!(sanitize_dep_args(&dir, &args, &tu).is_none());
+    }
 
-        for args in &cases {
-            assert!(has_unsafe_flags(args), "expected unsafe: {args:?}");
-            assert!(!validate_sole_input(&dir, args, &tu));
-            assert!(sanitize_syntax_args(&dir, args, &tu).is_none());
-            assert!(sanitize_dep_args(&dir, args, &tu).is_none());
-        }
+    #[test]
+    fn working_directory_single_dash_separate_flag_is_rejected() {
+        assert_working_dir_flag_rejected(&[
+            "clang++",
+            "-working-directory",
+            "other",
+            "-c",
+            "a.cpp",
+        ]);
+    }
+
+    #[test]
+    fn working_directory_single_dash_joined_flag_is_rejected() {
+        assert_working_dir_flag_rejected(&["clang++", "-working-directory=other", "-c", "a.cpp"]);
+    }
+
+    #[test]
+    fn working_directory_double_dash_separate_flag_is_rejected() {
+        assert_working_dir_flag_rejected(&[
+            "clang++",
+            "--working-directory",
+            "other",
+            "-c",
+            "a.cpp",
+        ]);
+    }
+
+    #[test]
+    fn working_directory_double_dash_joined_flag_is_rejected() {
+        assert_working_dir_flag_rejected(&["clang++", "--working-directory=other", "-c", "a.cpp"]);
     }
 }

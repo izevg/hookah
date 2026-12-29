@@ -15,7 +15,7 @@ use hookah_application::ports::{BaselineState, BaselineStore, CheckRunner, Ports
 use hookah_application::usecases::baseline::ComputeBaseline;
 use hookah_application::usecases::check_edit::CheckEdit;
 use hookah_application::usecases::check_session::CheckSession;
-use hookah_application::usecases::request::{EditRequest, StopRequest};
+use hookah_application::usecases::request::{EditRequest, Outcome, StopRequest};
 use hookah_domain::toolchain::{CheckKind, CommandSpec};
 use hookah_domain::verdict::Verdict;
 
@@ -122,98 +122,142 @@ pub(crate) fn require_live_clangxx() -> PathBuf {
         .expect("requires live C/C++ host tool clang++ on PATH")
 }
 
-fn setup_33_tu_harness(
-    label: &str,
-) -> (
-    Tree,
-    Ecosystems,
-    ConfiguredSlopAnalyzer,
-    FileBaselineStore,
-    PathBuf,
-    KeyedTidyRunner,
-) {
-    let tree = build_tu_baseline_project(label, 33, "clang++");
-    let bin = tree.0.join("bin").to_string_lossy().into_owned();
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| bin.clone())),
-            windows: cfg!(windows),
-        },
-    );
-    let slop = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(|_| None),
-        windows: cfg!(windows),
-    });
-    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-    let f0 = tree.0.join("src/f0.cpp");
-    let h0 = tree.0.join("include/f0.hpp");
-    let runner = KeyedTidyRunner::for_tu_range(&tree, 33, &h0, None);
-    (tree, detector, slop, baselines, f0, runner)
+struct TuBaselineFixture {
+    tree: Tree,
+    tu_count: usize,
+    detector: Ecosystems,
+    slop: ConfiguredSlopAnalyzer,
+    baselines: FileBaselineStore,
+    locator: FsLocator,
+    noop: NoopPorts,
+    f0: PathBuf,
+    h0: PathBuf,
 }
 
-fn setup_32_tu_harness(
-    label: &str,
-) -> (
-    Tree,
-    Ecosystems,
-    ConfiguredSlopAnalyzer,
-    FileBaselineStore,
-    PathBuf,
-    PathBuf,
-) {
-    let clangxx = require_live_clangxx();
-    let tree = build_tu_baseline_project(label, 32, &clangxx.to_string_lossy());
-    let joined_path =
-        std::env::join_paths([tree.0.join("bin"), clangxx.parent().unwrap().to_path_buf()])
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| joined_path.clone())),
+impl TuBaselineFixture {
+    fn new(label: &str, tu_count: usize, live_clangxx: bool) -> Self {
+        let (compiler, path_env) = if live_clangxx {
+            let clangxx = require_live_clangxx();
+            let dir = clangxx.parent().unwrap().to_path_buf();
+            (clangxx.to_string_lossy().into_owned(), Some(dir))
+        } else {
+            ("clang++".into(), None)
+        };
+        let tree = build_tu_baseline_project(label, tu_count, &compiler);
+        let joined_path = match path_env {
+            Some(dir) => std::env::join_paths([tree.0.join("bin"), dir])
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            None => tree.0.join("bin").to_string_lossy().into_owned(),
+        };
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            Host {
+                var: Box::new(move |k| (k == "PATH").then(|| joined_path.clone())),
+                windows: cfg!(windows),
+            },
+        );
+        let slop = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
             windows: cfg!(windows),
-        },
-    );
-    let slop = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(|_| None),
-        windows: cfg!(windows),
-    });
-    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-    let f0 = tree.0.join("src/f0.cpp");
-    let h0 = tree.0.join("include/f0.hpp");
-    (tree, detector, slop, baselines, f0, h0)
+        });
+        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+        let f0 = tree.0.join("src/f0.cpp");
+        let h0 = tree.0.join("include/f0.hpp");
+        Self {
+            tree,
+            tu_count,
+            detector,
+            slop,
+            baselines,
+            locator: FsLocator::with_home(None),
+            noop: NoopPorts,
+            f0,
+            h0,
+        }
+    }
+
+    fn runner(&self, extra_header_line: Option<u32>) -> KeyedTidyRunner {
+        KeyedTidyRunner::for_tu_range(&self.tree, self.tu_count, &self.h0, extra_header_line)
+    }
+
+    fn ports<'a>(
+        &'a self,
+        runner: &'a KeyedTidyRunner,
+        changes: &'a SingleLineChanges,
+    ) -> Ports<'a> {
+        Ports {
+            locator: &self.locator,
+            detector: &self.detector,
+            runner,
+            changes,
+            hasher: &self.noop,
+            baselines: &self.baselines,
+            spawner: &self.noop,
+            statuses: &self.noop,
+            slop: &self.slop,
+        }
+    }
+
+    fn compute_claimed_baseline(&self, session: &str) {
+        let runner = self.runner(None);
+        let changes = SingleLineChanges {
+            files: vec![self.f0.clone()],
+            line: 1,
+        };
+        self.baselines.begin(&self.tree.0, session).unwrap();
+        let claim = self
+            .baselines
+            .claim(&self.tree.0, session)
+            .unwrap()
+            .unwrap();
+        ComputeBaseline::new(self.ports(&runner, &changes))
+            .run_claimed(&self.tree.0, session, Some(&claim.generation))
+            .unwrap();
+    }
+
+    fn compute_baseline(&self, session: &str) {
+        let runner = self.runner(None);
+        let changes = SingleLineChanges {
+            files: vec![self.f0.clone(), self.h0.clone()],
+            line: 1,
+        };
+        ComputeBaseline::new(self.ports(&runner, &changes))
+            .run(&self.tree.0, session)
+            .unwrap();
+    }
+
+    fn run_edit(&self, session: &str) -> Outcome {
+        let runner = self.runner(None);
+        let changes = SingleLineChanges {
+            files: vec![self.f0.clone()],
+            line: 1,
+        };
+        CheckEdit::new(self.ports(&runner, &changes), 20)
+            .run(&EditRequest::new(&self.f0, &self.tree.0).with_session(Some(session.into())))
+    }
+
+    fn run_stop(&self, session: &str, extra_header_line: Option<u32>) -> (Outcome, usize) {
+        let runner = self.runner(extra_header_line);
+        let changes = SingleLineChanges {
+            files: vec![self.f0.clone(), self.h0.clone()],
+            line: 1,
+        };
+        let outcome = CheckSession::new(self.ports(&runner, &changes), 20)
+            .run(&StopRequest::new(&self.tree.0).with_session(Some(session.into())));
+        let calls = runner.calls.borrow().len();
+        (outcome, calls)
+    }
 }
 
 #[test]
 fn baseline_at_33_tus_skips_clang_tidy_and_keeps_slop_snapshot() {
-    let (tree, detector, slop, baselines, f0, runner) = setup_33_tu_harness("tu-33-cov");
-    let locator = FsLocator::with_home(None);
-    let changes = SingleLineChanges {
-        files: vec![f0],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-    baselines.begin(&tree.0, "s33").unwrap();
-    let claim = baselines.claim(&tree.0, "s33").unwrap().unwrap();
+    let fx = TuBaselineFixture::new("tu-33-cov", 33, false);
 
-    ComputeBaseline::new(ports)
-        .run_claimed(&tree.0, "s33", Some(&claim.generation))
-        .unwrap();
+    fx.compute_claimed_baseline("s33");
 
-    let BaselineState::Ready(base) = baselines.state(&tree.0, "s33") else {
+    let BaselineState::Ready(base) = fx.baselines.state(&fx.tree.0, "s33") else {
         panic!("expected ready baseline with slop snapshot at 33 TUs");
     };
     assert!(!base.covers_kind(CheckKind::Lint));
@@ -222,32 +266,10 @@ fn baseline_at_33_tus_skips_clang_tidy_and_keeps_slop_snapshot() {
 
 #[test]
 fn edit_after_33_tu_baseline_uses_changed_lines_and_passes_clean_line() {
-    let (tree, detector, slop, baselines, f0, runner) = setup_33_tu_harness("tu-33-edit");
-    let locator = FsLocator::with_home(None);
-    let changes = SingleLineChanges {
-        files: vec![f0.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-    baselines.begin(&tree.0, "s33").unwrap();
-    let claim = baselines.claim(&tree.0, "s33").unwrap().unwrap();
-    ComputeBaseline::new(ports)
-        .run_claimed(&tree.0, "s33", Some(&claim.generation))
-        .unwrap();
+    let fx = TuBaselineFixture::new("tu-33-edit", 33, false);
+    fx.compute_claimed_baseline("s33");
 
-    let edit = CheckEdit::new(ports, 20)
-        .run(&EditRequest::new(&f0, &tree.0).with_session(Some("s33".into())));
+    let edit = fx.run_edit("s33");
 
     assert_eq!(edit.verdict, Verdict::Pass);
 }
@@ -255,29 +277,11 @@ fn edit_after_33_tu_baseline_uses_changed_lines_and_passes_clean_line() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_baseline_at_32_tus_covers_lint() {
-    let (tree, detector, slop, baselines, f0, h0) = setup_32_tu_harness("tu-32-cov");
-    let locator = FsLocator::with_home(None);
-    let changes = SingleLineChanges {
-        files: vec![f0, h0.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let runner = KeyedTidyRunner::for_tu_range(&tree, 32, &h0, None);
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
+    let fx = TuBaselineFixture::new("tu-32-cov", 32, true);
 
-    ComputeBaseline::new(ports).run(&tree.0, "s32").unwrap();
+    fx.compute_baseline("s32");
 
-    let BaselineState::Ready(base) = baselines.state(&tree.0, "s32") else {
+    let BaselineState::Ready(base) = fx.baselines.state(&fx.tree.0, "s32") else {
         panic!("expected ready baseline at 32 TUs");
     };
     assert!(base.covers_kind(CheckKind::Lint));
@@ -286,74 +290,22 @@ fn real_baseline_at_32_tus_covers_lint() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_stop_at_32_tus_dedups_source_and_header_against_baseline() {
-    let (tree, detector, slop, baselines, f0, h0) = setup_32_tu_harness("tu-32-dedup");
-    let locator = FsLocator::with_home(None);
-    let changes = SingleLineChanges {
-        files: vec![f0, h0.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let base_runner = KeyedTidyRunner::for_tu_range(&tree, 32, &h0, None);
-    let base_ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &base_runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-    ComputeBaseline::new(base_ports)
-        .run(&tree.0, "s32")
-        .unwrap();
+    let fx = TuBaselineFixture::new("tu-32-dedup", 32, true);
+    fx.compute_baseline("s32");
 
-    let stop_runner = KeyedTidyRunner::for_tu_range(&tree, 32, &h0, None);
-    let stop_ports = Ports {
-        runner: &stop_runner,
-        ..base_ports
-    };
-    let stop_clean = CheckSession::new(stop_ports, 20)
-        .run(&StopRequest::new(&tree.0).with_session(Some("s32".into())));
+    let (stop_clean, call_count) = fx.run_stop("s32", None);
 
-    assert_eq!(stop_runner.calls.borrow().len(), 1);
+    assert_eq!(call_count, 1);
     assert_eq!(stop_clean.verdict, Verdict::Pass);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_stop_at_32_tus_reports_new_header_warning_beyond_baseline() {
-    let (tree, detector, slop, baselines, f0, h0) = setup_32_tu_harness("tu-32-new");
-    let locator = FsLocator::with_home(None);
-    let changes = SingleLineChanges {
-        files: vec![f0, h0.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let base_runner = KeyedTidyRunner::for_tu_range(&tree, 32, &h0, None);
-    let base_ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &base_runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-    ComputeBaseline::new(base_ports)
-        .run(&tree.0, "s32")
-        .unwrap();
+    let fx = TuBaselineFixture::new("tu-32-new", 32, true);
+    fx.compute_baseline("s32");
 
-    let new_runner = KeyedTidyRunner::for_tu_range(&tree, 32, &h0, Some(15));
-    let new_ports = Ports {
-        runner: &new_runner,
-        ..base_ports
-    };
-    let stop_new = CheckSession::new(new_ports, 20)
-        .run(&StopRequest::new(&tree.0).with_session(Some("s32".into())));
+    let (stop_new, _) = fx.run_stop("s32", Some(15));
 
     assert!(matches!(
         stop_new.verdict,

@@ -5,9 +5,8 @@
 //! `-M -MT probe -MF -`. Any probe failure, missing compile command, or budget exhaustion fails
 //! closed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use hookah_application::error::PortError;
@@ -20,7 +19,8 @@ use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
 use super::{
-    has_drive_prefix, is_make_ascii_whitespace, join_make_continuations, split_make_dep_words,
+    has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
+    latest_symlink_change_along, split_make_dep_words,
 };
 
 const MAX_SUSPECT_PROBES: usize = 32;
@@ -45,7 +45,7 @@ pub(super) struct ObjectProbeRequest<'a> {
     pub(super) input: &'a Path,
     pub(super) input_key: &'a Path,
     pub(super) input_mtime: SystemTime,
-    pub(super) historical_deps: Option<&'a BTreeSet<PathBuf>>,
+    pub(super) historical_deps: Option<&'a BTreeMap<PathBuf, Vec<PathBuf>>>,
     pub(super) test_name: &'a str,
 }
 
@@ -244,7 +244,7 @@ fn evaluate_probe_match(
     let collapsed_alias = req.historical_deps.is_some_and(|hist| {
         entries
             .iter()
-            .any(|entry| hist.contains(&entry.lexical_key))
+            .any(|entry| hist.contains_key(&entry.lexical_key))
     });
     let effective_time = entries
         .iter()
@@ -293,7 +293,7 @@ fn parse_dep_probe_output(
             })?;
             let entry = ProbeDepEntry {
                 lexical_key: canonical_key(&normalize(&candidate)),
-                symlink_mtime: latest_symlink_mtime_along(&candidate),
+                symlink_mtime: latest_symlink_change_along(&candidate),
             };
             deps.entry(canonical_key_from_canonical(canon))
                 .or_default()
@@ -304,24 +304,6 @@ fn parse_dep_probe_output(
         return Err("compiler -M output produced no resolved dependencies".into());
     }
     Ok(deps)
-}
-
-fn latest_symlink_mtime_along(path: &Path) -> Option<SystemTime> {
-    let mut cur = PathBuf::new();
-    let mut latest: Option<SystemTime> = None;
-    for comp in path.components() {
-        cur.push(comp);
-        if !matches!(comp, Component::Normal(_)) {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-            && let Ok(mt) = meta.modified()
-        {
-            latest = Some(latest.map_or(mt, |prev| prev.max(mt)));
-        }
-    }
-    latest
 }
 
 fn split_probe_colon(line: &str) -> Option<(&str, &str)> {

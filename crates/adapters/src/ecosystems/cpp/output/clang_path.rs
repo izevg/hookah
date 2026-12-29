@@ -29,6 +29,21 @@ pub(super) fn candidate_path_rank(
     CandidateRank::Unverified
 }
 
+pub(super) fn raw_path_exists_on_disk(project_root: &Path, cwd: &Path, raw_path: &str) -> bool {
+    let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
+    abs_diag.is_file() || dunce::canonicalize(&abs_diag).is_ok_and(|canon| canon.is_file())
+}
+
+pub(super) fn prefers_candidate(
+    cand: (CandidateRank, bool, usize),
+    best: (CandidateRank, bool, usize),
+) -> bool {
+    if cand.0 != best.0 {
+        return cand.0 > best.0;
+    }
+    cand.0 >= CandidateRank::ExistingFile && cand.1 && (!best.1 || cand.2 > best.2)
+}
+
 pub(super) fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
     raw_path.starts_with(char::is_whitespace)
         || raw_path.starts_with(['^', '~'])

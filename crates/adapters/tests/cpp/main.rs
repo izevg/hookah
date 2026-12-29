@@ -577,36 +577,119 @@ names = ["A.Works"]
     assert!(single_audit.files[0].is_test);
 }
 
-#[test]
-fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
-    use std::cell::RefCell;
+struct UnusedRunner;
+impl CheckRunner for UnusedRunner {
+    fn run(
+        &self,
+        _: &CommandSpec,
+        _: &[String],
+    ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+        Ok(hookah_application::ports::ProcessOutput::default())
+    }
+}
 
-    use hookah_adapters::config::env::Host;
+struct RecordingPolyscan {
+    calls: std::cell::RefCell<Vec<Vec<String>>>,
+}
+impl RecordingPolyscan {
+    fn new() -> Self {
+        Self {
+            calls: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+}
+impl CheckRunner for RecordingPolyscan {
+    fn run(
+        &self,
+        spec: &CommandSpec,
+        targets: &[String],
+    ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+        self.calls.borrow_mut().push(spec.expand_args(targets));
+        Ok(hookah_application::ports::ProcessOutput {
+            exit_code: Some(0),
+            stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        })
+    }
+}
+
+fn host_with_bin_dir(tree: &Tree) -> hookah_adapters::config::env::Host {
+    let dir = tree.0.join("bin").to_string_lossy().into_owned();
+    hookah_adapters::config::env::Host {
+        var: Box::new(move |k| (k == "PATH").then(|| dir.clone())),
+        windows: cfg!(windows),
+    }
+}
+
+fn empty_test_host() -> hookah_adapters::config::env::Host {
+    hookah_adapters::config::env::Host {
+        var: Box::new(|_| None),
+        windows: cfg!(windows),
+    }
+}
+
+fn run_polyscan_modes(
+    tree: &Tree,
+    changed_files: Vec<PathBuf>,
+    include_stop: bool,
+    session_id: &str,
+) -> Vec<Vec<String>> {
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
+    use hookah_adapters::store::baseline::FileBaselineStore;
     use hookah_application::usecases::baseline::ComputeBaseline;
     use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
 
-    struct RecordingRunner {
-        calls: RefCell<Vec<Vec<String>>>,
+    let _ = tree.bin("polyscan");
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        host_with_bin_dir(tree),
+    );
+    let slop = ConfiguredSlopAnalyzer::new(host_with_bin_dir(tree));
+    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges {
+        files: changed_files,
+    };
+    let noop = NoopPorts;
+    let runner = RecordingPolyscan::new();
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &baselines,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &slop,
+    };
+    let _ = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    let _ = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            changed: true,
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    if include_stop {
+        CheckSession::new(ports, 20).run(&StopRequest::new(&tree.0));
     }
-    impl CheckRunner for RecordingRunner {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            self.calls.borrow_mut().push(spec.expand_args(targets));
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
+    ComputeBaseline::new(ports)
+        .run(&tree.0, session_id)
+        .unwrap();
+    runner.calls.into_inner()
+}
 
+#[test]
+fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
     let tree = Tree::new("polyscan-cpp-filter");
     tree.write("CMakeLists.txt", "project(mixed)\n");
     tree.write("polyscan.toml", "[thresholds]\n");
@@ -621,74 +704,26 @@ fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
         "template<class T> T f(T x) { return x; }\n",
     );
     let js_file = tree.write("src/app.js", "export function app() { return 3; }\n");
-    let _ = tree.bin("polyscan");
-    let bin_dir = tree.0.join("bin").to_string_lossy().into_owned();
-    let bin_dir2 = bin_dir.clone();
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| bin_dir.clone())),
-            windows: cfg!(windows),
-        },
+
+    let calls = run_polyscan_modes(
+        &tree,
+        vec![cpp_file, c_file, tpp_file, js_file],
+        false,
+        "sess-poly",
     );
-    let slop = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(move |k| (k == "PATH").then(|| bin_dir2.clone())),
-        windows: cfg!(windows),
-    });
-    let locator = FsLocator::with_home(None);
-    let changes = StaticChanges {
-        files: vec![cpp_file, c_file, tpp_file, js_file],
-    };
-    let noop = NoopPorts;
-    let runner = RecordingRunner {
-        calls: RefCell::new(Vec::new()),
-    };
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
 
-    let _ = AuditSlop::new(ports)
-        .run(&SlopRequest {
-            root: tree.0.clone(),
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    let _ = AuditSlop::new(ports)
-        .run(&SlopRequest {
-            root: tree.0.clone(),
-            changed: true,
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    ComputeBaseline::new(ports)
-        .run(&tree.0, "sess-poly")
-        .unwrap();
-
-    let calls = runner.calls.borrow();
     assert_eq!(calls.len(), 3, "unexpected Polyscan calls: {calls:?}");
-    for call in calls.iter() {
-        let normalized: Vec<String> = call.iter().map(|a| a.replace('\\', "/")).collect();
-        assert!(
-            normalized.ends_with(&["src/a.cpp".to_owned()]),
-            "expected trailing src/a.cpp, got {normalized:?}"
-        );
-        assert!(
-            !normalized.iter().any(|a| {
-                a.ends_with(".c") || a.ends_with(".tpp") || a.ends_with(".js") || a == "."
-            }),
-            "unrelated or unbounded arg leaked to Polyscan: {normalized:?}"
-        );
-    }
+    assert!(calls.iter().all(|call| {
+        let norm: Vec<String> = call.iter().map(|a| a.replace('\\', "/")).collect();
+        norm.ends_with(&["src/a.cpp".to_owned()])
+            && !norm
+                .iter()
+                .any(|a| a.ends_with(".c") || a.ends_with(".tpp") || a.ends_with(".js") || a == ".")
+    }));
+}
 
-    // Generated-only tree under configured build_dir must suppress Polyscan completely.
+#[test]
+fn polyscan_is_suppressed_on_generated_only_cpp_tree() {
     let gen_tree = Tree::new("polyscan-gen-only");
     gen_tree.write("CMakeLists.txt", "project(genonly)\n");
     gen_tree.write("polyscan.toml", "[thresholds]\n");
@@ -697,57 +732,12 @@ fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
         "[cpp]\nbuild_dir = \"generated/obj\"\n[slop]\nmode = \"warn\"\n[slop.external]\nenabled = true\nengines = [\"polyscan\"]\n",
     );
     let gen_cpp = gen_tree.write("generated/obj/a.cpp", "int g() { return 1; }\n");
-    let _ = gen_tree.bin("polyscan");
-    let gen_bin = gen_tree.0.join("bin").to_string_lossy().into_owned();
-    let gen_bin2 = gen_bin.clone();
-    let gen_det = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| gen_bin.clone())),
-            windows: cfg!(windows),
-        },
-    );
-    let gen_slop = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(move |k| (k == "PATH").then(|| gen_bin2.clone())),
-        windows: cfg!(windows),
-    });
-    let gen_changes = StaticChanges {
-        files: vec![gen_cpp],
-    };
-    let gen_runner = RecordingRunner {
-        calls: RefCell::new(Vec::new()),
-    };
-    let gen_ports = Ports {
-        locator: &locator,
-        detector: &gen_det,
-        runner: &gen_runner,
-        changes: &gen_changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &gen_slop,
-    };
-    let _ = AuditSlop::new(gen_ports)
-        .run(&SlopRequest {
-            root: gen_tree.0.clone(),
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    let _ = AuditSlop::new(gen_ports)
-        .run(&SlopRequest {
-            root: gen_tree.0.clone(),
-            changed: true,
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    ComputeBaseline::new(gen_ports)
-        .run(&gen_tree.0, "sess-gen")
-        .unwrap();
+
+    let calls = run_polyscan_modes(&gen_tree, vec![gen_cpp], false, "sess-gen");
+
     assert!(
-        gen_runner.calls.borrow().is_empty(),
-        "expected zero Polyscan calls on generated-only tree, got: {:?}",
-        gen_runner.calls.borrow()
+        calls.is_empty(),
+        "expected zero Polyscan calls on generated-only tree, got: {calls:?}"
     );
 }
 
@@ -873,34 +863,21 @@ fn missing_then_restored_database_marks_lint_uncovered_until_complete_baseline()
     assert_eq!(edit.verdict, Verdict::Pass);
 }
 
-#[test]
-fn parent_audits_preserve_nested_project_explicit_test_roles_same_and_mixed_ecosystems() {
-    use hookah_adapters::config::env::Host;
+fn assert_nested_child_explicit_test_role(
+    label: &str,
+    parent_manifest: &str,
+    parent_content: &str,
+) {
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
 
-    struct UnusedRunner;
-    impl CheckRunner for UnusedRunner {
-        fn run(
-            &self,
-            _: &CommandSpec,
-            _: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            Ok(hookah_application::ports::ProcessOutput::default())
-        }
-    }
-
-    for (label, parent_manifest, parent_content) in [
-        ("same-cmake", "CMakeLists.txt", "project(parent)\n"),
-        ("mixed-node", "package.json", "{ \"name\": \"parent\" }\n"),
-    ] {
-        let tree = Tree::new(label);
-        tree.write(parent_manifest, parent_content);
-        tree.write("child/CMakeLists.txt", "project(child)\n");
-        tree.write(
-            "child/.hookah.toml",
-            r#"
+    let tree = Tree::new(label);
+    tree.write(parent_manifest, parent_content);
+    tree.write("child/CMakeLists.txt", "project(child)\n");
+    tree.write(
+        "child/.hookah.toml",
+        r#"
 [slop]
 mode = "warn"
 [cpp]
@@ -911,101 +888,147 @@ test_sources = ["a.cpp"]
 target = "a_unit"
 names = ["A.Works"]
 "#,
-        );
-        tree.write("child/prod.cpp", "int prod() { return 1; }\n");
-        let child_test = tree.write("child/a.cpp", "int main() { return 0; }\n");
+    );
+    tree.write("child/prod.cpp", "int prod() { return 1; }\n");
+    let child_test = tree.write("child/a.cpp", "int main() { return 0; }\n");
 
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            Host {
-                var: Box::new(|_| None),
-                windows: cfg!(windows),
-            },
-        );
-        let slop = ConfiguredSlopAnalyzer::new(Host {
-            var: Box::new(|_| None),
-            windows: cfg!(windows),
-        });
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges {
-            files: vec![child_test],
-        };
-        let noop = NoopPorts;
-        let runner = UnusedRunner;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &slop,
-        };
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        empty_test_host(),
+    );
+    let slop = ConfiguredSlopAnalyzer::new(empty_test_host());
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges {
+        files: vec![child_test],
+    };
+    let noop = NoopPorts;
+    let runner = UnusedRunner;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &slop,
+    };
 
-        let full = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        let changed = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                changed: true,
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        let single = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                paths: vec![PathBuf::from("child/a.cpp")],
-                ..SlopRequest::default()
-            })
-            .unwrap();
+    let full = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    let changed = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            changed: true,
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    let single = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            paths: vec![PathBuf::from("child/a.cpp")],
+            ..SlopRequest::default()
+        })
+        .unwrap();
 
-        let full_a = full
-            .files
-            .iter()
-            .find(|f| f.path == Path::new("child/a.cpp"))
-            .unwrap();
-        let full_prod = full
-            .files
-            .iter()
-            .find(|f| f.path == Path::new("child/prod.cpp"))
-            .unwrap();
-        let changed_a = changed
-            .files
-            .iter()
-            .find(|f| f.path == Path::new("child/a.cpp"))
-            .unwrap();
+    let full_a = full
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("child/a.cpp"))
+        .unwrap();
+    let full_prod = full
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("child/prod.cpp"))
+        .unwrap();
+    let changed_a = changed
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("child/a.cpp"))
+        .unwrap();
 
-        assert!(full_a.is_test, "{label}: full audit lost child test role");
-        assert!(!full_prod.is_test, "{label}: prod misclassified");
-        assert!(
-            changed_a.is_test,
-            "{label}: changed audit lost child test role"
-        );
-        assert!(
-            single.files[0].is_test,
-            "{label}: single-file audit lost child test role"
-        );
-    }
+    assert!(full_a.is_test, "{label}: full audit lost child test role");
+    assert!(!full_prod.is_test, "{label}: prod misclassified");
+    assert!(
+        changed_a.is_test,
+        "{label}: changed audit lost child test role"
+    );
+    assert!(
+        single.files[0].is_test,
+        "{label}: single-file audit lost child test role"
+    );
 }
 
 #[test]
-fn explicit_test_sources_drive_role_dependent_behavior_in_edit_stop_and_baseline() {
+fn parent_audits_preserve_nested_project_explicit_test_roles_same_ecosystem() {
+    assert_nested_child_explicit_test_role("same-cmake", "CMakeLists.txt", "project(parent)\n");
+}
+
+#[test]
+fn parent_audits_preserve_nested_project_explicit_test_roles_mixed_ecosystem() {
+    assert_nested_child_explicit_test_role(
+        "mixed-node",
+        "package.json",
+        "{ \"name\": \"parent\" }\n",
+    );
+}
+
+struct EditRoleObserver {
+    inner: hookah_adapters::slop::ConfiguredSlopAnalyzer,
+    observed_is_test: std::cell::RefCell<Option<bool>>,
+}
+impl SlopAnalyzer for EditRoleObserver {
+    fn config_for(&self, project: &Project) -> SlopConfig {
+        self.inner.config_for(project)
+    }
+    fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
+        self.inner.resolve_target(root, path)
+    }
+    fn analyze_file(
+        &self,
+        project: &Project,
+        path: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<FileSlop, PortError> {
+        *self.observed_is_test.borrow_mut() = Some(is_test);
+        let mut file = self.inner.analyze_file(project, path, is_test, config)?;
+        if !is_test {
+            file.findings.push(hookah_domain::slop::warning(
+                Path::new("src/a.cpp"),
+                1,
+                "slop/prod-only-check",
+                "production role observed",
+            ));
+        }
+        Ok(file)
+    }
+    fn analyze_project(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<ProjectSlop, PortError> {
+        self.inner.analyze_project(project, config)
+    }
+}
+
+fn run_explicit_role_case(
+    label: &str,
+    declare_test_source: bool,
+) -> (bool, Option<bool>, bool, usize) {
     use std::cell::RefCell;
 
-    use hookah_adapters::config::env::Host;
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_adapters::store::baseline::FileBaselineStore;
     use hookah_application::usecases::baseline::ComputeBaseline;
     use hookah_application::usecases::check_edit::CheckEdit;
     use hookah_application::usecases::request::EditRequest;
-    use hookah_domain::slop::warning;
 
     let duplicated_body = concat!(
         "int compute(int x, int y, int z) {\n",
@@ -1026,12 +1049,10 @@ fn explicit_test_sources_drive_role_dependent_behavior_in_edit_stop_and_baseline
         "  return arr[0] + arr[1] * 2 - arr[2] + arr[3];\n",
         "}\n",
     );
-
-    let make_tree = |label: &str, declare_test_source: bool| {
-        let tree = Tree::new(label);
-        tree.write("CMakeLists.txt", "project(roles)\n");
-        let mapping = if declare_test_source {
-            r#"
+    let tree = Tree::new(label);
+    tree.write("CMakeLists.txt", "project(roles)\n");
+    let mapping = if declare_test_source {
+        r#"
 [cpp]
 tests = "ctest"
 [[cpp.test]]
@@ -1040,154 +1061,93 @@ test_sources = ["src/a.cpp"]
 target = "a_unit"
 names = ["A.Works"]
 "#
-        } else {
-            ""
-        };
-        tree.write(
-            ".hookah.toml",
-            &format!("[slop]\nmode = \"block\"\n{mapping}"),
-        );
-        tree.write("src/prod.cpp", duplicated_body);
-        let a = tree.write("src/a.cpp", duplicated_body);
-        (tree, a)
+    } else {
+        ""
     };
+    tree.write(
+        ".hookah.toml",
+        &format!("[slop]\nmode = \"block\"\n{mapping}"),
+    );
+    tree.write("src/prod.cpp", duplicated_body);
+    let a = tree.write("src/a.cpp", duplicated_body);
 
-    struct UnusedRunner;
-    impl CheckRunner for UnusedRunner {
-        fn run(
-            &self,
-            _: &CommandSpec,
-            _: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            Ok(hookah_application::ports::ProcessOutput::default())
-        }
-    }
-
-    // Dedicated SlopAnalyzer wrapper for CheckEdit that delegates to ConfiguredSlopAnalyzer,
-    // records the exact `is_test` role computed by CheckEdit -> Ecosystems::classify, and emits a
-    // visible production-only finding when `!is_test` so CheckEdit's verdict reflects the role.
-    struct EditRoleObserver {
-        inner: ConfiguredSlopAnalyzer,
-        observed_is_test: RefCell<Option<bool>>,
-    }
-    impl SlopAnalyzer for EditRoleObserver {
-        fn config_for(&self, project: &Project) -> SlopConfig {
-            self.inner.config_for(project)
-        }
-        fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
-            self.inner.resolve_target(root, path)
-        }
-        fn analyze_file(
-            &self,
-            project: &Project,
-            path: &Path,
-            is_test: bool,
-            config: &SlopConfig,
-        ) -> Result<FileSlop, PortError> {
-            *self.observed_is_test.borrow_mut() = Some(is_test);
-            let mut file = self.inner.analyze_file(project, path, is_test, config)?;
-            if !is_test {
-                file.findings.push(warning(
-                    Path::new("src/a.cpp"),
-                    1,
-                    "slop/prod-only-check",
-                    "production role observed",
-                ));
-            }
-            Ok(file)
-        }
-        fn analyze_project(
-            &self,
-            project: &Project,
-            config: &SlopConfig,
-        ) -> Result<ProjectSlop, PortError> {
-            self.inner.analyze_project(project, config)
-        }
-    }
-
-    let run_all = |label: &str, declare_test_source: bool| {
-        let (tree, a) = make_tree(label, declare_test_source);
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            Host {
-                var: Box::new(|_| None),
-                windows: cfg!(windows),
-            },
-        );
-        let slop_real = ConfiguredSlopAnalyzer::new(Host {
-            var: Box::new(|_| None),
-            windows: cfg!(windows),
-        });
-        let edit_observer = EditRoleObserver {
-            inner: ConfiguredSlopAnalyzer::new(Host {
-                var: Box::new(|_| None),
-                windows: cfg!(windows),
-            }),
-            observed_is_test: RefCell::new(None),
-        };
-        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges {
-            files: vec![a.clone()],
-        };
-        let noop = NoopPorts;
-        let runner = UnusedRunner;
-        let edit_ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &baselines,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &edit_observer,
-        };
-        let real_ports = Ports {
-            slop: &slop_real,
-            ..edit_ports
-        };
-        let edit = CheckEdit::new(edit_ports, 20).run(&EditRequest::new(&a, &tree.0));
-        let edit_is_test = *edit_observer.observed_is_test.borrow();
-        let stop = CheckSession::new(real_ports, 20).run(&StopRequest::new(&tree.0));
-        ComputeBaseline::new(real_ports)
-            .run(&tree.0, "s-role")
-            .unwrap();
-        let BaselineState::Ready(base) = baselines.state(&tree.0, "s-role") else {
-            panic!("expected ready baseline");
-        };
-        let base_dup_count = base
-            .counts()
-            .filter(|(fp, _)| fp.as_str().contains("slop/duplication"))
-            .count();
-        let edit_has_prod_finding = edit.notices.iter().any(|notice| {
-            matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/prod-only-check"))
-        });
-        let stop_has_dup_advisory = stop.notices.iter().any(|notice| {
-            matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/duplication"))
-        });
-        (
-            edit_has_prod_finding,
-            edit_is_test,
-            stop_has_dup_advisory,
-            base_dup_count,
-        )
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        empty_test_host(),
+    );
+    let slop_real = ConfiguredSlopAnalyzer::new(empty_test_host());
+    let edit_observer = EditRoleObserver {
+        inner: ConfiguredSlopAnalyzer::new(empty_test_host()),
+        observed_is_test: RefCell::new(None),
     };
+    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges {
+        files: vec![a.clone()],
+    };
+    let noop = NoopPorts;
+    let runner = UnusedRunner;
+    let edit_ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &baselines,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &edit_observer,
+    };
+    let real_ports = Ports {
+        slop: &slop_real,
+        ..edit_ports
+    };
+    let edit = CheckEdit::new(edit_ports, 20).run(&EditRequest::new(&a, &tree.0));
+    let edit_is_test = *edit_observer.observed_is_test.borrow();
+    let stop = CheckSession::new(real_ports, 20).run(&StopRequest::new(&tree.0));
+    ComputeBaseline::new(real_ports)
+        .run(&tree.0, "s-role")
+        .unwrap();
+    let BaselineState::Ready(base) = baselines.state(&tree.0, "s-role") else {
+        panic!("expected ready baseline");
+    };
+    let base_dup_count = base
+        .counts()
+        .filter(|(fp, _)| fp.as_str().contains("slop/duplication"))
+        .count();
+    let edit_has_prod_finding = edit.notices.iter().any(|notice| {
+        matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/prod-only-check"))
+    });
+    let stop_has_dup_advisory = stop.notices.iter().any(|notice| {
+        matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/duplication"))
+    });
+    (
+        edit_has_prod_finding,
+        edit_is_test,
+        stop_has_dup_advisory,
+        base_dup_count,
+    )
+}
 
+#[test]
+fn explicit_test_sources_undeclared_file_runs_with_production_role() {
     let (edit_as_prod, edit_flag_prod, stop_adv_prod, base_dup_prod) =
-        run_all("role-as-prod", false);
-    let (edit_as_test, edit_flag_test, stop_adv_test, base_dup_test) =
-        run_all("role-as-test", true);
+        run_explicit_role_case("role-as-prod", false);
 
     assert_eq!(edit_flag_prod, Some(false));
     assert!(edit_as_prod);
+    assert!(stop_adv_prod);
+    assert!(base_dup_prod > 0);
+}
+
+#[test]
+fn explicit_test_sources_declared_file_runs_with_test_role() {
+    let (edit_as_test, edit_flag_test, stop_adv_test, base_dup_test) =
+        run_explicit_role_case("role-as-test", true);
+
     assert_eq!(edit_flag_test, Some(true));
     assert!(!edit_as_test);
-
-    assert!(stop_adv_prod);
     assert!(!stop_adv_test);
-
-    assert!(base_dup_prod > 0);
     assert_eq!(base_dup_test, 0);
 }
 
@@ -1265,32 +1225,18 @@ fn slop_audit_handles_utf8_comments_headers_and_spliced_literals_end_to_end() {
     assert_eq!(audit.files.len(), 2);
 }
 
-#[test]
-fn colocated_package_json_and_cmake_role_classification_independent_of_sibling_order() {
-    use hookah_adapters::config::env::Host;
+fn assert_colocated_role_classification(label: &str, js_name: &str) {
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
 
-    struct UnusedRunner;
-    impl CheckRunner for UnusedRunner {
-        fn run(
-            &self,
-            _: &CommandSpec,
-            _: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            Ok(hookah_application::ports::ProcessOutput::default())
-        }
-    }
-
-    for (label, js_name) in [("r3-m8-ajs", "a.js"), ("r3-m8-zjs", "z.js")] {
-        let tree = Tree::new(label);
-        tree.write("package.json", "{}\n");
-        tree.write("sub/package.json", "{}\n");
-        tree.write("sub/CMakeLists.txt", "project(sub)\n");
-        tree.write(
-            "sub/.hookah.toml",
-            r#"
+    let tree = Tree::new(label);
+    tree.write("package.json", "{}\n");
+    tree.write("sub/package.json", "{}\n");
+    tree.write("sub/CMakeLists.txt", "project(sub)\n");
+    tree.write(
+        "sub/.hookah.toml",
+        r#"
 [cpp]
 tests = "ctest"
 [[cpp.test]]
@@ -1299,214 +1245,161 @@ test_sources = ["t.cpp"]
 target = "t_unit"
 names = ["T.Runs"]
 "#,
-        );
-        let js_file = tree.write(
-            &format!("sub/{js_name}"),
-            "export function f() { return 1; }\n",
-        );
-        let cpp_test = tree.write("sub/t.cpp", "int check() { return 0; }\n");
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            Host {
-                var: Box::new(|_| None),
-                windows: cfg!(windows),
-            },
-        );
-        let slop = ConfiguredSlopAnalyzer::new(Host {
-            var: Box::new(|_| None),
-            windows: cfg!(windows),
-        });
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges {
-            files: vec![js_file, cpp_test],
-        };
-        let noop = NoopPorts;
-        let runner = UnusedRunner;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &slop,
-        };
+    );
+    let js_file = tree.write(
+        &format!("sub/{js_name}"),
+        "export function f() { return 1; }\n",
+    );
+    let cpp_test = tree.write("sub/t.cpp", "int check() { return 0; }\n");
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        empty_test_host(),
+    );
+    let slop = ConfiguredSlopAnalyzer::new(empty_test_host());
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges {
+        files: vec![js_file, cpp_test],
+    };
+    let noop = NoopPorts;
+    let runner = UnusedRunner;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &slop,
+    };
 
-        let full = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        let changed = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                changed: true,
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        let single = AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                paths: vec![PathBuf::from("sub/t.cpp")],
-                ..SlopRequest::default()
-            })
-            .unwrap();
+    let full = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    let changed = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            changed: true,
+            ..SlopRequest::default()
+        })
+        .unwrap();
+    let single = AuditSlop::new(ports)
+        .run(&SlopRequest {
+            root: tree.0.clone(),
+            paths: vec![PathBuf::from("sub/t.cpp")],
+            ..SlopRequest::default()
+        })
+        .unwrap();
 
-        for (mode, audit) in [("full", full), ("changed", changed), ("single", single)] {
-            let row = audit
-                .files
-                .iter()
-                .find(|f| f.path == Path::new("sub/t.cpp"))
-                .unwrap();
-            assert!(
-                row.is_test,
-                "{label} ({mode}): sub/t.cpp must be classified as test regardless of {js_name}"
-            );
-        }
-    }
+    assert!(
+        full.files
+            .iter()
+            .find(|f| f.path == Path::new("sub/t.cpp"))
+            .unwrap()
+            .is_test,
+        "{label} (full): sub/t.cpp must be test"
+    );
+    assert!(
+        changed
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("sub/t.cpp"))
+            .unwrap()
+            .is_test,
+        "{label} (changed): sub/t.cpp must be test"
+    );
+    assert!(
+        single
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("sub/t.cpp"))
+            .unwrap()
+            .is_test,
+        "{label} (single): sub/t.cpp must be test"
+    );
 }
 
 #[test]
-fn colocated_cmake_and_node_root_preserves_node_polyscan_baseline() {
-    use std::cell::RefCell;
+fn colocated_package_json_and_cmake_role_classification_when_js_sorts_first() {
+    assert_colocated_role_classification("r3-m8-ajs", "a.js");
+}
 
-    use hookah_adapters::config::env::Host;
+#[test]
+fn colocated_package_json_and_cmake_role_classification_when_js_sorts_last() {
+    assert_colocated_role_classification("r3-m8-zjs", "z.js");
+}
+
+fn assert_colocated_node_polyscan_baseline(label: &str, cpp_rel: &str) {
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_adapters::store::baseline::FileBaselineStore;
     use hookah_application::usecases::baseline::ComputeBaseline;
 
-    struct RecordingPolyscan {
-        calls: RefCell<Vec<Vec<String>>>,
-    }
-    impl CheckRunner for RecordingPolyscan {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            self.calls.borrow_mut().push(spec.expand_args(targets));
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout: r#"{"summary":{"health_score":100},"findings":[]}"#.into(),
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
+    let tree = Tree::new(label);
+    tree.write("CMakeLists.txt", "project(mixed)\n");
+    tree.write("package.json", "{}\n");
+    tree.write("polyscan.toml", "[thresholds]\n");
+    tree.write(
+        ".hookah.toml",
+        "[cpp]\nbuild_dir = \"generated/obj\"\n[slop]\nmode = \"warn\"\n[slop.external]\nenabled = true\n",
+    );
+    tree.write("app.js", "export function app() { return 1; }\n");
+    tree.write(cpp_rel, "int a() { return 0; }\n");
+    let _ = tree.bin("polyscan");
 
-    let make_polyscan_bin = |tree: &Tree| -> Host {
-        let exe = if cfg!(windows) {
-            "polyscan.exe"
-        } else {
-            "polyscan"
-        };
-        let bin = tree.write(&format!("bin/{exe}"), "");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        #[cfg(not(unix))]
-        drop(bin);
-        let dir = tree.0.join("bin").to_string_lossy().into_owned();
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| dir.clone())),
-            windows: cfg!(windows),
-        }
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        host_with_bin_dir(&tree),
+    );
+    let slop = ConfiguredSlopAnalyzer::new(host_with_bin_dir(&tree));
+    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges { files: vec![] };
+    let noop = NoopPorts;
+    let runner = RecordingPolyscan::new();
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &baselines,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &slop,
     };
 
-    for (label, cpp_rel) in [
-        ("r3-m9-generated", "generated/obj/a.cpp"),
-        ("r3-m9-real", "a.cpp"),
-    ] {
-        let tree = Tree::new(label);
-        tree.write("CMakeLists.txt", "project(mixed)\n");
-        tree.write("package.json", "{}\n");
-        tree.write("polyscan.toml", "[thresholds]\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nbuild_dir = \"generated/obj\"\n[slop]\nmode = \"warn\"\n[slop.external]\nenabled = true\n",
-        );
-        tree.write("app.js", "export function app() { return 1; }\n");
-        tree.write(cpp_rel, "int a() { return 0; }\n");
+    ComputeBaseline::new(ports).run(&tree.0, "s-m9").unwrap();
+    let calls = runner.calls.borrow();
+    assert_eq!(
+        calls.len(),
+        1,
+        "{label}: Node Polyscan baseline must run once, got: {calls:?}"
+    );
+    assert_eq!(
+        calls[0].last().map(String::as_str),
+        Some("."),
+        "{label}: expected whole-project '.' Polyscan baseline covering app.js, got: {:?}",
+        calls[0]
+    );
+}
 
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            make_polyscan_bin(&tree),
-        );
-        let slop = ConfiguredSlopAnalyzer::new(make_polyscan_bin(&tree));
-        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges { files: vec![] };
-        let noop = NoopPorts;
-        let runner = RecordingPolyscan {
-            calls: RefCell::new(Vec::new()),
-        };
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &baselines,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &slop,
-        };
+#[test]
+fn colocated_cmake_and_node_root_preserves_node_polyscan_baseline_with_generated_cpp() {
+    assert_colocated_node_polyscan_baseline("r3-m9-generated", "generated/obj/a.cpp");
+}
 
-        ComputeBaseline::new(ports).run(&tree.0, "s-m9").unwrap();
-        let calls = runner.calls.borrow();
-        assert_eq!(
-            calls.len(),
-            1,
-            "{label}: Node Polyscan baseline must run once, got: {calls:?}"
-        );
-        assert!(
-            calls[0].last().map(String::as_str) == Some("."),
-            "{label}: expected whole-project '.' Polyscan baseline covering app.js, got: {:?}",
-            calls[0]
-        );
-    }
+#[test]
+fn colocated_cmake_and_node_root_preserves_node_polyscan_baseline_with_real_cpp() {
+    assert_colocated_node_polyscan_baseline("r3-m9-real", "a.cpp");
 }
 
 #[test]
 fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_modes() {
-    use std::cell::RefCell;
-
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_application::usecases::baseline::ComputeBaseline;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
-
-    struct RecordingPolyscan {
-        calls: RefCell<Vec<Vec<String>>>,
-    }
-    impl CheckRunner for RecordingPolyscan {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            self.calls.borrow_mut().push(spec.expand_args(targets));
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout: r#"{"summary":{"health_score":100},"findings":[]}"#.into(),
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
-
     let tree = Tree::new("r3-m10-nested");
     tree.write("CMakeLists.txt", "project(parent)\n");
     tree.write("polyscan.toml", "[thresholds]\n");
@@ -1522,89 +1415,16 @@ fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_m
     );
     let child_gen = tree.write("child/generated/obj/a.cpp", "int gen_fn() { return 1; }\n");
 
-    let exe = if cfg!(windows) {
-        "polyscan.exe"
-    } else {
-        "polyscan"
-    };
-    let bin = tree.write(&format!("bin/{exe}"), "");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    #[cfg(not(unix))]
-    drop(bin);
-    let make_host = || {
-        let dir = tree.0.join("bin").to_string_lossy().into_owned();
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| dir.clone())),
-            windows: cfg!(windows),
-        }
-    };
+    let calls = run_polyscan_modes(&tree, vec![parent_a, child_gen], true, "s-m10");
 
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        make_host(),
-    );
-    let slop = ConfiguredSlopAnalyzer::new(make_host());
-    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-    let locator = FsLocator::with_home(None);
-    let changes = StaticChanges {
-        files: vec![parent_a, child_gen],
-    };
-    let noop = NoopPorts;
-    let runner = RecordingPolyscan {
-        calls: RefCell::new(Vec::new()),
-    };
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-
-    // 1. Full audit
-    AuditSlop::new(ports)
-        .run(&SlopRequest {
-            root: tree.0.clone(),
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    // 2. Changed audit
-    AuditSlop::new(ports)
-        .run(&SlopRequest {
-            root: tree.0.clone(),
-            changed: true,
-            ..SlopRequest::default()
-        })
-        .unwrap();
-    // 3. Stop phase
-    CheckSession::new(ports, 20).run(&StopRequest::new(&tree.0));
-    // 4. Parent baseline
-    ComputeBaseline::new(ports).run(&tree.0, "s-m10").unwrap();
-
-    let calls = runner.calls.borrow();
     assert_eq!(
         calls.len(),
         4,
         "expected 4 polyscan calls (full, changed, stop, baseline), got: {calls:?}"
     );
-    for (idx, argv) in calls.iter().enumerate() {
-        assert!(
-            argv.contains(&"a.cpp".to_owned()),
-            "call {idx} missing parent a.cpp: {argv:?}"
-        );
-        assert!(
-            !argv.iter().any(|arg| arg.contains("generated/obj")),
-            "call {idx} leaked child generated/obj/a.cpp: {argv:?}"
-        );
-    }
+    assert!(calls.iter().all(|argv| {
+        argv.contains(&"a.cpp".to_owned()) && !argv.iter().any(|arg| arg.contains("generated/obj"))
+    }));
 }
 
 #[cfg(unix)]
@@ -1765,89 +1585,7 @@ fn real_colocated_node_and_cmake_stop_runs_both_ecosystems_when_js_sorts_last() 
 }
 
 #[test]
-fn polyscan_ownership_matches_fs_locator_for_standalone_child_and_build_fragments() {
-    use std::cell::RefCell;
-
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_application::usecases::baseline::ComputeBaseline;
-    use hookah_application::usecases::slop::{AuditSlop, SlopRequest};
-
-    struct RecordingPolyscan {
-        calls: RefCell<Vec<Vec<String>>>,
-    }
-    impl CheckRunner for RecordingPolyscan {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            self.calls.borrow_mut().push(spec.expand_args(targets));
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
-
-    let run_four_modes = |tree: &Tree, changed_files: Vec<PathBuf>| -> Vec<Vec<String>> {
-        let _ = tree.bin("polyscan");
-        let make_host = || {
-            let dir = tree.0.join("bin").to_string_lossy().into_owned();
-            Host {
-                var: Box::new(move |k| (k == "PATH").then(|| dir.clone())),
-                windows: cfg!(windows),
-            }
-        };
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            make_host(),
-        );
-        let slop = ConfiguredSlopAnalyzer::new(make_host());
-        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges {
-            files: changed_files,
-        };
-        let noop = NoopPorts;
-        let runner = RecordingPolyscan {
-            calls: RefCell::new(Vec::new()),
-        };
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &baselines,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &slop,
-        };
-        AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        AuditSlop::new(ports)
-            .run(&SlopRequest {
-                root: tree.0.clone(),
-                changed: true,
-                ..SlopRequest::default()
-            })
-            .unwrap();
-        CheckSession::new(ports, 20).run(&StopRequest::new(&tree.0));
-        ComputeBaseline::new(ports).run(&tree.0, "s-r4-m8").unwrap();
-        runner.calls.into_inner()
-    };
-
-    // Counterexample 1: standalone child/.hookah.toml with [cpp] build_dir = "generated/obj" (no CMakeLists.txt).
+fn polyscan_ownership_excludes_standalone_child_generated_dir() {
     let standalone = Tree::new("r4-m8-standalone");
     standalone.write("CMakeLists.txt", "project(parent)\n");
     standalone.write("polyscan.toml", "[thresholds]\n");
@@ -1861,24 +1599,17 @@ fn polyscan_ownership_matches_fs_locator_for_standalone_child_and_build_fragment
         "[cpp]\nbuild_dir = \"generated/obj\"\n",
     );
     let child_gen = standalone.write("child/generated/obj/a.cpp", "int g() { return 2; }\n");
-    let standalone_calls = run_four_modes(&standalone, vec![parent_a, child_gen]);
-    assert_eq!(
-        standalone_calls.len(),
-        4,
-        "standalone: {standalone_calls:?}"
-    );
-    for (idx, argv) in standalone_calls.iter().enumerate() {
-        assert!(
-            argv.contains(&"a.cpp".to_owned()),
-            "R4-M8 standalone call {idx} missing a.cpp: {argv:?}"
-        );
-        assert!(
-            !argv.iter().any(|arg| arg.contains("generated/obj")),
-            "R4-M8 standalone call {idx} leaked child/generated/obj/a.cpp: {argv:?}"
-        );
-    }
 
-    // Counterexample 2: child CMakeLists.txt fragment (add_library only) and meson.build fragment.
+    let calls = run_polyscan_modes(&standalone, vec![parent_a, child_gen], true, "s-r4-m8");
+
+    assert_eq!(calls.len(), 4, "standalone: {calls:?}");
+    assert!(calls.iter().all(|argv| {
+        argv.contains(&"a.cpp".to_owned()) && !argv.iter().any(|arg| arg.contains("generated/obj"))
+    }));
+}
+
+#[test]
+fn polyscan_ownership_includes_child_build_fragments() {
     let fragments = Tree::new("r4-m8-fragments");
     fragments.write("CMakeLists.txt", "project(parent)\n");
     fragments.write("polyscan.toml", "[thresholds]\n");
@@ -1891,15 +1622,19 @@ fn polyscan_ownership_matches_fs_locator_for_standalone_child_and_build_fragment
     let frag_b = fragments.write("sub_cmake/b.cpp", "int b() { return 2; }\n");
     fragments.write("sub_meson/meson.build", "executable('c', 'c.cpp')\n");
     let frag_c = fragments.write("sub_meson/c.cpp", "int c() { return 3; }\n");
-    let frag_calls = run_four_modes(&fragments, vec![frag_a, frag_b, frag_c]);
-    assert_eq!(frag_calls.len(), 4, "fragments: {frag_calls:?}");
-    for (idx, argv) in frag_calls.iter().enumerate() {
+
+    let calls = run_polyscan_modes(
+        &fragments,
+        vec![frag_a, frag_b, frag_c],
+        true,
+        "s-r4-m8-frag",
+    );
+
+    assert_eq!(calls.len(), 4, "fragments: {calls:?}");
+    assert!(calls.iter().all(|argv| {
         let norm: Vec<String> = argv.iter().map(|s| s.replace('\\', "/")).collect();
-        for expected in ["a.cpp", "sub_cmake/b.cpp", "sub_meson/c.cpp"] {
-            assert!(
-                norm.contains(&expected.to_owned()),
-                "R4-M8 fragment call {idx} omitted {expected}: {norm:?}"
-            );
-        }
-    }
+        norm.contains(&"a.cpp".to_owned())
+            && norm.contains(&"sub_cmake/b.cpp".to_owned())
+            && norm.contains(&"sub_meson/c.cpp".to_owned())
+    }));
 }

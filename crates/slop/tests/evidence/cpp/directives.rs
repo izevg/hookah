@@ -446,3 +446,146 @@ fn cpp_if_ne_false_drops_inactive_branch() {
     assert_eq!(file.functions[0].cc, 1);
     assert_eq!(load, Some(0));
 }
+
+#[test]
+fn cpp_if_ternary_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 ? 1 : 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("0 ? 1 : 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_ternary_common_unsigned_type_lt_zero_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("(1 ? -1 : 0U) < 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_ternary_common_unsigned_type_gt_zero_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("(1 ? -1 : 0U) > 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_common_unsigned_type_from_unevaluated_then_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("(0 ? 0U : -1) > 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_common_unsigned_type_from_unevaluated_mul_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("(1 ? -1 : 0U * 2) < 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_ternary_short_circuits_unevaluated_division_by_zero() {
+    let (file, load) = analyze_guarded_cpp("0 ? 1/0 : 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_unknown_unevaluated_arm_type_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(1 ? -1 : UNKNOWN_MACRO) < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_high_bit_hex_ordinary_char_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("'\\xff' < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_high_bit_octal_ordinary_char_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("'\\377' > 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_unknown_guard_followed_by_elif_zero_drops_dead_arm() {
+    let config = SlopConfig::default();
+    let d16 = cpp_decisions("x", 16);
+    let src =
+        format!("int score(int x) {{\n#if defined(X)\n#elif 0\n{d16}#endif\n  return x;\n}}\n");
+    let files = [input("src/dead_elif.cpp", Language::Cpp, &src)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let file = &project.files[0];
+    let load = evidence.files[Path::new("src/dead_elif.cpp")]
+        .decisions
+        .first()
+        .and_then(|d| d.load);
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_unknown_guard_exhausted_by_elif_one_drops_dead_else_arm() {
+    let config = SlopConfig::default();
+    let d16 = cpp_decisions("x", 16);
+    let src = format!(
+        "int score(int x) {{\n#if defined(X)\n#elif 1\n#else\n{d16}#endif\n  return x;\n}}\n"
+    );
+    let files = [input("src/dead_else.cpp", Language::Cpp, &src)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let file = &project.files[0];
+    let load = evidence.files[Path::new("src/dead_else.cpp")]
+        .decisions
+        .first()
+        .and_then(|d| d.load);
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}

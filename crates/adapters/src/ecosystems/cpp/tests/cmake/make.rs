@@ -14,9 +14,9 @@ use crate::ecosystems::output::normalize;
 
 use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
 use super::{
-    artifact_matches_abs, has_drive_prefix, input_modified_time, is_make_ascii_whitespace,
-    join_make_continuations, paths_match_executable, resolve_build_artifact,
-    resolve_existing_executable, same_target_token, split_make_dep_words,
+    artifact_matches_abs, effective_recorded_dep_time, has_drive_prefix, input_modified_time,
+    is_make_ascii_whitespace, join_make_continuations, paths_match_executable,
+    resolve_build_artifact, resolve_existing_executable, same_target_token, split_make_dep_words,
 };
 
 const MAKE_SPECIAL_TARGETS: &[&str] = &[
@@ -46,6 +46,10 @@ const SENSITIVE_MAKE_VARS: &[&str] = &[
     "MAKEFLAGS",
     "GNUMAKEFLAGS",
     "MAKEFILES",
+    "SHELL",
+    ".SHELLFLAGS",
+    ".RECIPEPREFIX",
+    ".ONESHELL",
 ];
 
 pub(super) struct Makefile2 {
@@ -129,6 +133,11 @@ pub(super) fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> 
             current_targets.clear();
             continue;
         }
+        if is_make_conditional_directive(trimmed) || is_unsafe_make_special_target(trimmed) {
+            makesilent_safe = false;
+            current_targets.clear();
+            continue;
+        }
         match inspect_makefile2_assignment(trimmed) {
             AssignmentDisposition::UnsafeSensitive => {
                 makesilent_safe = false;
@@ -199,6 +208,7 @@ fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
     let lhs_raw = &trimmed[..eq_pos];
     let rhs = trimmed[eq_pos + 1..].trim_matches(is_make_ascii_whitespace);
     let is_shell_assign = lhs_raw.ends_with('!');
+    let is_append_assign = lhs_raw.ends_with('+');
     let lhs_no_op = lhs_raw
         .trim_end_matches([':', '?', '+', '!'])
         .trim_matches(is_make_ascii_whitespace);
@@ -209,7 +219,57 @@ fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
     if lhs_no_op.contains('$') {
         return classify_computed_makefile2_var(lhs_no_op, rhs, target_specific, is_shell_assign);
     }
-    classify_plain_makefile2_var(var_part, rhs, target_specific, is_shell_assign)
+    classify_plain_makefile2_var(
+        var_part,
+        rhs,
+        target_specific,
+        is_shell_assign,
+        is_append_assign,
+    )
+}
+
+fn is_make_conditional_directive(trimmed: &str) -> bool {
+    for kw in ["ifeq", "ifneq"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|ch| is_make_ascii_whitespace(ch) || matches!(ch, '(' | '\'' | '"'))
+        {
+            return true;
+        }
+    }
+    for kw in ["ifdef", "ifndef"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && rest.chars().next().is_some_and(is_make_ascii_whitespace)
+        {
+            return true;
+        }
+    }
+    for kw in ["else", "endif"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && rest
+                .chars()
+                .next()
+                .is_none_or(|ch| is_make_ascii_whitespace(ch) || ch == '#')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unsafe_make_special_target(trimmed: &str) -> bool {
+    for target in [".ONESHELL", ".IGNORE", ".DEFAULT", ".SECONDEXPANSION"] {
+        if let Some(rest) = trimmed.strip_prefix(target)
+            && rest
+                .trim_start_matches(is_make_ascii_whitespace)
+                .starts_with(':')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_make_include_directive(trimmed: &str) -> bool {
@@ -248,6 +308,7 @@ fn classify_plain_makefile2_var(
     rhs: &str,
     target_specific: bool,
     is_shell_assign: bool,
+    is_append_assign: bool,
 ) -> AssignmentDisposition {
     let words: Vec<&str> = var_part
         .split(is_make_ascii_whitespace)
@@ -256,14 +317,10 @@ fn classify_plain_makefile2_var(
     let Some(&var_name) = words.last() else {
         return AssignmentDisposition::NotAssignment;
     };
-    if !is_plain_var_ident(var_name) {
-        return if target_specific {
-            AssignmentDisposition::NotAssignment
-        } else {
-            AssignmentDisposition::SafeOrOther
-        };
-    }
     if !SENSITIVE_MAKE_VARS.contains(&var_name) {
+        if !is_plain_var_ident(var_name) && target_specific {
+            return AssignmentDisposition::NotAssignment;
+        }
         return AssignmentDisposition::SafeOrOther;
     }
     let has_qualifiers = words.len() > 1;
@@ -272,6 +329,8 @@ fn classify_plain_makefile2_var(
     }
     let safe = if var_name == "MAKESILENT" {
         is_safe_makesilent_value(rhs)
+    } else if var_name == "SHELL" {
+        !is_append_assign && is_safe_make_shell(rhs)
     } else {
         is_safe_make_override(var_name, rhs)
     };
@@ -280,6 +339,10 @@ fn classify_plain_makefile2_var(
     } else {
         AssignmentDisposition::UnsafeSensitive
     }
+}
+
+fn is_safe_make_shell(val: &str) -> bool {
+    val == "/bin/sh" || (cfg!(windows) && val.eq_ignore_ascii_case("cmd.exe"))
 }
 
 fn parse_define_directive_var(trimmed: &str) -> Option<&str> {
@@ -464,6 +527,7 @@ fn is_safe_make_override(var_name: &str, val: &str) -> bool {
             tokens.len() == 1 && recipe_is_recursive_make(&tokens)
         }
         "MAKEFILES" => val.is_empty(),
+        ".SHELLFLAGS" | ".RECIPEPREFIX" | ".ONESHELL" => false,
         _ => is_safe_makesilent_value(val),
     }
 }
@@ -874,7 +938,7 @@ fn split_make_words(rhs: &str) -> Vec<String> {
 
 struct MakeObjectNode {
     path: PathBuf,
-    deps: BTreeSet<PathBuf>,
+    deps: BTreeMap<PathBuf, Vec<PathBuf>>,
     compile_command: Option<String>,
 }
 
@@ -886,6 +950,7 @@ struct MakeTargetGraph {
 }
 
 struct MakeFreshnessCtx<'a> {
+    project_root: &'a Path,
     abs_build: &'a Path,
     graphs: &'a [MakeTargetGraph],
     resolved_exe: &'a Path,
@@ -921,6 +986,7 @@ pub(super) fn verify_unix_makefiles_freshness(
         )?);
     }
     let ctx = MakeFreshnessCtx {
+        project_root: req.project_root,
         abs_build: req.abs_build,
         graphs: &graphs,
         resolved_exe,
@@ -943,8 +1009,14 @@ fn verify_make_input_freshness(
         return Ok(());
     };
     let input_key = canonical_key(input);
-    let (mut matched_any_object, refreshed_deps) =
-        verify_make_direct_objects(ctx.graphs, input, &input_key, input_mtime, ctx.name)?;
+    let (mut matched_any_object, refreshed_deps) = verify_make_direct_objects(
+        ctx.project_root,
+        ctx.graphs,
+        input,
+        &input_key,
+        input_mtime,
+        ctx.name,
+    )?;
     verify_make_consumer_link_freshness(
         ctx.graphs,
         refreshed_deps,
@@ -969,6 +1041,7 @@ fn verify_make_input_freshness(
 }
 
 fn verify_make_direct_objects(
+    project_root: &Path,
     graphs: &[MakeTargetGraph],
     input: &Path,
     input_key: &Path,
@@ -979,12 +1052,14 @@ fn verify_make_direct_objects(
     let mut refreshed_deps = VecDeque::new();
     for graph in graphs {
         for obj in &graph.objects {
-            if !obj.deps.contains(input_key) {
+            let Some(raw_paths) = obj.deps.get(input_key) else {
                 continue;
-            }
+            };
             matched_any = true;
             let obj_mtime = read_object_mtime(&obj.path, input, name)?;
-            if input_mtime > obj_mtime {
+            let effective_time =
+                effective_recorded_dep_time(project_root, input, input_mtime, raw_paths);
+            if effective_time > obj_mtime {
                 return Err(PortError::new(format!(
                     "built object {} for ctest {name:?} predates changed input {}; rebuild did not refresh the object",
                     obj.path.display(),
@@ -1043,7 +1118,7 @@ fn verify_unmatched_make_objects(
     let mut matched_alias = false;
     for graph in ctx.graphs {
         for obj in &graph.objects {
-            if obj.deps.contains(input_key) {
+            if obj.deps.contains_key(input_key) {
                 continue;
             }
             let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
@@ -1463,7 +1538,7 @@ fn parse_make_target_graph(
         .map(|out| resolve_build_artifact(abs_build, out))
         .collect();
 
-    let mut extra_obj_deps: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut extra_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
     for dep_file in [
         target_dir.join("compiler_depend.make"),
         target_dir.join("depend.make"),
@@ -1572,7 +1647,7 @@ fn build_make_object_nodes(
     abs_build: &Path,
     subdir_base: &Path,
     parsed: &ParsedBuildMake,
-    extra_obj_deps: &BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    extra_obj_deps: &BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>,
     flags_table: &MakeFlagsTable,
 ) -> Result<Vec<MakeObjectNode>, PortError> {
     let mut objects = Vec::new();
@@ -1582,12 +1657,13 @@ fn build_make_object_nodes(
         }
         let obj_path = resolve_build_artifact(abs_build, rule_target);
         let obj_key = canonical_key(&obj_path);
-        let mut deps = BTreeSet::new();
+        let mut deps: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for prereq in prereqs {
-            deps.insert(resolve_make_dep_path(abs_build, subdir_base, prereq)?);
+            let (key, raw) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
+            deps.entry(key).or_default().push(raw);
         }
         if let Some(from_depend_make) = extra_obj_deps.get(&obj_key) {
-            deps.extend(from_depend_make.iter().cloned());
+            merge_dep_map(&mut deps, from_depend_make);
         }
         let recipes = parsed
             .rule_recipes
@@ -1598,8 +1674,8 @@ fn build_make_object_nodes(
         if let Ok(text) = fs::read_to_string(&dot_d) {
             let mut per_obj = BTreeMap::new();
             collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
-            for dep_set in per_obj.into_values() {
-                deps.extend(dep_set);
+            for dep_map in per_obj.values() {
+                merge_dep_map(&mut deps, dep_map);
             }
         }
         let compile_command = extract_make_compile_command(rule_target, recipes, flags_table);
@@ -1610,6 +1686,14 @@ fn build_make_object_nodes(
         });
     }
     Ok(objects)
+}
+
+fn merge_dep_map(dst: &mut BTreeMap<PathBuf, Vec<PathBuf>>, src: &BTreeMap<PathBuf, Vec<PathBuf>>) {
+    for (key, raws) in src {
+        dst.entry(key.clone())
+            .or_default()
+            .extend(raws.iter().cloned());
+    }
 }
 
 fn collect_make_link_deps(
@@ -1629,7 +1713,8 @@ fn collect_make_link_deps(
                 .any(|out| artifact_matches_abs(abs_build, rule_target, out));
         if matches_consumer {
             for prereq in prereqs {
-                link_deps.insert(resolve_make_dep_path(abs_build, subdir_base, prereq)?);
+                let (key, _) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
+                link_deps.insert(key);
             }
         }
     }
@@ -1643,16 +1728,17 @@ fn is_object_target(token: &str) -> bool {
 
 /// Resolves a Make dependency path against its actual working directory (`abs_build`, then
 /// `subdir_base`) using filesystem canonicalization BEFORE any lexical `..` collapse so
-/// symlinked parent traversals such as `link/../a.hpp` resolve to their real physical target.
-fn resolve_make_dep_path(
+/// symlinked parent traversals such as `link/../a.hpp` resolve to their real physical target,
+/// while retaining the uncanonicalized candidate path for symlink and ancestor freshness checks.
+fn resolve_make_dep_entry(
     abs_build: &Path,
     subdir_base: &Path,
     raw: &str,
-) -> Result<PathBuf, PortError> {
+) -> Result<(PathBuf, PathBuf), PortError> {
     let path = Path::new(raw);
     if path.is_absolute() || has_drive_prefix(raw) {
         if let Ok(canon) = dunce::canonicalize(path) {
-            return Ok(canonical_key_from_canonical(canon));
+            return Ok((canonical_key_from_canonical(canon), path.to_path_buf()));
         }
         if path
             .components()
@@ -1662,15 +1748,18 @@ fn resolve_make_dep_path(
                 "cannot resolve Make dependency path {raw:?}; cannot prove freshness"
             )));
         }
-        return Ok(canonical_key_from_canonical(normalize(path)));
+        return Ok((
+            canonical_key_from_canonical(normalize(path)),
+            path.to_path_buf(),
+        ));
     }
     let from_build = abs_build.join(path);
     if let Ok(canon) = dunce::canonicalize(&from_build) {
-        return Ok(canonical_key_from_canonical(canon));
+        return Ok((canonical_key_from_canonical(canon), from_build));
     }
     let from_subdir = subdir_base.join(path);
     if let Ok(canon) = dunce::canonicalize(&from_subdir) {
-        return Ok(canonical_key_from_canonical(canon));
+        return Ok((canonical_key_from_canonical(canon), from_subdir));
     }
     if path
         .components()
@@ -1681,14 +1770,17 @@ fn resolve_make_dep_path(
             abs_build.display()
         )));
     }
-    Ok(canonical_key_from_canonical(normalize(&from_build)))
+    Ok((
+        canonical_key_from_canonical(normalize(&from_build)),
+        from_build,
+    ))
 }
 
 fn collect_make_depfile_edges(
     abs_build: &Path,
     subdir_base: &Path,
     text: &str,
-    out: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    out: &mut BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>,
 ) -> Result<(), PortError> {
     for line in join_make_continuations(text) {
         let trimmed = line.trim_matches(is_make_ascii_whitespace);
@@ -1703,15 +1795,19 @@ fn collect_make_depfile_edges(
         if rhs_words.is_empty() {
             continue;
         }
-        let mut rhs_keys = Vec::with_capacity(rhs_words.len());
+        let mut rhs_entries = Vec::with_capacity(rhs_words.len());
         for dep in &rhs_words {
-            rhs_keys.push(resolve_make_dep_path(abs_build, subdir_base, dep)?);
+            rhs_entries.push(resolve_make_dep_entry(abs_build, subdir_base, dep)?);
         }
         for target in lhs_words {
-            let target_key = resolve_make_dep_path(abs_build, subdir_base, &target)?;
-            out.entry(target_key)
-                .or_default()
-                .extend(rhs_keys.iter().cloned());
+            let (target_key, _) = resolve_make_dep_entry(abs_build, subdir_base, &target)?;
+            let target_map = out.entry(target_key).or_default();
+            for (dep_key, dep_raw) in &rhs_entries {
+                target_map
+                    .entry(dep_key.clone())
+                    .or_default()
+                    .push(dep_raw.clone());
+            }
         }
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! Ninja and Ninja Multi-Config build-graph validation, dependency queries, and post-build
 //! freshness checking with compiler dependency verification for older compiled objects.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -17,9 +17,9 @@ use crate::process::ProcessRunner;
 
 use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
 use super::{
-    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, has_drive_prefix, input_modified_time,
-    is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
-    resolve_existing_executable, same_target_token,
+    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, effective_recorded_dep_time,
+    has_drive_prefix, input_modified_time, is_make_ascii_whitespace, parse_cmake_cache_value,
+    resolve_build_artifact, resolve_existing_executable, same_target_token,
 };
 
 pub(super) struct NinjaBuildEdge {
@@ -590,7 +590,7 @@ fn collect_active_ninja_edges(
 }
 
 type NinjaDepIndex = (
-    HashMap<usize, BTreeSet<PathBuf>>,
+    HashMap<usize, BTreeMap<PathBuf, Vec<PathBuf>>>,
     HashMap<String, Vec<usize>>,
 );
 
@@ -600,7 +600,7 @@ fn build_ninja_dep_index(
     active_edges: &[usize],
     name: &str,
 ) -> Result<NinjaDepIndex, PortError> {
-    let mut edge_dep_keys: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
+    let mut edge_dep_keys: HashMap<usize, BTreeMap<PathBuf, Vec<PathBuf>>> = HashMap::new();
     let mut data_flow_consumers: HashMap<String, Vec<usize>> = HashMap::new();
     for &ei in active_edges {
         let edge = &snap.edges[ei];
@@ -613,9 +613,10 @@ fn build_ninja_dep_index(
         if edge.rule == "phony" {
             continue;
         }
-        let mut deps = BTreeSet::new();
+        let mut deps: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for inp in edge.inputs.iter().chain(&edge.implicit_inputs) {
-            deps.insert(resolve_ninja_dep_path(abs_build, inp)?);
+            let (key, raw) = resolve_ninja_dep_entry(abs_build, inp)?;
+            deps.entry(key).or_default().push(raw);
         }
         if edge.has_depfile {
             let primary_key = ninja_node_key(&edge.outputs[0]);
@@ -632,7 +633,8 @@ fn build_ninja_dep_index(
                 )));
             }
             for raw_dep in &record.raw_deps {
-                deps.insert(resolve_ninja_depfile_entry(abs_build, raw_dep)?);
+                let (key, raw) = resolve_ninja_depfile_entry(abs_build, raw_dep)?;
+                deps.entry(key).or_default().push(raw);
             }
         }
         edge_dep_keys.insert(ei, deps);
@@ -677,7 +679,7 @@ fn collect_required_ninja_artifacts(
 
 struct NinjaFreshnessGraph<'a> {
     active_edges: &'a [usize],
-    edge_dep_keys: &'a HashMap<usize, BTreeSet<PathBuf>>,
+    edge_dep_keys: &'a HashMap<usize, BTreeMap<PathBuf, Vec<PathBuf>>>,
     data_flow_consumers: &'a HashMap<String, Vec<usize>>,
     required_artifacts: &'a [(usize, PathBuf, SystemTime)],
     resolved_exe: &'a Path,
@@ -706,15 +708,17 @@ fn verify_ninja_input_freshness(
             name: req.name,
         };
         for &ei in graph.active_edges {
-            if !graph
+            let Some(raw_paths) = graph
                 .edge_dep_keys
                 .get(&ei)
-                .is_some_and(|deps| deps.contains(&input_key))
-            {
+                .and_then(|deps| deps.get(&input_key))
+            else {
                 continue;
-            }
+            };
             matched_any_edge = true;
-            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
+            let effective_time =
+                effective_recorded_dep_time(req.project_root, input, input_mtime, raw_paths);
+            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, effective_time)?;
         }
     }
     matched_any_edge |= verify_unmatched_ninja_objects(
@@ -742,7 +746,7 @@ fn verify_unmatched_ninja_objects(
     let mut matched_alias = false;
     for &(ei, ref artifact_path, artifact_mtime) in graph.required_artifacts {
         let historical_deps = graph.edge_dep_keys.get(&ei);
-        if historical_deps.is_some_and(|deps| deps.contains(input_key)) {
+        if historical_deps.is_some_and(|deps| deps.contains_key(input_key)) {
             continue;
         }
         let has_depfile = snap.edges[ei].has_depfile;
@@ -833,7 +837,10 @@ fn verify_unmatched_ninja_artifacts(
     Ok(())
 }
 
-fn resolve_ninja_depfile_entry(abs_build: &Path, raw: &str) -> Result<PathBuf, PortError> {
+fn resolve_ninja_depfile_entry(
+    abs_build: &Path,
+    raw: &str,
+) -> Result<(PathBuf, PathBuf), PortError> {
     let path = Path::new(raw);
     let candidate = if path.is_absolute() || has_drive_prefix(raw) {
         path.to_path_buf()
@@ -841,7 +848,7 @@ fn resolve_ninja_depfile_entry(abs_build: &Path, raw: &str) -> Result<PathBuf, P
         abs_build.join(path)
     };
     if let Ok(canon) = dunce::canonicalize(&candidate) {
-        return Ok(canonical_key_from_canonical(canon));
+        return Ok((canonical_key_from_canonical(canon), candidate));
     }
     Err(PortError::new(format!(
         "Ninja dependency path {raw:?} does not resolve on disk against {}; cannot prove freshness",
@@ -1150,7 +1157,7 @@ fn parse_ninja_deps_output(stdout: &str) -> HashMap<String, NinjaDepRecord> {
     records
 }
 
-fn resolve_ninja_dep_path(abs_build: &Path, raw: &str) -> Result<PathBuf, PortError> {
+fn resolve_ninja_dep_entry(abs_build: &Path, raw: &str) -> Result<(PathBuf, PathBuf), PortError> {
     let path = Path::new(raw);
     let candidate = if path.is_absolute() || has_drive_prefix(raw) {
         path.to_path_buf()
@@ -1158,7 +1165,7 @@ fn resolve_ninja_dep_path(abs_build: &Path, raw: &str) -> Result<PathBuf, PortEr
         abs_build.join(path)
     };
     if let Ok(canon) = dunce::canonicalize(&candidate) {
-        return Ok(canonical_key_from_canonical(canon));
+        return Ok((canonical_key_from_canonical(canon), candidate));
     }
     if candidate
         .components()
@@ -1169,5 +1176,8 @@ fn resolve_ninja_dep_path(abs_build: &Path, raw: &str) -> Result<PathBuf, PortEr
             abs_build.display()
         )));
     }
-    Ok(canonical_key_from_canonical(normalize(&candidate)))
+    Ok((
+        canonical_key_from_canonical(normalize(&candidate)),
+        candidate,
+    ))
 }

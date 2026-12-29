@@ -7,7 +7,7 @@ mod probe;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -539,6 +539,7 @@ pub(crate) fn verify_registrations(
     for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
         let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
         let req = FreshnessCheck {
+            project_root,
             abs_build,
             target: &target,
             configuration,
@@ -618,6 +619,7 @@ impl RegistrationVerifier<'_> {
 }
 
 pub(super) struct FreshnessCheck<'a> {
+    pub(super) project_root: &'a Path,
     pub(super) abs_build: &'a Path,
     pub(super) target: &'a str,
     pub(super) configuration: Option<&'a str>,
@@ -636,6 +638,130 @@ pub(super) fn input_modified_time(input: &Path) -> Option<SystemTime> {
         latest = latest.max(lt);
     }
     Some(latest)
+}
+
+#[cfg(unix)]
+pub(super) fn metadata_ctime(meta: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nsecs = u64::try_from(meta.ctime_nsec()).ok()?;
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(secs))
+        .and_then(|t| t.checked_add(Duration::from_nanos(nsecs)))
+}
+
+#[cfg(not(unix))]
+pub(super) fn metadata_ctime(_meta: &fs::Metadata) -> Option<SystemTime> {
+    None
+}
+
+/// Walks every prefix component of `path` with `symlink_metadata` (`lstat`) and returns the newest
+/// `mtime` or Unix `ctime` among any traversed symlink (recursively following chained targets).
+pub(super) fn latest_symlink_change_along(path: &Path) -> Option<SystemTime> {
+    latest_symlink_change_bounded(path, 0)
+}
+
+fn latest_symlink_change_bounded(path: &Path, depth: u8) -> Option<SystemTime> {
+    const MAX_SYMLINK_CHAIN: u8 = 16;
+    if depth >= MAX_SYMLINK_CHAIN {
+        return None;
+    }
+    let mut cur = PathBuf::new();
+    let mut latest: Option<SystemTime> = None;
+    for comp in path.components() {
+        cur.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        if let Ok(mt) = meta.modified() {
+            latest = Some(latest.map_or(mt, |prev| prev.max(mt)));
+        }
+        if let Some(ct) = metadata_ctime(&meta) {
+            latest = Some(latest.map_or(ct, |prev| prev.max(ct)));
+        }
+        if let Ok(target) = fs::read_link(&cur) {
+            let resolved_target = if target.is_absolute() {
+                target
+            } else {
+                cur.parent().map_or(target.clone(), |p| p.join(&target))
+            };
+            if let Some(nested) = latest_symlink_change_bounded(&resolved_target, depth + 1) {
+                latest = Some(latest.map_or(nested, |prev| prev.max(nested)));
+            }
+        }
+    }
+    latest
+}
+
+/// Walks every ancestor directory of `path` strictly inside `project_root` (with no depth cap) and
+/// returns the newest Unix `ctime` among directories showing the POSIX `rename(2)` signature
+/// (`ctime > mtime`). Sibling creation sets `ctime == mtime` and never triggers this check.
+fn ancestor_rename_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Option<SystemTime> {
+    let mut latest: Option<SystemTime> = None;
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir == canon_root
+            || dir == norm_root
+            || (!dir.starts_with(canon_root) && !dir.starts_with(norm_root))
+        {
+            break;
+        }
+        if let Ok(meta) = fs::metadata(dir)
+            && let (Ok(mt), Some(ct)) = (meta.modified(), metadata_ctime(&meta))
+            && ct > mt
+        {
+            latest = Some(latest.map_or(ct, |prev| prev.max(ct)));
+        }
+        cur = dir.parent();
+    }
+    latest
+}
+
+/// Computes the effective change time for a direct recorded dependency hit, combining leaf `mtime`
+/// and Unix `ctime`, ancestor directory POSIX `rename(2)` `ctime > mtime`, and traversed symlink
+/// `mtime`/`ctime` along both `input` and every raw uncanonicalized recorded dependency spelling.
+pub(super) fn effective_recorded_dep_time(
+    project_root: &Path,
+    input: &Path,
+    input_mtime: SystemTime,
+    raw_paths: &[PathBuf],
+) -> SystemTime {
+    let mut effective = input_mtime;
+    if let Some(ct) = fs::metadata(input).ok().and_then(|m| metadata_ctime(&m)) {
+        effective = effective.max(ct);
+    }
+    if let Some(ct) = fs::symlink_metadata(input)
+        .ok()
+        .and_then(|m| metadata_ctime(&m))
+    {
+        effective = effective.max(ct);
+    }
+    if let Some(st) = latest_symlink_change_along(input) {
+        effective = effective.max(st);
+    }
+    let norm_root = normalize(project_root);
+    let canon_root = dunce::canonicalize(project_root).unwrap_or_else(|_| norm_root.clone());
+    if let Ok(canon_input) = dunce::canonicalize(input)
+        && let Some(rt) = ancestor_rename_time(&canon_input, &canon_root, &norm_root)
+    {
+        effective = effective.max(rt);
+    }
+    for raw in raw_paths {
+        if let Some(st) = latest_symlink_change_along(raw) {
+            effective = effective.max(st);
+        }
+        let norm_raw = normalize(raw);
+        if let Some(rt) = ancestor_rename_time(&norm_raw, &canon_root, &norm_root) {
+            effective = effective.max(rt);
+        }
+    }
+    effective
 }
 
 fn verify_post_build_freshness_cached(

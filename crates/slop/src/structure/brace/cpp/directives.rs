@@ -18,6 +18,8 @@ enum CondFrame {
         cur_has_code: bool,
         unbalanced: bool,
         delims: Vec<u8>,
+        active: bool,
+        exhausted: bool,
     },
 }
 
@@ -28,6 +30,8 @@ impl CondFrame {
             cur_has_code: false,
             unbalanced: false,
             delims: Vec::new(),
+            active: true,
+            exhausted: false,
         }
     }
 
@@ -37,6 +41,7 @@ impl CondFrame {
             cur_has_code,
             unbalanced,
             delims,
+            ..
         } = self
         {
             if *cur_has_code {
@@ -85,7 +90,9 @@ fn is_cond_active(stack: &[CondFrame]) -> bool {
     stack.iter().all(|f| {
         !matches!(
             f,
-            CondFrame::DeadParent | CondFrame::Literal { active: false, .. }
+            CondFrame::DeadParent
+                | CondFrame::Literal { active: false, .. }
+                | CondFrame::Unknown { active: false, .. }
         )
     })
 }
@@ -175,10 +182,37 @@ fn apply_elif_frame(kw: &str, expr: &[Token<'_>], stack: &mut [CondFrame], incom
             *top = eval_elif_branch(kw, expr, incomplete);
         }
         CondFrame::Unknown { .. } => {
-            if kw == "elif" && matches!(eval_cpp_cond(expr), CondEval::Unsupported) {
-                *incomplete = true;
-            }
             top.finish_branch();
+            apply_unknown_elif(kw, expr, top, incomplete);
+        }
+    }
+}
+
+fn apply_unknown_elif(kw: &str, expr: &[Token<'_>], top: &mut CondFrame, incomplete: &mut bool) {
+    let CondFrame::Unknown {
+        active, exhausted, ..
+    } = top
+    else {
+        return;
+    };
+    if *exhausted {
+        *active = false;
+        return;
+    }
+    if kw != "elif" {
+        *active = true;
+        return;
+    }
+    match eval_cpp_cond(expr) {
+        CondEval::Known(false) => *active = false,
+        CondEval::Known(true) => {
+            *active = true;
+            *exhausted = true;
+        }
+        CondEval::MacroGuard => *active = true,
+        CondEval::Unsupported => {
+            *incomplete = true;
+            *active = true;
         }
     }
 }
@@ -211,7 +245,16 @@ fn apply_else_frame(stack: &mut [CondFrame], incomplete: &mut bool) {
             *active = !*taken;
             *taken = true;
         }
-        CondFrame::Unknown { .. } => top.finish_branch(),
+        CondFrame::Unknown { .. } => {
+            top.finish_branch();
+            if let CondFrame::Unknown {
+                active, exhausted, ..
+            } = top
+            {
+                *active = !*exhausted;
+                *exhausted = true;
+            }
+        }
     }
 }
 

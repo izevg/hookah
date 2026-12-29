@@ -16,7 +16,7 @@ use crate::ecosystems::output::{cap, strip_ansi};
 
 use super::clang_path::{
     CandidateRank, absolute_diag_path, candidate_path_rank, is_non_diagnostic_line,
-    is_suspicious_excerpt_prefix, resolve_diag_path,
+    is_suspicious_excerpt_prefix, prefers_candidate, raw_path_exists_on_disk, resolve_diag_path,
 };
 use super::compact_tool_error;
 
@@ -251,6 +251,7 @@ struct ParsedCandidate<'a> {
     diag_sev: DiagSeverity,
     rest: &'a str,
     rank: CandidateRank,
+    literal_on_disk: bool,
 }
 
 fn parse_diagnostic_line(
@@ -278,6 +279,7 @@ fn parse_diagnostic_line(
         if is_suspicious_excerpt_prefix(raw_path) && rank == CandidateRank::Unverified {
             continue;
         }
+        let literal_on_disk = raw_path_exists_on_disk(project_root, cwd, raw_path);
         candidates.push(ParsedCandidate {
             raw_path,
             line_num,
@@ -285,11 +287,17 @@ fn parse_diagnostic_line(
             diag_sev,
             rest,
             rank,
+            literal_on_disk,
         });
     }
     let mut chosen: Option<&ParsedCandidate<'_>> = None;
     for cand in &candidates {
-        if chosen.is_none_or(|best| cand.rank > best.rank) {
+        if chosen.is_none_or(|best| {
+            prefers_candidate(
+                (cand.rank, cand.literal_on_disk, cand.raw_path.len()),
+                (best.rank, best.literal_on_disk, best.raw_path.len()),
+            )
+        }) {
             chosen = Some(cand);
         }
     }
@@ -948,5 +956,65 @@ mod tests {
         assert_eq!(findings[2].location, Location::at("a.hpp", 1, 5));
         assert_eq!(findings[2].rule.as_deref(), Some("rule-msg"));
         assert!(findings[2].message.contains("test:1: warning: detail"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefers_longer_existing_known_target_path_over_equal_rank_header_prefix() {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-clang-parser-r14-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a.hpp:1: note: x")).unwrap();
+        std::fs::create_dir_all(dir.join("a.hpp:9:9: note: x")).unwrap();
+        std::fs::create_dir_all(dir.join("a.hpp:42:2: warning: x")).unwrap();
+        std::fs::write(dir.join("a.hpp"), "int *p = 0;\n#warning new_warning\n").unwrap();
+        let tu = dir.join("a.hpp:1: note: x/a.cpp");
+        std::fs::write(&tu, "#include \"../a.hpp\"\n").unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let canon_tu = dunce::canonicalize(&tu).unwrap();
+        let proj = cpp_project(root.clone());
+        let tidy = Tool {
+            name: "clang-tidy".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new(
+                "clang-tidy",
+                vec![Arg::Literal(canon_tu.to_string_lossy().into_owned())],
+                &root,
+                Duration::from_secs(30),
+            ),
+        };
+        let aliases = TargetAliasCache::default();
+        aliases.record(
+            &root,
+            &canon_tu,
+            &["a.hpp".into()],
+            TidyHeaderFilterMode::OnlyCoveredAndTu,
+            Vec::new(),
+        );
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: concat!(
+                "a.hpp:1: note: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "a.hpp:9:9: note: x/../a.hpp:2:2: warning: new_warning [-W#warnings]\n",
+                "a.hpp:42:2: warning: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "a.hpp:1:5: warning: see a.hpp:2: note: detail [rule-msg]\n",
+            )
+            .into(),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, Some(&aliases)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].location, Location::at("a.hpp", 1, 10));
+        assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
+        assert_eq!(findings[1].location, Location::at("a.hpp", 2, 2));
+        assert_eq!(findings[1].rule.as_deref(), Some("-W#warnings"));
+        assert_eq!(findings[2].location, Location::at("a.hpp", 1, 5));
+        assert_eq!(findings[2].rule.as_deref(), Some("rule-msg"));
+        assert!(findings[2].message.contains("a.hpp:2: note: detail"));
     }
 }

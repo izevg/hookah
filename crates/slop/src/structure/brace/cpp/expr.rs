@@ -107,7 +107,7 @@ impl<'a, 't> Parser<'a, 't> {
             return None;
         }
         let else_val = self.parse_ternary(branch_eval(eval, cond, false))?;
-        Some(select_ternary(cond, then_val, else_val))
+        select_ternary(cond, then_val, else_val)
     }
 
     fn parse_or(&mut self, eval: bool) -> Option<ExprVal> {
@@ -206,7 +206,10 @@ impl<'a, 't> Parser<'a, 't> {
             let right = self.parse_add(eval)?;
             left = apply_bin(left, right, |a, b| {
                 if !eval {
-                    return Some(CppVal::signed(0));
+                    return Some(CppVal {
+                        bits: 0,
+                        unsigned: a.unsigned,
+                    });
                 }
                 eval_shift(op, a, b)
             })?;
@@ -241,7 +244,10 @@ impl<'a, 't> Parser<'a, 't> {
             let right = self.parse_unary(eval)?;
             left = apply_bin(left, right, |a, b| {
                 if !eval {
-                    return Some(CppVal::signed(0));
+                    return Some(CppVal {
+                        bits: 0,
+                        unsigned: a.unsigned || b.unsigned,
+                    });
                 }
                 eval_mul(op, a, b)
             })?;
@@ -324,11 +330,24 @@ fn branch_eval(parent_eval: bool, cond: ExprVal, need_truthy: bool) -> bool {
     parent_eval && !matches!(cond, ExprVal::Known(v) if v.is_nonzero() != need_truthy)
 }
 
-fn select_ternary(cond: ExprVal, then_val: ExprVal, else_val: ExprVal) -> ExprVal {
+fn select_ternary(cond: ExprVal, then_val: ExprVal, else_val: ExprVal) -> Option<ExprVal> {
     match cond {
-        ExprVal::Known(v) if v.is_nonzero() => then_val,
-        ExprVal::Known(_) => else_val,
-        ExprVal::Macro => ExprVal::Macro,
+        ExprVal::Known(v) => {
+            let (selected, other) = if v.is_nonzero() {
+                (then_val, else_val)
+            } else {
+                (else_val, then_val)
+            };
+            match (selected, other) {
+                (ExprVal::Known(s), ExprVal::Known(o)) => Some(ExprVal::Known(CppVal {
+                    bits: s.bits,
+                    unsigned: s.unsigned || o.unsigned,
+                })),
+                (ExprVal::Known(_), ExprVal::Macro) => None,
+                (ExprVal::Macro, _) => Some(ExprVal::Macro),
+            }
+        }
+        ExprVal::Macro => Some(ExprVal::Macro),
     }
 }
 

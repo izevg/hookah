@@ -8,13 +8,14 @@ refinement obligation.
 | --- | --- | --- |
 | 1 | [Z3 and Baker oracle](z3/) | Scalar policy, checked arithmetic, and finite independent matching checks |
 | 2 | [TLA+ and TLC](tla/) | Bounded session interleavings and resource-limited clone search |
-| 3 | Lean 4 (`formal/lean/`) | Separate lane for general finite-sequence proofs |
+| 3 | [Lean 4](lean/) | General finite-sequence proofs for Baker matching (L1), intervals (L2), and cfg Kleene (L3) |
 
 ## Reproduce locally
 
-Run from the repository root with Z3, Python 3.13, Java 21, and the Specular Lite
-TLC jar already available. The recorded run used Z3 5.4.2, Python 3.13.18,
-Temurin 21.0.13.1, and TLC revision `52a6ba2` from `tla2tools-1.8.0.jar`.
+Run from the repository root with Z3, Python 3.13, Java 21, the Specular Lite
+TLC jar, and Lean 4.37.1 (`~/.elan/bin`) available. The recorded run used Z3
+5.4.2, Python 3.13.18, Temurin 21.0.13.1, TLC revision `52a6ba2` from
+`tla2tools-1.8.0.jar`, and `leanprover/lean4:v4.37.1`.
 
 ```sh
 set -eu
@@ -29,6 +30,12 @@ for model in SlopSession ClonePipeline; do
         -metadir "$tlc_work/$model" \
         -config "formal/tla/$model.cfg" "formal/tla/$model.tla"
 done
+
+(
+    cd formal/lean
+    PATH="$HOME/.elan/bin:$PATH" lake build
+    PATH="$HOME/.elan/bin:$PATH" lake env leanchecker --fresh HookahFormal
+)
 
 bash .github/scripts/rule-of-four.sh
 ```
@@ -121,6 +128,20 @@ violation. Counts describe the search stopped at the counterexample.
 | Select the earliest discovered pending ID in `ScanBucket` | C4 | 87 | 86 | 3 | The two runs charge different seeds at the same step. |
 | Remove the first member's segment-end cap in `Reach` | C4 | 472 | 346 | 5 | Seed 4 emits a span across file 1's cut. |
 | Remove the same-file cap from `Reach` | C4 | 1,924 | 1,189 | 9 | Seed 6 emits overlapping spans in file 4. |
+
+## Tier 3 verification inventory
+
+Lean 4 (`leanprover/lean4:v4.37.1`, pure core library with zero external
+dependencies) proves the unbounded finite-sequence theorems below with zero
+`sorry`, zero `native_decide`, and only standard Lean axioms (`propext`,
+`Classical.choice`, `Quot.sound`), verified by both `lake build` and
+`lake env leanchecker --fresh HookahFormal`.
+
+| Module | Theorems | Contract |
+| --- | --- | --- |
+| `HookahFormal.Baker` (L1) | `length_prev`, `clamped_substring_lemma`, `left_signature_equiv`, `renaming_inverse_on_support`, `prev_eq_iff_bijection`, `rolling_hash_slide_correction`, `maximal_diagonal_completeness` | Parameterized `prev` bijection equivalence, clamped substrings, exact `k * B^(w-k)` modulo `2^64` slide correction, full-window left-signature equivalence, and maximal diagonal enumeration completeness |
+| `HookahFormal.Intervals` (L2) | `mem_mergeIntervals_iff`, `mergeIntervals_pairwise_disjoint_sorted`, `covered_iff`, `mergedLen_eq_card_union`, `mem_coveredEligible_iff`, `eligible_coverage_bound` | Half-open `[lo, hi)` union preservation, strict disjoint sorted output, exact union cardinality, and eligible file-tagged coverage bound `0 <= covered <= eligible` |
+| `HookahFormal.CfgKleene` (L3) | `evalKleene_sound_true`, `evalKleene_sound_false`, `evalKleene_test_always_false`, `removal_preserves_non_test_code` | Soundness of Strong Kleene 3-valued `cfg` evaluation for all fuel depths and Boolean completions with `test = false`, atomic `test` evaluation before fuel exhaustion, and non-test code retention |
 
 ## Runtime obligations
 

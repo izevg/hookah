@@ -4,12 +4,12 @@
 //! the project cache dir is [`project_cache_dir`]. The file holds one of three records:
 //!
 //! ```json
-//! {"v":1,"status":"in_progress"}
-//! {"v":1,"status":"failed","reason":"..."}
-//! {"v":1,"status":"ready","counts":{"<fingerprint>":2}}
+//! {"v":2,"status":"in_progress","claim":{"root":"/p","session":"s","generation":"42-123","pre_edit_ns":123}}
+//! {"v":2,"status":"failed","reason":"..."}
+//! {"v":2,"status":"ready","counts":{"<fingerprint>":2}}
 //! ```
 //!
-//! - Claiming a baseline creates the file exclusively, so only one job runs per pair.
+//! - A short lock fences claims and publications. An expired worker cannot replace a new claim.
 //! - Results are written to a temporary file and renamed over the record, so a reader never sees
 //!   half a file.
 //! - A file that cannot be read or parsed counts as absent (and may be claimed again).
@@ -19,17 +19,17 @@
 //! - The session id becomes the file name when it is short and made of `[A-Za-z0-9_-]`; any other
 //!   id is replaced by `h` and a hash of it, so an id can never escape the directory.
 
-use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{BaselineState, BaselineStore};
+use hookah_application::ports::{BaselineClaim, BaselineState, BaselineStore};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
-use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
+use hookah_domain::slop::{FunctionKey, FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
 use serde::{Deserialize, Serialize};
 
 use super::cache_dir::project_cache_dir;
@@ -38,7 +38,7 @@ use super::cache_dir::project_cache_dir;
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// An `in_progress` record older than this is a dead job.
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
-const VERSION: u32 = 1;
+const CURRENT_VERSION: u32 = 2;
 const MAX_ID_LEN: usize = 64;
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +46,8 @@ const MAX_ID_LEN: usize = 64;
 enum Record {
     InProgress {
         v: u32,
+        #[serde(default)]
+        claim: Option<StoredClaim>,
     },
     Failed {
         v: u32,
@@ -60,10 +62,40 @@ enum Record {
 }
 
 #[derive(Serialize, Deserialize)]
+struct StoredClaim {
+    root: PathBuf,
+    session: String,
+    generation: String,
+    pre_edit_ns: Option<u64>,
+}
+
+impl StoredClaim {
+    fn owns(&self, root: &Path, session: &str) -> bool {
+        self.root == root && self.session == session
+    }
+
+    fn read(&self) -> BaselineClaim {
+        BaselineClaim {
+            generation: self.generation.clone(),
+            pre_edit_at: self
+                .pre_edit_ns
+                .and_then(|ns| UNIX_EPOCH.checked_add(Duration::from_nanos(ns))),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct StoredSlopSnapshot {
-    index: u8,
+    schema_version: String,
+    rule_version: String,
+    scope: String,
+    policy: String,
     functions: Vec<StoredFunctionSnapshot>,
+    ambiguous: BTreeSet<FunctionKey>,
     file_sloc: BTreeMap<PathBuf, u32>,
+    incomplete_files: BTreeSet<PathBuf>,
+    test_files: BTreeSet<PathBuf>,
+    population_complete: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,7 +111,10 @@ struct StoredFunctionSnapshot {
 impl From<&SlopSnapshot> for StoredSlopSnapshot {
     fn from(snapshot: &SlopSnapshot) -> Self {
         Self {
-            index: snapshot.index,
+            schema_version: snapshot.schema_version.clone(),
+            rule_version: snapshot.rule_version.clone(),
+            scope: snapshot.scope.clone(),
+            policy: snapshot.policy.clone(),
             functions: snapshot
                 .functions
                 .iter()
@@ -92,7 +127,11 @@ impl From<&SlopSnapshot> for StoredSlopSnapshot {
                     param_count: metrics.param_count,
                 })
                 .collect(),
+            ambiguous: snapshot.ambiguous.clone(),
             file_sloc: snapshot.file_sloc.clone(),
+            incomplete_files: snapshot.incomplete_files.clone(),
+            test_files: snapshot.test_files.clone(),
+            population_complete: snapshot.population_complete,
         }
     }
 }
@@ -100,7 +139,10 @@ impl From<&SlopSnapshot> for StoredSlopSnapshot {
 impl From<StoredSlopSnapshot> for SlopSnapshot {
     fn from(stored: StoredSlopSnapshot) -> Self {
         Self {
-            index: stored.index,
+            schema_version: stored.schema_version,
+            rule_version: stored.rule_version,
+            scope: stored.scope,
+            policy: stored.policy,
             functions: stored
                 .functions
                 .into_iter()
@@ -116,8 +158,24 @@ impl From<StoredSlopSnapshot> for SlopSnapshot {
                     )
                 })
                 .collect(),
+            ambiguous: stored.ambiguous,
             file_sloc: stored.file_sloc,
+            incomplete_files: stored.incomplete_files,
+            test_files: stored.test_files,
+            population_complete: stored.population_complete,
         }
+    }
+}
+
+impl StoredSlopSnapshot {
+    fn has_unique_entities(&self) -> bool {
+        let mut keys = BTreeSet::new();
+        self.functions.iter().all(|entry| {
+            let key = (entry.path.clone(), entry.name.clone());
+            self.file_sloc.contains_key(&entry.path)
+                && !self.ambiguous.contains(&key)
+                && keys.insert(key)
+        })
     }
 }
 
@@ -158,9 +216,40 @@ impl BaselineStore for FileBaselineStore {
     }
 
     fn begin(&self, root: &Path, session: &str) -> Result<bool, PortError> {
+        begin_in(&self.dir(root)?, root, session, true)
+    }
+
+    fn begin_after_edit(&self, root: &Path, session: &str) -> Result<bool, PortError> {
+        begin_in(&self.dir(root)?, root, session, false)
+    }
+
+    fn claim(&self, root: &Path, session: &str) -> Result<Option<BaselineClaim>, PortError> {
         let dir = self.dir(root)?;
-        prune_in(&dir, SystemTime::now(), MAX_AGE);
-        begin_in(&dir, session)
+        Ok(active_claim(&dir, root, session))
+    }
+
+    fn publish(
+        &self,
+        root: &Path,
+        session: &str,
+        claim: Option<&BaselineClaim>,
+        result: &Result<Baseline, String>,
+    ) -> Result<(), PortError> {
+        let dir = self.dir(root)?;
+        let _lock = lock(&dir)?.ok_or_else(|| PortError::new("baseline publication is busy"))?;
+        let current = active_claim(&dir, root, session);
+        let path = dir.join(file_name(session));
+        let owns_slot = match claim {
+            Some(claim) => current.as_ref() == Some(claim),
+            None => read_record(&path).is_none(),
+        };
+        if !owns_slot {
+            return Err(PortError::new("baseline claim is no longer current"));
+        }
+        match result {
+            Ok(baseline) => self.save(root, session, baseline),
+            Err(reason) => self.fail(root, session, reason),
+        }
     }
 
     fn save(&self, root: &Path, session: &str, baseline: &Baseline) -> Result<(), PortError> {
@@ -172,7 +261,7 @@ impl BaselineStore for FileBaselineStore {
             &self.dir(root)?,
             session,
             &Record::Ready {
-                v: VERSION,
+                v: CURRENT_VERSION,
                 counts,
                 slop: baseline.slop().map(StoredSlopSnapshot::from),
             },
@@ -181,7 +270,7 @@ impl BaselineStore for FileBaselineStore {
 
     fn fail(&self, root: &Path, session: &str, reason: &str) -> Result<(), PortError> {
         let record = Record::Failed {
-            v: VERSION,
+            v: CURRENT_VERSION,
             reason: reason.to_string(),
         };
         write_in(&self.dir(root)?, session, &record)
@@ -212,18 +301,47 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn read_record(path: &Path) -> Option<(Record, SystemTime)> {
-    let meta = fs::metadata(path).ok()?;
-    let text = fs::read_to_string(path).ok()?;
-    let record = serde_json::from_str(&text).ok()?;
-    Some((record, meta.modified().ok()?))
+enum ReadRecord {
+    Schema,
+    Current(Box<Record>, SystemTime),
+}
+
+fn read_record(path: &Path) -> Option<ReadRecord> {
+    let mut file = File::open(path).ok()?;
+    let modified = file.metadata().ok()?.modified().ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let envelope: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let v = envelope.get("v")?.as_u64()?;
+    if v != u64::from(CURRENT_VERSION) {
+        return Some(ReadRecord::Schema);
+    }
+    if let Some(slop) = envelope.get("slop").filter(|slop| !slop.is_null())
+        && slop
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            != Some(SCHEMA_VERSION)
+    {
+        return Some(ReadRecord::Schema);
+    }
+    let record = serde_json::from_value(envelope).ok()?;
+    if let Record::Ready {
+        slop: Some(slop), ..
+    } = &record
+        && !slop.has_unique_entities()
+    {
+        return Some(ReadRecord::Schema);
+    }
+    Some(ReadRecord::Current(Box::new(record), modified))
 }
 
 fn state_in(dir: &Path, session: &str, now: SystemTime) -> BaselineState {
-    let Some((record, modified)) = read_record(&dir.join(file_name(session))) else {
-        return BaselineState::Absent;
+    let (record, modified) = match read_record(&dir.join(file_name(session))) {
+        Some(ReadRecord::Current(record, modified)) => (record, modified),
+        Some(ReadRecord::Schema) => return BaselineState::Schema,
+        None => return BaselineState::Absent,
     };
-    match record {
+    match *record {
         Record::InProgress { .. } => {
             let age = now.duration_since(modified).unwrap_or_default();
             if age > STALE_AFTER {
@@ -257,22 +375,82 @@ fn create_dir(dir: &Path) -> Result<(), PortError> {
         .map_err(|e| PortError::new(format!("cannot create {}: {e}", dir.display())))
 }
 
-/// Claims the record: `true` when this call created it. The record is written in full to a
-/// temporary file and hard-linked into place, so it appears complete or not at all, and a second
-/// claimer finds a readable record and backs off.
-fn begin_in(dir: &Path, session: &str) -> Result<bool, PortError> {
-    let tmp = write_tmp(dir, session, &Record::InProgress { v: VERSION })?;
-    let path = dir.join(file_name(session));
-    let claimed = fs::hard_link(&tmp, &path).is_ok();
-    let _ = fs::remove_file(&tmp);
-    if claimed {
-        return Ok(true);
+fn lock(dir: &Path) -> Result<Option<File>, PortError> {
+    create_dir(dir)?;
+    let path = dir.join(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| PortError::new(format!("cannot open {}: {e}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(PortError::new(format!(
+            "cannot lock {}: {e}",
+            path.display()
+        ))),
     }
-    if read_record(&path).is_some() {
+}
+
+fn active_claim(dir: &Path, root: &Path, session: &str) -> Option<BaselineClaim> {
+    let ReadRecord::Current(record, modified) = read_record(&dir.join(file_name(session)))? else {
+        return None;
+    };
+    match *record {
+        Record::InProgress {
+            claim: Some(claim), ..
+        } if claim.owns(root, session)
+            && SystemTime::now()
+                .duration_since(modified)
+                .unwrap_or_default()
+                <= STALE_AFTER =>
+        {
+            Some(claim.read())
+        }
+        _ => None,
+    }
+}
+
+/// Serializes claim replacement and publication. An expired claim keeps its original epoch.
+fn begin_in(dir: &Path, root: &Path, session: &str, pre_edit: bool) -> Result<bool, PortError> {
+    let now = SystemTime::now();
+    let Some(_lock) = lock(dir)? else {
         return Ok(false);
-    }
-    // Unreadable record, or a file system without hard links: take the record over.
-    write_in(dir, session, &Record::InProgress { v: VERSION })?;
+    };
+    prune_in(dir, now, MAX_AGE);
+    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let timestamp = u64::try_from(elapsed.as_nanos()).ok();
+    let pre_edit_ns = match read_record(&dir.join(file_name(session))) {
+        Some(ReadRecord::Current(record, modified)) => match *record {
+            Record::InProgress {
+                claim: Some(claim), ..
+            } if claim.owns(root, session)
+                && now.duration_since(modified).unwrap_or_default() > STALE_AFTER =>
+            {
+                claim.pre_edit_ns
+            }
+            _ => return Ok(false),
+        },
+        Some(ReadRecord::Schema) => return Ok(false),
+        None => timestamp.filter(|_| pre_edit),
+    };
+    let generation = format!("{}-{}", std::process::id(), elapsed.as_nanos());
+    let claim = StoredClaim {
+        root: root.into(),
+        session: session.into(),
+        generation,
+        pre_edit_ns,
+    };
+    write_in(
+        dir,
+        session,
+        &Record::InProgress {
+            v: CURRENT_VERSION,
+            claim: Some(claim),
+        },
+    )?;
     Ok(true)
 }
 
@@ -310,6 +488,9 @@ fn prune_in(dir: &Path, now: SystemTime, max_age: Duration) {
         return;
     };
     for entry in entries.flatten() {
+        if entry.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
         let old = entry
             .metadata()
             .ok()
@@ -364,14 +545,21 @@ mod tests {
     }
 
     #[test]
-    fn a_slop_snapshot_round_trips_and_legacy_records_still_load() {
+    fn a_slop_snapshot_round_trips_and_incompatible_records_are_rejected() {
         use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
 
         let t = Temp::new("slop");
         let store = FileBaselineStore::in_dir(&t.0);
         let file = PathBuf::from("src/a.rs");
         let snapshot = SlopSnapshot {
-            index: 28,
+            schema_version: SCHEMA_VERSION.into(),
+            rule_version: hookah_domain::slop::RULE_VERSION.into(),
+            scope: "project:production".into(),
+            policy: "configured limits".into(),
+            ambiguous: BTreeSet::from([(file.clone(), "overload".into())]),
+            incomplete_files: BTreeSet::from(["src/partial.rs".into()]),
+            test_files: BTreeSet::from(["tests/dispatch.rs".into()]),
+            population_complete: true,
             functions: BTreeMap::from([(
                 (file.clone(), "parse".into()),
                 FunctionSnapshot {
@@ -389,10 +577,27 @@ mod tests {
 
         fs::write(
             t.0.join("old.json"),
-            r#"{"v":1,"status":"ready","counts":{"lint|a.rs||m":2}}"#,
+            r#"{"v":1,"status":"ready","counts":{"lint|a.rs||m":2},"slop":{"index":28}}"#,
         )
         .unwrap();
-        assert_eq!(store.state(root(), "old"), BaselineState::Ready(sample()));
+        assert_eq!(store.state(root(), "old"), BaselineState::Schema);
+        fs::write(
+            t.0.join("unknown.json"),
+            r#"{"v":2,"status":"ready","counts":{},"slop":{"schema_version":"3.0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.state(root(), "unknown"), BaselineState::Schema);
+
+        let mut duplicate: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.0.join("new.json")).unwrap()).unwrap();
+        let functions = duplicate["slop"]["functions"].as_array_mut().unwrap();
+        functions.push(functions[0].clone());
+        fs::write(
+            t.0.join("duplicate.json"),
+            serde_json::to_vec(&duplicate).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(store.state(root(), "duplicate"), BaselineState::Schema);
     }
 
     fn age(path: &Path, by: Duration) {
@@ -587,7 +792,7 @@ mod tests {
     #[test]
     fn staleness_starts_strictly_after_the_limit() {
         let t = Temp::new("stale-edge");
-        begin_in(&t.0, "s").unwrap();
+        begin_in(&t.0, root(), "s", true).unwrap();
         let at = SystemTime::now() - Duration::from_secs(10);
         set_modified(&t.0.join("s.json"), at);
         assert_eq!(
@@ -603,7 +808,7 @@ mod tests {
     #[test]
     fn pruning_starts_strictly_after_the_limit() {
         let t = Temp::new("prune-edge");
-        write_in(&t.0, "s", &Record::InProgress { v: VERSION }).unwrap();
+        begin_in(&t.0, root(), "s", true).unwrap();
         let at = SystemTime::now() - Duration::from_secs(10);
         set_modified(&t.0.join("s.json"), at);
         prune_in(&t.0, at + MAX_AGE, MAX_AGE);
@@ -615,12 +820,53 @@ mod tests {
     #[test]
     fn claiming_leaves_no_temporary_files() {
         let t = Temp::new("claim-tmp");
-        assert!(begin_in(&t.0, "s").unwrap());
-        assert!(!begin_in(&t.0, "s").unwrap());
-        let names: Vec<_> = fs::read_dir(&t.0)
+        assert!(begin_in(&t.0, root(), "s", true).unwrap());
+        assert!(!begin_in(&t.0, root(), "s", true).unwrap());
+        let mut names: Vec<_> = fs::read_dir(&t.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, ["s.json"]);
+        names.sort();
+        assert_eq!(names, [".lock", "s.json"]);
+    }
+
+    #[test]
+    fn replaced_claim_cannot_publish_even_if_the_old_worker_finishes_late() {
+        let t = Temp::new("fence");
+        let store = FileBaselineStore::in_dir(&t.0);
+        assert!(store.begin(root(), "s").unwrap());
+        let old = store.claim(root(), "s").unwrap().unwrap();
+        assert!(old.pre_edit_at.is_some());
+        age(&t.0.join("s.json"), STALE_AFTER + Duration::from_secs(1));
+
+        assert!(store.begin(root(), "s").unwrap());
+        let current = store.claim(root(), "s").unwrap().unwrap();
+        assert_ne!(current.generation, old.generation);
+        assert_eq!(current.pre_edit_at, old.pre_edit_at);
+        assert!(
+            store
+                .publish(root(), "s", Some(&old), &Ok(sample()))
+                .is_err()
+        );
+        assert!(
+            store
+                .publish(Path::new("/other"), "s", Some(&current), &Ok(sample()))
+                .is_err()
+        );
+        assert!(
+            store
+                .publish(root(), "another", Some(&current), &Ok(sample()))
+                .is_err()
+        );
+        assert_eq!(store.state(root(), "s"), BaselineState::InProgress);
+        store
+            .publish(root(), "s", Some(&current), &Ok(sample()))
+            .unwrap();
+        assert_eq!(store.state(root(), "s"), BaselineState::Ready(sample()));
+        assert!(
+            store
+                .publish(root(), "s", Some(&current), &Err("late failure".into()))
+                .is_err()
+        );
     }
 }

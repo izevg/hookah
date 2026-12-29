@@ -546,6 +546,19 @@ impl RunLog {
     }
 
     /// Renders selected sloppiness findings in the requested mode.
+    pub fn report_slop_diagnostics(&mut self, comparison: &hookah_domain::slop::SlopComparison) {
+        self.notices
+            .extend(comparison.diagnostics.iter().map(|(reason, path)| {
+                let message = reason.message();
+                Notice::Advisory(match path {
+                    Some(path) => {
+                        format!("slop comparison skipped for {}: {message}", path.display())
+                    }
+                    None => format!("slop comparison skipped: {message}"),
+                })
+            }));
+    }
+
     pub fn report_slop(
         &mut self,
         mode: SlopMode,

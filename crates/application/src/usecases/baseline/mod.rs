@@ -17,7 +17,6 @@ mod start;
 
 use std::path::Path;
 
-use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::Project;
 
 pub use compute::ComputeBaseline;
@@ -35,18 +34,35 @@ pub(super) fn probe(dir: &Path) -> std::path::PathBuf {
 
 /// Claims the baseline of (`root`, `session`) and starts its job. `Ok(true)` when a job was
 /// started, `Ok(false)` when one exists already. A job that cannot start is recorded as failed.
-fn ensure(ports: &Ports<'_>, root: &Path, session: &str) -> Result<bool, String> {
-    match ports.baselines.begin(root, session) {
+fn ensure(ports: &Ports<'_>, root: &Path, session: &str, pre_edit: bool) -> Result<bool, String> {
+    let began = if pre_edit {
+        ports.baselines.begin(root, session)
+    } else {
+        ports.baselines.begin_after_edit(root, session)
+    };
+    match began {
         Err(e) => Err(format!("baseline store: {e}")),
         Ok(false) => Ok(false),
-        Ok(true) => match ports.spawner.spawn(root, session) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                let reason = format!("cannot start the baseline job: {e}");
-                let _ = ports.baselines.fail(root, session, &reason);
-                Err(reason)
+        Ok(true) => {
+            let claim = ports
+                .baselines
+                .claim(root, session)
+                .map_err(|e| format!("baseline store: {e}"))?;
+            let generation = claim.as_ref().map(|claim| claim.generation.as_str());
+            match ports.spawner.spawn_claimed(root, session, generation) {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    let reason = format!("cannot start the baseline job: {e}");
+                    let _ = ports.baselines.publish(
+                        root,
+                        session,
+                        claim.as_ref(),
+                        &Err(reason.clone()),
+                    );
+                    Err(reason)
+                }
             }
-        },
+        }
     }
 }
 
@@ -58,16 +74,13 @@ pub(crate) fn lookup(
     project: &Project,
     session: Option<&str>,
     start_if_absent: bool,
-) -> Option<Baseline> {
-    let session = session.filter(|s| !s.is_empty())?;
-    match ports.baselines.state(&project.root, session) {
-        BaselineState::Ready(baseline) => Some(baseline),
-        BaselineState::InProgress | BaselineState::Failed(_) => None,
-        BaselineState::Absent => {
-            if start_if_absent {
-                let _ = ensure(ports, &project.root, session);
-            }
-            None
-        }
+) -> BaselineState {
+    let Some(session) = session.filter(|s| !s.is_empty()) else {
+        return BaselineState::Absent;
+    };
+    let state = ports.baselines.state(&project.root, session);
+    if state == BaselineState::Absent && start_if_absent {
+        let _ = ensure(ports, &project.root, session, false);
     }
+    state
 }

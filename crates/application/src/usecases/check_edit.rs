@@ -13,12 +13,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use hookah_domain::finding::Finding;
 use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::display_path;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::{ChangedLines, FileRole, Phase};
-use hookah_domain::slop::{FileSlop, SlopConfig, SlopMode, hotspot_findings, is_hotspot_rule};
+use hookah_domain::slop::{PROJECT_SCOPE, SlopConfig, SlopMode, compare, is_hotspot_rule};
 use hookah_domain::toolchain::{CheckKind, Toolchain};
 use hookah_domain::verdict::{CheckStatus, Notice, ReportingFilter};
 
@@ -233,13 +232,10 @@ impl<'a> CheckEdit<'a> {
         project: &Project,
         file: &Path,
         rel: PathBuf,
-        baseline: Option<hookah_domain::finding::baseline::Baseline>,
+        baseline: crate::ports::BaselineState,
         log: &mut RunLog,
     ) -> (ReportingFilter, ChangedLines) {
-        let mut filter = ReportingFilter::new();
-        if let Some(baseline) = baseline {
-            filter = filter.with_baseline(baseline);
-        }
+        let mut filter = baseline.reporting_filter();
         let edit_lines = match self.ports.changes.changed_lines(&project.root, file) {
             Ok(lines) => lines,
             Err(e) => {
@@ -260,7 +256,9 @@ impl<'a> CheckEdit<'a> {
         policy: &CheckPolicy,
         log: &mut RunLog,
     ) -> SlopConfig {
-        let config = self.ports.slop.config_for(project);
+        let (config, warnings) = self.ports.slop.config_with_warnings(project);
+        log.notices
+            .extend(warnings.into_iter().map(Notice::Degraded));
         if config.mode == SlopMode::Off {
             return config;
         }
@@ -268,28 +266,47 @@ impl<'a> CheckEdit<'a> {
         let scope = vec![request.shown_file().to_string_lossy().into_owned()];
         let started = Instant::now();
         let is_test = self.ports.detector.classify(project, file, edit_lines) == FileRole::Test;
-        let file_slop = match self
-            .ports
-            .slop
-            .analyze_file(project, file, is_test, &config)
-        {
-            Ok(file_slop) => file_slop,
-            Err(e) => {
-                log.record_slop_check(
-                    CheckStatus::Error,
-                    elapsed_ms(started),
-                    scope,
-                    0,
-                    Some(format!("slop: {e}")),
-                );
-                return config;
-            }
-        };
+        let mode = policy.effective_slop_mode(config.mode);
+        let mut local_config = config.clone();
+        local_config.rules.duplication = false;
+        let (file_slop, evidence) =
+            match self
+                .ports
+                .slop
+                .analyze_file_evidence(project, file, is_test, &local_config)
+            {
+                Ok(file_slop) => file_slop,
+                Err(e) => {
+                    let comparison = compare(
+                        filter.slop_prior(),
+                        [],
+                        &Default::default(),
+                        &config,
+                        PROJECT_SCOPE,
+                        mode,
+                    );
+                    log.report_slop_diagnostics(&comparison);
+                    log.record_slop_check(
+                        CheckStatus::Error,
+                        elapsed_ms(started),
+                        scope,
+                        0,
+                        Some(format!("slop: {e}")),
+                    );
+                    return config;
+                }
+            };
         let duration_ms = elapsed_ms(started);
-        let findings = policy.apply_finding_waivers(
-            Some("hookah-slop"),
-            collect_edit_slop_findings(file_slop, &config, edit_lines, filter),
+        let comparison = compare(
+            filter.slop_prior(),
+            [&file_slop],
+            &evidence,
+            &config,
+            PROJECT_SCOPE,
+            mode,
         );
+        log.report_slop_diagnostics(&comparison);
+        let findings = policy.apply_finding_waivers(Some("hookah-slop"), comparison.findings);
         let status = if findings.is_empty() {
             CheckStatus::Pass
         } else {
@@ -297,8 +314,26 @@ impl<'a> CheckEdit<'a> {
         };
         log.record_slop_check(status, duration_ms, scope, findings.len(), None);
         log.report_slop(
-            policy.effective_slop_mode(config.mode),
+            mode,
             findings,
+            &project.root,
+            &request.display_root,
+            self.report_limit,
+        );
+        let advisories = filter.apply(
+            file_slop
+                .findings
+                .into_iter()
+                .filter(|f| {
+                    !is_hotspot_rule(f.rule.as_deref())
+                        && f.rule.as_deref() != Some("slop/duplication")
+                })
+                .collect(),
+        );
+        let advisories = policy.apply_finding_waivers(Some("hookah-slop"), advisories);
+        log.report_slop(
+            SlopMode::Warn,
+            advisories,
             &project.root,
             &request.display_root,
             self.report_limit,
@@ -317,34 +352,6 @@ const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
 
 fn is_supported_source(file: &Path) -> bool {
     ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
-}
-
-fn collect_edit_slop_findings(
-    file_slop: FileSlop,
-    config: &SlopConfig,
-    edit_lines: &ChangedLines,
-    filter: &ReportingFilter,
-) -> Vec<Finding> {
-    let mut hotspots = Vec::new();
-    if config.rules.complexity {
-        let snapshot = filter.slop_snapshot();
-        hotspots = hotspot_findings(&file_slop, &config.thresholds, snapshot);
-        if snapshot.is_none() {
-            let changed = edit_lines.count() != Some(0);
-            hotspots.retain(|f| {
-                filter.keeps(f) || (changed && f.rule.as_deref() == Some("slop/file-size"))
-            });
-        }
-    }
-    let mut findings = filter.apply(
-        file_slop
-            .findings
-            .into_iter()
-            .filter(|f| !is_hotspot_rule(f.rule.as_deref()))
-            .collect(),
-    );
-    findings.extend(hotspots);
-    findings
 }
 
 #[cfg(test)]
@@ -384,6 +391,7 @@ mod tests {
         FileSlop {
             path: "src/a.rs".into(),
             sloc,
+            state: hookah_domain::slop::AnalysisState::Complete,
             functions: vec![FunctionMetrics {
                 name: "parse".into(),
                 start_line: 4,
@@ -410,11 +418,7 @@ mod tests {
         w.slop_config.mode = SlopMode::Warn;
         let warn = run(&w);
         assert_eq!(warn.verdict, Verdict::Pass);
-        assert_eq!(warn.notices.len(), 2);
-        assert!(
-            matches!(&warn.notices[0], Notice::Advisory(m) if m.contains("File has 440 source lines"))
-        );
-        assert!(matches!(&warn.notices[1], Notice::Advisory(m) if m.contains("complexity 14")));
+        assert!(matches!(&warn.notices[..], [Notice::Advisory(m)] if m.contains("Absent")));
         assert_eq!(
             *w.slop_file_calls.borrow(),
             [(Path::new("/r/src/a.rs").to_path_buf(), true)]
@@ -422,11 +426,14 @@ mod tests {
 
         w.slop_config.mode = SlopMode::Block;
         let block = run(&w);
-        assert!(matches!(block.verdict, Verdict::Fail(r) if r.findings().len() == 2));
+        assert_eq!(block.verdict, Verdict::Pass);
         assert_eq!(w.slop_project_calls.get(), 0);
 
         w.slop_fails = true;
-        assert_eq!(run(&w), Outcome::degraded("slop: analysis failed"));
+        assert_eq!(
+            run(&w).verdict,
+            Outcome::degraded("slop: analysis failed").verdict
+        );
     }
 
     #[test]
@@ -445,7 +452,8 @@ mod tests {
                     files: vec![slop_file(before, 450)],
                     ..Default::default()
                 },
-                &w.slop_config.thresholds,
+                &Default::default(),
+                &w.slop_config,
             );
             w.set_baseline(
                 "s",
@@ -465,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn slop_edit_filters_analyzer_hotspots_and_requires_a_change_for_file_size() {
+    fn slop_edit_does_not_treat_uncompared_hotspots_as_regressions() {
         use hookah_domain::slop::{SlopMode, warning};
 
         let mut w = world();
@@ -476,11 +484,9 @@ mod tests {
         w.slop_files.insert("/r/src/a.rs".into(), file);
 
         w.lines = ChangedLines::Ranges(vec![]);
-        assert_eq!(run(&w), Outcome::pass());
-
-        w.lines = ChangedLines::Ranges(vec![LineRange::new(4, 4).unwrap()]);
         let warn = run(&w);
-        assert_eq!(warn.notices.len(), 2);
+        assert_eq!(warn.verdict, Verdict::Pass);
+        assert_eq!(warn.notices.len(), 1);
         assert!(
             warn.notices
                 .iter()
@@ -488,7 +494,7 @@ mod tests {
         );
 
         w.slop_config.rules.complexity = false;
-        assert_eq!(run(&w), Outcome::pass());
+        assert_eq!(run(&w).verdict, Verdict::Pass);
     }
 
     fn lint(sev: Severity, path: &str, line: u32) -> Finding {
@@ -973,7 +979,8 @@ mod tests {
         );
 
         assert!(w.calls().is_empty());
-        assert_eq!(detailed.outcome, Outcome::pass());
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
+        assert!(detailed.outcome.notices[0].to_string().contains("Absent"));
         assert_eq!(detailed.checks.len(), 2);
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[1].tool, "pyscn");
@@ -1242,7 +1249,12 @@ mod tests {
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(
             detailed.outcome.notices,
-            [Notice::MissingTool(missing_slop)]
+            [
+                Notice::Advisory(
+                    "slop comparison skipped: Absent: no session evidence baseline".into()
+                ),
+                Notice::MissingTool(missing_slop)
+            ]
         );
         assert_eq!(detailed.checks[1].tool, "pyscn");
         assert_eq!(detailed.checks[1].status, CheckStatus::Skipped);

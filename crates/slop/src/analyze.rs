@@ -18,20 +18,31 @@ use crate::evidence::{
 };
 use bucket::{Bucket, measure_bucket};
 
-pub(super) fn file(
+#[cfg(test)]
+fn file(
     path: &Path,
     is_test: bool,
     language: Language,
     text: &str,
     config: &SlopConfig,
 ) -> FileSlop {
+    file_with_evidence(path, is_test, language, text, config).0
+}
+
+pub(super) fn file_with_evidence(
+    path: &Path,
+    is_test: bool,
+    language: Language,
+    text: &str,
+    config: &SlopConfig,
+) -> (FileSlop, SlopEvidence) {
     let entry = SourceFile {
         path: path.into(),
         language,
         is_test,
     };
-    let (mut report, _) = scan(vec![entry], config, |_| Ok(text));
-    report.files.pop().unwrap_or_default()
+    let (mut report, evidence) = scan(vec![entry], config, |_| Ok(text));
+    (report.files.pop().unwrap_or_default(), evidence)
 }
 
 fn measure(
@@ -54,6 +65,7 @@ fn measure(
     };
     let mut evidence = FileEvidence::default();
     if language == Language::Ui {
+        file.state = AnalysisState::Unsupported;
         file.findings = escapes::ui_findings(path, text);
         return (file, evidence, None);
     }
@@ -107,7 +119,7 @@ fn measure(
         file.functions = structure.functions;
         evidence.decisions = structure.decisions;
         file.findings
-            .extend(hotspot_findings(&file, &config.thresholds, None));
+            .extend(hotspot_findings(&file, &config.thresholds));
     }
     let source = clones
         .filter(|_| !lexed.incomplete)
@@ -361,9 +373,14 @@ mod tests {
             report.files[3].state,
             AnalysisState::Incomplete(_)
         ));
-        let score = hookah_domain::slop::score_project(&report, &Default::default());
-        assert!(score.partial);
-        assert!(score.dimensions[1].degraded);
+        let vector = hookah_domain::slop::EvidenceVector::from_project(
+            &report,
+            &Default::default(),
+            &SlopConfig::default(),
+            None,
+        );
+        assert!(vector.partial());
+        assert!(vector.duplication.coverage.status.is_partial());
     }
 
     #[test]
@@ -472,9 +489,14 @@ finish(second);
                 )
             );
             assert_eq!(report.files[2].state, AnalysisState::Complete);
-            let score = hookah_domain::slop::score_project(&report, &config.thresholds);
-            assert_eq!(score.dimensions[1].normalized, 100.0);
-            assert!(score.dimensions[1].degraded);
+            let vector = hookah_domain::slop::EvidenceVector::from_project(
+                &report,
+                &Default::default(),
+                &config,
+                None,
+            );
+            assert_eq!(vector.duplication.duplicated_fraction(), None);
+            assert!(vector.duplication.coverage.status.is_partial());
         }
     }
 

@@ -37,12 +37,8 @@ pub(super) fn prepare_project(
     files: &BTreeSet<PathBuf>,
     session: Option<&str>,
 ) -> PreparedProject {
-    let mut filter = ReportingFilter::new();
-    if let Some(baseline) = lookup(ports, project, session, false) {
-        filter = filter.with_baseline(baseline);
-    }
     let mut prep = PreparedProject {
-        filter,
+        filter: lookup(ports, project, session, false).reporting_filter(),
         static_targets: Vec::new(),
         touched: BTreeSet::new(),
         tests: Vec::new(),

@@ -3,7 +3,7 @@
 //! Runs every Lint, Typecheck, Architecture, and Unused tool of the project over the whole project (the
 //! detector says which targets make a tool cover it) and stores the fingerprints of what they
 //! find. When enabled, native sloppiness analysis contributes discrete findings and a numeric
-//! snapshot for hotspot and project index comparisons. Format never runs: it rewrites files. Test and Mutation do not run: they are not
+//! snapshot for per-entity regression comparisons. Format never runs: it rewrites files. Test and Mutation do not run: they are not
 //! baseline-filtered. A baseline missing the findings of a tool that failed would make old
 //! problems look new, so any failure marks the whole baseline failed and the phases fall back to
 //! the changed-lines filter. A project without any such tool gets no baseline either.
@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::Phase;
-use hookah_domain::slop::{ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project};
+use hookah_domain::slop::{
+    ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project, unavailable_snapshot,
+};
 use hookah_domain::toolchain::CheckKind;
 
 use super::probe;
@@ -44,16 +46,39 @@ impl<'a> ComputeBaseline<'a> {
     /// Computes the baseline of the project at `root`. On failure the store records it and the
     /// error is returned too.
     pub fn run(&self, root: &Path, session: &str) -> Result<(), PortError> {
-        match self.compute(root) {
-            Ok(baseline) => self.ports.baselines.save(root, session, &baseline),
-            Err(reason) => {
-                self.ports.baselines.fail(root, session, &reason)?;
-                Err(PortError::new(reason))
-            }
-        }
+        self.run_claimed(root, session, None)
     }
 
-    fn compute(&self, root: &Path) -> Result<Baseline, String> {
+    pub fn run_claimed(
+        &self,
+        root: &Path,
+        session: &str,
+        generation: Option<&str>,
+    ) -> Result<(), PortError> {
+        let claim = match generation {
+            Some(generation) => {
+                let claim = self
+                    .ports
+                    .baselines
+                    .claim(root, session)?
+                    .filter(|claim| claim.generation == generation)
+                    .ok_or_else(|| PortError::new("baseline claim is no longer current"))?;
+                Some(claim)
+            }
+            None => None,
+        };
+        let result = self.compute(root, claim.as_ref().and_then(|claim| claim.pre_edit_at));
+        self.ports
+            .baselines
+            .publish(root, session, claim.as_ref(), &result)?;
+        result.map(|_| ()).map_err(PortError::new)
+    }
+
+    fn compute(
+        &self,
+        root: &Path,
+        pre_edit_at: Option<std::time::SystemTime>,
+    ) -> Result<Baseline, String> {
         let file = probe(root);
         let manifests = self
             .ports
@@ -72,6 +97,7 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut log = RunLog::default();
         let mut ran = false;
+        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran, pre_edit_at);
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
                 ran = true;
@@ -79,7 +105,6 @@ impl<'a> ComputeBaseline<'a> {
                 log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
             }
         }
-        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran);
         // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
@@ -99,6 +124,7 @@ impl<'a> ComputeBaseline<'a> {
         project: &Project,
         log: &mut RunLog,
         ran: &mut bool,
+        pre_edit_at: Option<std::time::SystemTime>,
     ) -> Option<hookah_domain::slop::SlopSnapshot> {
         let slop_config = self.ports.slop.config_for(project);
         if slop_config.mode == SlopMode::Off {
@@ -106,18 +132,23 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut slop_snapshot = None;
         let mut discovered_files = Vec::new();
-        match self.ports.slop.analyze_project(project, &slop_config) {
-            Ok(project_slop) => {
+        match self
+            .ports
+            .slop
+            .analyze_baseline_evidence(project, &slop_config, pre_edit_at)
+        {
+            Ok((project_slop, evidence, coherent)) => {
                 *ran = true;
                 discovered_files = project_slop
                     .files
                     .iter()
                     .map(|file| file.path.clone())
                     .collect();
-                slop_snapshot = Some(snapshot_from_project(
-                    &project_slop,
-                    &slop_config.thresholds,
-                ));
+                slop_snapshot =
+                    coherent.then(|| snapshot_from_project(&project_slop, &evidence, &slop_config));
+                if !coherent && pre_edit_at.is_some() {
+                    slop_snapshot = Some(unavailable_snapshot(&slop_config));
+                }
                 log.findings
                     .extend(project_slop.files.into_iter().flat_map(|file| {
                         file.findings
@@ -226,6 +257,7 @@ mod tests {
         w.slop_project.files = vec![FileSlop {
             path: "a.rs".into(),
             sloc: 450,
+            state: hookah_domain::slop::AnalysisState::Complete,
             findings: vec![comment.clone(), hotspot.clone()],
             ..Default::default()
         }];

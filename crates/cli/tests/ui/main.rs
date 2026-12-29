@@ -358,8 +358,8 @@ fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
     assert_eq!(data["status"]["problems"], 0);
     assert_eq!(data["status"]["at_ms"], Value::Null);
     assert_eq!(data["status"]["projects"], json!([]));
-    assert_eq!(data["slop"]["overall"]["v"], 1);
-    assert_eq!(data["slop"]["overall"]["direction"], "lower-is-better");
+    assert_eq!(data["slop"]["overall"]["v"], 2);
+    assert_eq!(data["slop"]["overall"]["schema_version"], "2.0.0-evidence");
     assert_eq!(data["slop"]["overall"]["root"], data["root"]);
     assert_eq!(data["slop"]["overall"]["changed_only"], false);
     assert!(data["slop"]["changed"]["error"].is_string());
@@ -427,11 +427,11 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
     let current = rows.iter().find(|row| row["current"] == true).unwrap();
     let other = rows.iter().find(|row| row["current"] == false).unwrap();
     assert_eq!(current["branch"], "main");
-    assert_eq!(current["diff_slop"], 0);
+    assert_eq!(current["diff_slop"]["findings_count"], 0);
     assert_eq!(other["branch"], "sibling");
     assert_eq!(other["name"], "sibling + tree");
     assert_eq!(other["changed_files"], 1);
-    assert_eq!(other["diff_slop"], 0);
+    assert_eq!(other["diff_slop"]["findings_count"], 0);
     let query = other["path"]
         .as_str()
         .unwrap()
@@ -447,16 +447,21 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
     assert_eq!(data["root"], other["path"]);
     assert_eq!(data["current"], false);
     assert_eq!(data["slop"]["changed"]["changed_only"], true);
-    assert!(data["slop"]["overall"]["index"].as_u64().unwrap() > 0);
+    assert!(
+        data["slop"]["overall"]["summary"]["findings_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert_eq!(data["slop"]["changed"]["files"][0]["path"], "fresh.ts");
     assert_eq!(data["slop"]["changed"]["files"][0]["is_test"], false);
     assert_eq!(data["slop"]["changed"]["files"][0]["max_cc"], 1);
     assert_eq!(
-        data["slop"]["changed"]["dimensions"]
+        data["slop"]["changed"]["families"]
             .as_array()
             .unwrap()
             .len(),
-        4
+        3
     );
     for path in ["", "..", "not-a-worktree"] {
         server.json(
@@ -491,8 +496,8 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
     let rows = dirty.as_array().unwrap();
     let sibling_row = rows.iter().find(|row| row["branch"] == "sibling").unwrap();
     let current_row = rows.iter().find(|row| row["current"] == true).unwrap();
-    assert_eq!(current_row["diff_slop"], 0);
-    assert!(sibling_row["diff_slop"].as_u64().unwrap() > 0);
+    assert_eq!(current_row["diff_slop"]["findings_count"], 0);
+    assert!(sibling_row["diff_slop"]["findings_count"].as_u64().unwrap() > 0);
 
     fs::remove_file(sibling.join(".git")).unwrap();
     let init = Command::new("git")
@@ -667,10 +672,7 @@ fn ui_reports_saved_checks_and_detected_project_tools() {
             let snapshot = server.json("GET", "/api/snapshot", "", "", "200 OK");
             assert_eq!(snapshot["status"]["overall"], "pass");
             assert_eq!(snapshot["status"]["at_ms"], status["at_ms"]);
-            assert_eq!(
-                snapshot["slop_index"],
-                status["projects"][0]["status"]["slop_index"]
-            );
+            assert_eq!(snapshot["slop"], status["projects"][0]["status"]["slop"]);
             assert_eq!(snapshot["check"]["running"], false);
             assert_eq!(report["check"]["last_error"], Value::Null);
             assert!(

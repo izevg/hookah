@@ -1,11 +1,12 @@
 //! Project-configured wrapper around the native sloppiness analyzer crate.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
-use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
+use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
 pub use hookah_slop::NativeSlopAnalyzer;
 
@@ -25,6 +26,16 @@ impl ConfiguredSlopAnalyzer {
 impl SlopAnalyzer for ConfiguredSlopAnalyzer {
     fn config_for(&self, project: &Project) -> SlopConfig {
         env::resolve(&project.root, &self.host).slop.config
+    }
+
+    fn config_with_warnings(&self, project: &Project) -> (SlopConfig, Vec<String>) {
+        let resolved = env::resolve(&project.root, &self.host);
+        let warnings = resolved
+            .warnings
+            .into_iter()
+            .filter(|warning| warning.contains("slop.thresholds.max_index_delta"))
+            .collect();
+        (resolved.slop.config, warnings)
     }
 
     fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
@@ -51,6 +62,33 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
 
     fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
         crate::ecosystems::external_slop::health_score(tool, output)
+    }
+
+    fn analyze_file_evidence(
+        &self,
+        project: &Project,
+        path: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<(FileSlop, NativeEvidence), PortError> {
+        NativeSlopAnalyzer.analyze_file_evidence(project, path, is_test, config)
+    }
+
+    fn analyze_project_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        NativeSlopAnalyzer.analyze_project_evidence(project, config)
+    }
+
+    fn analyze_baseline_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        pre_edit_at: Option<SystemTime>,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        NativeSlopAnalyzer.analyze_baseline_evidence(project, config, pre_edit_at)
     }
 }
 
@@ -177,6 +215,42 @@ mod tests {
         let score = polyscan_health_score(0, r#"{"summary":{"health_score":72}}"#);
 
         assert_eq!(score, Some(72));
+    }
+
+    #[test]
+    fn baseline_requires_a_verified_pre_edit_epoch() {
+        let fixture = Fixture::new("baseline-epoch");
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let source = root.join("src.rs");
+        fs::write(&source, "pub fn parse() -> u32 { 1 }\n").unwrap();
+        let project = Project {
+            root,
+            ecosystem: Ecosystem::Rust,
+            manifests: Vec::new(),
+        };
+        let config = SlopConfig::default();
+        let cutoff = SystemTime::now();
+
+        let (_, _, coherent) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, Some(cutoff))
+            .unwrap();
+        assert!(coherent);
+        let (_, _, unclaimed) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, None)
+            .unwrap();
+        assert!(!unclaimed);
+
+        fs::write(&source, "pub fn parse() -> u32 { 2 }\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(cutoff + std::time::Duration::from_secs(1))
+            .unwrap();
+        let (_, _, mixed) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, Some(cutoff))
+            .unwrap();
+        assert!(!mixed);
     }
 
     #[test]

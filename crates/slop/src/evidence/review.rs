@@ -1,41 +1,24 @@
-use std::collections::BTreeMap;
-
 use crate::lexer::{Language, Token};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DecisionKind {
-    Conditional,
-    Loop,
-    Arm,
-    Handler,
-    Logical,
-    ConditionalExpression,
-    Nullish,
-    OptionalAccess,
+use hookah_domain::slop::{BodyShape, DecisionKind, DecisionProfile, HandlerBreadth};
+
+pub(crate) trait TrackDecision {
+    fn new(function_index: usize) -> Self;
+    fn record(&mut self, depth: usize, text: &str);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecisionProfile {
-    /// Index into the accompanying legacy function measurements.
-    pub function_index: usize,
-    pub histogram: BTreeMap<(u32, DecisionKind), u64>,
-    pub event_count: u64,
-    pub load: Option<u64>,
-    pub complete: bool,
-}
-
-impl DecisionProfile {
-    pub(crate) fn new(function_index: usize) -> Self {
+impl TrackDecision for DecisionProfile {
+    fn new(function_index: usize) -> Self {
         Self {
             function_index,
-            histogram: BTreeMap::new(),
+            histogram: Default::default(),
             event_count: 0,
             load: Some(0),
             complete: true,
         }
     }
 
-    pub(crate) fn record(&mut self, depth: usize, text: &str) {
+    fn record(&mut self, depth: usize, text: &str) {
         let Ok(depth) = u32::try_from(depth) else {
             self.complete = false;
             self.load = None;
@@ -67,47 +50,6 @@ impl DecisionProfile {
         }
         self.complete &= self.load.is_some();
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandlerBreadth {
-    Bare,
-    Broad,
-    Specific,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyShape {
-    Empty,
-    ExplicitNoop,
-    SoleLiteralFallback,
-    Rethrow,
-    LogOnly,
-    Other,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandlerSite {
-    pub line: u32,
-    pub breadth: HandlerBreadth,
-    pub body: BodyShape,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaceholderKind {
-    RustTodo,
-    RustUnimplemented,
-    PythonNotImplemented,
-    UnsupportedOperation,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlaceholderSite {
-    pub line: u32,
-    pub start_byte: usize,
-    pub kind: PlaceholderKind,
 }
 
 pub(crate) fn brace_handler<'a>(

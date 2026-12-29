@@ -5,9 +5,73 @@ use crate::finding::{Finding, Location, Severity};
 use crate::toolchain::CheckKind;
 
 use super::{
-    CloneGroup, FileSlop, FunctionSnapshot, ProjectSlop, SlopScore, SlopSnapshot, SlopThresholds,
-    score_project,
+    AnalysisState, CloneGroup, FileSlop, FunctionMetrics, FunctionSnapshot, NativeEvidence,
+    ProjectSlop, RULE_VERSION, SCHEMA_VERSION, SlopConfig, SlopMode, SlopThresholds,
 };
+
+#[cfg(test)]
+mod tests;
+
+pub const PROJECT_SCOPE: &str = "project:production";
+pub type FunctionKey = (PathBuf, String);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlopSnapshot {
+    pub schema_version: String,
+    pub rule_version: String,
+    pub scope: String,
+    pub policy: String,
+    pub functions: BTreeMap<FunctionKey, FunctionSnapshot>,
+    pub ambiguous: BTreeSet<FunctionKey>,
+    pub file_sloc: BTreeMap<PathBuf, u32>,
+    pub incomplete_files: BTreeSet<PathBuf>,
+    pub test_files: BTreeSet<PathBuf>,
+    pub population_complete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComparisonReason {
+    Absent,
+    InProgress,
+    Failed,
+    Schema,
+    Scope,
+    Policy,
+    Partial,
+    Ambiguous,
+}
+
+impl ComparisonReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Absent => "Absent: no session evidence baseline",
+            Self::InProgress => "InProgress: the session baseline is still being computed",
+            Self::Failed => "Failed: the session baseline could not be computed",
+            Self::Schema => "Schema: incompatible evidence baseline version",
+            Self::Scope => "Scope: the baseline covers a different population",
+            Self::Policy => "Policy: the evidence rules or thresholds changed",
+            Self::Partial => "Partial: source evidence is incomplete",
+            Self::Ambiguous => "Ambiguous: function identities are not unique or stable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PriorEvidence<'a> {
+    Unavailable(ComparisonReason),
+    Ready(&'a SlopSnapshot),
+}
+
+#[derive(Debug, Default)]
+pub struct SlopComparison {
+    pub compared: bool,
+    pub findings: Vec<Finding>,
+    pub diagnostics: Vec<(ComparisonReason, Option<PathBuf>)>,
+}
+
+pub fn excess(value: u32, threshold: u32) -> u32 {
+    value.saturating_sub(threshold)
+}
 
 pub fn warning(path: &Path, line: u32, rule: &'static str, message: impl Into<String>) -> Finding {
     Finding::new(
@@ -19,7 +83,6 @@ pub fn warning(path: &Path, line: u32, rule: &'static str, message: impl Into<St
     .with_rule(rule)
 }
 
-/// Whether the rule is compared numerically against a sloppiness snapshot.
 pub fn is_hotspot_rule(rule: Option<&str>) -> bool {
     matches!(
         rule,
@@ -33,74 +96,274 @@ pub fn is_hotspot_rule(rule: Option<&str>) -> bool {
     )
 }
 
-pub fn hotspot_findings(
-    file: &FileSlop,
-    thresholds: &SlopThresholds,
-    snapshot: Option<&SlopSnapshot>,
-) -> Vec<Finding> {
+/// Absolute observations for an audit. Regression callers use the baseline comparison.
+pub fn hotspot_findings(file: &FileSlop, thresholds: &SlopThresholds) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let mut occurrences = BTreeMap::new();
     for function in &file.functions {
-        let previous = snapshot.and_then(|s| {
-            let name = snapshot_name(&function.name, &mut occurrences);
-            s.functions.get(&(file.path.clone(), name))
-        });
-        let measurements = [
-            (
-                "slop/complexity",
-                "cyclomatic complexity",
-                function.cc,
-                thresholds.max_cc,
-                previous.map(|p| p.cc),
-            ),
-            (
-                "slop/nesting",
-                "nesting depth",
-                function.max_nesting,
-                thresholds.max_nesting,
-                previous.map(|p| p.max_nesting),
-            ),
-            (
-                "slop/function-size",
-                "source lines",
-                function.sloc,
-                thresholds.max_function_sloc,
-                previous.map(|p| p.sloc),
-            ),
-            (
-                "slop/param-bloat",
-                "parameters",
-                function.param_count,
-                thresholds.max_params,
-                previous.map(|p| p.param_count),
-            ),
-        ];
-        for (rule, label, value, max, before) in measurements {
-            if value > max && before.is_none_or(|before| value > before) {
-                findings.push(warning(
-                    &file.path,
-                    function.start_line,
-                    rule,
-                    format!("{} has {label} {value} (limit {max})", function.name),
-                ));
-            }
+        function_findings(
+            file,
+            function,
+            &FunctionSnapshot::default(),
+            thresholds,
+            &mut findings,
+        );
+    }
+    file_findings(file, 0, thresholds, &mut findings);
+    findings
+}
+
+fn function_findings(
+    file: &FileSlop,
+    function: &FunctionMetrics,
+    before: &FunctionSnapshot,
+    limits: &SlopThresholds,
+    findings: &mut Vec<Finding>,
+) {
+    let measurements = [
+        (
+            "slop/complexity",
+            "cyclomatic complexity",
+            function.cc,
+            before.cc,
+            limits.max_cc,
+        ),
+        (
+            "slop/nesting",
+            "nesting depth",
+            function.max_nesting,
+            before.max_nesting,
+            limits.max_nesting,
+        ),
+        (
+            "slop/function-size",
+            "source lines",
+            function.sloc,
+            before.sloc,
+            limits.max_function_sloc,
+        ),
+        (
+            "slop/param-bloat",
+            "parameters",
+            function.param_count,
+            before.param_count,
+            limits.max_params,
+        ),
+    ];
+    for (rule, label, after, before, limit) in measurements {
+        if excess(after, limit) > excess(before, limit) {
+            findings.push(warning(
+                &file.path,
+                function.start_line,
+                rule,
+                format!("{} has {label} {after} (limit {limit})", function.name),
+            ));
         }
     }
-    let previous_sloc = snapshot.and_then(|s| s.file_sloc.get(&file.path));
-    if file.sloc > thresholds.max_file_sloc
-        && previous_sloc.is_none_or(|&before| file.sloc > before)
-    {
+}
+
+fn file_findings(
+    file: &FileSlop,
+    before: u32,
+    limits: &SlopThresholds,
+    findings: &mut Vec<Finding>,
+) {
+    let limit = limits.max_file_sloc;
+    if excess(file.sloc, limit) > excess(before, limit) {
         findings.push(warning(
             &file.path,
             1,
             "slop/file-size",
-            format!(
-                "File has {} source lines (limit {})",
-                file.sloc, thresholds.max_file_sloc
-            ),
+            format!("File has {} source lines (limit {limit})", file.sloc),
         ));
     }
-    findings
+}
+
+fn policy_fingerprint(config: &SlopConfig) -> String {
+    format!("{:?}/{:?}", config.thresholds, config.rules)
+}
+
+fn structure_state<'a>(file: &'a FileSlop, native: &'a NativeEvidence) -> &'a AnalysisState {
+    native
+        .get(&file.path)
+        .map_or(&file.state, |native| &native.structure_state)
+}
+
+fn keys(
+    file: &FileSlop,
+) -> (
+    BTreeMap<FunctionKey, &FunctionMetrics>,
+    BTreeSet<FunctionKey>,
+) {
+    let mut unique = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    for function in &file.functions {
+        let key = (file.path.clone(), function.name.clone());
+        if function.name.is_empty()
+            || function.name.starts_with('<')
+            || unique.insert(key.clone(), function).is_some()
+        {
+            ambiguous.insert(key);
+        }
+    }
+    unique.retain(|key, _| !ambiguous.contains(key));
+    (unique, ambiguous)
+}
+
+pub fn snapshot_from_project(
+    project: &ProjectSlop,
+    native: &NativeEvidence,
+    config: &SlopConfig,
+) -> SlopSnapshot {
+    let mut snapshot = unavailable_snapshot(config);
+    snapshot.population_complete = true;
+    for file in &project.files {
+        if file.is_test {
+            snapshot.test_files.insert(file.path.clone());
+            continue;
+        }
+        match structure_state(file, native) {
+            AnalysisState::Complete => {
+                snapshot.file_sloc.insert(file.path.clone(), file.sloc);
+                let (unique, ambiguous) = keys(file);
+                snapshot.ambiguous.extend(ambiguous);
+                snapshot
+                    .functions
+                    .extend(unique.into_iter().map(|(key, f)| {
+                        (
+                            key,
+                            FunctionSnapshot {
+                                cc: f.cc,
+                                max_nesting: f.max_nesting,
+                                sloc: f.sloc,
+                                param_count: f.param_count,
+                            },
+                        )
+                    }));
+            }
+            AnalysisState::Incomplete(_) => {
+                snapshot.incomplete_files.insert(file.path.clone());
+            }
+            AnalysisState::Unsupported | AnalysisState::NotApplicable => {}
+        }
+    }
+    snapshot
+}
+
+/// A claimed population whose pre-edit epoch could not be verified.
+pub fn unavailable_snapshot(config: &SlopConfig) -> SlopSnapshot {
+    SlopSnapshot {
+        schema_version: SCHEMA_VERSION.into(),
+        rule_version: RULE_VERSION.into(),
+        scope: PROJECT_SCOPE.into(),
+        policy: policy_fingerprint(config),
+        ..SlopSnapshot::default()
+    }
+}
+
+pub fn compare<'a>(
+    prior: PriorEvidence<'_>,
+    files: impl IntoIterator<Item = &'a FileSlop>,
+    native: &NativeEvidence,
+    config: &SlopConfig,
+    scope: &str,
+    mode: SlopMode,
+) -> SlopComparison {
+    if mode == SlopMode::Off {
+        return SlopComparison::default();
+    }
+    let mut comparison = SlopComparison::default();
+    match compatible_baseline(prior, config, scope) {
+        Ok(before) if config.rules.complexity => {
+            for file in files {
+                if !file.is_test {
+                    compare_file(
+                        before,
+                        file,
+                        structure_state(file, native),
+                        &config.thresholds,
+                        &mut comparison,
+                    );
+                }
+            }
+        }
+        Err(reason) => comparison.diagnostics.push((reason, None)),
+        Ok(_) => {}
+    }
+    comparison
+}
+
+fn compatible_baseline<'a>(
+    prior: PriorEvidence<'a>,
+    config: &SlopConfig,
+    scope: &str,
+) -> Result<&'a SlopSnapshot, ComparisonReason> {
+    let before = match prior {
+        PriorEvidence::Unavailable(reason) => return Err(reason),
+        PriorEvidence::Ready(before) => before,
+    };
+    if before.schema_version != SCHEMA_VERSION || before.rule_version != RULE_VERSION {
+        return Err(ComparisonReason::Schema);
+    }
+    if before.scope != scope {
+        return Err(ComparisonReason::Scope);
+    }
+    if before.policy != policy_fingerprint(config) {
+        return Err(ComparisonReason::Policy);
+    }
+    if !before.population_complete {
+        return Err(ComparisonReason::Partial);
+    }
+    Ok(before)
+}
+
+fn compare_file(
+    before: &SlopSnapshot,
+    file: &FileSlop,
+    state: &AnalysisState,
+    limits: &SlopThresholds,
+    result: &mut SlopComparison,
+) {
+    if before.test_files.contains(&file.path) {
+        result
+            .diagnostics
+            .push((ComparisonReason::Scope, Some(file.path.clone())));
+        return;
+    }
+    if matches!(
+        state,
+        AnalysisState::Unsupported | AnalysisState::NotApplicable
+    ) {
+        return;
+    }
+    let previous_sloc = before.file_sloc.get(&file.path).copied();
+    if *state != AnalysisState::Complete
+        || (previous_sloc.is_none() && !before.incomplete_files.is_empty())
+    {
+        result
+            .diagnostics
+            .push((ComparisonReason::Partial, Some(file.path.clone())));
+        return;
+    }
+    let (unique, ambiguous) = keys(file);
+    if !ambiguous.is_empty() || before.ambiguous.iter().any(|key| key.0 == file.path) {
+        result
+            .diagnostics
+            .push((ComparisonReason::Ambiguous, Some(file.path.clone())));
+    }
+    result.compared = true;
+    let new = FunctionSnapshot::default();
+    for (key, function) in unique {
+        if !before.ambiguous.contains(&key) {
+            let previous = before.functions.get(&key).unwrap_or(&new);
+            function_findings(file, function, previous, limits, &mut result.findings);
+        }
+    }
+    file_findings(
+        file,
+        previous_sloc.unwrap_or_default(),
+        limits,
+        &mut result.findings,
+    );
 }
 
 pub fn clone_findings(groups: &[CloneGroup], touched: Option<&BTreeSet<PathBuf>>) -> Vec<Finding> {
@@ -125,262 +388,4 @@ pub fn clone_findings(groups: &[CloneGroup], touched: Option<&BTreeSet<PathBuf>>
         }
     }
     findings
-}
-
-pub fn snapshot_from_project(project: &ProjectSlop, thresholds: &SlopThresholds) -> SlopSnapshot {
-    SlopSnapshot {
-        index: score_project(project, thresholds).index,
-        functions: project
-            .files
-            .iter()
-            .flat_map(|file| {
-                let mut occurrences = BTreeMap::new();
-                file.functions.iter().map(move |f| {
-                    (
-                        (file.path.clone(), snapshot_name(&f.name, &mut occurrences)),
-                        FunctionSnapshot {
-                            cc: f.cc,
-                            max_nesting: f.max_nesting,
-                            sloc: f.sloc,
-                            param_count: f.param_count,
-                        },
-                    )
-                })
-            })
-            .collect(),
-        file_sloc: project
-            .files
-            .iter()
-            .map(|file| (file.path.clone(), file.sloc))
-            .collect(),
-    }
-}
-
-fn snapshot_name<'a>(name: &'a str, occurrences: &mut BTreeMap<&'a str, usize>) -> String {
-    let ordinal = occurrences.entry(name).or_insert(0);
-    *ordinal += 1;
-    if *ordinal == 1 {
-        name.to_owned()
-    } else {
-        format!("{name}#{ordinal}")
-    }
-}
-
-pub fn regression_notice(
-    before: &SlopSnapshot,
-    after: &SlopScore,
-    thresholds: &SlopThresholds,
-) -> Option<String> {
-    index_regression_notice(before.index, after.index, thresholds)
-}
-
-/// Reports a score increase beyond the configured allowance.
-pub fn index_regression_notice(
-    previous: u8,
-    index: u8,
-    thresholds: &SlopThresholds,
-) -> Option<String> {
-    let delta = thresholds.max_index_delta;
-    (index > previous.saturating_add(delta)).then(|| {
-        format!("Sloppiness index rose from {previous} to {index} (allowed increase {delta})")
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::slop::FunctionMetrics;
-
-    #[test]
-    fn hotspots_exclude_values_at_the_limit_and_include_each_metric_above_it() {
-        let thresholds = SlopThresholds::default();
-        let file = |over| FileSlop {
-            path: "parse.rs".into(),
-            sloc: thresholds.max_file_sloc + over,
-            functions: vec![FunctionMetrics {
-                name: "parse".into(),
-                start_line: 9,
-                cc: thresholds.max_cc + over,
-                max_nesting: thresholds.max_nesting + over,
-                sloc: thresholds.max_function_sloc + over,
-                param_count: thresholds.max_params + over,
-                ..FunctionMetrics::default()
-            }],
-            ..FileSlop::default()
-        };
-        assert!(hotspot_findings(&file(0), &thresholds, None).is_empty());
-
-        let findings = hotspot_findings(&file(1), &thresholds, None);
-        assert_eq!(
-            findings
-                .iter()
-                .map(|finding| (finding.rule.as_deref(), finding.location.line))
-                .collect::<Vec<_>>(),
-            [
-                (Some("slop/complexity"), Some(9)),
-                (Some("slop/nesting"), Some(9)),
-                (Some("slop/function-size"), Some(9)),
-                (Some("slop/param-bloat"), Some(9)),
-                (Some("slop/file-size"), Some(1)),
-            ]
-        );
-        assert!(findings.iter().all(|finding| {
-            is_hotspot_rule(finding.rule.as_deref())
-                && finding.kind == CheckKind::Slop
-                && finding.severity == Severity::Warning
-                && finding.location.path == Path::new("parse.rs")
-        }));
-        assert!(!is_hotspot_rule(Some("slop/duplication")));
-        assert!(!is_hotspot_rule(None));
-    }
-
-    #[test]
-    fn reports_size_and_parameter_growth_only_above_snapshot() {
-        let path = PathBuf::from("large.rs");
-        let make = |sloc, param_count| FileSlop {
-            path: path.clone(),
-            sloc,
-            functions: vec![FunctionMetrics {
-                name: "parse".into(),
-                start_line: 3,
-                param_count,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let thresholds = SlopThresholds::default();
-        let before = snapshot_from_project(
-            &ProjectSlop {
-                files: vec![make(450, 8)],
-                ..Default::default()
-            },
-            &thresholds,
-        );
-        assert!(hotspot_findings(&make(440, 7), &thresholds, Some(&before)).is_empty());
-        assert!(hotspot_findings(&make(450, 8), &thresholds, Some(&before)).is_empty());
-        let before = snapshot_from_project(
-            &ProjectSlop {
-                files: vec![make(450, 7)],
-                ..Default::default()
-            },
-            &thresholds,
-        );
-        let findings = hotspot_findings(&make(460, 8), &thresholds, Some(&before));
-        assert_eq!(
-            findings
-                .iter()
-                .filter_map(|f| f.rule.as_deref())
-                .collect::<Vec<_>>(),
-            ["slop/param-bloat", "slop/file-size"]
-        );
-    }
-
-    #[test]
-    fn same_named_functions_have_distinct_snapshot_entries() {
-        let function = |cc| FunctionMetrics {
-            name: "handle".into(),
-            cc,
-            ..Default::default()
-        };
-        let mut project = ProjectSlop {
-            files: vec![FileSlop {
-                path: "Events.java".into(),
-                functions: vec![function(12), function(16)],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let thresholds = SlopThresholds::default();
-        let before = snapshot_from_project(&project, &thresholds);
-        assert_eq!(
-            before
-                .functions
-                .iter()
-                .map(|((_, name), metrics)| (name.as_str(), metrics.cc))
-                .collect::<Vec<_>>(),
-            [("handle", 12), ("handle#2", 16)]
-        );
-        project.files[0].functions = vec![function(14), function(15)];
-        let findings = hotspot_findings(&project.files[0], &thresholds, Some(&before));
-        assert_eq!(findings.len(), 1);
-        assert!(findings[0].message.contains("14"));
-    }
-
-    #[test]
-    fn warns_above_the_allowed_index_increase() {
-        let thresholds = SlopThresholds::default();
-        let before = SlopSnapshot {
-            index: 10,
-            ..Default::default()
-        };
-        let mut after = score_project(&ProjectSlop::default(), &thresholds);
-        after.index = 13;
-        assert_eq!(regression_notice(&before, &after, &thresholds), None);
-        after.index = 14;
-        assert!(
-            regression_notice(&before, &after, &thresholds)
-                .is_some_and(|message| message.contains("10 to 14") && !message.contains('\n'))
-        );
-    }
-
-    #[test]
-    fn clone_findings_name_an_untouched_peer() {
-        let member = |path: &str, line| crate::slop::CloneMember {
-            path: path.into(),
-            start_line: line,
-            end_line: line + 4,
-            token_count: 100,
-            line_count: 5,
-        };
-        let groups = [CloneGroup {
-            id: "clone-group-1".into(),
-            token_count: 100,
-            members: vec![
-                member("old.ts", 12),
-                member("edit.ts", 3),
-                member("first.ts", 1),
-            ],
-        }];
-        let touched = BTreeSet::from([PathBuf::from("edit.ts")]);
-        let findings = clone_findings(&groups, Some(&touched));
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].location, Location::line("edit.ts", 3));
-        assert!(findings[0].message.contains("old.ts:12"));
-    }
-
-    #[test]
-    fn reports_only_new_or_worsening_complexity() {
-        let functions = [("new", 12), ("worse", 14), ("better", 12), ("same", 14)]
-            .into_iter()
-            .map(|(name, cc)| FunctionMetrics {
-                name: name.into(),
-                cc,
-                ..Default::default()
-            })
-            .collect();
-        let file = FileSlop {
-            path: "sample.rs".into(),
-            functions,
-            ..Default::default()
-        };
-        let snapshot = SlopSnapshot {
-            functions: [("worse", 12), ("better", 16), ("same", 14)]
-                .into_iter()
-                .map(|(name, cc)| {
-                    (
-                        (file.path.clone(), name.into()),
-                        FunctionSnapshot {
-                            cc,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let findings = hotspot_findings(&file, &SlopThresholds::default(), Some(&snapshot));
-        assert_eq!(findings.len(), 2);
-        assert!(findings[0].message.contains("new"));
-        assert!(findings[1].message.contains("worse"));
-    }
 }

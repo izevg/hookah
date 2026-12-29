@@ -1,9 +1,10 @@
 //! Native source analysis independent of each project's configured tools.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use hookah_domain::project::Project;
-use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
+use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
 
 use crate::error::PortError;
@@ -19,6 +20,10 @@ pub enum SlopTarget {
 pub trait SlopAnalyzer {
     fn config_for(&self, _project: &Project) -> SlopConfig {
         SlopConfig::default()
+    }
+
+    fn config_with_warnings(&self, project: &Project) -> (SlopConfig, Vec<String>) {
+        (self.config_for(project), Vec::new())
     }
 
     /// Resolve an explicit file or directory, rejecting missing targets and targets outside
@@ -37,6 +42,37 @@ pub trait SlopAnalyzer {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError>;
+
+    fn analyze_file_evidence(
+        &self,
+        project: &Project,
+        path: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<(FileSlop, NativeEvidence), PortError> {
+        self.analyze_file(project, path, is_test, config)
+            .map(|file| (file, NativeEvidence::new()))
+    }
+
+    fn analyze_project_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        self.analyze_project(project, config)
+            .map(|report| (report, NativeEvidence::new()))
+    }
+
+    /// Measures the native baseline and verifies its pre-edit source epoch when available.
+    fn analyze_baseline_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        _pre_edit_at: Option<SystemTime>,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        self.analyze_project_evidence(project, config)
+            .map(|(report, native)| (report, native, true))
+    }
 
     /// Extracts an optional 0-100 health score from an external sloppiness analyzer output.
     fn external_health_score(&self, _tool: &Tool, _output: &ProcessOutput) -> Option<u8> {

@@ -70,7 +70,7 @@ pub enum Command {
         #[arg(long, conflicts_with = "strict")]
         assist: bool,
     },
-    /// Audit source sloppiness and optionally enforce score limits.
+    /// Audit source evidence and optionally check for regressions.
     Slop(SlopArgs),
     /// Open the local quality dashboard or install its editor integration.
     Ui(UiArgs),
@@ -124,6 +124,9 @@ pub enum Command {
         /// The project root.
         #[arg(long)]
         root: PathBuf,
+        /// Generation of the background job claim.
+        #[arg(long)]
+        generation: Option<String>,
     },
     /// Check the official GitHub releases for a newer hookah and install it, or with `--check`
     /// only report. A session start also checks, in the background and at most once a day, and
@@ -200,7 +203,7 @@ pub struct SlopArgs {
     #[arg(value_name = "PATHS", conflicts_with = "changed")]
     pub paths: Vec<PathBuf>,
 
-    /// Score only Git-changed files under the audit root.
+    /// Report evidence for Git-changed files under the audit root.
     #[arg(long)]
     pub changed: bool,
 
@@ -212,13 +215,16 @@ pub struct SlopArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Exit 1 if the index exceeds this limit (0–100).
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub max_score: Option<u8>,
+    #[arg(long, hide = true, value_name = "N", num_args = 0..=1, default_missing_value = "")]
+    pub max_score: Option<String>,
 
-    /// Exit 1 if the index rose beyond the allowed increase over the latest recorded status.
+    /// Exit 1 on a verified structural regression against a session baseline.
     #[arg(long)]
     pub fail_on_regression: bool,
+
+    /// Session whose baseline to use for regression comparison.
+    #[arg(long, requires = "fail_on_regression")]
+    pub session: Option<String>,
 
     /// Maximum number of file rows. Defaults to 10 in text and unlimited in JSON.
     #[arg(long, value_name = "N")]
@@ -472,8 +478,8 @@ mod tests {
             "--root",
             "workspace",
             "--json",
-            "--max-score",
-            "100",
+            "--session",
+            "s",
             "--fail-on-regression",
             "--top",
             "0",
@@ -485,22 +491,17 @@ mod tests {
         assert_eq!(args.paths, ["src/a.rs", "lib"].map(PathBuf::from));
         assert_eq!(args.root, Some(PathBuf::from("workspace")));
         assert!(args.json && args.fail_on_regression && !args.changed);
-        assert_eq!(args.max_score, Some(100));
+        assert_eq!(args.session.as_deref(), Some("s"));
         assert_eq!(args.top, Some(0));
     }
 
     #[test]
-    fn slop_accepts_an_empty_scope_and_rejects_conflicting_paths_and_invalid_scores() {
+    fn slop_accepts_an_empty_scope_and_rejects_conflicting_paths() {
         let cli = Cli::try_parse_from(["hookah", "slop", "--changed"]).unwrap();
         assert!(
             matches!(cli.command, Command::Slop(args) if args.changed && args.paths.is_empty() && args.top.is_none())
         );
-        for args in [
-            ["hookah", "slop", "--changed", "file.rs"],
-            ["hookah", "slop", "--max-score", "101"],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
-        }
+        assert!(Cli::try_parse_from(["hookah", "slop", "--changed", "file.rs"]).is_err());
     }
 
     #[test]
@@ -592,9 +593,14 @@ mod tests {
         let cli = Cli::try_parse_from(["hookah", "baseline", "--session=-odd id", "--root", "/p"])
             .unwrap();
         match cli.command {
-            Command::Baseline { session, root } => {
+            Command::Baseline {
+                session,
+                root,
+                generation,
+            } => {
                 assert_eq!(session, "-odd id");
                 assert_eq!(root, PathBuf::from("/p"));
+                assert_eq!(generation, None);
             }
             other => panic!("expected baseline, got {other:?}"),
         }

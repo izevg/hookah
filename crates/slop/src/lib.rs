@@ -9,17 +9,17 @@ mod lexer;
 mod structure;
 
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
 use std::{collections::BTreeMap, fs};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{SlopAnalyzer, SlopTarget};
+use hookah_application::ports::{BaselineClaim, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::session::FileRole;
 use hookah_domain::slop::{
     AnalysisState, FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode,
 };
 
+pub use analyze::manifest::capture_pre_edit_manifest;
 use evidence::{Language, SlopEvidence};
 
 /// Source analyzer that reads files directly and runs no external tools.
@@ -238,63 +238,39 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
         &self,
         project: &Project,
         config: &SlopConfig,
-        pre_edit_at: Option<SystemTime>,
+        claim: Option<&BaselineClaim>,
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
-        let Some(epoch) = pre_edit_at else {
-            return self
-                .analyze_project_evidence(project, config)
-                .map(|(report, native)| (report, native, false));
-        };
-        let discovery = discover(&project.root, config)?;
-        let paths: Vec<_> = discovery
-            .files
-            .iter()
-            .filter(|file| !file.is_test && file.language != Language::Ui)
-            .map(|file| project.root.join(&file.path))
-            .chain(discovery.directories)
-            .collect();
-        let coherent_before = paths.iter().all(|path| observed_at(path, epoch));
-        let (report, evidence) = analyze::scan(discovery.files, config, |path| {
-            read(&project.root.join(path))
-        });
-        let coherent = coherent_before && paths.iter().all(|path| observed_at(path, epoch));
+        let (report, evidence, coherent) =
+            analyze::manifest::analyze_baseline(&project.root, config, claim)?;
         let facts = evidence.project(&report.files);
         Ok((report, facts, coherent))
     }
 }
 
-fn observed_at(path: &Path, epoch: SystemTime) -> bool {
-    fs::symlink_metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|modified| modified <= epoch)
-}
-
-struct SourceFile {
+pub(crate) struct SourceFile {
     path: PathBuf,
     language: Language,
     is_test: bool,
 }
 
-fn read(path: &Path) -> Result<String, PortError> {
+pub(crate) fn read(path: &Path) -> Result<String, PortError> {
     fs::read_to_string(path).map_err(|error| io_error(path, &error))
 }
 
-fn io_error(path: &Path, error: &std::io::Error) -> PortError {
+pub(crate) fn io_error(path: &Path, error: &std::io::Error) -> PortError {
     PortError::new(format!("Could not read {}: {error}", path.display()))
 }
 
 #[derive(Default)]
-struct Discovery {
-    files: Vec<SourceFile>,
-    directories: Vec<PathBuf>,
+pub(crate) struct Discovery {
+    pub(crate) files: Vec<SourceFile>,
 }
 
-fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
+pub(crate) fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
     let mut dirs = vec![PathBuf::new()];
     let mut discovery = Discovery::default();
     while let Some(dir) = dirs.pop() {
         let absolute = root.join(&dir);
-        discovery.directories.push(absolute.clone());
         for entry in fs::read_dir(&absolute).map_err(|error| io_error(&absolute, &error))? {
             let entry = entry.map_err(|error| io_error(&absolute, &error))?;
             let name = entry.file_name();
@@ -353,39 +329,16 @@ fn source_language(path: &Path, config: &SlopConfig) -> Option<Language> {
 }
 
 fn is_test(path: &Path, language: Language) -> bool {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let dirs = path.parent().unwrap_or_else(|| Path::new(""));
-    if dirs
-        .iter()
-        .any(|part| part == "tests" || part == "__tests__")
-    {
-        return true;
-    }
-    match language {
-        Language::Node => stem.ends_with(".test") || stem.ends_with(".spec"),
-        Language::Python => name.starts_with("test_") || stem.ends_with("_test"),
-        Language::Rust => stem.ends_with("_test"),
-        Language::Java => {
-            stem.ends_with("Test")
-                || stem.ends_with("IT")
-                || dirs
-                    .ancestors()
-                    .any(|dir| dir.ends_with(Path::new("src/test")))
-        }
-        Language::Php => {
-            name == "Pest.php"
-                || name.ends_with("Test.php")
-                || dirs.iter().any(|part| part == "test")
-        }
-        Language::Ui => false,
-    }
+    use hookah_domain::project::Ecosystem;
+    let ecosystem = match language {
+        Language::Node => Ecosystem::Node,
+        Language::Python => Ecosystem::Python,
+        Language::Rust => Ecosystem::Rust,
+        Language::Java => Ecosystem::Java,
+        Language::Php => Ecosystem::Php,
+        Language::Ui => return false,
+    };
+    hookah_domain::session::is_test_path(path, ecosystem)
 }
 
 #[cfg(test)]

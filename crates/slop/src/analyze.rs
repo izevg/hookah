@@ -1,4 +1,5 @@
 mod bucket;
+pub(crate) mod manifest;
 
 use std::path::Path;
 

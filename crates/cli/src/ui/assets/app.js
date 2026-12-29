@@ -6,7 +6,7 @@ const view = byId('view');
 const tabs = [...document.querySelectorAll('[data-tab]')];
 const state = {
   tab: 'overview', worktree: null, snapshot: null, worktrees: null,
-  scope: 'overall', includeTests: false, sort: 'debt', ascending: false,
+  scope: 'overall', includeTests: false, sort: 'structural_excess', ascending: false,
   file: null, category: 'All', search: '',
   checks: new Set(), setups: new Map(), fetching: null,
 };
@@ -49,10 +49,20 @@ const code = text => el('code', 'break', text);
 const heading = (title, ...actions) => el('div', 'panel-head', el('h2', '', title), ...actions);
 const panel = (title, ...children) => el('section', 'panel', heading(title), ...children);
 const count = (amount, name) => amount + ' ' + name + (amount === 1 ? '' : 's');
-const debt = row => row.structural_excess + row.duplicated_lines + row.review_sites;
-const evidenceLabel = summary => summary == null ? 'Unavailable' :
-  [count(summary.structural_excess, 'excess unit'), count(summary.duplicated_lines, 'duplicate line'),
-    count(summary.review_sites, 'review site')].join(' · ');
+const roleUnits = role => [
+  count(role.structural_excess, 'excess unit'),
+  count(role.duplicated_lines, 'duplicate line'),
+  count(role.review_sites, 'review site'),
+].join(' · ');
+const evidenceLabel = summary => {
+  if (summary == null) return 'Unavailable';
+  const prod = summary.production;
+  const test = summary.test;
+  if (summary.measured_production_files === 0) {
+    return summary.measured_test_files > 0 ? 'Test only · ' + roleUnits(test) : 'No measured files';
+  }
+  return roleUnits(prod);
+};
 const partialBadge = summary => summary?.partial ? badge('Partial evidence', 'warn') : '';
 
 function standing(status) {
@@ -105,11 +115,16 @@ const reasonRows = reasons => reasons.map(reason => el('p', 'caption', reason));
 
 function evidencePanel({ error, summary, reasons, families }) {
   if (error) return panel('Slop evidence', empty(error));
+  const totalFindings = summary.total_findings ?? summary.findings_count;
+  const testFindings = summary.test?.findings_count ?? 0;
+  const findingsDetail = testFindings > 0
+    ? summary.findings_count + ' production, ' + testFindings + ' test'
+    : 'Production';
   return panel('Slop evidence', partialBadge(summary), ...reasonRows(reasons), el('div', 'kpis',
     stat('Structural excess', String(summary.structural_excess), summary.over_limit_entities + ' over limit'),
     stat('Duplicated lines', String(summary.duplicated_lines), families[1].status),
     stat('Review sites', String(summary.review_sites), families[2].status),
-    stat('Findings', String(summary.findings_count), 'Production')));
+    stat('Findings', String(totalFindings), findingsDetail)));
 }
 
 function table(headers, rows) {
@@ -233,14 +248,19 @@ function hotspots(files) {
   const controls = el('div', 'controls', chip('Production only', !state.includeTests, () => toggle(false)),
     chip('Include tests', state.includeTests, () => toggle(true)));
   const rows = files.filter(file => state.includeTests || !file.is_test);
-  const sortValue = row => state.sort === 'debt' ? debt(row) : row[state.sort];
-  rows.sort((a, b) => {
-    const x = sortValue(a);
-    const y = sortValue(b);
-    if (x == null || y == null) return Number(x == null) - Number(y == null);
-    const byPath = Number(a.path > b.path) - Number(a.path < b.path);
-    return (state.ascending ? 1 : -1) * (x - y) || b.findings - a.findings || b.sloc - a.sloc || byPath;
-  });
+  const rankTie = (a, b) => {
+    for (const key of ['structural_excess', 'duplicated_lines', 'review_sites', 'findings', 'sloc']) {
+      if (b[key] !== a[key]) return b[key] - a[key];
+    }
+    return Number(a.path > b.path) - Number(a.path < b.path);
+  };
+  const compareRows = (a, b) => {
+    const x = a[state.sort];
+    const y = b[state.sort];
+    if (x == null || y == null) return x === y ? rankTie(a, b) : Number(x == null) - Number(y == null);
+    return x !== y ? (state.ascending ? 1 : -1) * (x - y) : rankTie(a, b);
+  };
+  rows.sort(compareRows);
   return panel('Hotspots', controls, rows.length ? table(['File', ...headers], rows.map(hotspotRow)) : empty('No files in this scope.'));
 }
 

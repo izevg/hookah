@@ -1,10 +1,9 @@
 //! Project-configured wrapper around the native sloppiness analyzer crate.
 
 use std::path::Path;
-use std::time::SystemTime;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ProcessOutput, SlopAnalyzer, SlopTarget};
+use hookah_application::ports::{BaselineClaim, ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
@@ -86,9 +85,9 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         &self,
         project: &Project,
         config: &SlopConfig,
-        pre_edit_at: Option<SystemTime>,
+        claim: Option<&BaselineClaim>,
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
-        NativeSlopAnalyzer.analyze_baseline_evidence(project, config, pre_edit_at)
+        NativeSlopAnalyzer.analyze_baseline_evidence(project, config, claim)
     }
 }
 
@@ -218,21 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn baseline_requires_a_verified_pre_edit_epoch() {
+    fn baseline_requires_a_verified_pre_edit_manifest_even_when_mtime_is_restored() {
         let fixture = Fixture::new("baseline-epoch");
         let root = dunce::canonicalize(fixture.path()).unwrap();
         let source = root.join("src.rs");
         fs::write(&source, "pub fn parse() -> u32 { 1 }\n").unwrap();
+        let original_mtime = fs::metadata(&source).unwrap().modified().unwrap();
         let project = Project {
-            root,
+            root: root.clone(),
             ecosystem: Ecosystem::Rust,
             manifests: Vec::new(),
         };
         let config = SlopConfig::default();
-        let cutoff = SystemTime::now();
+        let claim = BaselineClaim {
+            generation: "g1".into(),
+            pre_edit_at: Some(std::time::SystemTime::now()),
+            pre_edit_manifest: hookah_slop::capture_pre_edit_manifest(&root),
+        };
 
         let (_, _, coherent) = NativeSlopAnalyzer
-            .analyze_baseline_evidence(&project, &config, Some(cutoff))
+            .analyze_baseline_evidence(&project, &config, Some(&claim))
             .unwrap();
         assert!(coherent);
         let (_, _, unclaimed) = NativeSlopAnalyzer
@@ -240,17 +244,18 @@ mod tests {
             .unwrap();
         assert!(!unclaimed);
 
+        // Edit file AND restore original mtime: content hash MUST still reject coherence!
         fs::write(&source, "pub fn parse() -> u32 { 2 }\n").unwrap();
         fs::File::options()
             .write(true)
             .open(&source)
             .unwrap()
-            .set_modified(cutoff + std::time::Duration::from_secs(1))
+            .set_modified(original_mtime)
             .unwrap();
-        let (_, _, mixed) = NativeSlopAnalyzer
-            .analyze_baseline_evidence(&project, &config, Some(cutoff))
+        let (_, _, restored_mtime) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, Some(&claim))
             .unwrap();
-        assert!(!mixed);
+        assert!(!restored_mtime);
     }
 
     #[test]

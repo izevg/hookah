@@ -2,20 +2,80 @@ use super::*;
 use crate::lexer::{Language, lex};
 
 #[test]
-fn candidate_budget_aborts_before_expanding_the_next_pair() {
+fn candidate_budget_aborts_before_expanding_the_next_pair_while_preserving_qualified_prefix() {
     use Symbol::Fixed as F;
     let a = source(&[F(0), F(0)]);
     let files = inputs(&a, &a);
     let thresholds = SlopThresholds {
         min_clone_tokens: 1,
+        min_clone_lines: 1,
         ..Default::default()
     };
     let mut resources = Resources::new(&thresholds);
     resources.pairs = 1;
 
-    let result = find(&files, &thresholds, &mut resources.bucket());
+    let result = find(&files, &thresholds, &mut resources.bucket()).unwrap();
 
-    assert_eq!(result.err(), Some(CloneTruncation::CandidatePairs));
+    assert_eq!(
+        result.search_truncation,
+        Some(CloneTruncation::CandidatePairs)
+    );
+    assert_eq!(result.pairs.len(), 1);
+    assert!(result.groups.is_empty());
+    assert!(result.coverage[0].union.tokens > 0);
+}
+
+#[test]
+fn three_peer_candidate_pair_cap_preserves_qualified_first_pair_and_coverage() {
+    use Symbol::Fixed as F;
+    let s = Source {
+        symbols: vec![F(0), F(1)],
+        lines: vec![(1, 1), (2, 2)],
+        code_lines: vec![1, 2],
+        cuts: Vec::new(),
+    };
+    let two_peers = [
+        Input {
+            path: Path::new("a.ts"),
+            source: &s,
+        },
+        Input {
+            path: Path::new("b.ts"),
+            source: &s,
+        },
+    ];
+    let three_peers = [
+        two_peers[0],
+        two_peers[1],
+        Input {
+            path: Path::new("c.ts"),
+            source: &s,
+        },
+    ];
+    let thresholds = SlopThresholds {
+        min_clone_tokens: 2,
+        min_clone_lines: 2,
+        ..Default::default()
+    };
+    let mut res2 = Resources::new(&thresholds);
+    res2.pairs = 1;
+    let mut res3 = Resources::new(&thresholds);
+    res3.pairs = 1;
+
+    let complete = find(&two_peers, &thresholds, &mut res2.bucket()).unwrap();
+    let truncated = find(&three_peers, &thresholds, &mut res3.bucket()).unwrap();
+
+    assert_eq!(complete.search_truncation, None);
+    assert_eq!(complete.pairs.len(), 1);
+    assert_eq!(
+        truncated.search_truncation,
+        Some(CloneTruncation::CandidatePairs)
+    );
+    assert_eq!(truncated.pairs, complete.pairs);
+    assert_eq!(truncated.coverage[0].union.tokens, 2);
+    assert_eq!(truncated.coverage[1].union.tokens, 2);
+    assert_eq!(truncated.coverage[2].union.tokens, 0);
+    assert!(truncated.groups.is_empty());
 }
 
 #[test]
@@ -86,9 +146,13 @@ fn a_right_extension_cannot_exceed_its_shared_step_budget() {
     let mut resources = Resources::new(&thresholds);
     resources.extensions = 2;
 
-    let result = find(&files, &thresholds, &mut resources.bucket());
+    let result = find(&files, &thresholds, &mut resources.bucket()).unwrap();
 
-    assert_eq!(result.err(), Some(CloneTruncation::ExtensionSteps));
+    assert_eq!(
+        result.search_truncation,
+        Some(CloneTruncation::ExtensionSteps)
+    );
+    assert!(result.pairs.is_empty());
 }
 
 #[test]
@@ -104,9 +168,19 @@ fn posting_index_work_is_metered_even_without_any_candidate_pairs() {
     };
     let mut resources = Resources::new(&thresholds);
 
-    let result = detect::matches(files, &encoded, 1, 1, &mut resources.bucket(), BASE);
+    let result = detect::matches(
+        detect::Search {
+            inputs: files,
+            encoded: &encoded,
+            width: 1,
+            min_lines: 1,
+            base: BASE,
+        },
+        None,
+        &mut resources.bucket(),
+    );
 
-    assert_eq!(result.err(), Some(CloneTruncation::MatchWork));
+    assert_eq!(result.truncated, Some(CloneTruncation::MatchWork));
 }
 
 #[test]
@@ -122,11 +196,32 @@ fn posting_index_reserves_memory_before_allocating_its_first_entry() {
     constrained.bytes = allowance - 1;
     sufficient.bytes = allowance;
 
-    let limited = detect::matches(files, &encoded, 1, 1, &mut constrained.bucket(), BASE);
-    let complete = detect::matches(files, &encoded, 1, 1, &mut sufficient.bucket(), BASE);
+    let limited = detect::matches(
+        detect::Search {
+            inputs: files,
+            encoded: &encoded,
+            width: 1,
+            min_lines: 1,
+            base: BASE,
+        },
+        None,
+        &mut constrained.bucket(),
+    );
+    let complete = detect::matches(
+        detect::Search {
+            inputs: files,
+            encoded: &encoded,
+            width: 1,
+            min_lines: 1,
+            base: BASE,
+        },
+        None,
+        &mut sufficient.bucket(),
+    );
 
-    assert_eq!(limited.err(), Some(CloneTruncation::Memory));
-    assert!(complete.unwrap().is_empty());
+    assert_eq!(limited.truncated, Some(CloneTruncation::Memory));
+    assert_eq!(complete.truncated, None);
+    assert!(complete.pairs.is_empty());
 }
 
 #[test]

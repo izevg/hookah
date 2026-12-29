@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::baker::{Encoded, powers};
+use super::groups::CoverageBuilder;
 use super::{Budget, Input};
 use crate::evidence::{CloneOccurrence, ClonePair, CloneTruncation, MatchClass};
 
@@ -19,85 +20,150 @@ pub(super) struct Verified {
     pub seed_hash: u64,
 }
 
+pub(super) struct Search<'a, 's> {
+    pub inputs: &'a [Input<'s>],
+    pub encoded: &'a [Encoded<'s>],
+    pub width: usize,
+    pub min_lines: u32,
+    pub base: u64,
+}
+
+pub(super) struct MatchResult {
+    pub pairs: Vec<Verified>,
+    pub truncated: Option<CloneTruncation>,
+}
+
 pub(super) fn matches(
-    inputs: &[Input<'_>],
-    encoded: &[Encoded<'_>],
-    width: usize,
-    min_lines: u32,
+    search: Search<'_, '_>,
+    coverage: Option<&mut CoverageBuilder>,
     budget: &mut Budget<'_>,
-    base: u64,
-) -> Result<Vec<Verified>, CloneTruncation> {
-    if !inputs.iter().any(|input| input.source.len() >= width) {
-        return Ok(Vec::new());
+) -> MatchResult {
+    let mut pairs = Vec::new();
+    let truncated = collect_matches(search, coverage, &mut pairs, budget).err();
+    MatchResult { pairs, truncated }
+}
+
+fn collect_matches(
+    search: Search<'_, '_>,
+    coverage: Option<&mut CoverageBuilder>,
+    matches: &mut Vec<Verified>,
+    budget: &mut Budget<'_>,
+) -> Result<(), CloneTruncation> {
+    if !search
+        .inputs
+        .iter()
+        .any(|input| input.source.len() >= search.width)
+    {
+        return Ok(());
     }
-    let powers = powers(width, base, budget)?;
+    let powers = powers(search.width, search.base, budget)?;
     let mut index: BTreeMap<u64, Vec<Window>> = BTreeMap::new();
-    let mut matches = Vec::new();
     let mut matcher = Matcher {
-        inputs,
-        encoded,
-        width,
-        min_lines,
+        inputs: search.inputs,
+        encoded: search.encoded,
+        width: search.width,
+        min_lines: search.min_lines,
         ends: BTreeMap::new(),
     };
-    for (peer, file) in inputs.iter().enumerate() {
-        let source = file.source;
-        let encoding = &encoded[peer];
+    let mut state = ScanState {
+        inputs: search.inputs,
+        base: search.base,
+        powers: &powers,
+        index: &mut index,
+        matcher: &mut matcher,
+        coverage,
+        matches,
+    };
+    for (peer, file) in search.inputs.iter().enumerate() {
         let mut segment_start = 0;
-        for segment_end in source.cuts.iter().copied().chain([source.len()]) {
-            if segment_end - segment_start >= width {
-                budget.work(width)?;
-                let mut hash = encoding.hash(segment_start, width, base);
-                let last = segment_end - width;
-                for start_token in segment_start..=last {
-                    let occurrence = CloneOccurrence { peer, start_token };
-                    let current = Window {
-                        occurrence,
-                        segment_start,
-                        segment_end,
-                    };
-                    budget.work(
-                        index
-                            .len()
-                            .checked_ilog2()
-                            .map_or(1, |log| log as usize + 1),
-                    )?;
-                    let posting = match index.entry(hash) {
-                        Entry::Vacant(entry) => {
-                            budget.tree_entry::<u64, Vec<Window>>()?;
-                            entry.insert(Vec::new())
-                        }
-                        Entry::Occupied(entry) => entry.into_mut(),
-                    };
-                    if posting.len() >= MAX_POSTINGS {
-                        return Err(CloneTruncation::PostingList);
-                    }
-                    budget.work(search_cost(posting.len()))?;
-                    let eligible = posting.partition_point(|prior| {
-                        prior.occurrence.peer != peer
-                            || start_token - prior.occurrence.start_token >= width
-                    });
-                    for &prior in &posting[..eligible] {
-                        budget.pair()?;
-                        if let Some(pair) = matcher.maximal(prior, current, budget)? {
-                            budget.reserve_next(&mut matches)?;
-                            matches.push(Verified {
-                                pair,
-                                seed_hash: hash,
-                            });
-                        }
-                    }
-                    budget.reserve_next(posting)?;
-                    posting.push(current);
-                    if start_token < last {
-                        hash = encoding.slide(hash, start_token, width, &powers, base);
-                    }
-                }
+        for segment_end in file.source.cuts.iter().copied().chain([file.source.len()]) {
+            if segment_end - segment_start >= search.width {
+                state.scan_segment(peer, segment_start, segment_end, budget)?;
             }
             segment_start = segment_end;
         }
     }
-    Ok(matches)
+    Ok(())
+}
+
+struct ScanState<'a, 's> {
+    inputs: &'a [Input<'s>],
+    base: u64,
+    powers: &'a [u64],
+    index: &'a mut BTreeMap<u64, Vec<Window>>,
+    matcher: &'a mut Matcher<'a, 's>,
+    coverage: Option<&'a mut CoverageBuilder>,
+    matches: &'a mut Vec<Verified>,
+}
+
+impl ScanState<'_, '_> {
+    fn scan_segment(
+        &mut self,
+        peer: usize,
+        segment_start: usize,
+        segment_end: usize,
+        budget: &mut Budget<'_>,
+    ) -> Result<(), CloneTruncation> {
+        let width = self.matcher.width;
+        let encoding = &self.matcher.encoded[peer];
+        budget.work(width)?;
+        let mut hash = encoding.hash(segment_start, width, self.base);
+        let last = segment_end - width;
+        for start_token in segment_start..=last {
+            let current = Window {
+                occurrence: CloneOccurrence { peer, start_token },
+                segment_start,
+                segment_end,
+            };
+            self.index_window(hash, current, budget)?;
+            if start_token < last {
+                hash = encoding.slide(hash, start_token, width, self.powers, self.base);
+            }
+        }
+        Ok(())
+    }
+
+    fn index_window(
+        &mut self,
+        hash: u64,
+        current: Window,
+        budget: &mut Budget<'_>,
+    ) -> Result<(), CloneTruncation> {
+        let peer = current.occurrence.peer;
+        let start_token = current.occurrence.start_token;
+        let width = self.matcher.width;
+        budget.work(search_cost(self.index.len()))?;
+        let posting = match self.index.entry(hash) {
+            Entry::Vacant(entry) => {
+                budget.tree_entry::<u64, Vec<Window>>()?;
+                entry.insert(Vec::new())
+            }
+            Entry::Occupied(entry) => entry.into_mut(),
+        };
+        if posting.len() >= MAX_POSTINGS {
+            return Err(CloneTruncation::PostingList);
+        }
+        budget.work(search_cost(posting.len()))?;
+        let eligible = posting.partition_point(|prior| {
+            prior.occurrence.peer != peer || start_token - prior.occurrence.start_token >= width
+        });
+        for &prior in &posting[..eligible] {
+            budget.pair()?;
+            if let Some(pair) = self.matcher.maximal(prior, current, budget)? {
+                budget.reserve_next(self.matches)?;
+                if let Some(coverage) = self.coverage.as_deref_mut() {
+                    coverage.record_pair(self.inputs, pair, budget)?;
+                }
+                self.matches.push(Verified {
+                    pair,
+                    seed_hash: hash,
+                });
+            }
+        }
+        budget.reserve_next(posting)?;
+        posting.push(current);
+        Ok(())
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]

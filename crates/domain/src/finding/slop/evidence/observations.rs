@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DecisionKind {
@@ -10,6 +11,21 @@ pub enum DecisionKind {
     ConditionalExpression,
     Nullish,
     OptionalAccess,
+}
+
+impl DecisionKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Conditional => "conditional",
+            Self::Loop => "loop",
+            Self::Arm => "arm",
+            Self::Handler => "handler",
+            Self::Logical => "logical",
+            Self::ConditionalExpression => "conditional_expression",
+            Self::Nullish => "nullish",
+            Self::OptionalAccess => "optional_access",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +46,17 @@ pub enum HandlerBreadth {
     Unknown,
 }
 
+impl HandlerBreadth {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bare => "bare",
+            Self::Broad => "broad",
+            Self::Specific => "specific",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyShape {
     Empty,
@@ -39,6 +66,20 @@ pub enum BodyShape {
     LogOnly,
     Other,
     Unknown,
+}
+
+impl BodyShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::ExplicitNoop => "explicit_noop",
+            Self::SoleLiteralFallback => "sole_literal_fallback",
+            Self::Rethrow => "rethrow",
+            Self::LogOnly => "log_only",
+            Self::Other => "other",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +95,17 @@ pub enum PlaceholderKind {
     RustUnimplemented,
     PythonNotImplemented,
     UnsupportedOperation,
+}
+
+impl PlaceholderKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RustTodo => "rust_todo",
+            Self::RustUnimplemented => "rust_unimplemented",
+            Self::PythonNotImplemented => "python_not_implemented",
+            Self::UnsupportedOperation => "unsupported_operation",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +158,22 @@ pub enum CommentTag {
     LongBlock,
 }
 
+impl CommentTag {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Banner => "banner",
+            Self::Emoji => "emoji",
+            Self::Narration => "narration",
+            Self::EndMarker => "end_marker",
+            Self::EmptyLabel => "empty_label",
+            Self::VagueTodo => "vague_todo",
+            Self::Obvious => "obvious",
+            Self::Density => "density",
+            Self::LongBlock => "long_block",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentSpan {
     pub bytes: std::ops::Range<usize>,
@@ -137,4 +205,25 @@ pub struct SourceObservations {
     pub placeholders: Vec<PlaceholderSite>,
     pub suppressions: SuppressionReport,
     pub comments: CommentEvidence,
+}
+
+/// Public per-(role, language) clone bucket evidence, preserving exact class totals and
+/// bucket-specific truncation even for test buckets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneBucketEvidence {
+    pub is_test: bool,
+    pub language: &'static str,
+    pub status: &'static str,
+    pub clone_search_truncated: bool,
+    pub truncation_reason: Option<String>,
+    pub peers: Vec<PathBuf>,
+    pub unavailable_peers: Vec<usize>,
+    pub eligible_tokens: u64,
+    pub eligible_lines: u64,
+    pub exact_tokens: u64,
+    pub exact_lines: u64,
+    pub parameterized_tokens: u64,
+    pub parameterized_lines: u64,
+    pub union_tokens: u64,
+    pub union_lines: u64,
 }

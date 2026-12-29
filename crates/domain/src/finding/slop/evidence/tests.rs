@@ -141,7 +141,9 @@ fn projects_add_extensive_observations_and_sum_exposure_before_rates() {
             duplicated_lines: 9,
             duplicated_tokens: 70,
             exact_lines: 2,
-            parameterized_lines: 8
+            exact_tokens: 0,
+            parameterized_lines: 8,
+            parameterized_tokens: 0,
         }
     );
     assert_eq!(vector.duplication.eligible_tokens, 200);
@@ -157,19 +159,35 @@ fn projects_add_extensive_observations_and_sum_exposure_before_rates() {
             duplicated_lines: 9,
             review_sites: 10,
             findings_count: 1,
+            total_findings: 1,
+            measured_production_files: 1,
+            measured_test_files: 0,
+            production: RoleSlopSummary {
+                files: 1,
+                measured_files: 1,
+                structural_excess: 18,
+                over_limit_entities: 2,
+                duplicated_lines: 9,
+                review_sites: 10,
+                findings_count: 1,
+            },
+            test: RoleSlopSummary::default(),
             partial: false,
         }
     );
     let full = EvidenceVector::from_project(&report, &facts, &config, None);
     assert_eq!(full.duplication.clone_groups, 2);
-    assert_eq!(full.summary(), vector.summary());
+    assert_eq!(full.summary().production, vector.summary().production);
+    assert_eq!(full.summary().test.measured_files, 1);
+    assert_eq!(full.summary().test.findings_count, 1);
+    assert_eq!(full.summary().total_findings, 2);
     let row = FileEvidenceRow::measure(&source_file, Some(&observation), &config);
     assert_eq!(row.language, Some("rust"));
     assert_eq!(row.max_cc, Some(12));
     assert_eq!(row.status, "complete");
     assert_eq!(row.decision_load, 27);
     assert_eq!(row.findings, 1);
-    assert_eq!(row.debt(), 37);
+    assert_eq!(row.metric_rank(), (18, 9, 10, 1, 410));
     let fallback = FileEvidenceRow::measure(&source_file, None, &config);
     assert_eq!(fallback.duplicated_lines, 4);
     assert_eq!(fallback.review_sites, 0);
@@ -311,7 +329,9 @@ fn distinguishes_missing_empty_disabled_and_unavailable_evidence() {
     assert!(!unsupported.partial());
     report.files[0].state = AnalysisState::NotApplicable;
     let ignored = EvidenceVector::from_project(&report, &native, &config, None);
-    assert_eq!(ignored.summary(), SlopSummary::default());
+    assert_eq!(ignored.summary().measured_production_files, 0);
+    assert_eq!(ignored.summary().production.files, 1);
+    assert_eq!(ignored.summary().total_findings, 0);
 
     let disabled = SlopConfig {
         mode: SlopMode::Off,
@@ -346,6 +366,19 @@ fn summary_narrows_wide_counts_without_wraparound() {
             duplicated_lines: max,
             review_sites: max,
             findings_count: 0,
+            total_findings: 0,
+            measured_production_files: 0,
+            measured_test_files: 0,
+            production: RoleSlopSummary {
+                files: 0,
+                measured_files: 0,
+                structural_excess: max,
+                over_limit_entities: max,
+                duplicated_lines: max,
+                review_sites: max,
+                findings_count: 0,
+            },
+            test: RoleSlopSummary::default(),
             partial: false,
         }
     );

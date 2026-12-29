@@ -272,29 +272,70 @@ pub fn compare<'a>(
         return SlopComparison::default();
     }
     let mut comparison = SlopComparison::default();
-    match compatible_baseline(prior, config, scope) {
-        Ok(before) if config.rules.complexity => {
-            for file in files {
-                if !file.is_test {
-                    compare_file(
-                        before,
-                        file,
-                        structure_state(file, native),
-                        &config.thresholds,
-                        &mut comparison,
-                    );
-                }
-            }
+    let before = match compatible_envelope(prior, scope) {
+        Ok(before) => before,
+        Err(reason) => {
+            comparison.diagnostics.push((reason, None));
+            return comparison;
         }
-        Err(reason) => comparison.diagnostics.push((reason, None)),
-        Ok(_) => {}
+    };
+    let remaining = partition_role_scope(before, files, &mut comparison);
+    if let Some(reason) = post_role_incompatibility(before, config) {
+        if !remaining.is_empty() || comparison.diagnostics.is_empty() {
+            comparison.diagnostics.push((reason, None));
+        }
+        return comparison;
+    }
+    if config.rules.complexity {
+        for file in remaining {
+            compare_file(
+                before,
+                file,
+                structure_state(file, native),
+                &config.thresholds,
+                &mut comparison,
+            );
+        }
     }
     comparison
 }
 
-fn compatible_baseline<'a>(
-    prior: PriorEvidence<'a>,
+fn partition_role_scope<'a>(
+    before: &SlopSnapshot,
+    files: impl IntoIterator<Item = &'a FileSlop>,
+    comparison: &mut SlopComparison,
+) -> Vec<&'a FileSlop> {
+    let mut remaining = Vec::new();
+    for file in files {
+        if file.is_test {
+            continue;
+        }
+        if before.test_files.contains(&file.path) {
+            comparison
+                .diagnostics
+                .push((ComparisonReason::Scope, Some(file.path.clone())));
+        } else {
+            remaining.push(file);
+        }
+    }
+    remaining
+}
+
+fn post_role_incompatibility(
+    before: &SlopSnapshot,
     config: &SlopConfig,
+) -> Option<ComparisonReason> {
+    if before.policy != policy_fingerprint(config) {
+        Some(ComparisonReason::Policy)
+    } else if !before.population_complete {
+        Some(ComparisonReason::Partial)
+    } else {
+        None
+    }
+}
+
+fn compatible_envelope<'a>(
+    prior: PriorEvidence<'a>,
     scope: &str,
 ) -> Result<&'a SlopSnapshot, ComparisonReason> {
     let before = match prior {
@@ -307,13 +348,18 @@ fn compatible_baseline<'a>(
     if before.scope != scope {
         return Err(ComparisonReason::Scope);
     }
-    if before.policy != policy_fingerprint(config) {
-        return Err(ComparisonReason::Policy);
-    }
-    if !before.population_complete {
-        return Err(ComparisonReason::Partial);
-    }
     Ok(before)
+}
+
+fn file_evidence_partial(
+    before: &SlopSnapshot,
+    path: &Path,
+    state: &AnalysisState,
+    previous_sloc: Option<u32>,
+) -> bool {
+    before.incomplete_files.contains(path)
+        || *state != AnalysisState::Complete
+        || (previous_sloc.is_none() && !before.incomplete_files.is_empty())
 }
 
 fn compare_file(
@@ -323,12 +369,6 @@ fn compare_file(
     limits: &SlopThresholds,
     result: &mut SlopComparison,
 ) {
-    if before.test_files.contains(&file.path) {
-        result
-            .diagnostics
-            .push((ComparisonReason::Scope, Some(file.path.clone())));
-        return;
-    }
     if matches!(
         state,
         AnalysisState::Unsupported | AnalysisState::NotApplicable
@@ -336,9 +376,7 @@ fn compare_file(
         return;
     }
     let previous_sloc = before.file_sloc.get(&file.path).copied();
-    if *state != AnalysisState::Complete
-        || (previous_sloc.is_none() && !before.incomplete_files.is_empty())
-    {
+    if file_evidence_partial(before, &file.path, state, previous_sloc) {
         result
             .diagnostics
             .push((ComparisonReason::Partial, Some(file.path.clone())));

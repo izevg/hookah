@@ -2,21 +2,36 @@
 
 mod families;
 mod observations;
+mod review;
 
 #[cfg(test)]
 mod tests;
 
 pub use families::*;
 pub use observations::*;
+pub use review::*;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopThresholds, excess};
 
 pub const SCHEMA_VERSION: &str = "2.0.0-evidence";
 pub const RULE_VERSION: &str = "2.0.0";
 pub const ANALYZER_VERSION: &str = "0.9.0";
+
+/// Compact per-role counters so consumers never confuse empty production exposure with
+/// measured-clean production, or hide test-only findings behind a zero production counter.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RoleSlopSummary {
+    pub files: u32,
+    pub measured_files: u32,
+    pub structural_excess: u32,
+    pub over_limit_entities: u32,
+    pub duplicated_lines: u32,
+    pub review_sites: u32,
+    pub findings_count: u32,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SlopSummary {
@@ -25,6 +40,11 @@ pub struct SlopSummary {
     pub duplicated_lines: u32,
     pub review_sites: u32,
     pub findings_count: u32,
+    pub total_findings: u32,
+    pub measured_production_files: u32,
+    pub measured_test_files: u32,
+    pub production: RoleSlopSummary,
+    pub test: RoleSlopSummary,
     pub partial: bool,
 }
 
@@ -45,7 +65,9 @@ pub struct CloneMeasurement {
     pub duplicated_lines: u64,
     pub duplicated_tokens: u64,
     pub exact_lines: u64,
+    pub exact_tokens: u64,
     pub parameterized_lines: u64,
+    pub parameterized_tokens: u64,
 }
 
 impl NativeFileEvidence {
@@ -53,16 +75,13 @@ impl NativeFileEvidence {
         self.observations
             .decisions
             .iter()
-            .filter(|decision| decision.complete)
-            .filter_map(|decision| decision.load)
+            .filter(|d| d.complete)
+            .filter_map(|d| d.load)
             .fold(0, u64::saturating_add)
     }
 
     fn decision_incomplete(&self) -> bool {
-        self.observations
-            .decisions
-            .iter()
-            .any(|decision| !decision.complete)
+        self.observations.decisions.iter().any(|d| !d.complete)
     }
 
     fn review(&self) -> ReviewCounts {
@@ -80,21 +99,44 @@ impl NativeFileEvidence {
             .comments
             .spans
             .iter()
-            .filter(|span| span.advisory_only)
+            .filter(|s| s.advisory_only)
             .count();
         let regions = self
             .observations
             .comments
             .regions
             .iter()
-            .filter(|region| region.advisory_only)
+            .filter(|r| r.advisory_only)
             .count();
         spans.saturating_add(regions) as u64
     }
 }
 
-/// Native observations keyed by file. Clone coverage uses the analyzed peer universe.
-pub type NativeEvidence = BTreeMap<PathBuf, NativeFileEvidence>;
+/// Native observations keyed by file plus per-(role, language) clone bucket reports.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NativeEvidence {
+    pub files: BTreeMap<PathBuf, NativeFileEvidence>,
+    pub buckets: Vec<CloneBucketEvidence>,
+}
+
+impl NativeEvidence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, path: &Path) -> Option<&NativeFileEvidence> {
+        self.files.get(path)
+    }
+}
+
+impl<const N: usize> From<[(PathBuf, NativeFileEvidence); N]> for NativeEvidence {
+    fn from(entries: [(PathBuf, NativeFileEvidence); N]) -> Self {
+        Self {
+            files: BTreeMap::from(entries),
+            buckets: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEvidenceRow {
@@ -112,10 +154,16 @@ pub struct FileEvidenceRow {
 }
 
 impl FileEvidenceRow {
-    pub fn debt(&self) -> u64 {
-        self.structural_excess
-            .saturating_add(self.duplicated_lines)
-            .saturating_add(self.review_sites)
+    /// Lexicographic ordering by individual units (never a unitless sum):
+    /// structural excess, duplicated lines, review sites, findings, then SLOC.
+    pub fn metric_rank(&self) -> (u64, u64, u64, usize, u32) {
+        (
+            self.structural_excess,
+            self.duplicated_lines,
+            self.review_sites,
+            self.findings,
+            self.sloc,
+        )
     }
 }
 
@@ -124,7 +172,11 @@ pub struct EvidenceVector {
     pub structural: StructuralEvidence,
     pub duplication: DuplicationEvidence,
     pub review: ReviewEvidence,
-    findings_count: u32,
+    pub buckets: Vec<CloneBucketEvidence>,
+    production_files: u32,
+    measured_production_files: u32,
+    production_findings: u32,
+    test_summary: RoleSlopSummary,
     test_issues: BTreeSet<String>,
 }
 
@@ -136,10 +188,11 @@ impl EvidenceVector {
         selected: Option<&BTreeSet<PathBuf>>,
     ) -> Self {
         let mut result = Self::default();
-        let mut ccs = Vec::new();
-        let mut findings = 0;
-        let mut production_files = 0;
-        let mut supported_files = 0;
+        let mut samples = StructuralSamples::default();
+        let mut production_findings = 0usize;
+        let mut production_files = 0usize;
+        let mut supported_files = 0usize;
+        let mut test_acc = TestAccumulator::default();
         let enabled = config.mode != SlopMode::Off;
         for file in project
             .files
@@ -149,10 +202,11 @@ impl EvidenceVector {
             let observations = native.get(&file.path);
             if file.is_test {
                 result.record_test_issues(file, observations);
+                test_acc.record(file, observations, config);
                 continue;
             }
             production_files += 1;
-            findings += file.findings.len();
+            production_findings += file.findings.len();
             if matches!(
                 file.state,
                 AnalysisState::Unsupported | AnalysisState::NotApplicable
@@ -165,27 +219,62 @@ impl EvidenceVector {
                 observations,
                 config,
                 &project.duplication_state,
-                &mut ccs,
+                &mut samples,
             );
         }
+        result.finish_families(
+            FinishContext {
+                enabled,
+                config,
+                production_files,
+                supported_files,
+                selected,
+            },
+            &samples,
+            project,
+        );
+        result.buckets = filter_buckets(&native.buckets, selected);
+        result.production_files = count(production_files);
+        result.measured_production_files =
+            narrow(result.structural.files.max(if !config.rules.complexity {
+                supported_files as u64
+            } else {
+                0
+            }));
+        result.production_findings = count(production_findings);
+        result.test_summary = test_acc.finish();
+        result
+    }
+
+    fn finish_families(
+        &mut self,
+        ctx: FinishContext<'_>,
+        samples: &StructuralSamples,
+        project: &ProjectSlop,
+    ) {
         for (coverage, family_enabled) in [
-            (&mut result.structural.coverage, config.rules.complexity),
-            (&mut result.duplication.coverage, config.rules.duplication),
+            (&mut self.structural.coverage, ctx.config.rules.complexity),
+            (&mut self.duplication.coverage, ctx.config.rules.duplication),
             (
-                &mut result.review.coverage,
-                config.rules.comments || config.rules.escapes,
+                &mut self.review.coverage,
+                ctx.config.rules.comments || ctx.config.rules.escapes,
             ),
         ] {
-            coverage.finish(enabled && family_enabled, production_files, supported_files);
+            coverage.finish(
+                ctx.enabled && family_enabled,
+                ctx.production_files,
+                ctx.supported_files,
+            );
         }
-        result.structural.set_distribution(&ccs);
-        if enabled && config.rules.duplication {
-            result.duplication.clone_groups = count(
+        self.structural
+            .set_distributions(samples, &ctx.config.thresholds);
+        if ctx.enabled && ctx.config.rules.duplication {
+            self.duplication.clone_groups = count(
                 project
                     .production_clones
                     .iter()
                     .filter(|group| {
-                        selected.is_none_or(|paths| {
+                        ctx.selected.is_none_or(|paths| {
                             group
                                 .members
                                 .iter()
@@ -195,8 +284,12 @@ impl EvidenceVector {
                     .count(),
             );
         }
-        result.findings_count = count(findings);
-        result
+    }
+
+    /// Updates exact uncapped role finding counts when a caller filters or projects findings.
+    pub fn set_role_findings(&mut self, production: usize, test: usize) {
+        self.production_findings = count(production);
+        self.test_summary.findings_count = count(test);
     }
 
     fn record_test_issues(&mut self, file: &FileSlop, observations: Option<&NativeFileEvidence>) {
@@ -216,11 +309,11 @@ impl EvidenceVector {
         observations: Option<&NativeFileEvidence>,
         config: &SlopConfig,
         duplication_state: &AnalysisState,
-        ccs: &mut Vec<u32>,
+        samples: &mut StructuralSamples,
     ) {
         if config.rules.complexity {
             self.structural
-                .measure(file, observations, &config.thresholds, ccs);
+                .measure(file, observations, &config.thresholds, samples);
         }
         if config.rules.comments || config.rules.escapes {
             self.review.measure(file, observations);
@@ -234,6 +327,10 @@ impl EvidenceVector {
     pub fn partial(&self) -> bool {
         !self.test_issues.is_empty()
             || self
+                .buckets
+                .iter()
+                .any(|bucket| bucket.clone_search_truncated || !bucket.unavailable_peers.is_empty())
+            || self
                 .coverages()
                 .iter()
                 .any(|coverage| coverage.status.is_partial())
@@ -244,6 +341,11 @@ impl EvidenceVector {
             .iter()
             .flat_map(|coverage| &coverage.reasons)
             .chain(&self.test_issues)
+            .chain(
+                self.buckets
+                    .iter()
+                    .filter_map(|bucket| bucket.truncation_reason.as_ref()),
+            )
             .map(String::as_str)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -251,12 +353,29 @@ impl EvidenceVector {
     }
 
     pub fn summary(&self) -> SlopSummary {
-        SlopSummary {
+        let production = RoleSlopSummary {
+            files: self.production_files,
+            measured_files: self.measured_production_files,
             structural_excess: narrow(self.structural.excess.total()),
             over_limit_entities: narrow(self.structural.excess.over_limit_entities),
             duplicated_lines: narrow(self.duplication.counts.duplicated_lines),
             review_sites: narrow(self.review.counts.sites()),
-            findings_count: self.findings_count,
+            findings_count: self.production_findings,
+        };
+        let test = self.test_summary;
+        SlopSummary {
+            structural_excess: production.structural_excess,
+            over_limit_entities: production.over_limit_entities,
+            duplicated_lines: production.duplicated_lines,
+            review_sites: production.review_sites,
+            findings_count: production.findings_count,
+            total_findings: production
+                .findings_count
+                .saturating_add(test.findings_count),
+            measured_production_files: production.measured_files,
+            measured_test_files: test.measured_files,
+            production,
+            test,
             partial: self.partial(),
         }
     }
@@ -268,6 +387,14 @@ impl EvidenceVector {
             &self.review.coverage,
         ]
     }
+}
+
+struct FinishContext<'a> {
+    enabled: bool,
+    config: &'a SlopConfig,
+    production_files: usize,
+    supported_files: usize,
+    selected: Option<&'a BTreeSet<PathBuf>>,
 }
 
 impl FileEvidenceRow {

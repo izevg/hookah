@@ -296,6 +296,124 @@ fn prior_ambiguity_abstains_even_after_one_overload_is_deleted() {
 }
 
 #[test]
+fn snapshot_separates_unique_ambiguous_and_test_populations() {
+    let config = SlopConfig::default();
+    let mut damaged = file("partial.rs", &[("unverified", 25)]);
+    damaged.state = AnalysisState::Incomplete("partial input".into());
+    let mut test = file("tests/math.rs", &[("assertions", 30)]);
+    test.is_test = true;
+    let mut unsupported = file("input.txt", &[("unverified", 25)]);
+    unsupported.state = AnalysisState::Unsupported;
+    let mut ignored = file("ignored.rs", &[("unverified", 25)]);
+    ignored.state = AnalysisState::NotApplicable;
+
+    let before = snapshot(
+        vec![
+            file(
+                "Calc.java",
+                &[
+                    ("read", 15),
+                    ("read", 13),
+                    ("write", 8),
+                    ("<lambda:1>", 0),
+                    ("", 0),
+                    ("removed", 22),
+                ],
+            ),
+            damaged,
+            test.clone(),
+            unsupported,
+            ignored,
+        ],
+        &config,
+    );
+
+    assert_eq!(before.functions.len(), 2);
+    assert_eq!(before.ambiguous.len(), 3);
+    assert_eq!(before.test_files, BTreeSet::from([test.path]));
+}
+
+#[test]
+fn role_change_from_test_to_production_reports_scope_mismatch() {
+    let config = SlopConfig::default();
+    let mut test = file("tests/math.rs", &[("assertions", 30)]);
+    test.is_test = true;
+    let before = snapshot(vec![test.clone()], &config);
+    let changed_role = FileSlop {
+        is_test: false,
+        ..test
+    };
+
+    let mismatch = compare_project(&before, &[changed_role], &config);
+
+    assert!(!mismatch.compared && mismatch.findings.is_empty());
+    assert_eq!(
+        mismatch.diagnostics,
+        [(ComparisonReason::Scope, Some("tests/math.rs".into()))]
+    );
+}
+
+#[test]
+fn role_scope_mismatch_precedes_policy_without_suppressing_valid_entities() {
+    let config = SlopConfig::default();
+    let mut moved = file("source.js", &[("calc", 20)]);
+    moved.is_test = false;
+    let mut before = snapshot(Vec::new(), &config);
+    before.test_files.insert("source.js".into());
+    before.policy = "different-policy".into();
+
+    let only_moved = compare_project(&before, &[moved.clone()], &config);
+    let mixed_policy = compare_project(
+        &before,
+        &[moved.clone(), file("other.js", &[("run", 20)])],
+        &config,
+    );
+
+    let mut matching_policy_before = snapshot(vec![file("other.js", &[("run", 10)])], &config);
+    matching_policy_before.test_files.insert("source.js".into());
+    let mixed_valid = compare_project(
+        &matching_policy_before,
+        &[moved, file("other.js", &[("run", 14)])],
+        &config,
+    );
+
+    assert!(!only_moved.compared && only_moved.findings.is_empty());
+    assert_eq!(
+        only_moved.diagnostics,
+        [(ComparisonReason::Scope, Some("source.js".into()))]
+    );
+    assert_eq!(
+        mixed_policy.diagnostics,
+        [
+            (ComparisonReason::Scope, Some("source.js".into())),
+            (ComparisonReason::Policy, None),
+        ]
+    );
+    assert!(mixed_valid.compared);
+    assert_eq!(
+        mixed_valid.diagnostics,
+        [(ComparisonReason::Scope, Some("source.js".into()))]
+    );
+    assert_eq!(mixed_valid.findings.len(), 1);
+    assert_eq!(mixed_valid.findings[0].location.path, Path::new("other.js"));
+}
+
+#[test]
+fn explicitly_incomplete_prior_file_abstains_even_if_metrics_were_populated() {
+    let config = SlopConfig::default();
+    let mut before = snapshot(vec![file("source.js", &[("calc", 1)])], &config);
+    before.incomplete_files.insert("source.js".into());
+
+    let result = compare_project(&before, &[file("source.js", &[("calc", 14)])], &config);
+
+    assert!(!result.compared && result.findings.is_empty());
+    assert_eq!(
+        result.diagnostics,
+        [(ComparisonReason::Partial, Some("source.js".into()))]
+    );
+}
+
+#[test]
 fn ambiguity_and_partial_evidence_are_local_to_affected_identities() {
     let config = SlopConfig::default();
     let mut damaged = file("partial.rs", &[("unverified", 25)]);
@@ -326,21 +444,9 @@ fn ambiguity_and_partial_evidence_are_local_to_affected_identities() {
         ],
         &config,
     );
-    assert_eq!(before.functions.len(), 2);
-    assert_eq!(before.ambiguous.len(), 3);
-    assert_eq!(before.test_files, BTreeSet::from([test.path.clone()]));
-    let changed_role = FileSlop {
-        is_test: false,
-        ..test.clone()
-    };
-    let mismatch = compare_project(&before, &[changed_role], &config);
-    assert!(!mismatch.compared && mismatch.findings.is_empty());
-    assert_eq!(
-        mismatch.diagnostics,
-        [(ComparisonReason::Scope, Some(test.path.clone()))]
-    );
     let mut current_partial = file("Calc.java", &[("write", 12)]);
     current_partial.state = AnalysisState::Incomplete("current incomplete".into());
+
     let result = compare_project(
         &before,
         &[
@@ -365,6 +471,7 @@ fn ambiguity_and_partial_evidence_are_local_to_affected_identities() {
         ],
         &config,
     );
+
     assert!(result.compared);
     assert_eq!(result.findings.len(), 1);
     assert!(result.findings[0].message.starts_with("write"));

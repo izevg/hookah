@@ -1,4 +1,6 @@
-use super::{AnalysisState, FileSlop, NativeFileEvidence, SlopThresholds, excess};
+use std::collections::BTreeMap;
+
+use super::{AnalysisState, DecisionKind, FileSlop, NativeFileEvidence, SlopThresholds, excess};
 use crate::slop::{CcDistribution, cc_distribution};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub struct FamilyCoverage {
 }
 
 impl FamilyCoverage {
-    fn observe(&mut self, state: &AnalysisState, unavailable: bool) {
+    pub(super) fn observe(&mut self, state: &AnalysisState, unavailable: bool) {
         self.observed |= !unavailable;
         if let AnalysisState::Incomplete(reason) = state {
             self.issue(reason);
@@ -124,11 +126,58 @@ impl StructuralExcess {
     }
 }
 
+/// Independent per-metric population and distribution.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MetricPopulation {
+    pub excess: u64,
+    pub over_limit: u64,
+    pub n: u64,
+    pub p50: Option<u32>,
+    pub p90: Option<u32>,
+    pub max: Option<u32>,
+}
+
+impl MetricPopulation {
+    fn from_samples(values: &[u32], limit: u32, excess_sum: u64) -> Self {
+        let dist = cc_distribution(values);
+        let over_limit = values.iter().filter(|&&v| v > limit).count() as u64;
+        Self {
+            excess: excess_sum,
+            over_limit,
+            n: values.len() as u64,
+            p50: dist.map(|d| d.p50),
+            p90: dist.map(|d| d.p90),
+            max: dist.map(|d| d.max),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StructuralMetrics {
+    pub cc: MetricPopulation,
+    pub nesting: MetricPopulation,
+    pub arity: MetricPopulation,
+    pub function_sloc: MetricPopulation,
+    pub file_sloc: MetricPopulation,
+}
+
+#[derive(Default)]
+pub(super) struct StructuralSamples {
+    pub cc: Vec<u32>,
+    pub nesting: Vec<u32>,
+    pub arity: Vec<u32>,
+    pub function_sloc: Vec<u32>,
+    pub file_sloc: Vec<u32>,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StructuralEvidence {
     pub coverage: FamilyCoverage,
     pub excess: StructuralExcess,
+    pub metrics: StructuralMetrics,
     pub decision_load: u64,
+    pub decision_events: u64,
+    pub decision_histogram: BTreeMap<(u32, DecisionKind), u64>,
     pub functions: u64,
     pub files: u64,
     pub sloc: u64,
@@ -152,7 +201,7 @@ impl StructuralEvidence {
         file: &FileSlop,
         native: Option<&NativeFileEvidence>,
         thresholds: &SlopThresholds,
-        ccs: &mut Vec<u32>,
+        samples: &mut StructuralSamples,
     ) {
         let unavailable = native.is_some_and(|native| native.observations.source_unavailable);
         let state = native.map_or(&file.state, |native| &native.structure_state);
@@ -165,9 +214,22 @@ impl StructuralEvidence {
         add(&mut self.sloc, file.sloc);
         self.excess
             .merge(StructuralExcess::measure(file, thresholds));
-        ccs.extend(file.functions.iter().map(|function| function.cc));
+        samples.file_sloc.push(file.sloc);
+        for function in &file.functions {
+            samples.cc.push(function.cc);
+            samples.nesting.push(function.max_nesting);
+            samples.arity.push(function.param_count);
+            samples.function_sloc.push(function.sloc);
+        }
         if let Some(native) = native {
             add(&mut self.decision_load, native.decision_load());
+            for decision in &native.observations.decisions {
+                add(&mut self.decision_events, decision.event_count);
+                for (&key, &count) in &decision.histogram {
+                    let slot = self.decision_histogram.entry(key).or_insert(0);
+                    add(slot, count);
+                }
+            }
             if native.decision_incomplete() {
                 self.coverage
                     .issue("Decision load has incomplete observations");
@@ -175,117 +237,43 @@ impl StructuralEvidence {
         }
     }
 
-    pub(super) fn set_distribution(&mut self, ccs: &[u32]) {
-        self.distribution = cc_distribution(ccs);
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct DuplicationCounts {
-    pub duplicated_lines: u64,
-    pub duplicated_tokens: u64,
-    pub exact_lines: u64,
-    pub parameterized_lines: u64,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DuplicationEvidence {
-    pub coverage: FamilyCoverage,
-    pub counts: DuplicationCounts,
-    pub clone_groups: u32,
-    pub eligible_lines: u64,
-    pub eligible_tokens: u64,
-    pub clone_search_truncated: bool,
-}
-
-impl DuplicationEvidence {
-    pub fn duplicated_fraction(&self) -> Option<f64> {
-        ratio(self.counts.duplicated_lines, self.eligible_lines)
-    }
-
-    pub(super) fn measure(
+    pub(super) fn set_distributions(
         &mut self,
-        file: &FileSlop,
-        native: Option<&NativeFileEvidence>,
-        fallback: &AnalysisState,
+        samples: &StructuralSamples,
+        limits: &SlopThresholds,
     ) {
-        if let Some(native) = native {
-            let clone = &native.duplication;
-            self.coverage
-                .observe(&clone.state, native.observations.source_unavailable);
-            self.clone_search_truncated |= clone.truncated;
-            if native.observations.source_unavailable {
-                return;
-            }
-            add(&mut self.eligible_lines, clone.eligible_lines);
-            add(&mut self.eligible_tokens, clone.eligible_tokens);
-            add(&mut self.counts.duplicated_lines, clone.duplicated_lines);
-            add(&mut self.counts.duplicated_tokens, clone.duplicated_tokens);
-            add(&mut self.counts.exact_lines, clone.exact_lines);
-            add(
-                &mut self.counts.parameterized_lines,
-                clone.parameterized_lines,
-            );
-        } else {
-            self.coverage.observe(fallback, false);
-            add(&mut self.counts.duplicated_lines, file.duplicated_lines);
-        }
+        self.distribution = cc_distribution(&samples.cc);
+        self.metrics = StructuralMetrics {
+            cc: MetricPopulation::from_samples(&samples.cc, limits.max_cc, self.excess.cc),
+            nesting: MetricPopulation::from_samples(
+                &samples.nesting,
+                limits.max_nesting,
+                self.excess.nesting,
+            ),
+            arity: MetricPopulation::from_samples(
+                &samples.arity,
+                limits.max_params,
+                self.excess.arity,
+            ),
+            function_sloc: MetricPopulation::from_samples(
+                &samples.function_sloc,
+                limits.max_function_sloc,
+                self.excess.function_sloc,
+            ),
+            file_sloc: MetricPopulation::from_samples(
+                &samples.file_sloc,
+                limits.max_file_sloc,
+                self.excess.file_sloc,
+            ),
+        };
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReviewCounts {
-    pub handlers: u64,
-    pub placeholders: u64,
-    pub suppressions: u64,
-    pub comment_spans: u64,
-}
-
-impl ReviewCounts {
-    pub fn sites(self) -> u64 {
-        self.handlers
-            .saturating_add(self.placeholders)
-            .saturating_add(self.suppressions)
-    }
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ReviewEvidence {
-    pub coverage: FamilyCoverage,
-    pub counts: ReviewCounts,
-    pub sloc: u64,
-    pub advisory_comments: u64,
-}
-
-impl ReviewEvidence {
-    pub fn sites_per_ksloc(&self) -> Option<f64> {
-        ratio(self.counts.sites(), self.sloc).map(|rate| rate * 1_000.0)
-    }
-
-    pub(super) fn measure(&mut self, file: &FileSlop, native: Option<&NativeFileEvidence>) {
-        let unavailable = native.is_some_and(|native| native.observations.source_unavailable);
-        let state = native.map_or(&file.state, |native| &native.structure_state);
-        self.coverage.observe(state, unavailable);
-        if unavailable {
-            return;
-        }
-        add(&mut self.sloc, file.sloc);
-        if let Some(native) = native {
-            let review = native.review();
-            add(&mut self.counts.handlers, review.handlers);
-            add(&mut self.counts.placeholders, review.placeholders);
-            add(&mut self.counts.suppressions, review.suppressions);
-            add(&mut self.counts.comment_spans, review.comment_spans);
-            add(&mut self.advisory_comments, native.advisory_comments());
-        }
-    }
-}
-
-fn add(total: &mut u64, amount: impl Into<u64>) {
+pub(super) fn add(total: &mut u64, amount: impl Into<u64>) {
     *total = total.saturating_add(amount.into());
 }
 
-fn ratio(numerator: u64, exposure: u64) -> Option<f64> {
+pub(super) fn ratio(numerator: u64, exposure: u64) -> Option<f64> {
     if exposure == 0 {
         return None;
     }

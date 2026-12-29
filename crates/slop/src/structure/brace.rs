@@ -123,12 +123,14 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         }
         let mut nested_until = None;
         let mut trailing_while = false;
+        let mut verified_catch = false;
         if let Some(kind) = kind {
             let in_header = active.last().is_some_and(|frame| index < frame.body);
             if !(member || in_header) {
                 trailing_while = keyword == "while" && skip_while[index];
                 let catch = kind == Control::Catch;
                 let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
+                verified_catch = handler;
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
                 {
@@ -185,7 +187,9 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         }
 
         if let Some(frame) = active.last().filter(|frame| index >= frame.body) {
-            if !trailing_while
+            let allow_decision =
+                !trailing_while && (kind != Some(Control::Catch) || verified_catch);
+            if allow_decision
                 && decision(
                     tokens,
                     index,
@@ -332,13 +336,25 @@ fn control_body(
     ) {
         return None;
     }
+    unbraced_body_end(tokens, pairs, body, language)
+}
+
+fn unbraced_body_end(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    body: usize,
+    language: Language,
+) -> Option<(usize, usize)> {
     let mut end = body;
     while let Some(token) = tokens.get(end) {
         if token.is(";") {
             return Some((body, end));
         }
         if token.is("}")
-            || (language != Language::Php && end > body && token.line > tokens[end - 1].end_line)
+            || (language != Language::Php
+                && end > body
+                && token.line > tokens[end - 1].end_line
+                && !unbraced_line_continues(tokens, pairs, end, language))
         {
             return Some((body, end - 1));
         }
@@ -350,6 +366,101 @@ fn control_body(
         end = next;
     }
     None
+}
+
+fn unbraced_line_continues(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    end: usize,
+    language: Language,
+) -> bool {
+    if language == Language::Java || after_control_header(tokens, pairs, end - 1, language) {
+        return true;
+    }
+    let prev = tokens[end - 1];
+    let next = tokens[end];
+    if !prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)) {
+        return true;
+    }
+    !next.literal() && is_infix_continuation(next.text)
+}
+
+fn after_control_header(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    close: usize,
+    language: Language,
+) -> bool {
+    is(tokens, close, ")")
+        && pairs
+            .partner(close)
+            .and_then(|open| open.checked_sub(1))
+            .is_some_and(|kw| {
+                matches!(
+                    keyword(tokens[kw].text, language).as_ref(),
+                    "if" | "for" | "while" | "elseif" | "foreach"
+                )
+            })
+}
+
+fn is_prefix_continuation(text: &str) -> bool {
+    matches!(
+        text,
+        "=>" | "!" | "~" | "typeof" | "void" | "delete" | "await" | "new" | "of"
+    )
+}
+
+fn is_infix_continuation(text: &str) -> bool {
+    matches!(
+        text,
+        "&&" | "||"
+            | "??"
+            | "&&="
+            | "||="
+            | "??="
+            | "?"
+            | ":"
+            | ","
+            | "."
+            | "?."
+            | "="
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "**="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+            | ">>>="
+            | "=="
+            | "!="
+            | "==="
+            | "!=="
+            | "<"
+            | "<="
+            | ">"
+            | ">="
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "%"
+            | "**"
+            | "&"
+            | "|"
+            | "^"
+            | "<<"
+            | ">>"
+            | ">>>"
+            | "in"
+            | "instanceof"
+            | "as"
+            | "satisfies"
+    )
 }
 
 fn keyword(text: &str, language: Language) -> Cow<'_, str> {

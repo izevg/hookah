@@ -32,11 +32,19 @@ pub struct SlopRequest {
     pub policy: CheckPolicy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlopSelection {
+    pub mode: &'static str,
+    pub selected_paths: Vec<PathBuf>,
+    pub peer_universe: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlopAudit {
     pub root: PathBuf,
     pub scope: &'static str,
     pub changed_only: bool,
+    pub selection: SlopSelection,
     pub evidence: EvidenceVector,
     pub files: Vec<FileAudit>,
     pub findings: Vec<Finding>,
@@ -82,17 +90,24 @@ impl<'a> AuditSlop<'a> {
             &measurement.external_targets,
             &measurement.discovered_files,
         );
+        let scope = if request.changed {
+            "changed"
+        } else if request.paths.is_empty() {
+            "project"
+        } else {
+            "path"
+        };
+        let selection = SlopSelection {
+            mode: scope,
+            selected_paths: measurement.selected_paths(),
+            peer_universe: measurement.peer_universe,
+        };
         let (evidence, files, findings) = measurement.present(&config);
         Ok(SlopAudit {
             root: project.root,
-            scope: if request.changed {
-                "changed"
-            } else if request.paths.is_empty() {
-                "project"
-            } else {
-                "path"
-            },
+            scope,
             changed_only: request.changed,
+            selection,
             evidence,
             files,
             findings,
@@ -171,6 +186,7 @@ impl<'a> AuditSlop<'a> {
             native,
             external_targets: touched.iter().cloned().map(ExternalTarget::File).collect(),
             selected: Some(touched),
+            peer_universe: "project",
             ..Measurement::default()
         })
     }
@@ -207,6 +223,8 @@ impl<'a> AuditSlop<'a> {
                 (file.clones.clone(), Vec::new())
             };
             return Ok(Measurement {
+                selected: Some(BTreeSet::from([file.path.clone()])),
+                peer_universe: "local",
                 report: ProjectSlop {
                     files: vec![file],
                     production_clones,
@@ -237,6 +255,7 @@ impl<'a> AuditSlop<'a> {
             report,
             native,
             selected,
+            peer_universe: "project",
             external_targets,
             discovered_files,
         })
@@ -248,11 +267,19 @@ struct Measurement {
     report: ProjectSlop,
     native: NativeEvidence,
     selected: Option<BTreeSet<PathBuf>>,
+    peer_universe: &'static str,
     external_targets: Vec<ExternalTarget>,
     discovered_files: Vec<PathBuf>,
 }
 
 impl Measurement {
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected
+            .as_ref()
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     fn files(&self) -> impl Iterator<Item = &hookah_domain::slop::FileSlop> {
         self.report.files.iter().filter(|file| {
             self.selected
@@ -263,7 +290,8 @@ impl Measurement {
 
     fn present(&self, config: &SlopConfig) -> (EvidenceVector, Vec<FileAudit>, Vec<Finding>) {
         let selected = self.selected.as_ref();
-        let evidence = EvidenceVector::from_project(&self.report, &self.native, config, selected);
+        let mut evidence =
+            EvidenceVector::from_project(&self.report, &self.native, config, selected);
         let mut findings: Vec<_> = self
             .files()
             .flat_map(|file| {
@@ -292,22 +320,23 @@ impl Measurement {
         for finding in &findings {
             *counts.entry(&finding.location.path).or_insert(0) += 1;
         }
+        let mut production_findings = 0usize;
+        let mut test_findings = 0usize;
         let mut files: Vec<_> = self
             .files()
             .map(|file| {
                 let mut row = FileAudit::measure(file, self.native.get(&file.path), config);
                 row.findings = counts.get(&file.path).copied().unwrap_or_default();
+                if row.is_test {
+                    test_findings += row.findings;
+                } else {
+                    production_findings += row.findings;
+                }
                 row
             })
             .collect();
-        files.sort_by_cached_key(|file| {
-            (
-                Reverse(file.debt()),
-                Reverse(file.findings),
-                Reverse(file.sloc),
-                slashed(&file.path),
-            )
-        });
+        evidence.set_role_findings(production_findings, test_findings);
+        files.sort_by_cached_key(|file| (Reverse(file.metric_rank()), slashed(&file.path)));
         (evidence, files, findings)
     }
 }

@@ -13,12 +13,7 @@ use super::config::Config;
 use symbols::Symbols;
 
 pub(super) fn is_test(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|dir| dir.iter().any(|part| part == "tests" || part == "test"))
-        || path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with("Test.php") || name == "Pest.php")
+    hookah_domain::session::is_test_path(path, Ecosystem::Php)
 }
 
 fn is_pest_bootstrap(path: &Path) -> bool {

@@ -670,9 +670,14 @@ fn ui_reports_saved_checks_and_detected_project_tools() {
             assert_eq!(status["projects"][0]["status"]["standing"], "pass");
             assert_eq!(status["projects"][0]["status"]["phase"], "stop");
             let snapshot = server.json("GET", "/api/snapshot", "", "", "200 OK");
+            let snapshot_obj = snapshot.as_object().unwrap();
+            let project_status_obj = status["projects"][0]["status"].as_object().unwrap();
+            assert!(snapshot_obj.contains_key("slop"), "{snapshot}");
+            assert!(project_status_obj.contains_key("slop"), "{status}");
+            assert!(snapshot_obj["slop"].is_object(), "{snapshot}");
             assert_eq!(snapshot["status"]["overall"], "pass");
             assert_eq!(snapshot["status"]["at_ms"], status["at_ms"]);
-            assert_eq!(snapshot["slop"], status["projects"][0]["status"]["slop"]);
+            assert_eq!(snapshot_obj["slop"], project_status_obj["slop"]);
             assert_eq!(snapshot["check"]["running"], false);
             assert_eq!(report["check"]["last_error"], Value::Null);
             assert!(

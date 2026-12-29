@@ -44,8 +44,15 @@ fn posting_limit_truncates_a_repeated_seed_without_charging_overlapping_pairs() 
         CloneBucketStatus::Truncated(CloneTruncation::PostingList)
     );
     assert!(truncated.clone_search_truncated);
-    assert!(truncated.coverage.is_none());
     assert!(truncated.pairs.is_empty());
+    assert_eq!(
+        truncated.coverage.as_ref().unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .union
+            .tokens,
+        0
+    );
 }
 
 #[test]
@@ -281,4 +288,40 @@ fn disabled_clone_scans_leave_files_complete_even_without_clone_resources() {
     assert!(!bucket.clone_search_truncated);
     assert!(bucket.coverage.is_none());
     assert!(bucket.unavailable_peers.is_empty());
+}
+
+#[test]
+fn php_compound_include_and_require_once_keywords_stay_fixed_in_clone_detection() {
+    let config = SlopConfig {
+        thresholds: SlopThresholds {
+            min_clone_tokens: 3,
+            min_clone_lines: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let distinct = [
+        input("a.php", Language::Php, "<?php include_once 'a.php';"),
+        input("b.php", Language::Php, "<?php require_once 'a.php';"),
+    ];
+    let matching = [
+        input("a.php", Language::Php, "<?php include_once 'a.php';"),
+        input("b.php", Language::Php, "<?php include_once 'a.php';"),
+    ];
+
+    let (distinct_report, distinct_ev) = analyze_sources(&distinct, &config).unwrap();
+    let (matching_report, matching_ev) = analyze_sources(&matching, &config).unwrap();
+
+    assert_eq!(distinct_report.production_duplicated_lines, 0);
+    assert!(distinct_ev.clone_buckets[0].pairs.is_empty());
+    assert_eq!(
+        distinct_ev.clone_buckets[0].coverage.as_ref().unwrap()[0]
+            .as_ref()
+            .unwrap()
+            .union
+            .tokens,
+        0
+    );
+    assert!(matching_report.production_duplicated_lines > 0);
+    assert_eq!(matching_ev.clone_buckets[0].pairs.len(), 1);
 }

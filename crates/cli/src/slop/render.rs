@@ -8,6 +8,8 @@ use hookah_domain::slop::{
 use hookah_domain::verdict::Report;
 use serde_json::{Value, json};
 
+use super::wire;
+
 pub(super) fn report(
     audit: &SlopAudit,
     json: bool,
@@ -30,19 +32,11 @@ pub(super) fn report(
 }
 
 pub(crate) fn summary_json(summary: Option<SlopSummary>) -> Value {
-    summary.map_or(Value::Null, |summary| {
-        json!({
-            "structural_excess": summary.structural_excess,
-            "over_limit_entities": summary.over_limit_entities,
-            "duplicated_lines": summary.duplicated_lines,
-            "review_sites": summary.review_sites,
-            "findings_count": summary.findings_count,
-            "partial": summary.partial,
-        })
-    })
+    wire::summary_json(summary)
 }
 
 pub(crate) fn document(audit: &SlopAudit, files: &[FileAudit], limit: usize) -> Value {
+    let displayed_files = files.len();
     let files: Vec<_> = files
         .iter()
         .map(|f| {
@@ -62,6 +56,7 @@ pub(crate) fn document(audit: &SlopAudit, files: &[FileAudit], limit: usize) -> 
         })
         .collect();
     let evidence = &audit.evidence;
+    let total_findings = audit.findings.len();
     let mut doc = json!({
         "v": 2,
         "schema_version": SCHEMA_VERSION,
@@ -70,11 +65,21 @@ pub(crate) fn document(audit: &SlopAudit, files: &[FileAudit], limit: usize) -> 
         "root": slashed(&audit.root),
         "scope": audit.scope,
         "changed_only": audit.changed_only,
+        "selection": wire::selection_json(
+            audit.selection.mode,
+            &audit.selection.selected_paths,
+            audit.selection.peer_universe,
+            audit.files.len(),
+            displayed_files,
+        ),
         "partial": evidence.partial(),
         "reasons": evidence.reasons(),
-        "summary": summary_json(Some(evidence.summary())),
-        "families": families(evidence),
+        "summary": wire::summary_json(Some(evidence.summary())),
+        "buckets": wire::buckets_json(&evidence.buckets),
+        "families": wire::families_json(evidence, family_summaries(evidence)),
         "files": files,
+        "total_findings": total_findings,
+        "findings_truncated": total_findings > limit,
         "findings": finding_lines(&audit.findings, limit),
     });
     if !audit.external.is_empty() {
@@ -109,60 +114,6 @@ fn family_summaries(evidence: &EvidenceVector) -> [String; 3] {
         ),
         format!("{} review sites", evidence.review.counts.sites()),
     ]
-}
-
-fn families(evidence: &EvidenceVector) -> Value {
-    let [structural_summary, duplication_summary, review_summary] = family_summaries(evidence);
-    let s = &evidence.structural;
-    let d = &evidence.duplication;
-    let r = &evidence.review;
-    json!([
-        {
-            "family": "structural",
-            "status": s.coverage.status.name(),
-            "reasons": s.coverage.reasons,
-            "extensive": {
-                "cc_excess": s.excess.cc, "nesting_excess": s.excess.nesting,
-                "arity_excess": s.excess.arity, "function_sloc_excess": s.excess.function_sloc,
-                "file_sloc_excess": s.excess.file_sloc, "over_limit_entities": s.excess.over_limit_entities,
-                "decision_load": s.decision_load,
-            },
-            "context": {
-                "functions": s.functions, "files": s.files, "sloc": s.sloc,
-                "cc_p50": s.distribution.map(|cc| cc.p50), "cc_p90": s.distribution.map(|cc| cc.p90),
-                "cc_max": s.distribution.map(|cc| cc.max), "over_limit_fraction": s.over_limit_fraction(),
-                "excess_per_ksloc": s.excess_per_ksloc(),
-            },
-            "summary": structural_summary,
-        },
-        {
-            "family": "duplication",
-            "status": d.coverage.status.name(),
-            "reasons": d.coverage.reasons,
-            "extensive": {
-                "duplicated_lines": d.counts.duplicated_lines, "duplicated_tokens": d.counts.duplicated_tokens,
-                "exact_lines": d.counts.exact_lines, "parameterized_lines": d.counts.parameterized_lines,
-                "clone_groups": d.clone_groups,
-            },
-            "context": {
-                "eligible_lines": d.eligible_lines, "eligible_tokens": d.eligible_tokens,
-                "duplicated_fraction": d.duplicated_fraction(), "clone_search_truncated": d.clone_search_truncated,
-            },
-            "summary": duplication_summary,
-        },
-        {
-            "family": "review",
-            "status": r.coverage.status.name(),
-            "reasons": r.coverage.reasons,
-            "extensive": {
-                "review_sites": r.counts.sites(), "handlers": r.counts.handlers,
-                "placeholders": r.counts.placeholders, "suppressions": r.counts.suppressions,
-                "comment_spans": r.counts.comment_spans,
-            },
-            "context": { "sloc": r.sloc, "sites_per_ksloc": r.sites_per_ksloc(), "advisory_comments": r.advisory_comments },
-            "summary": review_summary,
-        },
-    ])
 }
 
 fn finding_lines(findings: &[hookah_domain::finding::Finding], limit: usize) -> Vec<String> {
@@ -271,6 +222,11 @@ mod tests {
             root: "/audit".into(),
             changed_only: true,
             scope: "changed",
+            selection: hookah_application::SlopSelection {
+                mode: "changed",
+                selected_paths: Vec::new(),
+                peer_universe: "project",
+            },
             evidence,
             files: (0..12)
                 .map(|n| FileAudit {

@@ -69,19 +69,30 @@ fn all_cross_file_pairs(length: usize) -> (Vec<MatchSite>, Vec<MatchSite>) {
                 Encoded::new(b, &mut budget).unwrap(),
             ];
             for width in [1, 2, 3] {
-                let mut verified: Vec<_> =
-                    detect::matches(&files, &encoded, width, 1, &mut budget, BASE)
-                        .unwrap()
-                        .into_iter()
-                        .filter(|item| item.pair.left.peer != item.pair.right.peer)
-                        .map(|item| {
-                            (
-                                item.pair.left.start_token,
-                                item.pair.right.start_token,
-                                item.pair.token_count,
-                            )
-                        })
-                        .collect();
+                let found = detect::matches(
+                    detect::Search {
+                        inputs: &files,
+                        encoded: &encoded,
+                        width,
+                        min_lines: 1,
+                        base: BASE,
+                    },
+                    None,
+                    &mut budget,
+                );
+                assert_eq!(found.truncated, None);
+                let mut verified: Vec<_> = found
+                    .pairs
+                    .into_iter()
+                    .filter(|item| item.pair.left.peer != item.pair.right.peer)
+                    .map(|item| {
+                        (
+                            item.pair.left.start_token,
+                            item.pair.right.start_token,
+                            item.pair.token_count,
+                        )
+                    })
+                    .collect();
                 verified.sort_unstable();
                 measured.extend(verified);
                 expected.extend(cross_file_oracle(&a.symbols, &b.symbols, width));
@@ -197,18 +208,29 @@ fn compare_same_file_search() -> Vec<(Vec<MatchSite>, Vec<MatchSite>)> {
         let mut budget = resources.bucket();
         let encoded = [Encoded::new(&word, &mut budget).unwrap()];
         for width in [1, 2, 3] {
-            let mut measured: Vec<_> =
-                detect::matches(&files, &encoded, width, 1, &mut budget, BASE)
-                    .unwrap()
-                    .into_iter()
-                    .map(|item| {
-                        (
-                            item.pair.left.start_token,
-                            item.pair.right.start_token,
-                            item.pair.token_count,
-                        )
-                    })
-                    .collect();
+            let found = detect::matches(
+                detect::Search {
+                    inputs: &files,
+                    encoded: &encoded,
+                    width,
+                    min_lines: 1,
+                    base: BASE,
+                },
+                None,
+                &mut budget,
+            );
+            assert_eq!(found.truncated, None);
+            let mut measured: Vec<_> = found
+                .pairs
+                .into_iter()
+                .map(|item| {
+                    (
+                        item.pair.left.start_token,
+                        item.pair.right.start_token,
+                        item.pair.token_count,
+                    )
+                })
+                .collect();
             measured.sort_unstable();
             comparisons.push((measured, same_file_oracle(&word.symbols, width)));
         }

@@ -1,0 +1,667 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use hookah_domain::finding::{Finding, Location, Severity};
+use hookah_domain::slop::{FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
+use hookah_domain::toolchain::CheckKind;
+
+use super::record::{MAX_ID_LEN, file_name, file_stem, lock_name};
+use super::*;
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "hookah-baseline-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample() -> Baseline {
+    let f = |line| {
+        Finding::new(
+            CheckKind::Lint,
+            Severity::Error,
+            Location::line("a.rs", line),
+            "m",
+        )
+    };
+    Baseline::from_findings([&f(1), &f(2)])
+}
+
+fn valid_slop_snapshot() -> SlopSnapshot {
+    let file = PathBuf::from("src/a.rs");
+    SlopSnapshot {
+        schema_version: SCHEMA_VERSION.into(),
+        rule_version: hookah_domain::slop::RULE_VERSION.into(),
+        scope: "project:production".into(),
+        policy: "configured limits".into(),
+        ambiguous: BTreeSet::from([(file.clone(), "overload".into())]),
+        incomplete_files: BTreeSet::from(["src/partial.rs".into()]),
+        test_files: BTreeSet::from(["tests/dispatch.rs".into()]),
+        population_complete: true,
+        functions: BTreeMap::from([(
+            (file.clone(), "parse".into()),
+            FunctionSnapshot {
+                cc: 14,
+                max_nesting: 3,
+                sloc: 80,
+                param_count: 6,
+            },
+        )]),
+        file_sloc: BTreeMap::from([(file, 450)]),
+    }
+}
+
+fn root() -> &'static Path {
+    Path::new("/any/root")
+}
+
+fn age(path: &Path, by: Duration) {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - by).unwrap();
+}
+
+fn set_modified(path: &Path, at: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+fn saved_record_json(store: &FileBaselineStore, dir: &Path, session: &str) -> serde_json::Value {
+    let baseline = sample().with_slop(valid_slop_snapshot());
+    store.save(root(), session, &baseline).unwrap();
+    serde_json::from_slice(&fs::read(dir.join(file_name(session))).unwrap()).unwrap()
+}
+
+#[test]
+fn slop_snapshot_round_trips_with_matching_owner() {
+    let t = Temp::new("slop-roundtrip");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let baseline = sample().with_slop(valid_slop_snapshot());
+    store.save(root(), "new", &baseline).unwrap();
+
+    let state = store.state(root(), "new");
+
+    assert_eq!(state, BaselineState::Ready(baseline));
+}
+
+#[test]
+fn lower_outer_version_over_valid_v2_slop_is_rejected_as_schema() {
+    let t = Temp::new("outer-v1");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["v"] = serde_json::json!(1);
+    fs::write(
+        t.0.join(file_name("lower")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "lower");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn higher_outer_version_over_valid_v2_slop_is_rejected_as_schema() {
+    let t = Temp::new("outer-v3");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["v"] = serde_json::json!(3);
+    fs::write(
+        t.0.join(file_name("higher")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "higher");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn missing_outer_version_over_valid_v2_slop_is_rejected_as_schema() {
+    let t = Temp::new("outer-missing");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record.as_object_mut().unwrap().remove("v");
+    fs::write(
+        t.0.join(file_name("missing-v")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "missing-v");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn missing_outer_version_over_counts_only_record_is_rejected_as_schema() {
+    let t = Temp::new("outer-missing-counts");
+    let store = FileBaselineStore::in_dir(&t.0);
+    fs::create_dir_all(&t.0).unwrap();
+    fs::write(
+        t.0.join(file_name("missing-v-counts")),
+        r#"{"status":"ready","counts":{}}"#,
+    )
+    .unwrap();
+
+    let state = store.state(root(), "missing-v-counts");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn non_integer_outer_version_over_valid_v2_slop_is_rejected_as_schema() {
+    let t = Temp::new("outer-str");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["v"] = serde_json::json!("2");
+    fs::write(
+        t.0.join(file_name("string-v")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "string-v");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn current_outer_version_with_bad_inner_schema_is_rejected_as_schema() {
+    let t = Temp::new("inner-bad");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["slop"]["schema_version"] = serde_json::json!("3.0.0-evidence");
+    fs::write(
+        t.0.join(file_name("bad-inner")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "bad-inner");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn counts_only_v2_record_is_ready_without_slop_snapshot() {
+    let t = Temp::new("counts-only");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let baseline = sample();
+    store.save(root(), "counts", &baseline).unwrap();
+
+    let state = store.state(root(), "counts");
+
+    assert_eq!(state, BaselineState::Ready(baseline));
+}
+
+#[test]
+fn duplicate_function_keys_are_rejected_as_schema() {
+    let t = Temp::new("dup-fn");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    let functions = record["slop"]["functions"].as_array_mut().unwrap();
+    functions.push(functions[0].clone());
+    record["owner"]["session"] = serde_json::json!("duplicate");
+    fs::write(
+        t.0.join(file_name("duplicate")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "duplicate");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn hashed_and_literal_session_ids_never_collide_in_either_direction() {
+    let t = Temp::new("namespace");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let slash_id = "task/project";
+    let hashed_stem = file_stem(slash_id);
+    let baseline = sample().with_slop(valid_slop_snapshot());
+    store.save(root(), slash_id, &baseline).unwrap();
+
+    let foreign_state = store.state(root(), &hashed_stem);
+    let own_state = store.state(root(), slash_id);
+
+    assert_ne!(file_name(slash_id), file_name(&hashed_stem));
+    assert_eq!(foreign_state, BaselineState::Absent);
+    assert_eq!(own_state, BaselineState::Ready(baseline.clone()));
+
+    store.save(root(), &hashed_stem, &sample()).unwrap();
+    assert_eq!(
+        store.state(root(), &hashed_stem),
+        BaselineState::Ready(sample())
+    );
+    assert_eq!(
+        store.state(root(), slash_id),
+        BaselineState::Ready(baseline)
+    );
+}
+
+#[test]
+fn ready_record_copied_across_roots_or_missing_owner_is_rejected_as_absent() {
+    let t = Temp::new("owner-check");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let baseline = sample().with_slop(valid_slop_snapshot());
+    store.save(Path::new("/root-a"), "s1", &baseline).unwrap();
+
+    let cross_root = store.state(Path::new("/root-b"), "s1");
+
+    let mut unattributed: serde_json::Value =
+        serde_json::from_slice(&fs::read(t.0.join(file_name("s1"))).unwrap()).unwrap();
+    unattributed.as_object_mut().unwrap().remove("owner");
+    fs::write(
+        t.0.join(file_name("unowned")),
+        serde_json::to_vec(&unattributed).unwrap(),
+    )
+    .unwrap();
+    let unowned = store.state(Path::new("/root-a"), "unowned");
+
+    assert_eq!(cross_root, BaselineState::Absent);
+    assert_eq!(unowned, BaselineState::Absent);
+}
+
+#[test]
+fn stale_generation_cannot_publish_over_newer_claim() {
+    let t = Temp::new("stale-pub");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.begin(root(), "s1").unwrap();
+    let old_claim = store.claim(root(), "s1").unwrap().unwrap();
+    age(
+        &t.0.join(file_name("s1")),
+        STALE_AFTER + Duration::from_secs(60),
+    );
+    assert!(store.begin(root(), "s1").unwrap());
+    let new_claim = store.claim(root(), "s1").unwrap().unwrap();
+
+    let stale_err = store
+        .publish(root(), "s1", Some(&old_claim), &Ok(sample()))
+        .unwrap_err();
+    store
+        .publish(root(), "s1", Some(&new_claim), &Ok(sample()))
+        .unwrap();
+
+    assert_eq!(stale_err.message(), "baseline claim is no longer current");
+    assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
+}
+
+#[test]
+fn lock_contention_returns_error_without_blocking_other_sessions() {
+    let t = Temp::new("lock-contention");
+    fs::create_dir_all(&t.0).unwrap();
+    let busy_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("busy")))
+        .unwrap();
+    busy_lock.try_lock().unwrap();
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+
+    let contended = store.begin(root(), "busy");
+    let other_session = store.begin(root(), "other").unwrap();
+
+    assert!(contended.is_err());
+    assert!(contended.unwrap_err().message().contains("busy"));
+    assert!(other_session);
+    assert_eq!(store.state(root(), "other"), BaselineState::InProgress);
+    drop(busy_lock);
+}
+
+#[test]
+fn publication_returns_busy_error_when_session_lock_is_held() {
+    let t = Temp::new("publish-contention");
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+    store.begin(root(), "busy").unwrap();
+    let claim = store.claim(root(), "busy").unwrap().unwrap();
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("busy")))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let result = store.publish(root(), "busy", Some(&claim), &Ok(sample()));
+
+    assert!(result.is_err());
+    assert!(result.unwrap_err().message().contains("busy"));
+    drop(held);
+}
+
+#[test]
+fn absent_until_claimed_then_in_progress_then_ready() {
+    let t = Temp::new("life");
+    let store = FileBaselineStore::in_dir(&t.0);
+    assert_eq!(store.state(root(), "s1"), BaselineState::Absent);
+    assert!(store.begin(root(), "s1").unwrap());
+    assert_eq!(store.state(root(), "s1"), BaselineState::InProgress);
+    assert!(!store.begin(root(), "s1").unwrap());
+    store.save(root(), "s1", &sample()).unwrap();
+    assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
+    assert!(!store.begin(root(), "s1").unwrap());
+    assert_eq!(store.state(root(), "s2"), BaselineState::Absent);
+}
+
+#[test]
+fn failure_is_recorded_with_its_reason() {
+    let t = Temp::new("fail");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.begin(root(), "s").unwrap();
+    store.fail(root(), "s", "clippy timed out").unwrap();
+    assert_eq!(
+        store.state(root(), "s"),
+        BaselineState::Failed("clippy timed out".into())
+    );
+    assert!(!store.begin(root(), "s").unwrap());
+}
+
+#[test]
+fn writes_are_atomic_and_leave_no_temporary_files() {
+    let t = Temp::new("atomic");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.save(root(), "s", &sample()).unwrap();
+    store.save(root(), "s", &Baseline::default()).unwrap();
+    let names: Vec<_> = fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [file_name("s")]);
+    assert_eq!(
+        store.state(root(), "s"),
+        BaselineState::Ready(Baseline::default())
+    );
+}
+
+#[test]
+fn a_corrupt_file_is_absent_and_can_be_claimed_again() {
+    let t = Temp::new("corrupt");
+    let store = FileBaselineStore::in_dir(&t.0);
+    fs::create_dir_all(&t.0).unwrap();
+    for garbage in ["", "{not json", "{\"status\":\"ready\"}", "[]"] {
+        fs::write(t.0.join(file_name("s")), garbage).unwrap();
+        assert_eq!(store.state(root(), "s"), BaselineState::Absent, "{garbage}");
+        assert!(store.begin(root(), "s").unwrap(), "{garbage}");
+        assert_eq!(store.state(root(), "s"), BaselineState::InProgress);
+    }
+}
+
+#[test]
+fn a_dead_job_reads_as_failed() {
+    let t = Temp::new("stale");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.begin(root(), "s").unwrap();
+    let path = t.0.join(file_name("s"));
+    age(&path, STALE_AFTER - Duration::from_secs(60));
+    assert_eq!(store.state(root(), "s"), BaselineState::InProgress);
+    age(&path, STALE_AFTER + Duration::from_secs(60));
+    assert!(matches!(store.state(root(), "s"), BaselineState::Failed(_)));
+}
+
+#[test]
+fn a_ready_baseline_does_not_go_stale() {
+    let t = Temp::new("ready-old");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.save(root(), "s", &sample()).unwrap();
+    age(&t.0.join(file_name("s")), STALE_AFTER * 2);
+    assert!(matches!(store.state(root(), "s"), BaselineState::Ready(_)));
+}
+
+#[test]
+fn claiming_prunes_old_records_only() {
+    let t = Temp::new("prune");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.save(root(), "old", &sample()).unwrap();
+    store.save(root(), "fresh", &sample()).unwrap();
+    age(
+        &t.0.join(file_name("old")),
+        MAX_AGE + Duration::from_secs(3600),
+    );
+    age(
+        &t.0.join(file_name("fresh")),
+        MAX_AGE - Duration::from_secs(3600),
+    );
+    store.begin(root(), "new").unwrap();
+    assert_eq!(store.state(root(), "old"), BaselineState::Absent);
+    assert!(matches!(
+        store.state(root(), "fresh"),
+        BaselineState::Ready(_)
+    ));
+    assert_eq!(store.state(root(), "new"), BaselineState::InProgress);
+}
+
+fn open_dir(path: &Path) -> File {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).unwrap()
+    }
+}
+
+#[test]
+fn prune_ignores_missing_directories_and_subdirectories() {
+    let t = Temp::new("prune-odd");
+    prune_in(&t.0, SystemTime::now(), MAX_AGE);
+    fs::create_dir_all(t.0.join("sub")).unwrap();
+    open_dir(&t.0.join("sub"))
+        .set_modified(SystemTime::now() - MAX_AGE * 2)
+        .unwrap();
+    prune_in(&t.0, SystemTime::now(), MAX_AGE);
+    assert!(t.0.join("sub").is_dir());
+}
+
+#[test]
+fn file_names_are_safe_and_namespace_separated() {
+    assert_eq!(file_name("abc-123_X"), "id-abc-123_X.json");
+    let hashed = file_name("../../etc/passwd");
+    assert!(hashed.starts_with("sha-") && hashed.ends_with(".json"));
+    assert!(!hashed.contains('/'));
+    assert_ne!(file_name("a b"), file_name("a c"));
+    assert_eq!(file_name("a b"), file_name("a b"));
+    assert!(file_name("").starts_with("sha-"));
+    let max = "a".repeat(MAX_ID_LEN);
+    assert_eq!(file_name(&max), format!("id-{max}.json"));
+    assert!(file_name(&"a".repeat(MAX_ID_LEN + 1)).starts_with("sha-"));
+}
+
+#[test]
+fn an_unusable_directory_is_an_error_on_write_and_absent_on_read() {
+    let t = Temp::new("blocked");
+    fs::create_dir_all(&t.0).unwrap();
+    let blocker = t.0.join("file");
+    fs::write(&blocker, "x").unwrap();
+    let store = FileBaselineStore::in_dir(blocker.join("sub"));
+    assert!(store.begin(root(), "s").is_err());
+    assert!(store.save(root(), "s", &sample()).is_err());
+    assert!(store.fail(root(), "s", "r").is_err());
+    assert_eq!(store.state(root(), "s"), BaselineState::Absent);
+}
+
+#[test]
+fn the_default_store_resolves_a_directory_under_the_project_cache() {
+    let dir = FileBaselineStore::new().dir(&std::env::temp_dir());
+    if let Ok(dir) = dir {
+        assert_eq!(dir.file_name().unwrap(), "baselines");
+    }
+}
+
+#[test]
+fn the_ages_are_a_week_and_half_an_hour() {
+    assert_eq!(MAX_AGE, Duration::from_secs(604_800));
+    assert_eq!(STALE_AFTER, Duration::from_secs(1_800));
+}
+
+#[test]
+fn staleness_starts_strictly_after_the_limit() {
+    let t = Temp::new("stale-edge");
+    begin_in(&t.0, root(), "s", true, 1).unwrap();
+    let at = SystemTime::now() - Duration::from_secs(10);
+    set_modified(&t.0.join(file_name("s")), at);
+    assert_eq!(
+        state_in(&t.0, root(), "s", at + STALE_AFTER),
+        BaselineState::InProgress
+    );
+    assert!(matches!(
+        state_in(&t.0, root(), "s", at + STALE_AFTER + Duration::from_secs(1)),
+        BaselineState::Failed(_)
+    ));
+}
+
+#[test]
+fn pruning_starts_strictly_after_the_limit() {
+    let t = Temp::new("prune-edge");
+    begin_in(&t.0, root(), "s", true, 1).unwrap();
+    let at = SystemTime::now() - Duration::from_secs(10);
+    set_modified(&t.0.join(file_name("s")), at);
+    prune_in(&t.0, at + MAX_AGE, MAX_AGE);
+    assert!(t.0.join(file_name("s")).exists());
+    prune_in(&t.0, at + MAX_AGE + Duration::from_secs(1), MAX_AGE);
+    assert!(!t.0.join(file_name("s")).exists());
+}
+
+#[test]
+fn claiming_leaves_no_temporary_files() {
+    let t = Temp::new("claim-tmp");
+    assert!(begin_in(&t.0, root(), "s", true, 1).unwrap());
+    assert!(!begin_in(&t.0, root(), "s", true, 1).unwrap());
+    let mut names: Vec<_> = fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, [file_name("s"), lock_name("s")]);
+}
+
+#[test]
+fn lazy_claim_has_no_pre_edit_epoch_or_manifest() {
+    let dir = Temp::new("lazy-claim");
+    let store = FileBaselineStore::in_dir(&dir.0);
+
+    let claimed = store.begin_after_edit(root(), "s").unwrap();
+    let claim = store.claim(root(), "s").unwrap().unwrap();
+
+    assert!(claimed);
+    assert_eq!(claim.pre_edit_at, None);
+    assert_eq!(claim.pre_edit_manifest, None);
+}
+
+macro_rules! invalid_snapshots {
+    ($(($name:ident, $slop:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let dir = Temp::new(stringify!($name));
+            let store = FileBaselineStore::in_dir(&dir.0);
+            store
+                .save(root(), "s", &Baseline::default().with_slop($slop))
+                .unwrap();
+
+            let state = store.state(root(), "s");
+
+            assert_eq!(state, BaselineState::Schema);
+        }
+    )*};
+}
+
+invalid_snapshots!(
+    (
+        rejects_function_without_measured_source,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            functions: BTreeMap::from([(
+                (PathBuf::from("src/lib.rs"), String::from("parse")),
+                FunctionSnapshot::default(),
+            )]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_function_that_overlaps_ambiguous_identity,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            functions: BTreeMap::from([(
+                (PathBuf::from("src/lib.rs"), String::from("parse")),
+                FunctionSnapshot::default(),
+            )]),
+            file_sloc: BTreeMap::from([(PathBuf::from("src/lib.rs"), 10)]),
+            ambiguous: BTreeSet::from([(PathBuf::from("src/lib.rs"), String::from("parse"))]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_file_present_in_both_measured_and_incomplete,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            file_sloc: BTreeMap::from([(PathBuf::from("source.js"), 10)]),
+            incomplete_files: BTreeSet::from([PathBuf::from("source.js")]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_file_present_in_both_measured_and_test,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            file_sloc: BTreeMap::from([(PathBuf::from("source.js"), 10)]),
+            test_files: BTreeSet::from([PathBuf::from("source.js")]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_file_present_in_both_incomplete_and_test,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            incomplete_files: BTreeSet::from([PathBuf::from("source.js")]),
+            test_files: BTreeSet::from([PathBuf::from("source.js")]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_ambiguous_key_for_unmeasured_file,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            ambiguous: BTreeSet::from([(PathBuf::from("ghost.js"), String::from("dup"))]),
+            ..Default::default()
+        }
+    ),
+    (
+        rejects_anonymous_function_key_in_measured_functions,
+        SlopSnapshot {
+            schema_version: SCHEMA_VERSION.into(),
+            file_sloc: BTreeMap::from([(PathBuf::from("src/lib.rs"), 10)]),
+            functions: BTreeMap::from([(
+                (PathBuf::from("src/lib.rs"), String::from("<anonymous:1>")),
+                FunctionSnapshot::default(),
+            )]),
+            ..Default::default()
+        }
+    ),
+);

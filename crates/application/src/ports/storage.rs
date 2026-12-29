@@ -5,7 +5,8 @@
 //! - `BaselineSpawner`: starts the job that computes a baseline without making the caller wait.
 //! - `StatusStore`: the latest check status of a project.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use hookah_domain::finding::baseline::Baseline;
@@ -31,10 +32,24 @@ pub enum BaselineState {
     Ready(Baseline),
 }
 
+/// Content identity of one pre-edit file captured when a baseline claim is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileDigest {
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Claim-bound set of eligible project files and their pre-edit content digests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreEditManifest {
+    pub files: BTreeMap<PathBuf, FileDigest>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineClaim {
     pub generation: String,
     pub pre_edit_at: Option<SystemTime>,
+    pub pre_edit_manifest: Option<PreEditManifest>,
 }
 
 impl BaselineState {

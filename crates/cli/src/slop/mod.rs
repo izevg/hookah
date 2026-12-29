@@ -1,6 +1,7 @@
 //! Wiring and presentation for `hookah slop`.
 
 pub(crate) mod render;
+mod wire;
 
 use std::io::Write;
 

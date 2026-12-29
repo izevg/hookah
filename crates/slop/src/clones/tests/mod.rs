@@ -63,8 +63,28 @@ fn hash_collision_does_not_create_a_pair_or_merge_two_groups() {
         .map(|input| Encoded::new(input.source, &mut budget).unwrap())
         .collect();
 
-    let pairs = detect::matches(&files, &encoded, 2, 1, &mut budget, 0).unwrap();
-    let result = groups::finalize(&files, &encoded, pairs, &mut budget).unwrap();
+    let mut coverage = groups::CoverageBuilder::new(&files, &mut budget).unwrap();
+    let found = detect::matches(
+        detect::Search {
+            inputs: &files,
+            encoded: &encoded,
+            width: 2,
+            min_lines: 1,
+            base: 0,
+        },
+        Some(&mut coverage),
+        &mut budget,
+    );
+    assert_eq!(found.truncated, None);
+    let result = groups::finalize(
+        &files,
+        &encoded,
+        coverage,
+        found.pairs,
+        found.truncated,
+        &mut budget,
+    )
+    .unwrap();
 
     assert_eq!(
         result
@@ -329,11 +349,31 @@ fn display_memory_exhaustion_retains_already_verified_pairs_and_coverage() {
         Encoded::new(&a, &mut budget).unwrap(),
         Encoded::new(&a, &mut budget).unwrap(),
     ];
-    let pairs = detect::matches(&files, &encoded, 2, 1, &mut budget, BASE).unwrap();
+    let mut coverage = groups::CoverageBuilder::new(&files, &mut budget).unwrap();
+    let found = detect::matches(
+        detect::Search {
+            inputs: &files,
+            encoded: &encoded,
+            width: 2,
+            min_lines: 1,
+            base: BASE,
+        },
+        Some(&mut coverage),
+        &mut budget,
+    );
+    assert_eq!(found.truncated, None);
     let mut constrained = Resources::new(&Default::default());
-    constrained.bytes = 850;
+    constrained.bytes = 200;
 
-    let result = groups::finalize(&files, &encoded, pairs, &mut constrained.bucket()).unwrap();
+    let result = groups::finalize(
+        &files,
+        &encoded,
+        coverage,
+        found.pairs,
+        found.truncated,
+        &mut constrained.bucket(),
+    )
+    .unwrap();
 
     assert_eq!(result.display_truncation, Some(CloneTruncation::Memory));
     assert!(result.groups.is_empty());

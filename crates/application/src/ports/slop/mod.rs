@@ -1,14 +1,13 @@
 //! Native source analysis independent of each project's configured tools.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
 
 use crate::error::PortError;
-use crate::ports::ProcessOutput;
+use crate::ports::{BaselineClaim, ProcessOutput};
 
 /// An existing explicit target, resolved relative to the audit root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,15 +62,17 @@ pub trait SlopAnalyzer {
             .map(|report| (report, NativeEvidence::new()))
     }
 
-    /// Measures the native baseline and verifies its pre-edit source epoch when available.
+    /// Measures the native baseline and verifies its claim-bound pre-edit manifest when available.
+    ///
+    /// Default implementations cannot certify pre-edit coherence and therefore return `false`.
     fn analyze_baseline_evidence(
         &self,
         project: &Project,
         config: &SlopConfig,
-        _pre_edit_at: Option<SystemTime>,
+        _claim: Option<&BaselineClaim>,
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
         self.analyze_project_evidence(project, config)
-            .map(|(report, native)| (report, native, true))
+            .map(|(report, native)| (report, native, false))
     }
 
     /// Extracts an optional 0-100 health score from an external sloppiness analyzer output.

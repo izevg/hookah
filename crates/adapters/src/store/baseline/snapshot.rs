@@ -88,11 +88,30 @@ impl From<StoredSlopSnapshot> for SlopSnapshot {
 }
 
 impl StoredSlopSnapshot {
-    pub(super) fn has_unique_entities(&self) -> bool {
+    pub(super) fn is_consistent(&self) -> bool {
+        let disjoint =
+            self.file_sloc.keys().all(|path| {
+                !self.incomplete_files.contains(path) && !self.test_files.contains(path)
+            }) && self
+                .incomplete_files
+                .iter()
+                .all(|path| !self.test_files.contains(path));
+        if !disjoint {
+            return false;
+        }
+        if !self
+            .ambiguous
+            .iter()
+            .all(|(path, _)| self.file_sloc.contains_key(path))
+        {
+            return false;
+        }
         let mut keys = BTreeSet::new();
         self.functions.iter().all(|entry| {
             let key = (entry.path.clone(), entry.name.clone());
-            self.file_sloc.contains_key(&entry.path)
+            !entry.name.is_empty()
+                && !entry.name.starts_with('<')
+                && self.file_sloc.contains_key(&entry.path)
                 && !self.ambiguous.contains(&key)
                 && keys.insert(key)
         })

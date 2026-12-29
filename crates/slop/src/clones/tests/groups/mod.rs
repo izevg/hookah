@@ -65,7 +65,18 @@ fn display_reserves_the_members_and_their_projected_copies() {
         Encoded::new(&source, &mut setup).unwrap(),
         Encoded::new(&source, &mut setup).unwrap(),
     ];
-    let matches = detect::matches(&files, &encoded, 2, 2, &mut setup, BASE).unwrap();
+    let matches = detect::matches(
+        detect::Search {
+            inputs: &files,
+            encoded: &encoded,
+            width: 2,
+            min_lines: 2,
+            base: BASE,
+        },
+        None,
+        &mut setup,
+    )
+    .pairs;
     let mut resources = Resources::new(&Default::default());
     resources.bytes = 224 + size_of::<Group>() + 2 * size_of::<CloneMember>() * 6 + 12 - 1;
 
@@ -98,4 +109,78 @@ fn containment_uses_the_relative_start_and_requires_the_entire_span() {
 
     assert!(covered);
     assert!(!outside);
+}
+
+#[test]
+fn coverage_precharges_exact_vector_capacities_on_first_alloc_growth_and_exhaustion() {
+    let source = source();
+    let files = [
+        Input {
+            path: Path::new("a"),
+            source: &source,
+        },
+        Input {
+            path: Path::new("b"),
+            source: &source,
+        },
+    ];
+    let mut setup = Resources::new(&Default::default());
+    let mut setup_budget = setup.bucket();
+    let encoded = [
+        Encoded::new(&source, &mut setup_budget).unwrap(),
+        Encoded::new(&source, &mut setup_budget).unwrap(),
+    ];
+    let verified = detect::matches(
+        detect::Search {
+            inputs: &files,
+            encoded: &encoded,
+            width: 2,
+            min_lines: 2,
+            base: BASE,
+        },
+        None,
+        &mut setup_budget,
+    )
+    .pairs;
+    let pair = verified[0].pair;
+
+    let mut resources = Resources::new(&Default::default());
+    let start_bytes = resources.bytes;
+    let mut budget = resources.bucket();
+    let mut builder = super::CoverageBuilder::new(&files, &mut budget).unwrap();
+
+    // First allocation (0 -> 1) and repeated growth (1 -> 2 -> 4 -> 8) stay within charged bytes.
+    for _ in 0..8 {
+        builder.record_pair(&files, pair, &mut budget).unwrap();
+        let charged = start_bytes - budget.shared.bytes;
+        let outer = builder.intervals.capacity() * size_of::<[Intervals; 3]>();
+        let inner: usize = builder
+            .intervals
+            .iter()
+            .flat_map(|triple| triple.iter())
+            .map(|iv| (iv.tokens.capacity() + iv.lines.capacity()) * size_of::<(u64, u64)>())
+            .sum();
+        let output = files.len() * size_of::<PeerCloneCoverage>();
+        assert!(
+            outer + inner + output <= charged,
+            "live capacity {} exceeded charged bytes {}",
+            outer + inner + output,
+            charged
+        );
+    }
+
+    // Exact exhaustion: one byte short of first pair allocation fails with Memory, exact succeeds.
+    let single_pair_cost = 2 * (size_of::<[Intervals; 3]>() + size_of::<PeerCloneCoverage>())
+        + 8 * size_of::<(u64, u64)>()
+        + size_of::<crate::evidence::ClonePair>();
+    let mut short = Resources::new(&Default::default());
+    short.bytes = single_pair_cost - 1;
+    let mut exact = Resources::new(&Default::default());
+    exact.bytes = single_pair_cost;
+
+    assert_eq!(
+        coverage(&files, &verified, &mut short.bucket()).err(),
+        Some(CloneTruncation::Memory)
+    );
+    assert!(coverage(&files, &verified, &mut exact.bucket()).is_ok());
 }

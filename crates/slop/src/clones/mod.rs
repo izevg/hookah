@@ -56,17 +56,17 @@ impl Source {
             }
         }
         let skipped = lexed.tokens.len() - tokens.len();
-        budget.storage(tokens.len(), size_of::<Symbol>() + size_of::<(u32, u32)>())?;
-        budget.storage(lexed.clone_cuts.len(), size_of::<usize>())?;
-        let mut cuts = Vec::with_capacity(lexed.clone_cuts.len());
+        budget.sort(lexed.clone_cuts.len())?;
+        budget.work(lexed.clone_cuts.len())?;
+        let mut cuts = budget.alloc_vec(lexed.clone_cuts.len())?;
         cuts.extend(lexed.clone_cuts.iter().filter_map(|cut| {
             cut.checked_sub(skipped)
                 .filter(|&offset| offset > 0 && offset < tokens.len())
         }));
         cuts.sort_unstable();
         cuts.dedup();
-        let mut symbols = Vec::with_capacity(tokens.len());
-        let mut lines = Vec::with_capacity(tokens.len());
+        let mut symbols = budget.alloc_vec(tokens.len())?;
+        let mut lines = budget.alloc_vec(tokens.len())?;
         for token in tokens {
             let code = if let Some(&code) = interner.0.get(token.text) {
                 code
@@ -88,11 +88,12 @@ impl Source {
         let first = lines.first().map_or(lexed.code_lines.len(), |&(line, _)| {
             lexed.code_lines.partition_point(|&id| id < line)
         });
-        budget.storage(lexed.code_lines.len() - first, size_of::<u32>())?;
+        let mut code_lines = budget.alloc_vec(lexed.code_lines.len() - first)?;
+        code_lines.extend_from_slice(&lexed.code_lines[first..]);
         Ok(Self {
             symbols,
             lines,
-            code_lines: lexed.code_lines[first..].to_vec(),
+            code_lines,
             cuts,
         })
     }
@@ -137,6 +138,7 @@ pub(super) struct Clones {
     pub groups: Vec<CloneGroup>,
     pub coverage: Vec<PeerCloneCoverage>,
     pub pairs: Vec<ClonePair>,
+    pub search_truncation: Option<CloneTruncation>,
     pub display_truncation: Option<CloneTruncation>,
 }
 
@@ -146,20 +148,30 @@ pub(super) fn find(
     budget: &mut Budget<'_>,
 ) -> Result<Clones, CloneTruncation> {
     let width = thresholds.min_clone_tokens.max(1);
-    budget.storage(inputs.len(), size_of::<baker::Encoded<'_>>())?;
-    let encoded = inputs
-        .iter()
-        .map(|input| baker::Encoded::new(input.source, budget))
-        .collect::<Result<Vec<_>, _>>()?;
-    let pairs = detect::matches(
+    let mut encoded = budget.alloc_vec(inputs.len())?;
+    for input in inputs {
+        encoded.push(baker::Encoded::new(input.source, budget)?);
+    }
+    let mut coverage = groups::CoverageBuilder::new(inputs, budget)?;
+    let found = detect::matches(
+        detect::Search {
+            inputs,
+            encoded: &encoded,
+            width,
+            min_lines: thresholds.min_clone_lines,
+            base: baker::BASE,
+        },
+        Some(&mut coverage),
+        budget,
+    );
+    groups::finalize(
         inputs,
         &encoded,
-        width,
-        thresholds.min_clone_lines,
+        coverage,
+        found.pairs,
+        found.truncated,
         budget,
-        baker::BASE,
-    )?;
-    groups::finalize(inputs, &encoded, pairs, budget)
+    )
 }
 
 pub(super) struct Resources {
@@ -237,7 +249,48 @@ impl Budget<'_> {
     }
 
     fn sort(&mut self, n: usize) -> Result<(), CloneTruncation> {
-        self.work_product(n, n.checked_ilog2().map_or(1, |log| log as usize + 1))
+        self.work(sort_work(n)?)
+    }
+
+    fn alloc_vec<T>(&mut self, len: usize) -> Result<Vec<T>, CloneTruncation> {
+        self.storage(len, size_of::<T>())?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(len)
+            .map_err(|_| CloneTruncation::Memory)?;
+        Ok(entries)
+    }
+
+    fn charge_work_and_storage(
+        &mut self,
+        work: usize,
+        bytes: usize,
+    ) -> Result<(), CloneTruncation> {
+        let local_work = self
+            .local
+            .work
+            .checked_sub(work)
+            .ok_or(CloneTruncation::MatchWork)?;
+        let shared_work = self
+            .shared
+            .work
+            .checked_sub(work)
+            .ok_or(CloneTruncation::MatchWork)?;
+        let local_bytes = self
+            .local
+            .bytes
+            .checked_sub(bytes)
+            .ok_or(CloneTruncation::Memory)?;
+        let shared_bytes = self
+            .shared
+            .bytes
+            .checked_sub(bytes)
+            .ok_or(CloneTruncation::Memory)?;
+        self.local.work = local_work;
+        self.shared.work = shared_work;
+        self.local.bytes = local_bytes;
+        self.shared.bytes = shared_bytes;
+        Ok(())
     }
 
     fn pair(&mut self) -> Result<(), CloneTruncation> {
@@ -276,7 +329,8 @@ impl Budget<'_> {
         let capacity = entries.capacity();
         if entries.len() == capacity {
             let growth = capacity.max(1);
-            self.storage(growth, size_of::<T>())?;
+            let charge_elems = if capacity == 0 { 1 } else { capacity + growth };
+            self.storage(charge_elems, size_of::<T>())?;
             entries
                 .try_reserve_exact(growth)
                 .map_err(|_| CloneTruncation::Memory)?;
@@ -295,6 +349,11 @@ impl Budget<'_> {
         self.shared.bytes = shared;
         result
     }
+}
+
+pub(super) fn sort_work(n: usize) -> Result<usize, CloneTruncation> {
+    n.checked_mul(n.checked_ilog2().map_or(1, |log| log as usize + 1))
+        .ok_or(CloneTruncation::Arithmetic)
 }
 
 fn charge(

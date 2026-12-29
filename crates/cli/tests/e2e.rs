@@ -244,7 +244,7 @@ fn audit_json(output: &Output, code: i32) -> serde_json::Value {
 }
 
 fn assert_slop_v2(report: &serde_json::Value, root: &Path, changed: bool) {
-    assert_eq!(report.as_object().unwrap().len(), 13, "{report}");
+    assert_eq!(report.as_object().unwrap().len(), 17, "{report}");
     assert_eq!(report["v"], 2);
     assert_eq!(report["schema_version"], "2.0.0-evidence");
     assert_eq!(report["rule_version"], "2.0.0");
@@ -257,7 +257,13 @@ fn assert_slop_v2(report: &serde_json::Value, root: &Path, changed: bool) {
     assert_eq!(report["partial"], false);
     assert_eq!(report["changed_only"], changed);
     assert_eq!(report["reasons"], serde_json::json!([]));
-    assert_eq!(report["summary"].as_object().unwrap().len(), 6);
+    assert!(report["selection"].is_object());
+    assert!(report["buckets"].is_array());
+    assert!(report["total_findings"].is_u64());
+    assert!(report["findings_truncated"].is_boolean());
+    assert_eq!(report["summary"].as_object().unwrap().len(), 11);
+    assert!(report["summary"]["production"].is_object());
+    assert!(report["summary"]["test"].is_object());
     let families = report["families"].as_array().unwrap();
     assert_eq!(families.len(), 3);
     for (row, name) in families.iter().zip(["structural", "duplication", "review"]) {
@@ -336,30 +342,34 @@ fn slop_reports_realistic_rust_debt_in_text_and_json() {
     let f = slop_fixture("slop-debt");
     introduce_slop(&f, "02-slop-warn-stop");
 
-    let output = audit(&f, &[]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let report = audit_json(&audit(&f, &["--json"]), 0);
+    let text_output = audit(&f, &[]);
+    let json_output = audit(&f, &["--json"]);
+    let capped_output = audit(&f, &["--json", "--top", "1", "--report-limit", "1"]);
+
+    assert!(text_output.status.success(), "{}", stderr(&text_output));
+    let text = stdout(&text_output);
+    let report = audit_json(&json_output, 0);
+    let capped = audit_json(&capped_output, 0);
     assert_slop_v2(&report, &f.root, false);
     assert!(
         report["summary"]["structural_excess"].as_u64().unwrap() > 0,
         "{report}"
     );
-    assert!(stdout(&output).contains("Structural [complete]"));
+    assert!(text.contains("Structural [complete]"));
     assert_eq!(report["files"][0]["path"], "src/calc.rs");
     let findings = report["findings"].as_array().unwrap();
-    for rule in ["escape-hatch", "complexity", "nesting", "duplication"] {
-        let id = format!("[slop/{rule}]");
-        assert!(
-            findings.iter().any(|f| f.as_str().unwrap().ends_with(&id)),
-            "{findings:?}"
-        );
-        assert!(stdout(&output).contains(&id), "{}", stdout(&output));
-    }
-    let capped = audit_json(
-        &audit(&f, &["--json", "--top", "1", "--report-limit", "1"]),
-        0,
-    );
+    let has_rule = |id: &str| findings.iter().any(|f| f.as_str().unwrap().ends_with(id));
+    assert!(has_rule("[slop/escape-hatch]"), "{findings:?}");
+    assert!(has_rule("[slop/complexity]"), "{findings:?}");
+    assert!(has_rule("[slop/nesting]"), "{findings:?}");
+    assert!(has_rule("[slop/duplication]"), "{findings:?}");
+    assert!(text.contains("[slop/escape-hatch]"), "{text}");
+    assert!(text.contains("[slop/complexity]"), "{text}");
+    assert!(text.contains("[slop/nesting]"), "{text}");
+    assert!(text.contains("[slop/duplication]"), "{text}");
     assert_eq!(capped["files"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["total_findings"], findings.len());
+    assert_eq!(capped["findings_truncated"], true);
     assert_eq!(
         capped["findings"][1],
         format!("+{} more", findings.len() - 1)
@@ -631,20 +641,21 @@ fn slop_legacy_disk_records_fail_open_without_synthesizing_evidence() {
         .unwrap()
         .flatten()
         .map(|dir| dir.path())
-        .find(|dir| dir.join("baselines/legacy.json").is_file())
+        .find(|dir| dir.join("baselines/id-legacy.json").is_file())
         .unwrap();
     fs::write(
-        cache_dir.join("baselines/legacy.json"),
+        cache_dir.join("baselines/id-legacy.json"),
         r#"{"v":1,"status":"ready","counts":{},"slop":{"index":1,"functions":[],"file_sloc":{}}}"#,
     )
     .unwrap();
     fs::write(cache_dir.join("status.json"),
         r#"{"v":1,"at_ms":123,"phase":"stop","standing":"pass","problems":0,"detail":null,"lines":[],"slop_index":95}"#).unwrap();
     let status = status_doc(&f);
-    let project = &status["projects"][0]["status"];
+    let project = status["projects"][0]["status"].as_object().unwrap();
     assert_eq!(project["at_ms"], 123);
+    assert!(project.contains_key("slop"), "{status}");
     assert!(project["slop"].is_null());
-    assert!(project.get("slop_index").is_none());
+    assert!(!project.contains_key("slop_index"));
 
     f.write("src/lib.rs", &slop_cc_function("dispatch", 25));
     let output = audit(
@@ -1152,7 +1163,7 @@ fn the_hidden_baseline_command_records_a_failure_for_a_missing_project() {
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
     let record = fs::read_dir(f.cache())
         .unwrap()
-        .map(|dir| dir.unwrap().path().join("baselines/x.json"))
+        .map(|dir| dir.unwrap().path().join("baselines/id-x.json"))
         .find(|p| p.exists())
         .expect("a record");
     let text = fs::read_to_string(record).unwrap();

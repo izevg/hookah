@@ -617,3 +617,110 @@ fn handler_classification_abstains_on_unknown_type_and_keeps_other_bodies() {
         ]
     );
 }
+
+#[test]
+fn non_handler_catch_spellings_do_not_increment_cc_histogram_or_load() {
+    let baseline_js = concat!(
+        "function inspect(x) {\n",
+        "  if (x) return 1;\n",
+        "  return { value: 42 };\n",
+        "}\n",
+    );
+    let catch_key_js = baseline_js.replace("value: 42", "catch: 42");
+    let method_js = concat!(
+        "function host() {\n",
+        "  const obj = { catch(e) { return e; } };\n",
+        "  return obj.catch(1);\n",
+        "}\n",
+    );
+    let orphan_js = concat!(
+        "function orphan(x) {\n",
+        "  if (x) return 1;\n",
+        "  catch (e) { return e; }\n",
+        "}\n",
+    );
+    let genuine_js = concat!(
+        "function genuine(x) {\n",
+        "  if (x) return 1;\n",
+        "  try { run(); } catch (e) { return e; }\n",
+        "}\n",
+    );
+    let config = SlopConfig::default();
+
+    let (base_proj, base_ev) =
+        analyze_sources(&[input("a.js", Language::Node, baseline_js)], &config).unwrap();
+    let (key_proj, key_ev) =
+        analyze_sources(&[input("a.js", Language::Node, &catch_key_js)], &config).unwrap();
+    let (method_proj, method_ev) =
+        analyze_sources(&[input("a.js", Language::Node, method_js)], &config).unwrap();
+    let (orphan_proj, orphan_ev) =
+        analyze_sources(&[input("a.js", Language::Node, orphan_js)], &config).unwrap();
+    let (real_proj, real_ev) =
+        analyze_sources(&[input("a.js", Language::Node, genuine_js)], &config).unwrap();
+
+    assert_eq!(
+        key_proj.files[0].functions[0].cc,
+        base_proj.files[0].functions[0].cc
+    );
+    assert_eq!(
+        key_ev.files[Path::new("a.js")].decisions[0],
+        base_ev.files[Path::new("a.js")].decisions[0]
+    );
+    assert!(key_ev.files[Path::new("a.js")].handlers.is_empty());
+
+    assert_eq!(method_proj.files[0].functions[0].cc, 1);
+    assert_eq!(
+        method_ev.files[Path::new("a.js")].decisions[0].load,
+        Some(0)
+    );
+    assert!(method_ev.files[Path::new("a.js")].handlers.is_empty());
+
+    assert_eq!(orphan_proj.files[0].functions[0].cc, 2);
+    assert_eq!(
+        orphan_ev.files[Path::new("a.js")].decisions[0].load,
+        Some(1)
+    );
+    assert!(orphan_ev.files[Path::new("a.js")].handlers.is_empty());
+
+    assert_eq!(real_proj.files[0].functions[0].cc, 3);
+    assert_eq!(real_ev.files[Path::new("a.js")].handlers.len(), 1);
+    assert_eq!(
+        real_ev.files[Path::new("a.js")].decisions[0]
+            .histogram
+            .get(&(0, DecisionKind::Handler)),
+        Some(&1)
+    );
+}
+
+#[test]
+fn wrapped_unbraced_continuation_preserves_depth_and_load_while_terminated_statement_resets() {
+    let single_line = "function f(ok, ready) {\n  if (ok) return ready && check();\n}\n";
+    let wrapped = "function f(ok, ready) {\n  if (ok) return ready\n    && check();\n}\n";
+    let terminated =
+        "function f(ok, ready) {\n  if (ok) return ready\n  const other = ready && check();\n}\n";
+    let config = SlopConfig::default();
+
+    let (_, single_ev) =
+        analyze_sources(&[input("a.ts", Language::Node, single_line)], &config).unwrap();
+    let (_, wrapped_ev) =
+        analyze_sources(&[input("a.ts", Language::Node, wrapped)], &config).unwrap();
+    let (_, term_ev) =
+        analyze_sources(&[input("a.ts", Language::Node, terminated)], &config).unwrap();
+
+    let single_prof = &single_ev.files[Path::new("a.ts")].decisions[0];
+    let wrapped_prof = &wrapped_ev.files[Path::new("a.ts")].decisions[0];
+    let term_prof = &term_ev.files[Path::new("a.ts")].decisions[0];
+
+    assert_eq!(single_prof.load, Some(3));
+    assert_eq!(wrapped_prof.load, Some(3));
+    assert_eq!(wrapped_prof.histogram, single_prof.histogram);
+    assert_eq!(
+        wrapped_prof.histogram.get(&(1, DecisionKind::Logical)),
+        Some(&1)
+    );
+    assert_eq!(term_prof.load, Some(2));
+    assert_eq!(
+        term_prof.histogram.get(&(0, DecisionKind::Logical)),
+        Some(&1)
+    );
+}

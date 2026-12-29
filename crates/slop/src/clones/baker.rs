@@ -48,9 +48,9 @@ pub(super) struct Encoded<'a> {
 impl<'a> Encoded<'a> {
     pub fn new(source: &'a Source, budget: &mut Budget<'_>) -> Result<Self, CloneTruncation> {
         let n = source.len();
-        budget.storage(n, size_of::<Links>())?;
         budget.sort(n)?;
-        let mut links: Vec<_> = (0..n).map(|_| Links::default()).collect();
+        let mut links = budget.alloc_vec(n)?;
+        links.resize_with(n, Links::default);
         budget.with_scratch(|budget| build_links(source, &mut links, budget))?;
         Ok(Self {
             symbols: &source.symbols,
@@ -164,9 +164,8 @@ pub(super) fn powers(
     base: u64,
     budget: &mut Budget<'_>,
 ) -> Result<Vec<u64>, CloneTruncation> {
-    budget.storage(width, size_of::<u64>())?;
     budget.work(width)?;
-    let mut powers = Vec::with_capacity(width);
+    let mut powers = budget.alloc_vec(width)?;
     let mut power = 1u64;
     for _ in 0..width {
         powers.push(power);

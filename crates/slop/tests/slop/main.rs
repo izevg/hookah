@@ -175,12 +175,18 @@ fn corpus_recall_and_precision() {
     let mut without_tests = clean.clone();
     without_tests.files.retain(|file| !file.is_test);
     assert_eq!(without_tests.files.len(), 5);
-    assert_eq!(measure(&without_tests), clean_evidence);
+    assert_eq!(
+        measure(&without_tests).production,
+        clean_evidence.production
+    );
     let mut with_clean_tests = sloppy.clone();
     with_clean_tests
         .files
         .extend(clean.files.into_iter().filter(|file| file.is_test));
-    assert_eq!(measure(&with_clean_tests), sloppy_evidence);
+    assert_eq!(
+        measure(&with_clean_tests).production,
+        sloppy_evidence.production
+    );
 }
 
 #[test]

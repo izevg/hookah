@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use hookah_domain::finding::Finding;
 use hookah_domain::finding::baseline::Baseline;
@@ -231,10 +231,16 @@ impl SlopAnalyzer for World {
         &self,
         project: &Project,
         config: &SlopConfig,
-        _: Option<SystemTime>,
+        claim: Option<&BaselineClaim>,
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
         let (report, evidence) = self.analyze_project_evidence(project, config)?;
-        Ok((report, evidence, self.baseline_evidence_coherent))
+        let has_manifest = claim
+            .is_some_and(|claim| claim.pre_edit_at.is_some() && claim.pre_edit_manifest.is_some());
+        Ok((
+            report,
+            evidence,
+            has_manifest && self.baseline_evidence_coherent,
+        ))
     }
 
     fn external_health_score(&self, tool: &Tool, _: &ProcessOutput) -> Option<u8> {

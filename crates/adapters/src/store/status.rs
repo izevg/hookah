@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hookah_application::error::PortError;
 use hookah_application::ports::StatusStore;
 use hookah_domain::session::Phase;
-use hookah_domain::slop::SlopSummary;
+use hookah_domain::slop::{RoleSlopSummary, SlopSummary};
 use hookah_domain::status::{RecordedStatus, Standing, Status};
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,18 @@ struct Record {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(remote = "RoleSlopSummary")]
+struct RoleSlopSummaryFields {
+    files: u32,
+    measured_files: u32,
+    structural_excess: u32,
+    over_limit_entities: u32,
+    duplicated_lines: u32,
+    review_sites: u32,
+    findings_count: u32,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "SlopSummary")]
 struct SlopSummaryFields {
     structural_excess: u32,
@@ -50,6 +62,13 @@ struct SlopSummaryFields {
     duplicated_lines: u32,
     review_sites: u32,
     findings_count: u32,
+    total_findings: u32,
+    measured_production_files: u32,
+    measured_test_files: u32,
+    #[serde(with = "RoleSlopSummaryFields")]
+    production: RoleSlopSummary,
+    #[serde(with = "RoleSlopSummaryFields")]
+    test: RoleSlopSummary,
     partial: bool,
 }
 

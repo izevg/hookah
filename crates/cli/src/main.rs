@@ -109,10 +109,14 @@ fn exit(code: i32) -> ExitCode {
 }
 
 /// `hookah baseline`: the background job. Failures are recorded in the store; the exit code is
-/// always 0, and nothing is printed because nobody reads the output.
+/// always 0, and publication contention emits a fail-open warning to stderr.
 fn baseline(root: &Path, session: &str, generation: Option<&str>) -> i32 {
     let adapters = wiring::build();
-    let _ = ComputeBaseline::new(adapters.ports()).run_claimed(root, session, generation);
+    if let Err(err) = ComputeBaseline::new(adapters.ports()).run_claimed(root, session, generation)
+        && err.message().contains("baseline publication")
+    {
+        let _ = writeln!(std::io::stderr(), "hookah: warning: {err}");
+    }
     0
 }
 

@@ -31,13 +31,14 @@ pub(super) fn measure_bucket<T: AsRef<str>>(
     let mut interner = Interner::default();
     let mut sources = Vec::new();
     let mut unavailable = Vec::new();
-    let mut failure = if enabled {
-        budget
-            .reserve_peers(entries.iter().map(|entry| entry.path.as_os_str().len()))
-            .err()
-    } else {
-        None
-    };
+    let reserve_failure = enabled
+        .then(|| {
+            budget
+                .reserve_peers(entries.iter().map(|entry| entry.path.as_os_str().len()))
+                .err()
+        })
+        .flatten();
+    let mut failure = reserve_failure;
     for (index, entry) in entries.iter().enumerate() {
         let collect = enabled && failure.is_none();
         let (file, local, source) = match read(&entry.path) {
@@ -61,45 +62,65 @@ pub(super) fn measure_bucket<T: AsRef<str>>(
     if head.language == Language::Ui {
         return None;
     }
-    let report = CloneBucketReport {
-        role: if head.is_test {
-            FileRole::Test
-        } else {
-            FileRole::Source
-        },
-        language: head.language,
-        peers: entries.iter().map(|entry| entry.path.clone()).collect(),
-        unavailable_peers: unavailable,
-        status: CloneBucketStatus::Disabled,
-        clone_search_truncated: false,
-        coverage: None,
-        pairs: Vec::new(),
-    };
-    let mut bucket = Bucket {
-        report,
-        groups: Vec::new(),
-        covered_lines: 0,
-    };
+    let mut bucket = init_bucket(head, entries, reserve_failure.is_some(), unavailable);
     if enabled {
-        let result = failure.map_or_else(
-            || {
-                let inputs: Vec<_> = sources
-                    .iter()
-                    .map(|(peer, source)| Input {
-                        path: &entries[*peer].path,
-                        source,
-                    })
-                    .collect();
-                clones::find(&inputs, &config.thresholds, budget)
-            },
-            Err,
-        );
+        let result = match failure {
+            Some(reason) => Err(reason),
+            None => run_bucket_clones(entries, &sources, &config.thresholds, budget),
+        };
         match result {
             Ok(result) => bucket.publish(result, &sources, &mut files[first_file..]),
             Err(reason) => bucket.truncate(reason),
         }
     }
     Some(bucket)
+}
+
+fn init_bucket(
+    head: &SourceFile,
+    entries: &[SourceFile],
+    reserve_failed: bool,
+    unavailable: Vec<usize>,
+) -> Bucket {
+    let peers = if reserve_failed {
+        Vec::new()
+    } else {
+        entries.iter().map(|entry| entry.path.clone()).collect()
+    };
+    Bucket {
+        report: CloneBucketReport {
+            role: if head.is_test {
+                FileRole::Test
+            } else {
+                FileRole::Source
+            },
+            language: head.language,
+            peers,
+            unavailable_peers: unavailable,
+            status: CloneBucketStatus::Disabled,
+            clone_search_truncated: false,
+            coverage: None,
+            pairs: Vec::new(),
+        },
+        groups: Vec::new(),
+        covered_lines: 0,
+    }
+}
+
+fn run_bucket_clones(
+    entries: &[SourceFile],
+    sources: &[(usize, Source)],
+    thresholds: &hookah_domain::slop::SlopThresholds,
+    budget: &mut Budget<'_>,
+) -> Result<clones::Clones, CloneTruncation> {
+    let inputs: Vec<_> = sources
+        .iter()
+        .map(|(peer, source)| Input {
+            path: &entries[*peer].path,
+            source,
+        })
+        .collect();
+    clones::find(&inputs, thresholds, budget)
 }
 
 type FileMeasurement = (
@@ -142,7 +163,7 @@ impl Bucket {
         } else {
             CloneBucketStatus::IncompletePeer
         };
-        if let Some(reason) = result.display_truncation {
+        if let Some(reason) = result.search_truncation.or(result.display_truncation) {
             self.truncate(reason);
         }
         let mut coverage = vec![None; files.len()];

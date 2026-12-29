@@ -42,14 +42,7 @@ pub fn is_test_module(name: &str) -> bool {
 
 /// Whether the project-relative path is test code.
 pub fn is_test_path(rel: &Path) -> bool {
-    let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if is_test_module(name) || name == "conftest.py" {
-        return true;
-    }
-    rel.parent().is_some_and(|dir| {
-        dir.components()
-            .any(|c| matches!(c.as_os_str().to_str(), Some("tests" | "test")))
-    })
+    hookah_domain::session::is_test_path(rel, hookah_domain::project::Ecosystem::Python)
 }
 
 /// The role of `file` (absolute) in `project`.

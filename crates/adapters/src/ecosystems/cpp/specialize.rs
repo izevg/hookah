@@ -398,6 +398,13 @@ struct TidyGroup {
     header_filters: BTreeSet<String>,
 }
 
+struct TidyServices<'a> {
+    aliases: Option<&'a TargetAliasCache>,
+    probe_cache: Option<&'a HeaderProbeCache>,
+    tidy_configs: Option<&'a TidyConfigCache>,
+    probe_runner: &'a dyn CheckRunner,
+}
+
 fn specialize_tidy(
     project: &Project,
     host: &Host,
@@ -406,6 +413,22 @@ fn specialize_tidy(
     aliases: Option<&TargetAliasCache>,
     probe_cache: Option<&HeaderProbeCache>,
     tidy_configs: Option<&TidyConfigCache>,
+) -> Specialization {
+    let services = TidyServices {
+        aliases,
+        probe_cache,
+        tidy_configs,
+        probe_runner: &ProcessRunner,
+    };
+    specialize_tidy_with_services(project, host, tool, targets, &services)
+}
+
+fn specialize_tidy_with_services(
+    project: &Project,
+    host: &Host,
+    tool: &Tool,
+    targets: &[String],
+    services: &TidyServices<'_>,
 ) -> Specialization {
     if targets.is_empty() {
         return Specialization::default();
@@ -421,8 +444,9 @@ fn specialize_tidy(
         &path_dirs,
         &tool.command.env,
         tool.command.timeout,
-        probe_cache,
-    );
+        services.probe_cache,
+    )
+    .with_runner(services.probe_runner);
     let mut groups: Vec<TidyGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -492,7 +516,7 @@ fn specialize_tidy(
             tool,
             host,
             &path_dirs,
-            tidy_configs,
+            services.tidy_configs,
         ) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -512,7 +536,7 @@ fn specialize_tidy(
                     continue;
                 }
             };
-        if let Some(cache) = aliases {
+        if let Some(cache) = services.aliases {
             cache.record(
                 &project.root,
                 Path::new(&tu_arg),
@@ -554,12 +578,6 @@ fn resolve_tidy_header_plan(
         });
     }
     let config_files = collect_clang_tidy_configs(project_root, &group.tu_path);
-    if config_files.is_empty() {
-        return Ok(TidyHeaderPlan {
-            header_filter_arg: merge_header_filters(&group.header_filters),
-            filter_mode: TidyHeaderFilterMode::Passthrough,
-        });
-    }
     let effective = resolve_effective_header_filter(
         project_root,
         &group.tu_path,
@@ -575,7 +593,7 @@ fn resolve_tidy_header_plan(
             filter_mode: TidyHeaderFilterMode::Passthrough,
         }),
         EffectiveHeaderFilter::Empty => Ok(TidyHeaderPlan {
-            header_filter_arg: Some(".*".into()),
+            header_filter_arg: merge_header_filters(&group.header_filters),
             filter_mode: TidyHeaderFilterMode::OnlyCoveredAndTu,
         }),
         EffectiveHeaderFilter::Custom(user_regex) => {
@@ -660,20 +678,21 @@ fn allocate_tidy_db_dir(project_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn collect_clang_tidy_configs(project_root: &Path, tu_path: &Path) -> Vec<PathBuf> {
-    let root_key = canonical_key(project_root);
     let mut current = tu_path.parent().unwrap_or(project_root).to_path_buf();
     let mut found = Vec::new();
     loop {
-        let cfg_path = current.join(".clang-tidy");
-        if cfg_path.is_file() {
-            found.push(cfg_path);
-        }
-        if canonical_key(&current) == root_key {
-            break;
+        for name in [".clang-tidy", "_clang-tidy"] {
+            let cfg_path = current.join(name);
+            if cfg_path.is_file() {
+                found.push(cfg_path);
+            }
         }
         let Some(parent) = current.parent() else {
             break;
         };
+        if parent == current {
+            break;
+        }
         current = parent.to_path_buf();
     }
     found
@@ -819,27 +838,28 @@ struct ClangTidyMeta {
 }
 
 fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<String> {
-    let root_key = canonical_key(project_root);
     let mut current = tu_path.parent().unwrap_or(project_root).to_path_buf();
     loop {
-        let cfg_path = current.join(".clang-tidy");
-        if cfg_path.is_file()
-            && let Ok(text) = fs::read_to_string(&cfg_path)
-        {
-            let meta = parse_clang_tidy_meta(&text);
-            if meta.header_filter.is_some() {
-                return meta.header_filter;
+        for name in [".clang-tidy", "_clang-tidy"] {
+            let cfg_path = current.join(name);
+            if cfg_path.is_file()
+                && let Ok(text) = fs::read_to_string(&cfg_path)
+            {
+                let meta = parse_clang_tidy_meta(&text);
+                if meta.header_filter.is_some() {
+                    return meta.header_filter;
+                }
+                if !meta.inherit_parent {
+                    return None;
+                }
             }
-            if !meta.inherit_parent {
-                return None;
-            }
-        }
-        if canonical_key(&current) == root_key {
-            break;
         }
         let Some(parent) = current.parent() else {
             break;
         };
+        if parent == current {
+            break;
+        }
         current = parent.to_path_buf();
     }
     None
@@ -1255,20 +1275,7 @@ fn normalize_ignore_pattern(raw: &str) -> (bool, String) {
         && normalized.as_bytes()[1] == b':'
         && normalized.as_bytes()[2] == b'/';
     if normalized.starts_with('/') || is_win_drive {
-        let prefix = if is_win_drive { &normalized[..2] } else { "" };
-        let body = if is_win_drive {
-            &normalized[2..]
-        } else {
-            normalized.as_str()
-        };
-        let segs: Vec<&str> = body
-            .split('/')
-            .filter(|seg| !seg.is_empty() && *seg != ".")
-            .collect();
-        if segs.is_empty() {
-            return (true, String::new());
-        }
-        return (true, format!("{prefix}/{}", segs.join("/")));
+        return (true, normalized);
     }
     let mut rel = normalized;
     while let Some(rest) = rel.strip_prefix("./") {
@@ -1559,10 +1566,26 @@ mod tests {
 
     #[test]
     fn specialize_tidy_groups_source_and_header_into_one_tu_run_and_records_skipped() {
+        use hookah_application::error::PortError;
+        use hookah_application::ports::ProcessOutput;
+
+        struct FixedDepRunner(String);
+        impl CheckRunner for FixedDepRunner {
+            fn run(&self, _: &CommandSpec, _: &[String]) -> Result<ProcessOutput, PortError> {
+                Ok(ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: self.0.clone(),
+                    stderr: String::new(),
+                    timed_out: false,
+                })
+            }
+        }
+
         let dir = Dir::new("tidy-group");
-        dir.write("include/a.hpp", "int a();\n");
+        let hdr = dir.write("include/a.hpp", "int a();\n");
         let a = dir.write("src/a.cpp", "#include \"a.hpp\"\nint a() { return 1; }\n");
         let bad = dir.write("src/bad.cpp", "int b() { return 2; }\n");
+        dir.bin("clang++");
         let inc = dir.0.join("include");
         dir.write(
             "build/compile_commands.json",
@@ -1582,8 +1605,15 @@ mod tests {
                 Duration::from_secs(30),
             ),
         };
+        let runner = FixedDepRunner(format!("hookah.o: {} {}\n", a.display(), hdr.display()));
 
-        let spec = specialize_with_coverage(
+        let services = TidyServices {
+            aliases: None,
+            probe_cache: None,
+            tidy_configs: None,
+            probe_runner: &runner,
+        };
+        let spec = specialize_tidy_with_services(
             &dir.project(),
             &dir.host_with_bin(),
             &tidy,
@@ -1593,9 +1623,7 @@ mod tests {
                 "src/bad.cpp".into(),
                 "src/missing.cpp".into(),
             ],
-            None,
-            None,
-            None,
+            &services,
         );
 
         assert_eq!(spec.commands.len(), 1);

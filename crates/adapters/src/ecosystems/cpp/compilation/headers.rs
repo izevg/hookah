@@ -1,11 +1,11 @@
 //! Header-to-TU resolution for semantic checks (`clang-tidy`, `clang -fsyntax-only`).
 //!
-//! Headers are never compiled standalone. Semantic tools resolve a header only to a compiled
-//! translation unit verified to include that header (via a fresh compiler depfile whose
-//! prerequisites and database have not changed, real Clang `-M` preprocessor dependency output
-//! using the row's sanitized flags, or a comment/raw-string/conditional-aware transitive
-//! `#include` fallback), preferring explicit `[[cpp.test]]` mappings (including `test_sources`
-//! for header-only libraries) before a unique same-stem TU.
+//! Headers are never compiled standalone. Semantic tools certify header inclusion solely via
+//! bounded, effective-environment Clang `-M` dependency probes using each row's sanitized flags
+//! and original validated input spelling, preferring explicit `[[cpp.test]]` mappings (including
+//! `test_sources` for header-only libraries) before a unique same-stem TU. Whenever `-M` cannot
+//! certify inclusion or a candidate TU has conflicting database entries, the header stays
+//! uncovered rather than trusting unverified depfiles or partial preprocessor heuristics.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,16 +23,16 @@ use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
 use super::database::{
-    CompilationDatabase, CompileEntry, LookupResult, canonical_key, resolve_entry_file,
+    CandidateEntry, CompilationDatabase, CompileEntry, LookupResult, canonical_key,
+    resolve_entry_file,
 };
 use super::driver::{resolve_clang_driver, sanitize_dep_args};
 
 const HEADER_EXTS: &[&str] = &["h", "hh", "hpp", "hxx", "ipp", "tpp", "inl"];
 const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx"];
-const MAX_INCLUDE_DEPTH: usize = 16;
-const MAX_VISITED_INCLUDES: usize = 256;
-const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(5);
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const MAX_TOTAL_PROBE_BUDGET: Duration = Duration::from_millis(2_500);
+const MAX_INCONCLUSIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 type FileStamp = Option<(SystemTime, u64)>;
 
@@ -53,17 +53,11 @@ struct CachedProbeEntry {
     recorded_at: Instant,
 }
 
-#[derive(Debug, Clone)]
-struct ProjectDeadline {
-    started_at: Instant,
-}
-
-/// Shared, thread-safe cache and phase-budget tracker for compiler `-M` dependency probes across
-/// baseline discovery and all semantic tool specializations in a single process.
+/// Shared, thread-safe cache for compiler `-M` dependency probes across baseline discovery and
+/// all semantic tool specializations in a single process.
 #[derive(Default)]
 pub(crate) struct HeaderProbeCache {
     entries: Mutex<BTreeMap<HeaderProbeKey, CachedProbeEntry>>,
-    deadlines: Mutex<BTreeMap<PathBuf, ProjectDeadline>>,
 }
 
 impl HeaderProbeCache {
@@ -87,22 +81,6 @@ impl HeaderProbeCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(key, entry);
     }
-
-    fn deadline_for(&self, project_root: &Path, budget: Duration) -> Instant {
-        let root_key = canonical_key(project_root);
-        let now = Instant::now();
-        let mut guard = self
-            .deadlines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.get(&root_key)
-            && now.saturating_duration_since(existing.started_at) < MAX_TOTAL_PROBE_BUDGET * 2
-        {
-            return existing.started_at + budget;
-        }
-        guard.insert(root_key, ProjectDeadline { started_at: now });
-        now + budget
-    }
 }
 
 fn file_stamp(path: &Path) -> FileStamp {
@@ -120,21 +98,24 @@ fn is_cached_probe_fresh(entry: &CachedProbeEntry, tu_path: &Path) -> bool {
             .dep_stamps
             .iter()
             .all(|(path, stamp)| file_stamp(path) == *stamp),
-        CompilerDepProbe::Inconclusive => entry.recorded_at.elapsed() < MAX_TOTAL_PROBE_BUDGET,
-        CompilerDepProbe::Unavailable => true,
+        CompilerDepProbe::Inconclusive => entry.recorded_at.elapsed() < MAX_INCONCLUSIVE_CACHE_TTL,
     }
 }
 
-/// Per-run bounded context and cache for compiler `-M` dependency probes.
+/// Per-request bounded context and cache for compiler `-M` dependency probes.
+/// The request deadline starts lazily only when the first actual `-M` subprocess executes so
+/// source-only checks never consume a later header's probe budget.
 pub(crate) struct HeaderProbeContext<'a> {
     project_root: PathBuf,
     host: &'a Host,
     path_dirs: &'a [PathBuf],
     base_env: &'a [(String, String)],
     per_probe_timeout: Duration,
-    deadline: Instant,
+    total_budget: Duration,
+    deadline: RefCell<Option<Instant>>,
     shared: Option<&'a HeaderProbeCache>,
     local_cache: RefCell<BTreeMap<HeaderProbeKey, CompilerDepProbe>>,
+    runner: &'a dyn CheckRunner,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +123,6 @@ enum CompilerDepProbe {
     /// Canonical dependency key -> raw lexical spellings emitted by `clang -M`.
     Verified(BTreeMap<PathBuf, Vec<String>>),
     Inconclusive,
-    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +130,11 @@ enum IncludeStatus {
     Included(Vec<String>),
     Excluded,
     Inconclusive,
+}
+
+enum HeaderCandidate<'a> {
+    Unique(&'a CompileEntry),
+    Ambiguous,
 }
 
 impl<'a> HeaderProbeContext<'a> {
@@ -165,20 +150,32 @@ impl<'a> HeaderProbeContext<'a> {
     ) -> Self {
         let per_probe_timeout = tool_timeout.min(MAX_PROBE_TIMEOUT);
         let total_budget = tool_timeout.min(MAX_TOTAL_PROBE_BUDGET);
-        let deadline = match shared {
-            Some(cache) => cache.deadline_for(project_root, total_budget),
-            None => Instant::now() + total_budget,
-        };
         Self {
             project_root: project_root.to_path_buf(),
             host,
             path_dirs,
             base_env,
             per_probe_timeout,
-            deadline,
+            total_budget,
+            deadline: RefCell::new(None),
             shared,
             local_cache: RefCell::new(BTreeMap::new()),
+            runner: &ProcessRunner,
         }
+    }
+
+    pub(crate) fn with_runner(mut self, runner: &'a dyn CheckRunner) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    fn remaining_budget(&self) -> Duration {
+        let now = Instant::now();
+        let deadline = *self
+            .deadline
+            .borrow_mut()
+            .get_or_insert_with(|| now + self.total_budget);
+        deadline.saturating_duration_since(now)
     }
 }
 
@@ -256,11 +253,10 @@ fn resolve_header_tu<'a>(
     probe: &HeaderProbeContext<'_>,
 ) -> Result<(&'a CompileEntry, Vec<String>), String> {
     let header_key = canonical_key(abs_header);
-    let db_path = &db.location.db_path;
     let (prod_candidates, test_candidates) = mapping_candidates(root, target_rel, cfg, db);
     if !prod_candidates.is_empty() || !test_candidates.is_empty() {
         let (verified_prod, inc_prod) =
-            partition_including(root, prod_candidates, db_path, &header_key, probe);
+            partition_including(prod_candidates, abs_header, &header_key, true, probe);
         if inc_prod {
             return Err(format!(
                 "could not verify all mapped candidate translation units for {target_rel}"
@@ -270,7 +266,7 @@ fn resolve_header_tu<'a>(
             return pick_unique_candidate(verified_prod, abs_header, target_rel);
         }
         let (verified_test, inc_test) =
-            partition_including(root, test_candidates, db_path, &header_key, probe);
+            partition_including(test_candidates, abs_header, &header_key, true, probe);
         if inc_test {
             return Err(format!(
                 "could not verify all mapped test translation units for {target_rel}"
@@ -286,7 +282,7 @@ fn resolve_header_tu<'a>(
 
     let same_stem = same_stem_candidates(root, abs_header, db);
     let (verified, has_inconclusive) =
-        partition_including(root, same_stem, db_path, &header_key, probe);
+        partition_including(same_stem, abs_header, &header_key, false, probe);
     if has_inconclusive {
         return Err(format!(
             "could not verify all candidate translation units for {target_rel}"
@@ -305,7 +301,7 @@ fn mapping_candidates<'a>(
     target_rel: &str,
     cfg: &CppConfig,
     db: &'a CompilationDatabase,
-) -> (Vec<&'a CompileEntry>, Vec<&'a CompileEntry>) {
+) -> (Vec<HeaderCandidate<'a>>, Vec<HeaderCandidate<'a>>) {
     let wanted = normalized_rel(Path::new(target_rel));
     let mut prod = Vec::new();
     let mut tests = Vec::new();
@@ -331,17 +327,22 @@ fn collect_compiled_entries<'a>(
     paths: &[PathBuf],
     db: &'a CompilationDatabase,
     seen: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<&'a CompileEntry>,
+    out: &mut Vec<HeaderCandidate<'a>>,
 ) {
     for src in paths {
         if !is_compiled_source(src) {
             continue;
         }
         let candidate = normalize(&root.join(src));
-        if let LookupResult::Unique(entry) = db.lookup(&candidate)
-            && seen.insert(canonical_key(&entry.file))
-        {
-            out.push(entry);
+        let key = canonical_key(&candidate);
+        match db.lookup(&candidate) {
+            LookupResult::Unique(entry) if seen.insert(canonical_key(&entry.file)) => {
+                out.push(HeaderCandidate::Unique(entry));
+            }
+            LookupResult::Ambiguous if seen.insert(key) => {
+                out.push(HeaderCandidate::Ambiguous);
+            }
+            _ => {}
         }
     }
 }
@@ -350,38 +351,79 @@ fn same_stem_candidates<'a>(
     root: &Path,
     abs_header: &Path,
     db: &'a CompilationDatabase,
-) -> Vec<&'a CompileEntry> {
+) -> Vec<HeaderCandidate<'a>> {
     let Some(stem) = abs_header.file_stem() else {
         return Vec::new();
     };
     let root_key = canonical_key(root);
-    db.unique_entries()
+    db.candidate_entries()
         .into_iter()
-        .filter(|entry| {
-            is_compiled_source(&entry.file)
-                && canonical_key(&entry.file).starts_with(&root_key)
-                && entry.file.file_stem() == Some(stem)
+        .filter_map(|record| match record {
+            CandidateEntry::Unique(entry)
+                if is_compiled_source(&entry.file)
+                    && canonical_key(&entry.file).starts_with(&root_key)
+                    && entry.file.file_stem() == Some(stem) =>
+            {
+                Some(HeaderCandidate::Unique(entry))
+            }
+            CandidateEntry::Ambiguous(path)
+                if is_compiled_source(path)
+                    && canonical_key(path).starts_with(&root_key)
+                    && path.file_stem() == Some(stem) =>
+            {
+                Some(HeaderCandidate::Ambiguous)
+            }
+            _ => None,
         })
         .collect()
 }
 
 fn partition_including<'a>(
-    root: &Path,
-    candidates: Vec<&'a CompileEntry>,
-    db_path: &Path,
+    candidates: Vec<HeaderCandidate<'a>>,
+    abs_header: &Path,
     header_key: &Path,
+    allow_same_stem_tiebreak: bool,
     probe: &HeaderProbeContext<'_>,
 ) -> (Vec<(&'a CompileEntry, Vec<String>)>, bool) {
     let mut included = Vec::new();
-    let mut has_inconclusive = false;
-    for entry in candidates {
-        match entry_includes_header(root, entry, db_path, header_key, probe) {
-            IncludeStatus::Included(raw_spellings) => included.push((entry, raw_spellings)),
+    for candidate in candidates {
+        let entry = match candidate {
+            HeaderCandidate::Unique(entry) => entry,
+            HeaderCandidate::Ambiguous => return (included, true),
+        };
+        match entry_includes_header(entry, header_key, probe) {
+            IncludeStatus::Included(raw_spellings) => {
+                included.push((entry, raw_spellings));
+                if is_already_ambiguous(&included, abs_header, allow_same_stem_tiebreak) {
+                    return (included, false);
+                }
+            }
             IncludeStatus::Excluded => {}
-            IncludeStatus::Inconclusive => has_inconclusive = true,
+            IncludeStatus::Inconclusive => return (included, true),
         }
     }
-    (included, has_inconclusive)
+    (included, false)
+}
+
+fn is_already_ambiguous(
+    included: &[(&CompileEntry, Vec<String>)],
+    abs_header: &Path,
+    allow_same_stem_tiebreak: bool,
+) -> bool {
+    if included.len() < 2 {
+        return false;
+    }
+    if !allow_same_stem_tiebreak {
+        return true;
+    }
+    let Some(stem) = abs_header.file_stem() else {
+        return true;
+    };
+    let same_stem_count = included
+        .iter()
+        .filter(|(entry, _)| entry.file.file_stem() == Some(stem))
+        .count();
+    same_stem_count >= 2
 }
 
 fn pick_unique_candidate<'a>(
@@ -407,38 +449,16 @@ fn pick_unique_candidate<'a>(
 }
 
 fn entry_includes_header(
-    root: &Path,
     entry: &CompileEntry,
-    db_path: &Path,
     header_key: &Path,
     probe: &HeaderProbeContext<'_>,
 ) -> IncludeStatus {
     match probe_compiler_deps(entry, probe) {
-        CompilerDepProbe::Verified(deps) => {
-            return match deps.get(header_key) {
-                Some(raw_spellings) => IncludeStatus::Included(raw_spellings.clone()),
-                None => IncludeStatus::Excluded,
-            };
-        }
-        CompilerDepProbe::Inconclusive => return IncludeStatus::Inconclusive,
-        CompilerDepProbe::Unavailable => {}
-    }
-    let effective_env = effective_env_for_entry(entry, probe);
-    if effective_env.is_empty()
-        && let Some(from_depfile) = depfile_includes_header(root, entry, db_path, header_key)
-    {
-        return if from_depfile {
-            IncludeStatus::Included(Vec::new())
-        } else {
-            IncludeStatus::Excluded
-        };
-    }
-    let search = extract_include_dirs(&entry.directory, &entry.arguments);
-    let mut visited = BTreeSet::new();
-    if scan_file_includes(&entry.file, header_key, &search, 0, &mut visited) {
-        IncludeStatus::Included(Vec::new())
-    } else {
-        IncludeStatus::Excluded
+        CompilerDepProbe::Verified(deps) => match deps.get(header_key) {
+            Some(raw_spellings) => IncludeStatus::Included(raw_spellings.clone()),
+            None => IncludeStatus::Excluded,
+        },
+        CompilerDepProbe::Inconclusive => IncludeStatus::Inconclusive,
     }
 }
 
@@ -456,62 +476,16 @@ fn effective_env_for_entry(
     merged.into_iter().collect()
 }
 
-fn depfile_includes_header(
-    root: &Path,
-    entry: &CompileEntry,
-    db_path: &Path,
-    header_key: &Path,
-) -> Option<bool> {
-    let dep_path = find_depfile_path(&entry.directory, &entry.arguments)?;
-    let dep_mtime = fs::metadata(&dep_path).ok()?.modified().ok()?;
-    let tu_mtime = fs::metadata(&entry.file).ok()?.modified().ok()?;
-    if dep_mtime <= tu_mtime {
-        return None;
-    }
-    for guard_file in [
-        db_path.to_path_buf(),
-        root.join(env::PROJECT_FILE),
-        root.join(env::LOCAL_FILE),
-    ] {
-        if guard_file.is_file() {
-            let guard_mtime = fs::metadata(&guard_file).ok()?.modified().ok()?;
-            if dep_mtime <= guard_mtime {
-                return None;
-            }
-        }
-    }
-    let text = fs::read_to_string(&dep_path).ok()?;
-    let deps = parse_depfile_paths(&text);
-    let tu_key = canonical_key(&entry.file);
-    let mut saw_tu = false;
-    let mut found_header = false;
-    for raw in &deps {
-        let abs = resolve_entry_file(&entry.directory, raw);
-        let key = canonical_key(&abs);
-        let prereq_mtime = fs::metadata(&abs).ok()?.modified().ok()?;
-        if key != header_key && prereq_mtime >= dep_mtime {
-            return None;
-        }
-        if key == tu_key {
-            saw_tu = true;
-        }
-        if key == header_key {
-            found_header = true;
-        }
-    }
-    saw_tu.then_some(found_header)
-}
-
 fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> CompilerDepProbe {
     let Some(prog) = entry.arguments.first() else {
-        return CompilerDepProbe::Unavailable;
+        return CompilerDepProbe::Inconclusive;
     };
     let Some(driver) = resolve_clang_driver(prog, &entry.directory, probe.path_dirs) else {
-        return CompilerDepProbe::Unavailable;
+        return CompilerDepProbe::Inconclusive;
     };
     let Some((_, dep_args)) = sanitize_dep_args(&entry.directory, &entry.arguments, &entry.file)
     else {
-        return CompilerDepProbe::Unavailable;
+        return CompilerDepProbe::Inconclusive;
     };
     let tu_key = canonical_key(&entry.file);
     let effective_env = effective_env_for_entry(entry, probe);
@@ -570,7 +544,7 @@ fn run_compiler_dep_probe(
     effective_env: Vec<(String, String)>,
     probe: &HeaderProbeContext<'_>,
 ) -> CompilerDepProbe {
-    let remaining = probe.deadline.saturating_duration_since(Instant::now());
+    let remaining = probe.remaining_budget();
     if remaining.is_zero() {
         return CompilerDepProbe::Inconclusive;
     }
@@ -582,7 +556,7 @@ fn run_compiler_dep_probe(
         timeout,
     )
     .with_env(effective_env);
-    let Ok(output) = ProcessRunner.run(&spec, &[]) else {
+    let Ok(output) = probe.runner.run(&spec, &[]) else {
         return CompilerDepProbe::Inconclusive;
     };
     if output.timed_out {
@@ -601,42 +575,6 @@ fn run_compiler_dep_probe(
     } else {
         CompilerDepProbe::Inconclusive
     }
-}
-
-fn find_depfile_path(directory: &Path, arguments: &[String]) -> Option<PathBuf> {
-    if let Some(explicit) = extract_flag_value(arguments, "-MF") {
-        return Some(resolve_entry_file(directory, explicit));
-    }
-    let has_md = arguments
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-MD" | "-MMD"));
-    if !has_md {
-        return None;
-    }
-    let obj = resolve_entry_file(directory, extract_flag_value(arguments, "-o")?);
-    let direct = PathBuf::from(format!("{}.d", obj.display()));
-    if direct.is_file() {
-        return Some(direct);
-    }
-    let stem_d = obj.with_extension("d");
-    stem_d.is_file().then_some(stem_d)
-}
-
-fn extract_flag_value<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
-    let mut idx = 0usize;
-    while idx < arguments.len() {
-        let arg = arguments[idx].as_str();
-        if arg == flag {
-            return arguments.get(idx + 1).map(String::as_str);
-        }
-        if let Some(rest) = arg.strip_prefix(flag)
-            && !rest.is_empty()
-        {
-            return Some(rest);
-        }
-        idx += 1;
-    }
-    None
 }
 
 fn parse_depfile_paths(text: &str) -> Vec<String> {
@@ -668,402 +606,6 @@ fn parse_depfile_paths(text: &str) -> Vec<String> {
     paths
 }
 
-struct IncludeSearchDirs {
-    iquote: Vec<PathBuf>,
-    standard: Vec<PathBuf>,
-    fallback: PathBuf,
-}
-
-fn extract_include_dirs(directory: &Path, arguments: &[String]) -> IncludeSearchDirs {
-    let mut search = IncludeSearchDirs {
-        iquote: Vec::new(),
-        standard: Vec::new(),
-        fallback: directory.to_path_buf(),
-    };
-    let mut idx = 1usize;
-    while idx < arguments.len() {
-        let arg = &arguments[idx];
-        if let Some((flag, val)) = split_include_arg(arguments, &mut idx) {
-            let resolved = resolve_entry_file(directory, val);
-            if flag == "-iquote" {
-                search.iquote.push(resolved);
-            } else {
-                search.standard.push(resolved);
-            }
-        } else if arg == "--" {
-            break;
-        }
-        idx += 1;
-    }
-    search
-}
-
-fn split_include_arg<'a>(
-    arguments: &'a [String],
-    idx: &mut usize,
-) -> Option<(&'static str, &'a str)> {
-    let arg = arguments[*idx].as_str();
-    for flag in ["-iquote", "-I", "-isystem", "-idirafter"] {
-        if arg == flag {
-            let next = arguments.get(*idx + 1)?;
-            *idx += 1;
-            return Some((flag, next.as_str()));
-        }
-        if let Some(rest) = arg.strip_prefix(flag)
-            && !rest.is_empty()
-        {
-            return Some((flag, rest));
-        }
-    }
-    None
-}
-
-fn scan_file_includes(
-    file: &Path,
-    header_key: &Path,
-    search: &IncludeSearchDirs,
-    depth: usize,
-    visited: &mut BTreeSet<PathBuf>,
-) -> bool {
-    if depth > MAX_INCLUDE_DEPTH || visited.len() >= MAX_VISITED_INCLUDES {
-        return false;
-    }
-    let key = canonical_key(file);
-    if !visited.insert(key) {
-        return false;
-    }
-    let Ok(text) = fs::read_to_string(file) else {
-        return false;
-    };
-    let file_dir = file.parent().unwrap_or(&search.fallback);
-    for (quoted, target) in parse_active_includes(&text) {
-        if let Some(resolved) = resolve_include_path(file_dir, &target, quoted, search) {
-            if canonical_key(&resolved) == header_key {
-                return true;
-            }
-            if scan_file_includes(&resolved, header_key, search, depth + 1, visited) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy)]
-struct CondFrame {
-    parent_active: bool,
-    branch_active: bool,
-    taken: bool,
-    uncertain: bool,
-}
-
-/// Extracts only unconditionally active `#include` directives when compiler `-M` evidence is
-/// unavailable. Only numeric integer literal `#if 1` / `#if 0` conditions are resolved; any
-/// `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, non-numeric `#if` (including `#if true` /
-/// `#if false`), or unrecognized conditional directive is treated as uncertain so neither branch
-/// is certified.
-fn parse_active_includes(text: &str) -> Vec<(bool, String)> {
-    let logical_lines = extract_logical_directive_lines(text);
-    let mut out = Vec::new();
-    let mut stack: Vec<CondFrame> = Vec::new();
-    for line in logical_lines {
-        let Some(after_hash) = line.trim_start().strip_prefix('#') else {
-            continue;
-        };
-        let (kw, tail) = split_directive_kw(after_hash.trim_start());
-        if !step_directive(kw, tail, &mut stack, &mut out) {
-            return Vec::new();
-        }
-    }
-    out
-}
-
-fn step_directive(
-    kw: &str,
-    tail: &str,
-    stack: &mut Vec<CondFrame>,
-    out: &mut Vec<(bool, String)>,
-) -> bool {
-    let active = stack.last().is_none_or(|f| f.branch_active);
-    match kw {
-        "if" => push_cond(stack, active, eval_literal_if_expr(tail)),
-        "ifdef" | "ifndef" => push_cond(stack, active, TriBool::Uncertain),
-        "elif" => return apply_elif(stack, eval_literal_if_expr(tail)),
-        "elifdef" | "elifndef" => return apply_elif(stack, TriBool::Uncertain),
-        "else" => {
-            if stack.is_empty() {
-                return false;
-            }
-            handle_else(stack);
-        }
-        "endif" => return stack.pop().is_some(),
-        "include" | "include_next" if active => {
-            if let Some(inc) = parse_include_target(tail) {
-                out.push(inc);
-            }
-        }
-        other if other.starts_with("elif") => return apply_elif(stack, TriBool::Uncertain),
-        other if other.starts_with("if") => push_cond(stack, active, TriBool::Uncertain),
-        _ => {}
-    }
-    true
-}
-
-fn apply_elif(stack: &mut [CondFrame], cond: TriBool) -> bool {
-    if stack.is_empty() {
-        return false;
-    }
-    handle_elif(stack, cond);
-    true
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TriBool {
-    True,
-    False,
-    Uncertain,
-}
-
-fn push_cond(stack: &mut Vec<CondFrame>, parent_active: bool, cond: TriBool) {
-    let branch_active = parent_active && cond == TriBool::True;
-    stack.push(CondFrame {
-        parent_active,
-        branch_active,
-        taken: cond == TriBool::True,
-        uncertain: cond == TriBool::Uncertain,
-    });
-}
-
-fn handle_elif(stack: &mut [CondFrame], cond: TriBool) {
-    let Some(top) = stack.last_mut() else {
-        return;
-    };
-    if !top.parent_active || top.taken || top.uncertain {
-        top.branch_active = false;
-        return;
-    }
-    match cond {
-        TriBool::True => {
-            top.branch_active = true;
-            top.taken = true;
-        }
-        TriBool::False => top.branch_active = false,
-        TriBool::Uncertain => {
-            top.branch_active = false;
-            top.uncertain = true;
-        }
-    }
-}
-
-fn handle_else(stack: &mut [CondFrame]) {
-    let Some(top) = stack.last_mut() else {
-        return;
-    };
-    if !top.parent_active || top.taken || top.uncertain {
-        top.branch_active = false;
-    } else {
-        top.branch_active = true;
-        top.taken = true;
-    }
-}
-
-fn eval_literal_if_expr(tail: &str) -> TriBool {
-    match tail.trim() {
-        "0" => TriBool::False,
-        "1" => TriBool::True,
-        _ => TriBool::Uncertain,
-    }
-}
-
-fn split_directive_kw(rest: &str) -> (&str, &str) {
-    let kw_len = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
-    (&rest[..kw_len], rest[kw_len..].trim_start())
-}
-
-fn parse_include_target(rest: &str) -> Option<(bool, String)> {
-    if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.split('"').next())
-        && !inner.is_empty()
-    {
-        return Some((true, inner.to_owned()));
-    }
-    if let Some(inner) = rest.strip_prefix('<').and_then(|s| s.split('>').next())
-        && !inner.is_empty()
-    {
-        return Some((false, inner.to_owned()));
-    }
-    None
-}
-
-/// Strips comments, ordinary quoted strings, and multiline raw string literals while preserving
-/// logical preprocessor lines (handling `\` + newline splicing).
-fn extract_logical_directive_lines(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(splice) = splice_len(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            if !current.trim().is_empty() {
-                lines.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i = skip_line_comment(bytes, i + 2);
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_block_comment(bytes, i + 2);
-            current.push(' ');
-            continue;
-        }
-        if let Some(next) = skip_raw_string_literal(source, i) {
-            current.push(' ');
-            i = next;
-            continue;
-        }
-        if current.trim_start().starts_with('#') {
-            if let Some(ch) = source[i..].chars().next() {
-                current.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if matches!(bytes[i], b'"' | b'\'') {
-            i = skip_quoted_literal(bytes, i, bytes[i]);
-            current.push(' ');
-            continue;
-        }
-        if let Some(ch) = source[i..].chars().next() {
-            current.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if !current.trim().is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn splice_len(bytes: &[u8]) -> Option<usize> {
-    if bytes.first() != Some(&b'\\') {
-        return None;
-    }
-    match bytes.get(1) {
-        Some(b'\n') => Some(2),
-        Some(b'\r') if bytes.get(2) == Some(&b'\n') => Some(3),
-        _ => None,
-    }
-}
-
-fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if let Some(splice) = splice_len(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            return i;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-            return i + 2;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_raw_string_literal(source: &str, start: usize) -> Option<usize> {
-    let rest = &source[start..];
-    let after_open = ["u8R\"", "uR\"", "UR\"", "LR\"", "R\""]
-        .iter()
-        .find_map(|prefix| rest.strip_prefix(prefix).map(|tail| (prefix.len(), tail)))?;
-    let (prefix_len, tail) = after_open;
-    let (delim, body) = tail.split_once('(')?;
-    if delim.len() > 16
-        || delim
-            .bytes()
-            .any(|b| matches!(b, b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c))
-    {
-        return None;
-    }
-    let closing = format!("){delim}\"");
-    let end_offset = match body.find(&closing) {
-        Some(pos) => prefix_len + delim.len() + 1 + pos + closing.len(),
-        None => rest.len(),
-    };
-    Some(start + end_offset)
-}
-
-fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if let Some(splice) = splice_len(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        if bytes[i] == b'\n' {
-            return i;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn resolve_include_path(
-    file_dir: &Path,
-    target: &str,
-    quoted: bool,
-    search: &IncludeSearchDirs,
-) -> Option<PathBuf> {
-    let raw = Path::new(target);
-    if raw.is_absolute() {
-        return raw.is_file().then(|| normalize(raw));
-    }
-    let mut bases: Vec<&Path> = Vec::new();
-    if quoted {
-        bases.push(file_dir);
-        bases.extend(search.iquote.iter().map(PathBuf::as_path));
-    }
-    bases.extend(search.standard.iter().map(PathBuf::as_path));
-    bases.push(search.fallback.as_path());
-    for base in bases {
-        let candidate = normalize(&base.join(raw));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn normalized_rel(path: &Path) -> String {
     normalize(path).to_string_lossy().replace('\\', "/")
 }
@@ -1093,6 +635,11 @@ pub(crate) fn build_header_filter(
             push_relative_path_pattern(&mut patterns, raw_path);
             push_exact_path_pattern(&mut patterns, &canon_dir.join(raw_path));
             push_exact_path_pattern(&mut patterns, &norm_dir.join(raw_path));
+        } else if let Ok(rel) = raw_path
+            .strip_prefix(&canon_dir)
+            .or_else(|_| raw_path.strip_prefix(&norm_dir))
+        {
+            push_relative_path_pattern(&mut patterns, rel);
         }
     }
     push_exact_path_pattern(&mut patterns, &canon_header);
@@ -1227,6 +774,9 @@ fn push_escaped_char(out: &mut String, ch: char) {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use hookah_application::error::PortError;
+    use hookah_application::ports::ProcessOutput;
+
     use crate::config::cpp::CppTestMapping;
     use crate::ecosystems::cpp::compilation::database::DatabaseLocation;
 
@@ -1253,6 +803,21 @@ mod tests {
             path
         }
 
+        fn fake_clangxx(&self) -> PathBuf {
+            let exe = if cfg!(windows) {
+                "clang++.exe"
+            } else {
+                "clang++"
+            };
+            let path = self.write(&format!("bin/{exe}"), "");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        }
+
         fn db(&self, entries: serde_json::Value) -> CompilationDatabase {
             let loc = DatabaseLocation {
                 db_path: self.0.join("build/compile_commands.json"),
@@ -1275,15 +840,85 @@ mod tests {
         }
     }
 
-    fn resolve_without_path(
-        root: &Path,
+    struct StubDepRunner {
+        outputs: BTreeMap<PathBuf, ProcessOutput>,
+        calls: AtomicUsize,
+    }
+
+    impl StubDepRunner {
+        fn from_pairs(pairs: Vec<(PathBuf, Vec<PathBuf>)>) -> Self {
+            let mut outputs = BTreeMap::new();
+            for (tu, deps) in pairs {
+                let mut line = format!("hookah.o: {}", tu.display());
+                for dep in deps {
+                    line.push(' ');
+                    line.push_str(&dep.to_string_lossy());
+                }
+                line.push('\n');
+                outputs.insert(
+                    canonical_key(&tu),
+                    ProcessOutput {
+                        exit_code: Some(0),
+                        stdout: line,
+                        stderr: String::new(),
+                        timed_out: false,
+                    },
+                );
+            }
+            Self {
+                outputs,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn with_timeout(tu: PathBuf) -> Self {
+            let mut outputs = BTreeMap::new();
+            outputs.insert(
+                canonical_key(&tu),
+                ProcessOutput {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                },
+            );
+            Self {
+                outputs,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CheckRunner for StubDepRunner {
+        fn run(&self, spec: &CommandSpec, targets: &[String]) -> Result<ProcessOutput, PortError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let args = spec.expand_args(targets);
+            let input = args.last().cloned().unwrap_or_default();
+            let resolved = resolve_entry_file(&spec.cwd, &input);
+            let key = canonical_key(&resolved);
+            Ok(self.outputs.get(&key).cloned().unwrap_or(ProcessOutput {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "unmatched stub TU".into(),
+                timed_out: false,
+            }))
+        }
+    }
+
+    fn resolve_with_stub(
+        dir: &Dir,
         target_rel: &str,
         cfg: &CppConfig,
         db: &CompilationDatabase,
+        runner: &dyn CheckRunner,
     ) -> TargetResolution {
+        dir.fake_clangxx();
         let host = empty_host();
-        let probe = HeaderProbeContext::new(root, &host, &[], &[], Duration::from_secs(5), None);
-        resolve_target(root, target_rel, cfg, db, &probe)
+        let path_dirs = [dir.0.join("bin")];
+        let probe =
+            HeaderProbeContext::new(&dir.0, &host, &path_dirs, &[], Duration::from_secs(5), None)
+                .with_runner(runner);
+        resolve_target(&dir.0, target_rel, cfg, db, &probe)
     }
 
     #[test]
@@ -1295,8 +930,9 @@ mod tests {
             "file": foo.to_string_lossy(),
             "arguments": ["clang++", foo.to_string_lossy()]
         }]));
+        let runner = StubDepRunner::from_pairs(vec![]);
 
-        let resolved = resolve_without_path(&dir.0, "src/foo.cpp", &CppConfig::default(), &db);
+        let resolved = resolve_with_stub(&dir, "src/foo.cpp", &CppConfig::default(), &db, &runner);
 
         assert_eq!(
             resolved,
@@ -1305,12 +941,13 @@ mod tests {
                 header_filter: None,
             })
         );
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn resolve_target_skips_unrelated_first_source_and_picks_verified_including_source() {
         let dir = Dir::new("unrelated-first");
-        dir.write("include/a.hpp", "int a();\n");
+        let hdr = dir.write("include/a.hpp", "int a();\n");
         let x = dir.write("src/x.cpp", "int x() { return 0; }\n");
         let a = dir.write("src/a.cpp", "#include \"a.hpp\"\nint a() { return 1; }\n");
         let inc = dir.0.join("include");
@@ -1332,9 +969,10 @@ mod tests {
             }],
             ..CppConfig::default()
         };
+        let runner = StubDepRunner::from_pairs(vec![(x, vec![]), (a.clone(), vec![hdr])]);
 
         let TargetResolution::Resolved(resolved) =
-            resolve_without_path(&dir.0, "include/a.hpp", &cfg, &db)
+            resolve_with_stub(&dir, "include/a.hpp", &cfg, &db, &runner)
         else {
             panic!("expected verified TU");
         };
@@ -1358,88 +996,57 @@ mod tests {
             "file": math.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), math.to_string_lossy()]
         }]));
+        let runner = StubDepRunner::from_pairs(vec![(math, vec![])]);
 
-        let resolved = resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db);
+        let resolved = resolve_with_stub(
+            &dir,
+            "include/math.hpp",
+            &CppConfig::default(),
+            &db,
+            &runner,
+        );
 
         assert!(matches!(resolved, TargetResolution::Uncovered(_)));
     }
 
     #[test]
-    fn resolve_target_rejects_if0_and_multiline_raw_string_includes() {
-        let dir = Dir::new("inactive-inc");
-        dir.write("include/a.hpp", "#error BROKEN_HEADER\n");
-        let if0 = dir.write(
-            "src/a.cpp",
-            "#if 0\n#include \"a.hpp\"\n#endif\nint ok() { return 0; }\n",
-        );
-        let inc = dir.0.join("include");
-        let db_if0 = dir.db(serde_json::json!([{
-            "directory": dir.0.join("build").to_string_lossy(),
-            "file": if0.to_string_lossy(),
-            "arguments": ["clang++", "-I", inc.to_string_lossy(), if0.to_string_lossy()]
-        }]));
-        let res_if0 = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db_if0);
-        assert!(matches!(res_if0, TargetResolution::Uncovered(_)));
-
-        let raw = dir.write(
-            "src/a.cpp",
-            "const char* s = R\"(\n#include \"a.hpp\"\n)\";\nint ok() { return 0; }\n",
-        );
-        let db_raw = dir.db(serde_json::json!([{
-            "directory": dir.0.join("build").to_string_lossy(),
-            "file": raw.to_string_lossy(),
-            "arguments": ["clang++", "-I", inc.to_string_lossy(), raw.to_string_lossy()]
-        }]));
-        let res_raw = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db_raw);
-        assert!(matches!(res_raw, TargetResolution::Uncovered(_)));
-    }
-
-    #[test]
-    fn resolve_target_invalidates_stale_depfile_when_intermediate_header_changes() {
-        let dir = Dir::new("stale-mid-dep");
+    fn resolve_target_never_trusts_external_depfile_or_preprocessor_when_probe_cannot_run() {
+        let dir = Dir::new("no-untrusted-fallback");
         let hdr = dir.write("include/a.hpp", "#error BROKEN\n");
-        let mid = dir.write("include/mid.hpp", "#include \"a.hpp\"\n");
         let tu = dir.write(
             "src/a.cpp",
-            "#include \"mid.hpp\"\nint ok() { return 0; }\n",
+            "#if !__has_include(<gate.hpp>)\n#include \"a.hpp\"\n#endif\nint ok() { return 0; }\n",
         );
         let dep = dir.write(
             "build/a.d",
-            &format!(
-                "a.o: {} {} {}\n",
-                tu.display(),
-                mid.display(),
-                hdr.display()
-            ),
-        );
-        // Ensure intermediate header is strictly newer than the depfile and no longer includes a.hpp.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        dir.write("include/mid.hpp", "// removed include\n");
-        assert!(
-            fs::metadata(&mid).unwrap().modified().unwrap()
-                > fs::metadata(&dep).unwrap().modified().unwrap()
+            &format!("a.o: {} {}\n", tu.display(), hdr.display()),
         );
         let inc = dir.0.join("include");
+        // Unsupported flag (-fno-sanitize=all) blocks sanitized -M replay -> MUST return Uncovered.
         let db = dir.db(serde_json::json!([{
             "directory": dir.0.join("build").to_string_lossy(),
             "file": tu.to_string_lossy(),
             "arguments": [
                 "clang++",
+                "-fno-sanitize=all",
                 "-I", inc.to_string_lossy(),
                 "-MMD", "-MF", dep.to_string_lossy(),
                 tu.to_string_lossy()
             ]
         }]));
+        let runner = StubDepRunner::from_pairs(vec![(tu, vec![hdr])]);
 
-        let resolved = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db);
+        let resolved =
+            resolve_with_stub(&dir, "include/a.hpp", &CppConfig::default(), &db, &runner);
 
         assert!(matches!(resolved, TargetResolution::Uncovered(_)));
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn resolve_target_resolves_header_only_library_via_test_sources() {
         let dir = Dir::new("header-only");
-        dir.write(
+        let hdr = dir.write(
             "include/algo.hpp",
             "inline int twice(int x) { return x * 2; }\n",
         );
@@ -1463,9 +1070,10 @@ mod tests {
             }],
             ..CppConfig::default()
         };
+        let runner = StubDepRunner::from_pairs(vec![(test.clone(), vec![hdr])]);
 
         let TargetResolution::Resolved(resolved) =
-            resolve_without_path(&dir.0, "include/algo.hpp", &cfg, &db)
+            resolve_with_stub(&dir, "include/algo.hpp", &cfg, &db, &runner)
         else {
             panic!("expected header-only test TU");
         };
@@ -1476,7 +1084,7 @@ mod tests {
     #[test]
     fn resolve_target_maps_header_via_verified_unique_same_stem_tu() {
         let dir = Dir::new("same-stem");
-        dir.write("include/math.hpp", "int add(int a, int b);\n");
+        let hdr = dir.write("include/math.hpp", "int add(int a, int b);\n");
         let math = dir.write(
             "src/math.cpp",
             "#include \"math.hpp\"\nint add(int a, int b) { return a + b; }\n",
@@ -1487,10 +1095,15 @@ mod tests {
             "file": math.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), math.to_string_lossy()]
         }]));
+        let runner = StubDepRunner::from_pairs(vec![(math.clone(), vec![hdr])]);
 
-        let TargetResolution::Resolved(resolved) =
-            resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db)
-        else {
+        let TargetResolution::Resolved(resolved) = resolve_with_stub(
+            &dir,
+            "include/math.hpp",
+            &CppConfig::default(),
+            &db,
+            &runner,
+        ) else {
             panic!("expected verified same-stem TU");
         };
 
@@ -1499,20 +1112,65 @@ mod tests {
     }
 
     #[test]
-    fn resolve_target_reports_ambiguity_when_multiple_same_stem_tus_include_header() {
-        let dir = Dir::new("ambig-stem");
-        dir.write("include/math.hpp", "int add(int a, int b);\n");
+    fn resolve_target_reports_ambiguity_and_short_circuits_on_conflicting_or_timed_out_candidates()
+    {
+        let dir = Dir::new("ambig-and-shortcircuit");
+        let hdr = dir.write("include/math.hpp", "int add(int a, int b);\n");
         let a = dir.write("src/a/math.cpp", "#include \"math.hpp\"\nint x = 1;\n");
         let b = dir.write("src/b/math.cpp", "#include \"math.hpp\"\nint y = 2;\n");
+        let c = dir.write("src/c/math.cpp", "#include \"math.hpp\"\nint z = 3;\n");
         let inc = dir.0.join("include");
-        let db = dir.db(serde_json::json!([
-            {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
-            {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]}
+
+        // 1. Conflicting database rows for a/math.cpp must mark math.hpp Uncovered without
+        //    silently picking b/math.cpp.
+        let conflict_db = dir.db(serde_json::json!([
+            {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-DBAD=1", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), b.to_string_lossy()]}
         ]));
+        let conflict_runner = StubDepRunner::from_pairs(vec![(b.clone(), vec![hdr.clone()])]);
+        let conflict_res = resolve_with_stub(
+            &dir,
+            "include/math.hpp",
+            &CppConfig::default(),
+            &conflict_db,
+            &conflict_runner,
+        );
+        assert!(matches!(conflict_res, TargetResolution::Uncovered(_)));
+        assert_eq!(conflict_runner.calls.load(Ordering::Relaxed), 0);
 
-        let result = resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db);
+        // 2. Three same-stem candidates where the first times out must short-circuit after 1 probe.
+        let triple_db = dir.db(serde_json::json!([
+            {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": c.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), c.to_string_lossy()]}
+        ]));
+        let timeout_runner = StubDepRunner::with_timeout(a.clone());
+        let timeout_res = resolve_with_stub(
+            &dir,
+            "include/math.hpp",
+            &CppConfig::default(),
+            &triple_db,
+            &timeout_runner,
+        );
+        assert!(matches!(timeout_res, TargetResolution::Uncovered(_)));
+        assert_eq!(timeout_runner.calls.load(Ordering::Relaxed), 1);
 
-        assert!(matches!(result, TargetResolution::Uncovered(msg) if msg.contains("multiple")));
+        // 3. Three same-stem candidates all including math.hpp must short-circuit after 2 probes.
+        let ambig_runner = StubDepRunner::from_pairs(vec![
+            (a, vec![hdr.clone()]),
+            (b, vec![hdr.clone()]),
+            (c, vec![hdr]),
+        ]);
+        let ambig_res = resolve_with_stub(
+            &dir,
+            "include/math.hpp",
+            &CppConfig::default(),
+            &triple_db,
+            &ambig_runner,
+        );
+        assert!(matches!(ambig_res, TargetResolution::Uncovered(msg) if msg.contains("multiple")));
+        assert_eq!(ambig_runner.calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -1534,66 +1192,10 @@ mod tests {
     }
 
     #[test]
-    fn fallback_treats_ifdef_ifndef_and_nonliteral_if_as_uncertain_never_true() {
-        let dir = Dir::new("fallback-uncertain");
-        dir.write("include/a.hpp", "#error BROKEN_HEADER\n");
-        let inc = dir.0.join("include");
-        let guarded_cases = [
-            "#ifndef __clang__\n#include \"a.hpp\"\n#endif\n",
-            "#ifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
-            "#if !defined(__clang__)\n#include \"a.hpp\"\n#endif\n",
-            "#if !__has_include(<gate.hpp>)\n#include \"a.hpp\"\n#endif\n",
-            "#if true\n#include \"a.hpp\"\n#endif\n",
-            "#if false\n#include \"nope.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
-            "#if 1\nint ok = 1;\n#elifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#endif\n",
-            "#if 0\n#include \"nope.hpp\"\n#elifndef UNKNOWN_MACRO\n#include \"a.hpp\"\n#endif\n",
-        ];
-        for (idx, body) in guarded_cases.iter().enumerate() {
-            let tu = dir.write(&format!("src/case{idx}.cpp"), body);
-            let db = dir.db(serde_json::json!([{
-                "directory": dir.0.join("build").to_string_lossy(),
-                "file": tu.to_string_lossy(),
-                "arguments": ["clang++", "-funknown-flag", "-I", inc.to_string_lossy(), "-c", tu.to_string_lossy()]
-            }]));
-            let cfg = CppConfig {
-                test: vec![CppTestMapping {
-                    sources: vec![
-                        PathBuf::from("include/a.hpp"),
-                        PathBuf::from(format!("src/case{idx}.cpp")),
-                    ],
-                    target: "u".into(),
-                    names: vec!["U".into()],
-                    ..CppTestMapping::default()
-                }],
-                ..CppConfig::default()
-            };
-            let res = resolve_without_path(&dir.0, "include/a.hpp", &cfg, &db);
-            assert!(
-                matches!(res, TargetResolution::Uncovered(_)),
-                "case {idx} must stay uncovered when compiler evidence is unavailable: {res:?}"
-            );
-        }
-
-        let lit_tu = dir.write(
-            "src/a.cpp",
-            "#if 0\n#include \"nope.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
-        );
-        let lit_db = dir.db(serde_json::json!([{
-            "directory": dir.0.join("build").to_string_lossy(),
-            "file": lit_tu.to_string_lossy(),
-            "arguments": ["clang++", "-funknown-flag", "-I", inc.to_string_lossy(), "-c", lit_tu.to_string_lossy()]
-        }]));
-        assert!(matches!(
-            resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &lit_db),
-            TargetResolution::Resolved(_)
-        ));
-    }
-
-    #[test]
-    fn build_header_filter_includes_unnormalized_absolute_tu_dir_spelling() {
+    fn build_header_filter_includes_relative_and_unnormalized_raw_spellings() {
         let dir = Dir::new("unnorm-abs");
         let hdr = dir.write("include/a.hpp", "inline int* a = 0;\n");
-        let tu = dir.write("src/a.cpp", "#include \"../include/a.hpp\"\n");
+        let tu = dir.write("src/a.cpp", "#include \"../mid/m.hpp\"\n");
         let entry = CompileEntry {
             directory: dir.0.clone(),
             file: tu,
@@ -1601,13 +1203,18 @@ mod tests {
             directory_was_relative: false,
         };
 
-        let filter = build_header_filter(&hdr, &entry, &[]);
-        let expected_unnorm = dir.0.join("src").join("../include/a.hpp");
-        let expected_pat = escape_path_regex_for(&expected_unnorm.to_string_lossy(), cfg!(windows));
-
-        assert!(
-            filter.contains(&expected_pat),
-            "expected filter {filter} to contain {expected_pat}"
+        let filter = build_header_filter(
+            &hdr,
+            &entry,
+            &[
+                "src/../mid/../include/a.hpp".into(),
+                "src/../include/./a.hpp".into(),
+                "src/../include/alias.hpp".into(),
+            ],
         );
+
+        assert!(filter.contains(r"src/\.\./mid/\.\./include/a\.hpp"));
+        assert!(filter.contains(r"src/\.\./include/\./a\.hpp"));
+        assert!(filter.contains(r"src/\.\./include/alias\.hpp"));
     }
 }

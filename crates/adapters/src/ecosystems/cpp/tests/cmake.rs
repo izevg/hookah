@@ -17,7 +17,28 @@ use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
 use crate::ecosystems::output::normalize;
 use crate::store::cache_dir::project_cache_dir;
 
-use super::mapping::expected_executable;
+use super::mapping::mapping_for_test_name;
+
+const MAKE_SPECIAL_TARGETS: &[&str] = &[
+    ".PHONY",
+    ".SUFFIXES",
+    ".DEFAULT",
+    ".PRECIOUS",
+    ".INTERMEDIATE",
+    ".SECONDARY",
+    ".SECONDEXPANSION",
+    ".DELETE_ON_ERROR",
+    ".IGNORE",
+    ".LOW_RESOLUTION_TIME",
+    ".SILENT",
+    ".EXPORT_ALL_VARIABLES",
+    ".NOTPARALLEL",
+    ".ONESHELL",
+    ".POSIX",
+    ".WAIT",
+    ".NOEXPORT",
+    ".MAKE",
+];
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(15);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,34 +89,39 @@ pub(crate) fn verify_configured_build_target(
     expected_executable: Option<&Path>,
     configuration: Option<&str>,
 ) -> Result<(), PortError> {
+    let expected_abs = expected_executable.map(|rel| normalize(&project_root.join(rel)));
+    verify_configured_build_target_abs(abs_build, target, expected_abs.as_deref(), configuration)
+}
+
+/// Verifies `target` in `abs_build` is a concrete CMake project target and, when `expected_abs`
+/// is supplied, proves a non-phony build rule produces that exact artifact.
+pub(crate) fn verify_configured_build_target_abs(
+    abs_build: &Path,
+    target: &str,
+    expected_abs: Option<&Path>,
+    configuration: Option<&str>,
+) -> Result<(), PortError> {
     if !is_safe_build_target(target) {
         return Err(PortError::new(format!(
             "CMake target {target:?} is a housekeeping rule or intermediate artifact, not a buildable project target"
         )));
     }
-    let expected_abs = expected_executable.map(|rel| normalize(&project_root.join(rel)));
     let target_dirs_path = abs_build.join("CMakeFiles").join("TargetDirectories.txt");
     if target_dirs_path.is_file() {
         return verify_from_target_directories(
             abs_build,
             &target_dirs_path,
             target,
-            expected_abs.as_deref(),
+            expected_abs,
             configuration,
         );
     }
     let makefile = abs_build.join("Makefile");
     if makefile.is_file() {
-        return verify_makefile_target(abs_build, &makefile, target, expected_abs.as_deref());
+        return verify_makefile_target(abs_build, &makefile, target, expected_abs);
     }
     if let Some(ninja_path) = ninja_manifest_path(abs_build, configuration) {
-        return verify_ninja_target(
-            abs_build,
-            &ninja_path,
-            target,
-            expected_abs.as_deref(),
-            configuration,
-        );
+        return verify_ninja_target(abs_build, &ninja_path, target, expected_abs, configuration);
     }
     Ok(())
 }
@@ -129,12 +155,19 @@ fn verify_from_target_directories(
         )));
     };
     if let Some(expected_exe) = expected_abs {
-        let build_make = Path::new(target_dir_line).join("build.make");
+        let target_dir = resolve_build_artifact(abs_build, target_dir_line);
+        let build_make = target_dir.join("build.make");
         if build_make.is_file() {
             let make_text = fs::read_to_string(&build_make).map_err(|err| {
                 PortError::new(format!("cannot read {}: {err}", build_make.display()))
             })?;
-            return verify_build_make_artifact(abs_build, &make_text, target, expected_exe);
+            return verify_build_make_artifact(
+                abs_build,
+                &target_dir,
+                &make_text,
+                target,
+                expected_exe,
+            );
         }
         if let Some(ninja_path) = ninja_manifest_path(abs_build, configuration) {
             return verify_ninja_artifact_file(
@@ -155,11 +188,13 @@ fn verify_from_target_directories(
 
 fn verify_build_make_artifact(
     abs_build: &Path,
+    target_dir: &Path,
     make_text: &str,
     target: &str,
     expected_abs: &Path,
 ) -> Result<(), PortError> {
-    let build_marker = format!("CMakeFiles/{target}.dir/build");
+    let build_marker = build_make_marker(abs_build, target_dir, target);
+    let canon_build = canonical_key(abs_build);
     let mut phony_targets: Vec<String> = Vec::new();
     let mut recipe_targets: Vec<String> = Vec::new();
     let mut candidate_outputs: Vec<String> = Vec::new();
@@ -187,7 +222,10 @@ fn verify_build_make_artifact(
         }
         if let Some((lhs, rhs)) = split_make_rule_header(&line) {
             let lhs_words = split_make_words(lhs);
-            if lhs_words.iter().any(|word| word == &build_marker) {
+            if lhs_words
+                .iter()
+                .any(|word| same_target_token(&word.replace('\\', "/"), &build_marker))
+            {
                 candidate_outputs.extend(split_make_words(rhs));
             }
             current_rule_targets = lhs_words;
@@ -199,8 +237,8 @@ fn verify_build_make_artifact(
     let concrete_outputs: Vec<String> = candidate_outputs
         .into_iter()
         .filter(|out| {
-            !make_token_matches_any(abs_build, out, &phony_targets)
-                && make_token_matches_any(abs_build, out, &recipe_targets)
+            !make_token_matches_any(abs_build, &canon_build, out, &phony_targets)
+                && make_token_matches_any(abs_build, &canon_build, out, &recipe_targets)
         })
         .collect();
     if concrete_outputs.is_empty() {
@@ -220,6 +258,28 @@ fn verify_build_make_artifact(
         concrete_outputs.join(", "),
         expected_abs.display()
     )))
+}
+
+fn build_make_marker(abs_build: &Path, target_dir: &Path, target: &str) -> String {
+    let norm_build = normalize(abs_build);
+    let norm_dir = normalize(target_dir);
+    if let Ok(rel) = norm_dir.strip_prefix(&norm_build) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return format!("{rel_str}/build");
+        }
+    }
+    if let (Ok(canon_build), Ok(canon_dir)) = (
+        dunce::canonicalize(abs_build),
+        dunce::canonicalize(target_dir),
+    ) && let Ok(rel) = canon_dir.strip_prefix(&canon_build)
+    {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return format!("{rel_str}/build");
+        }
+    }
+    format!("CMakeFiles/{target}.dir/build")
 }
 
 fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
@@ -254,7 +314,7 @@ fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
                 i + 1
             };
             let lhs = line[..i].trim();
-            if lhs.is_empty() || lhs.starts_with('.') {
+            if lhs.is_empty() || MAKE_SPECIAL_TARGETS.contains(&lhs) {
                 return None;
             }
             return Some((lhs, &line[rhs_start..]));
@@ -264,12 +324,35 @@ fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn make_token_matches_any(abs_build: &Path, candidate: &str, list: &[String]) -> bool {
-    let candidate_abs = resolve_build_artifact(abs_build, candidate);
+fn make_token_matches_any(
+    abs_build: &Path,
+    canon_build: &Path,
+    candidate: &str,
+    list: &[String],
+) -> bool {
+    let candidate_lex = lexical_build_path(abs_build, canon_build, candidate);
     list.iter().any(|item| {
         same_target_token(&item.replace('\\', "/"), &candidate.replace('\\', "/"))
-            || artifact_matches_abs(abs_build, item, &candidate_abs)
+            || paths_match_executable(
+                &lexical_build_path(abs_build, canon_build, item),
+                &candidate_lex,
+            )
     })
+}
+
+fn lexical_build_path(abs_build: &Path, canon_build: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        let norm = normalize(path);
+        let norm_build = normalize(abs_build);
+        if let Ok(rel) = norm.strip_prefix(&norm_build) {
+            normalize(&canon_build.join(rel))
+        } else {
+            norm
+        }
+    } else {
+        normalize(&canon_build.join(path))
+    }
 }
 
 fn resolve_build_artifact(abs_build: &Path, raw: &str) -> PathBuf {
@@ -361,7 +444,13 @@ fn verify_makefile_target(
             let make_text = fs::read_to_string(&build_make).map_err(|err| {
                 PortError::new(format!("cannot read {}: {err}", build_make.display()))
             })?;
-            return verify_build_make_artifact(abs_build, &make_text, target, expected_exe);
+            return verify_build_make_artifact(
+                abs_build,
+                &target_dir,
+                &make_text,
+                target,
+                expected_exe,
+            );
         }
         return Err(PortError::new(format!(
             "cannot verify that CMake target {target:?} produces mapped executable {}",
@@ -584,13 +673,15 @@ fn verify_ninja_artifact_edges(
     configuration: Option<&str>,
 ) -> Result<(), PortError> {
     const MAX_ALIAS_DEPTH: usize = 8;
+    let canon_build = canonical_key(abs_build);
     let mut queue: VecDeque<(String, usize)> = VecDeque::new();
     let mut visited = BTreeSet::new();
+    visited.insert(ninja_lexical_node_key(abs_build, &canon_build, target));
     queue.push_back((target.to_owned(), 0));
-    visited.insert(target.to_owned());
     if let Some(cfg) = configuration {
         let qualified = format!("{target}:{cfg}");
-        if visited.insert(qualified.clone()) {
+        let qkey = ninja_lexical_node_key(abs_build, &canon_build, &qualified);
+        if visited.insert(qkey) {
             queue.push_back((qualified, 0));
         }
     }
@@ -603,13 +694,14 @@ fn verify_ninja_artifact_edges(
             if !edge
                 .outputs
                 .iter()
-                .any(|out| ninja_edge_output_matches_node(abs_build, out, &node))
+                .any(|out| ninja_edge_output_matches_node(abs_build, &canon_build, out, &node))
             {
                 continue;
             }
             if edge.rule == "phony" {
                 for dep in &edge.inputs {
-                    if depth < MAX_ALIAS_DEPTH && visited.insert(dep.clone()) {
+                    let dep_key = ninja_lexical_node_key(abs_build, &canon_build, dep);
+                    if depth < MAX_ALIAS_DEPTH && visited.insert(dep_key) {
                         queue.push_back((dep.clone(), depth + 1));
                     }
                 }
@@ -637,17 +729,51 @@ fn verify_ninja_artifact_edges(
     )))
 }
 
-fn ninja_edge_output_matches_node(abs_build: &Path, out: &str, node: &str) -> bool {
+fn ninja_edge_output_matches_node(
+    abs_build: &Path,
+    canon_build: &Path,
+    out: &str,
+    node: &str,
+) -> bool {
     let out_norm = out.replace('\\', "/");
     let node_norm = node.replace('\\', "/");
     if same_target_token(&out_norm, &node_norm) {
         return true;
     }
-    if node.contains(':') && !Path::new(node).is_absolute() {
+    if is_config_qualified_node(&node_norm) || is_config_qualified_node(&out_norm) {
         return false;
     }
-    let node_abs = resolve_build_artifact(abs_build, node);
-    artifact_matches_abs(abs_build, out, &node_abs)
+    let out_lex = lexical_build_path(abs_build, canon_build, out);
+    let node_lex = lexical_build_path(abs_build, canon_build, node);
+    paths_match_executable(&out_lex, &node_lex)
+}
+
+fn ninja_lexical_node_key(abs_build: &Path, canon_build: &Path, raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    if is_config_qualified_node(&norm) {
+        return if cfg!(windows) {
+            norm.to_ascii_lowercase()
+        } else {
+            norm
+        };
+    }
+    let lex = lexical_build_path(abs_build, canon_build, raw)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if cfg!(windows) {
+        lex.to_ascii_lowercase()
+    } else {
+        lex
+    }
+}
+
+fn is_config_qualified_node(norm: &str) -> bool {
+    norm.contains(':') && !Path::new(norm).is_absolute() && !has_drive_prefix(norm)
+}
+
+fn has_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 fn artifact_matches_abs(abs_build: &Path, raw_output: &str, expected_abs: &Path) -> bool {
@@ -832,11 +958,14 @@ pub(crate) fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, Por
 }
 
 /// Verifies every selected test is present in the filtered CTest plan with a non-empty command,
-/// matches any declared `executable`, and that CTest's filtered plan adds no unmapped extra tests
-/// (such as `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
+/// proves the mapped build target produces the registered executable (both when `executable` is
+/// explicitly configured and when omitted), and ensures CTest's filtered plan adds no unmapped
+/// extra tests (such as `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
 pub(crate) fn verify_registrations(
     project_root: &Path,
+    abs_build: &Path,
     cfg: &CppConfig,
+    configuration: Option<&str>,
     targets: &[String],
     planned: &[RegisteredTest],
 ) -> Result<Vec<String>, PortError> {
@@ -864,8 +993,30 @@ pub(crate) fn verify_registrations(
                     "ctest registration {name:?} has no executable command"
                 ))
             })?;
-        if let Some(expected_rel) = expected_executable(cfg, name) {
-            verify_executable_path(project_root, name, exe, expected_rel)?;
+        let mapping = mapping_for_test_name(cfg, name)?;
+        if let Some(expected_rel) = mapping.executable.as_deref() {
+            verify_executable_path(
+                project_root,
+                abs_build,
+                reg.working_directory.as_deref(),
+                name,
+                exe,
+                expected_rel,
+            )?;
+        } else {
+            let candidate_abs = resolve_registered_artifact(
+                abs_build,
+                reg.working_directory.as_deref(),
+                name,
+                &mapping.target,
+                exe,
+            )?;
+            verify_configured_build_target_abs(
+                abs_build,
+                &mapping.target,
+                Some(&candidate_abs),
+                configuration,
+            )?;
         }
     }
     Ok(unique)
@@ -887,13 +1038,36 @@ fn find_unique_registration<'a>(
     Ok(first)
 }
 
+fn resolve_registered_artifact(
+    abs_build: &Path,
+    working_dir: Option<&Path>,
+    name: &str,
+    target: &str,
+    registered_exe: &str,
+) -> Result<PathBuf, PortError> {
+    let raw = Path::new(registered_exe);
+    if raw.is_absolute() || has_drive_prefix(registered_exe) {
+        return Ok(normalize(raw));
+    }
+    if registered_exe.contains(['/', '\\']) {
+        let base = working_dir.unwrap_or(abs_build);
+        return Ok(normalize(&base.join(raw)));
+    }
+    Err(PortError::new(format!(
+        "ctest registration for {name:?} runs non-artifact command {registered_exe:?}; cannot verify CMake target {target:?} produces it"
+    )))
+}
+
 fn verify_executable_path(
     project_root: &Path,
+    abs_build: &Path,
+    working_dir: Option<&Path>,
     name: &str,
     registered_exe: &str,
     expected_rel: &Path,
 ) -> Result<(), PortError> {
-    let actual_path = resolve_against_root(project_root, Path::new(registered_exe));
+    let base = working_dir.unwrap_or(abs_build);
+    let actual_path = resolve_against_base(base, project_root, Path::new(registered_exe));
     let actual_key = canonical_key(&actual_path);
     let expected_abs = project_root.join(expected_rel);
     if actual_key == canonical_key(&expected_abs) {
@@ -911,11 +1085,16 @@ fn verify_executable_path(
     )))
 }
 
-fn resolve_against_root(root: &Path, path: &Path) -> PathBuf {
+fn resolve_against_base(base: &Path, fallback_root: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
-        root.join(path)
+        let from_base = base.join(path);
+        if from_base.exists() {
+            from_base
+        } else {
+            fallback_root.join(path)
+        }
     }
 }
 
@@ -1058,18 +1237,29 @@ mod tests {
             RegisteredTest {
                 name: "FixtureSetup".into(),
                 command: vec![exe.to_string_lossy().into_owned()],
+                working_directory: None,
             },
             RegisteredTest {
                 name: "CaseC".into(),
                 command: vec![exe.to_string_lossy().into_owned()],
+                working_directory: None,
             },
             RegisteredTest {
                 name: "FixtureCleanup".into(),
                 command: vec![exe.to_string_lossy().into_owned()],
+                working_directory: None,
             },
         ];
 
-        let err = verify_registrations(&proj, &cfg, &["CaseC".into()], &planned).unwrap_err();
+        let err = verify_registrations(
+            &proj,
+            &proj.join("build"),
+            &cfg,
+            None,
+            &["CaseC".into()],
+            &planned,
+        )
+        .unwrap_err();
         let _ = fs::remove_dir_all(&proj);
 
         assert!(err.message().contains("FixtureSetup"));

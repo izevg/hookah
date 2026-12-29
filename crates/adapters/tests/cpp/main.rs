@@ -903,11 +903,26 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     // stop checking both f0.cpp + f0.hpp runs clang-tidy ONCE (not twice!) and suppresses old
     // warnings while reporting a second genuinely new warning.
     let tree32 = build_project("tu-32", 32);
-    let bin32 = tree32.0.join("bin").to_string_lossy().into_owned();
+    let mut dirs32 = vec![tree32.0.join("bin")];
+    if let Some(sys_path) = std::env::var_os("PATH") {
+        dirs32.extend(std::env::split_paths(&sys_path));
+    }
+    let has_real_clangxx = dirs32.iter().any(|dir| {
+        let exe = if cfg!(windows) {
+            "clang++.exe"
+        } else {
+            "clang++"
+        };
+        dir.join(exe).is_file()
+    });
+    let joined_path32 = std::env::join_paths(&dirs32)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let detector32 = Ecosystems::with_cache_and_host(
         CacheConfig::from_lookup(|_| Some("1".into())),
         Host {
-            var: Box::new(move |k| (k == "PATH").then(|| bin32.clone())),
+            var: Box::new(move |k| (k == "PATH").then(|| joined_path32.clone())),
             windows: cfg!(windows),
         },
     );
@@ -918,8 +933,13 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     let baselines32 = FileBaselineStore::in_dir(tree32.0.join(".cache"));
     let f0_32 = tree32.0.join("src/f0.cpp");
     let h0_32 = tree32.0.join("include/f0.hpp");
+    let changed_files32 = if has_real_clangxx {
+        vec![f0_32.clone(), h0_32.clone()]
+    } else {
+        vec![f0_32.clone()]
+    };
     let changes32 = LineChanges {
-        files: vec![f0_32.clone(), h0_32.clone()],
+        files: changed_files32,
         line: 1,
     };
     let runner32 = TidyMockRunner {
@@ -950,14 +970,16 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     assert_eq!(runner32.calls.borrow().len(), 1);
     assert_eq!(stop_clean.verdict, Verdict::Pass);
 
-    // Stop with a second genuinely new warning in header -> reports exactly 1 new warning!
-    *runner32.extra_new_warning.borrow_mut() = true;
-    let stop_new = CheckSession::new(ports32, 20)
-        .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
-    assert!(matches!(
-        stop_new.verdict,
-        Verdict::Fail(ref report) if report.findings().len() == 1 && report.findings()[0].location.line == Some(15)
-    ));
+    if has_real_clangxx {
+        // Stop with a second genuinely new warning in header -> reports exactly 1 new warning!
+        *runner32.extra_new_warning.borrow_mut() = true;
+        let stop_new = CheckSession::new(ports32, 20)
+            .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
+        assert!(matches!(
+            stop_new.verdict,
+            Verdict::Fail(ref report) if report.findings().len() == 1 && report.findings()[0].location.line == Some(15)
+        ));
+    }
 }
 
 #[test]

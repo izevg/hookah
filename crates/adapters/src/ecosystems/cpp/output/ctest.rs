@@ -31,6 +31,7 @@ pub(crate) const JUNIT_FLAG: &str = "--output-junit";
 pub(crate) struct RegisteredTest {
     pub(crate) name: String,
     pub(crate) command: Vec<String>,
+    pub(crate) working_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +44,15 @@ struct RawRegisteredTest {
     name: String,
     #[serde(default)]
     command: Vec<String>,
+    #[serde(default)]
+    properties: Vec<RawTestProperty>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTestProperty {
+    name: String,
+    #[serde(default)]
+    value: serde_json::Value,
 }
 
 /// Decodes `ctest --show-only=json-v1` stdout into registered tests.
@@ -55,9 +65,19 @@ pub(crate) fn decode_show_only_json(stdout: &str) -> Result<Vec<RegisteredTest>,
     Ok(doc
         .tests
         .into_iter()
-        .map(|item| RegisteredTest {
-            name: item.name,
-            command: item.command,
+        .map(|item| {
+            let working_directory = item
+                .properties
+                .into_iter()
+                .find(|prop| prop.name == "WORKING_DIRECTORY")
+                .and_then(|prop| prop.value.as_str().map(str::trim).map(str::to_owned))
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from);
+            RegisteredTest {
+                name: item.name,
+                command: item.command,
+                working_directory,
+            }
         })
         .collect())
 }

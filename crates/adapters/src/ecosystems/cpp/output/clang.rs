@@ -79,24 +79,39 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
     aliases: Option<&TargetAliasCache>,
 ) -> Result<ParseOutcome, PortError> {
     let run_ctx = build_run_context(project, tool, aliases);
-    let findings = extract_diagnostics(project, &tool.command.cwd, tool.kind, output, &run_ctx);
+    let extracted =
+        extract_diagnostics_with_stats(project, &tool.command.cwd, tool.kind, output, &run_ctx);
     if tool.name == "clang-tidy"
         && let Some(skip_msg) = tidy_skipped_command_line(output)
     {
         let reason = format!("clang-tidy: {skip_msg}");
-        if findings.is_empty() {
+        if extracted.findings.is_empty() {
             return Err(PortError::new(reason));
         }
         return Ok(ParseOutcome {
-            findings,
+            findings: extracted.findings,
             incomplete: Some(reason),
         });
     }
-    if findings.is_empty() && output.exit_code != Some(0) {
-        return Err(PortError::new(compact_tool_error(&tool.name, output)));
+    if output.exit_code != Some(0) {
+        let has_retained_error = extracted
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Error);
+        let exit_explained = has_retained_error || extracted.excluded_promoted_errors > 0;
+        if !exit_explained {
+            let reason = compact_tool_error(&tool.name, output);
+            if extracted.findings.is_empty() {
+                return Err(PortError::new(reason));
+            }
+            return Ok(ParseOutcome {
+                findings: extracted.findings,
+                incomplete: Some(reason),
+            });
+        }
     }
     Ok(ParseOutcome {
-        findings,
+        findings: extracted.findings,
         incomplete: None,
     })
 }
@@ -142,6 +157,17 @@ fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
     None
 }
 
+struct ExtractedDiagnostics {
+    findings: Vec<Finding>,
+    excluded_promoted_errors: usize,
+}
+
+enum ParsedDiagnostic {
+    Finding(Finding),
+    ExcludedPromotedWarning,
+    Ignored,
+}
+
 fn extract_diagnostics(
     project: &Project,
     cwd: &Path,
@@ -149,17 +175,42 @@ fn extract_diagnostics(
     output: &ProcessOutput,
     run_ctx: &TargetRunContext,
 ) -> Vec<Finding> {
+    extract_diagnostics_with_stats(project, cwd, kind, output, run_ctx).findings
+}
+
+fn extract_diagnostics_with_stats(
+    project: &Project,
+    cwd: &Path,
+    kind: CheckKind,
+    output: &ProcessOutput,
+    run_ctx: &TargetRunContext,
+) -> ExtractedDiagnostics {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     let mut findings = Vec::new();
+    let mut excluded_promoted_errors = 0usize;
     for line in stderr.lines().chain(stdout.lines()) {
-        if let Some(finding) = parse_diagnostic_line(line, &project.root, cwd, kind, run_ctx)
-            && !findings.contains(&finding)
-        {
-            findings.push(finding);
+        match parse_diagnostic_line(line, &project.root, cwd, kind, run_ctx) {
+            ParsedDiagnostic::Finding(finding) => {
+                if !findings.contains(&finding) {
+                    findings.push(finding);
+                }
+            }
+            ParsedDiagnostic::ExcludedPromotedWarning => {
+                excluded_promoted_errors += 1;
+            }
+            ParsedDiagnostic::Ignored => {}
         }
     }
-    findings
+    ExtractedDiagnostics {
+        findings,
+        excluded_promoted_errors,
+    }
+}
+
+fn is_promoted_tidy_warning(severity: Severity, rule: Option<&str>) -> bool {
+    severity == Severity::Error
+        && rule.is_some_and(|r| r == "-warnings-as-errors" || r.ends_with(",-warnings-as-errors"))
 }
 
 fn parse_diagnostic_line(
@@ -168,31 +219,34 @@ fn parse_diagnostic_line(
     cwd: &Path,
     kind: CheckKind,
     run_ctx: &TargetRunContext,
-) -> Option<Finding> {
+) -> ParsedDiagnostic {
     if is_non_diagnostic_line(line) {
-        return None;
+        return ParsedDiagnostic::Ignored;
     }
-    let (prefix, diag_sev, rest) = split_severity(line)?;
+    let Some((prefix, diag_sev, rest)) = split_severity(line) else {
+        return ParsedDiagnostic::Ignored;
+    };
     let severity = match diag_sev {
         DiagSeverity::Error => Severity::Error,
         DiagSeverity::Warning => Severity::Warning,
-        DiagSeverity::Note => return None,
+        DiagSeverity::Note => return ParsedDiagnostic::Ignored,
     };
-    let (raw_path, line_num, col_num) = split_location(prefix)?;
+    let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
+        return ParsedDiagnostic::Ignored;
+    };
     let (message, rule) = split_rule(rest);
     if message.is_empty() {
-        return None;
+        return ParsedDiagnostic::Ignored;
     }
-    if run_ctx.filter_mode == TidyHeaderFilterMode::OnlyCoveredAndTu {
-        let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
-        let diag_key = canonical_key(&abs_diag);
-        if !run_ctx
-            .aliases
-            .iter()
-            .any(|(alias_key, _)| *alias_key == diag_key)
-        {
-            return None;
-        }
+    if let Some(filtered) = filter_by_header_mode(
+        project_root,
+        cwd,
+        raw_path,
+        severity,
+        rule.as_deref(),
+        run_ctx,
+    ) {
+        return filtered;
     }
     let rel_path = resolve_diag_path(project_root, cwd, raw_path, &run_ctx.aliases);
     let location = match col_num {
@@ -203,7 +257,35 @@ fn parse_diagnostic_line(
     if let Some(rule_id) = rule {
         finding = finding.with_rule(rule_id);
     }
-    Some(finding)
+    ParsedDiagnostic::Finding(finding)
+}
+
+fn filter_by_header_mode(
+    project_root: &Path,
+    cwd: &Path,
+    raw_path: &str,
+    severity: Severity,
+    rule: Option<&str>,
+    run_ctx: &TargetRunContext,
+) -> Option<ParsedDiagnostic> {
+    if run_ctx.filter_mode != TidyHeaderFilterMode::OnlyCoveredAndTu {
+        return None;
+    }
+    let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
+    let diag_key = canonical_key(&abs_diag);
+    if run_ctx
+        .aliases
+        .iter()
+        .any(|(alias_key, _)| *alias_key == diag_key)
+    {
+        return None;
+    }
+    if is_promoted_tidy_warning(severity, rule) {
+        return Some(ParsedDiagnostic::ExcludedPromotedWarning);
+    }
+    // Genuine compiler errors (e.g. [clang-diagnostic-error], fatal errors, or -Werror)
+    // are never dropped under OnlyCoveredAndTu.
+    (severity == Severity::Warning).then_some(ParsedDiagnostic::Ignored)
 }
 
 fn is_non_diagnostic_line(line: &str) -> bool {
@@ -630,5 +712,81 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Compile command not found"))
         );
+    }
+
+    #[test]
+    fn only_covered_keeps_compiler_errors_excludes_promoted_warnings_and_validates_nonzero_exit() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tu = abs("/ws/proj/a.cpp");
+        let tidy = Tool {
+            name: "clang-tidy".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new(
+                "clang-tidy",
+                vec![Arg::Literal(tu.to_string_lossy().into_owned())],
+                &proj.root,
+                Duration::from_secs(30),
+            ),
+        };
+        let aliases = TargetAliasCache::default();
+        aliases.record(
+            &proj.root,
+            &tu,
+            &["a.hpp".into()],
+            TidyHeaderFilterMode::OnlyCoveredAndTu,
+        );
+
+        // 1. Genuine compiler error in other.hpp MUST survive OnlyCoveredAndTu.
+        let compiler_err = ProcessOutput {
+            exit_code: Some(1),
+            stdout: rooted(concat!(
+                "/ws/proj/a.hpp:1:19: warning: use nullptr [modernize-use-nullptr]\n",
+                "/ws/proj/other.hpp:1:19: error: no member named 'value' in 'A' [clang-diagnostic-error]\n",
+            )),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        let res_err =
+            parse_clang_diagnostics_with_coverage(&proj, &tidy, &compiler_err, Some(&aliases))
+                .unwrap();
+        assert_eq!(res_err.incomplete, None);
+        assert!(res_err.findings.iter().any(|f| {
+            f.location == Location::at("other.hpp", 1, 19)
+                && f.severity == Severity::Error
+                && f.rule.as_deref() == Some("clang-diagnostic-error")
+        }));
+
+        // 2. Unrelated promoted warning (-warnings-as-errors) is excluded and explains exit 1.
+        let promoted_only = ProcessOutput {
+            exit_code: Some(1),
+            stdout: rooted(
+                "/ws/proj/other.hpp:1:19: error: use nullptr [modernize-use-nullptr,-warnings-as-errors]\n",
+            ),
+            stderr: "1 warning generated.\n1 warning treated as error\n".into(),
+            timed_out: false,
+        };
+        let res_promoted =
+            parse_clang_diagnostics_with_coverage(&proj, &tidy, &promoted_only, Some(&aliases))
+                .unwrap();
+        assert!(res_promoted.findings.is_empty());
+        assert_eq!(res_promoted.incomplete, None);
+
+        // 3. Non-zero exit with only a retained warning and no error or excluded promoted warning
+        //    must flag incomplete coverage rather than silently passing.
+        let unexplained_nonzero = ProcessOutput {
+            exit_code: Some(1),
+            stdout: rooted("/ws/proj/a.hpp:1:19: warning: use nullptr [modernize-use-nullptr]\n"),
+            stderr: "LLVM ERROR: fatal failure\n".into(),
+            timed_out: false,
+        };
+        let res_unexplained = parse_clang_diagnostics_with_coverage(
+            &proj,
+            &tidy,
+            &unexplained_nonzero,
+            Some(&aliases),
+        )
+        .unwrap();
+        assert_eq!(res_unexplained.findings.len(), 1);
+        assert!(res_unexplained.incomplete.is_some());
     }
 }

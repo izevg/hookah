@@ -266,11 +266,27 @@ pub(crate) fn unique_build_targets(mappings: &[&CppTestMapping]) -> Result<Vec<S
 }
 
 /// Returns the optional expected executable path declared for `test_name`, if any.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn expected_executable<'a>(cfg: &'a CppConfig, test_name: &str) -> Option<&'a Path> {
     cfg.test
         .iter()
         .find(|mapping| mapping.names.iter().any(|name| name == test_name))
         .and_then(|mapping| mapping.executable.as_deref())
+}
+
+/// Returns the owning `[[cpp.test]]` mapping for `test_name`.
+pub(crate) fn mapping_for_test_name<'a>(
+    cfg: &'a CppConfig,
+    test_name: &str,
+) -> Result<&'a CppTestMapping, PortError> {
+    cfg.test
+        .iter()
+        .find(|mapping| mapping.names.iter().any(|name| name == test_name))
+        .ok_or_else(|| {
+            PortError::new(format!(
+                "ctest target {test_name:?} is not declared in [[cpp.test]]"
+            ))
+        })
 }
 
 fn normalized_rel(path: &Path) -> String {

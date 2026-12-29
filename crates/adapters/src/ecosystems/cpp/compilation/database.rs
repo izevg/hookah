@@ -50,10 +50,17 @@ pub(crate) enum LookupResult<'a> {
     NotFound,
 }
 
+/// One database entry yielded during candidate discovery, preserving conflicting TUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandidateEntry<'a> {
+    Unique(&'a CompileEntry),
+    Ambiguous(&'a Path),
+}
+
 #[derive(Debug, Clone)]
 enum TuRecord {
     Unique(CompileEntry),
-    Ambiguous,
+    Ambiguous(PathBuf),
 }
 
 /// Indexed compilation database keyed by normalized TU path.
@@ -176,7 +183,7 @@ impl CompilationDatabase {
     pub(crate) fn lookup(&self, abs_file: &Path) -> LookupResult<'_> {
         match self.records.get(&canonical_key(abs_file)) {
             Some(TuRecord::Unique(entry)) => LookupResult::Unique(entry),
-            Some(TuRecord::Ambiguous) => LookupResult::Ambiguous,
+            Some(TuRecord::Ambiguous(_)) => LookupResult::Ambiguous,
             None => LookupResult::NotFound,
         }
     }
@@ -187,7 +194,18 @@ impl CompilationDatabase {
             .values()
             .filter_map(|record| match record {
                 TuRecord::Unique(entry) => Some(entry),
-                TuRecord::Ambiguous => None,
+                TuRecord::Ambiguous(_) => None,
+            })
+            .collect()
+    }
+
+    /// Returns all indexed TU records (including conflicting/ambiguous TUs) in deterministic order.
+    pub(crate) fn candidate_entries(&self) -> Vec<CandidateEntry<'_>> {
+        self.records
+            .values()
+            .map(|record| match record {
+                TuRecord::Unique(entry) => CandidateEntry::Unique(entry),
+                TuRecord::Ambiguous(path) => CandidateEntry::Ambiguous(path.as_path()),
             })
             .collect()
     }
@@ -243,7 +261,8 @@ fn insert_entry(records: &mut BTreeMap<PathBuf, TuRecord>, entry: CompileEntry) 
             records.insert(key, TuRecord::Unique(entry));
         }
         Some(TuRecord::Unique(existing)) if !same_effective_command(existing, &entry) => {
-            records.insert(key, TuRecord::Ambiguous);
+            let file_path = existing.file.clone();
+            records.insert(key, TuRecord::Ambiguous(file_path));
         }
         Some(_) => {}
     }

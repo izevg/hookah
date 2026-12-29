@@ -174,6 +174,15 @@ pub struct CppTestSection {
     /// Set when `executable` was present with a non-string TOML value.
     #[serde(skip)]
     pub executable_invalid: bool,
+    /// First selector parse failure on `sources` (wrong type or non-string element).
+    #[serde(skip)]
+    pub sources_invalid: Option<String>,
+    /// First selector parse failure on `test_sources` (wrong type or non-string element).
+    #[serde(skip)]
+    pub test_sources_invalid: Option<String>,
+    /// Usable safe relative paths recovered from a wrongly typed string selector for scoped skips.
+    #[serde(skip)]
+    pub fallback_sources: Vec<PathBuf>,
 }
 
 impl CppSection {
@@ -507,47 +516,17 @@ fn validate_test_mapping(
     source: &str,
     warnings: &mut Vec<String>,
 ) -> Result<CppTestMapping, InvalidCppTestMapping> {
-    let safe_sources = collect_safe_paths(&entry.sources);
-    let safe_test_sources = collect_safe_paths(&entry.test_sources);
-    let mut all_sources = safe_sources.clone();
-    all_sources.extend(safe_test_sources.iter().cloned());
+    let all_sources = collect_entry_safe_sources(&entry);
     let make_invalid = |reason: String| InvalidCppTestMapping {
         applies_to_all: all_sources.is_empty(),
         sources: all_sources.clone(),
         reason,
     };
 
-    if entry.target_invalid {
-        return Err(make_invalid("cpp.test.target must be a string".into()));
-    }
-    if entry.executable_invalid {
-        return Err(make_invalid("cpp.test.executable must be a string".into()));
-    }
-    let target = entry.target.unwrap_or_default();
-    if !is_safe_build_target(&target) {
-        let reason = format!("invalid cpp.test.target {target:?}");
-        warnings.push(format!("{source}: {reason}; skipping mapping"));
-        return Err(make_invalid(reason));
-    }
-    let executable = match entry.executable {
-        Some(raw) => {
-            let path = PathBuf::from(raw.trim());
-            if !is_safe_relative_path(&path) {
-                let reason = format!("invalid cpp.test.executable {raw:?}");
-                warnings.push(format!("{source}: {reason}; skipping mapping"));
-                return Err(make_invalid(reason));
-            }
-            Some(path)
-        }
-        None => None,
-    };
-    let sources = filter_safe_paths(entry.sources, "cpp.test.sources", source, warnings);
-    let test_sources = filter_safe_paths(
-        entry.test_sources,
-        "cpp.test.test_sources",
-        source,
-        warnings,
-    );
+    let target = validate_mapping_target(&entry, source, warnings).map_err(make_invalid)?;
+    let executable = validate_mapping_executable(&entry, source, warnings).map_err(make_invalid)?;
+    let (sources, test_sources) =
+        validate_mapping_selectors(&entry, &target, source, warnings).map_err(make_invalid)?;
     let names = filter_non_empty_names(entry.names, source, warnings);
     if names.is_empty() {
         let reason = format!("cpp.test entry for target {target:?} has no valid test names");
@@ -563,6 +542,89 @@ fn validate_test_mapping(
     })
 }
 
+fn collect_entry_safe_sources(entry: &CppTestSection) -> Vec<PathBuf> {
+    let mut all_sources = collect_safe_paths(&entry.sources);
+    all_sources.extend(collect_safe_paths(&entry.test_sources));
+    for extra in &entry.fallback_sources {
+        if !all_sources.contains(extra) {
+            all_sources.push(extra.clone());
+        }
+    }
+    all_sources
+}
+
+fn validate_mapping_target(
+    entry: &CppTestSection,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> Result<String, String> {
+    if entry.target_invalid {
+        return Err("cpp.test.target must be a string".into());
+    }
+    let target = entry.target.clone().unwrap_or_default();
+    if !is_safe_build_target(&target) {
+        let reason = format!("invalid cpp.test.target {target:?}");
+        warnings.push(format!("{source}: {reason}; skipping mapping"));
+        return Err(reason);
+    }
+    Ok(target)
+}
+
+fn validate_mapping_executable(
+    entry: &CppTestSection,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<PathBuf>, String> {
+    if entry.executable_invalid {
+        return Err("cpp.test.executable must be a string".into());
+    }
+    match &entry.executable {
+        Some(raw) => {
+            let path = PathBuf::from(raw.trim());
+            if !is_safe_relative_path(&path) {
+                let reason = format!("invalid cpp.test.executable {raw:?}");
+                warnings.push(format!("{source}: {reason}; skipping mapping"));
+                return Err(reason);
+            }
+            Ok(Some(path))
+        }
+        None => Ok(None),
+    }
+}
+
+fn validate_mapping_selectors(
+    entry: &CppTestSection,
+    target: &str,
+    source: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+    if let Some(reason) = entry
+        .sources_invalid
+        .as_ref()
+        .or(entry.test_sources_invalid.as_ref())
+    {
+        return Err(reason.clone());
+    }
+    let (sources, src_err) =
+        validate_selector_paths(&entry.sources, "cpp.test.sources", source, warnings);
+    let (test_sources, test_src_err) = validate_selector_paths(
+        &entry.test_sources,
+        "cpp.test.test_sources",
+        source,
+        warnings,
+    );
+    if let Some(reason) = src_err.or(test_src_err) {
+        return Err(reason);
+    }
+    if sources.is_empty() && test_sources.is_empty() {
+        let reason =
+            format!("cpp.test entry for target {target:?} has no valid sources or test_sources");
+        warnings.push(format!("{source}: {reason}; skipping mapping"));
+        return Err(reason);
+    }
+    Ok((sources, test_sources))
+}
+
 fn collect_safe_paths(raw_paths: &[String]) -> Vec<PathBuf> {
     raw_paths
         .iter()
@@ -571,24 +633,27 @@ fn collect_safe_paths(raw_paths: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn filter_safe_paths(
-    raw_paths: Vec<String>,
+fn validate_selector_paths(
+    raw_paths: &[String],
     field: &str,
     source: &str,
     warnings: &mut Vec<String>,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Option<String>) {
     let mut out = Vec::new();
+    let mut first_error = None;
     for raw in raw_paths {
         let path = PathBuf::from(raw.trim());
         if is_safe_relative_path(&path) {
             out.push(path);
         } else {
-            warnings.push(format!(
-                "{source}: invalid {field} path {raw:?}; ignoring it"
-            ));
+            let reason = format!("invalid {field} path {raw:?}");
+            warnings.push(format!("{source}: {reason}; skipping mapping"));
+            if first_error.is_none() {
+                first_error = Some(reason);
+            }
         }
     }
-    out
+    (out, first_error)
 }
 
 fn filter_non_empty_names(
@@ -706,6 +771,60 @@ fn read_test_sections(
     None
 }
 
+struct SelectorList {
+    raw: Vec<String>,
+    fallback_safe: Vec<PathBuf>,
+    error: Option<String>,
+}
+
+fn read_selector_list(
+    table: &dyn toml_edit::TableLike,
+    key: &str,
+    warnings: &mut Vec<String>,
+) -> SelectorList {
+    let Some(item) = table.get(key) else {
+        return SelectorList {
+            raw: Vec::new(),
+            fallback_safe: Vec::new(),
+            error: None,
+        };
+    };
+    let Some(array) = item.as_array() else {
+        let reason = format!("cpp.test.{key} must be an array of strings");
+        warnings.push(format!("{reason}; skipping mapping"));
+        let mut fallback_safe = Vec::new();
+        if let Some(single) = item.as_str() {
+            let path = PathBuf::from(single.trim());
+            if is_safe_relative_path(&path) {
+                fallback_safe.push(path);
+            }
+        }
+        return SelectorList {
+            raw: Vec::new(),
+            fallback_safe,
+            error: Some(reason),
+        };
+    };
+    let mut raw = Vec::new();
+    let mut error = None;
+    for value in array {
+        if let Some(text) = value.as_str() {
+            raw.push(text.to_owned());
+        } else {
+            let reason = format!("cpp.test.{key} entry must be a string");
+            warnings.push(format!("{reason}; skipping mapping"));
+            if error.is_none() {
+                error = Some(reason);
+            }
+        }
+    }
+    SelectorList {
+        raw,
+        fallback_safe: Vec::new(),
+        error,
+    }
+}
+
 fn read_one_test_section(
     entry: &dyn toml_edit::TableLike,
     warnings: &mut Vec<String>,
@@ -714,14 +833,21 @@ fn read_one_test_section(
         read_mapping_string(entry, "target", "cpp.test.target", warnings);
     let (executable, executable_invalid) =
         read_mapping_string(entry, "executable", "cpp.test.executable", warnings);
+    let sources = read_selector_list(entry, "sources", warnings);
+    let test_sources = read_selector_list(entry, "test_sources", warnings);
+    let mut fallback_sources = sources.fallback_safe;
+    fallback_sources.extend(test_sources.fallback_safe);
     CppTestSection {
-        sources: read_string_list(entry, "sources", warnings),
-        test_sources: read_string_list(entry, "test_sources", warnings),
+        sources: sources.raw,
+        test_sources: test_sources.raw,
         target,
         executable,
         names: read_string_list(entry, "names", warnings),
         target_invalid,
         executable_invalid,
+        sources_invalid: sources.error,
+        test_sources_invalid: test_sources.error,
+        fallback_sources,
     }
 }
 
@@ -836,7 +962,7 @@ target = "all"
 names = ["A"]
 
 [[cpp.test]]
-sources = ["src/good.cpp", "../escape.cpp"]
+sources = ["src/good.cpp"]
 test_sources = ["tests/good_test.cpp"]
 target = "good_unit"
 executable = "build/good_unit"
@@ -854,7 +980,63 @@ names = ["Good.Case", "  "]
         assert_eq!(cfg.test[0].target, "good_unit");
         assert_eq!(cfg.test[0].sources, vec![PathBuf::from("src/good.cpp")]);
         assert_eq!(cfg.test[0].names, vec!["Good.Case"]);
-        assert_eq!(warnings.len(), 8);
+        assert_eq!(warnings.len(), 7);
+    }
+
+    #[test]
+    fn invalid_selector_rejects_mapping_into_invalid_tests_with_scope_or_global_flag() {
+        let string_src = r#"
+[cpp]
+tests = "ctest"
+[[cpp.test]]
+sources = "a.cpp"
+target = "unit"
+names = ["Two"]
+"#;
+        let (cfg_str, warn_str) = parse_project_toml(string_src, ".hookah.toml");
+        assert!(cfg_str.test.is_empty());
+        assert_eq!(cfg_str.invalid_tests.len(), 1);
+        assert!(!cfg_str.invalid_tests[0].applies_to_all);
+        assert_eq!(
+            cfg_str.invalid_tests[0].sources,
+            vec![PathBuf::from("a.cpp")]
+        );
+        assert!(!warn_str.is_empty());
+
+        let traversal = r#"
+[cpp]
+tests = "ctest"
+[[cpp.test]]
+sources = ["../a.cpp"]
+target = "unit"
+names = ["Two"]
+"#;
+        let (cfg_trav, _) = parse_project_toml(traversal, ".hookah.toml");
+        assert!(cfg_trav.test.is_empty());
+        assert_eq!(cfg_trav.invalid_tests.len(), 1);
+        assert!(cfg_trav.invalid_tests[0].applies_to_all);
+        assert!(cfg_trav.invalid_tests[0].sources.is_empty());
+
+        let partial = r#"
+[cpp]
+tests = "ctest"
+[[cpp.test]]
+sources = ["src/good.cpp", "../escape.cpp"]
+test_sources = ["tests/good_test.cpp"]
+target = "good_unit"
+names = ["Good.Case"]
+"#;
+        let (cfg_part, _) = parse_project_toml(partial, ".hookah.toml");
+        assert!(cfg_part.test.is_empty());
+        assert_eq!(cfg_part.invalid_tests.len(), 1);
+        assert!(!cfg_part.invalid_tests[0].applies_to_all);
+        assert_eq!(
+            cfg_part.invalid_tests[0].sources,
+            vec![
+                PathBuf::from("src/good.cpp"),
+                PathBuf::from("tests/good_test.cpp")
+            ]
+        );
     }
 
     #[test]

@@ -283,7 +283,8 @@ pub(crate) fn finalize_tests_with_host(
         .first()
         .ok_or_else(|| PortError::new("missing ctest --show-only=json-v1 output"))?;
     let planned = decode_show_only_json(&inspect.stdout)?;
-    let verified = cmake::verify_registrations(&project.root, &cfg, targets, &planned)?;
+    let verified =
+        cmake::verify_registrations(&project.root, &abs_build, &cfg, config, targets, &planned)?;
     let regex = cmake::anchored_exact_regex(&verified);
     let junit_path = cmake::allocate_junit_path(&project.root)?;
     let finalized = cmake::run_command(

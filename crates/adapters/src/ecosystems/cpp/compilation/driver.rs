@@ -262,7 +262,7 @@ pub(crate) fn sanitize_syntax_args(
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, mut kept) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let (program, mut kept, _) = sanitize_base_args(directory, arguments, abs_tu)?;
     kept.push("-fsyntax-only".into());
     kept.push("-fno-color-diagnostics".into());
     kept.push("-fno-caret-diagnostics".into());
@@ -271,17 +271,22 @@ pub(crate) fn sanitize_syntax_args(
 }
 
 /// Filters `arguments` through the positive semantic allowlist for dependency discovery
-/// (`clang -M -MT hookah.o <abs_tu>`), never emitting side outputs on disk.
+/// (`clang -M -MT hookah.o <raw_input>`), preserving the original validated input spelling from
+/// the compilation database so relative include chains match `clang-tidy` verbatim while never
+/// emitting side outputs on disk.
 pub(crate) fn sanitize_dep_args(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, mut kept) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let (program, mut kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
     kept.push("-M".into());
     kept.push("-MT".into());
     kept.push("hookah.o".into());
-    kept.push(abs_tu.to_string_lossy().into_owned());
+    if raw_input.starts_with('-') {
+        kept.push("--".into());
+    }
+    kept.push(raw_input);
     Some((program, kept))
 }
 
@@ -289,7 +294,7 @@ fn sanitize_base_args(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, String)> {
     let (program, rest) = arguments.split_first()?;
     if !is_clang_driver(program) || has_unsafe_flags(arguments) {
         return None;
@@ -304,7 +309,7 @@ fn sanitize_base_args(
     if canonical_key(&resolved_input) != canonical_key(abs_tu) {
         return None;
     }
-    Some((program.clone(), filter.kept))
+    Some((program.clone(), filter.kept, raw_input))
 }
 
 #[derive(Default)]

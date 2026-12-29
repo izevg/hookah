@@ -814,11 +814,15 @@ generator or missing/mismatched active build graph reports incomplete coverage r
 unverified CTest binaries. Before executing CTest, Hookah runs prerequisite steps in order:
 
 1. Verify `CMakeCache.txt` ownership, supported generator, and active target-to-artifact rules
-   (`CMakeFiles/Makefile2` + `build.make` for `Unix Makefiles`, or `build.ninja` /
-   `build-<config>.ninja` for Ninja generators).
+   (`CMakeFiles/Makefile2` `/rule` -> `/all` -> `build.make` dispatch for `Unix Makefiles`, or
+   `build.ninja` / `build-<config>.ninja` for Ninja generators).
 2. Build each distinct mapped CMake target (`cmake --build <build_dir> --target <target>`).
 3. Re-list registered tests with CTest after the build succeeds, re-verify the active build graph
-   and per-object/executable freshness, and confirm the mapped names.
+   and generator-specific post-build freshness (`Unix Makefiles` target-closure object, object
+   library, archive, and executable timestamps; `Ninja` and `Ninja Multi-Config` active graph
+   compile/runtime edges and `ninja -t deps` dependency freshness), and confirm the mapped names.
+   When the build graph or freshness cannot be proved, Hookah reports incomplete coverage rather
+   than running a stale or unverified test executable.
 4. Run only the verified exact test names through CTest.
 
 If a build, graph verification, freshness check, or inspection step fails, Hookah records a `test`

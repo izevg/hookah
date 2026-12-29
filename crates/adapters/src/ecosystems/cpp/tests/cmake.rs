@@ -1,20 +1,22 @@
 //! CMake build directory ownership checks, generator target validation, command builders, regex
 //! escaping, and filtered CTest registration verification for the ordered barrier.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::CheckRunner;
 use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, Tool};
 
 use crate::config::cpp::{CppConfig, is_safe_build_target, is_safe_relative_path};
-use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
 use crate::ecosystems::cpp::compilation::headers::escape_regex;
 use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
 use crate::ecosystems::output::normalize;
+use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::mapping::mapping_for_test_name;
@@ -191,8 +193,18 @@ fn verify_unix_makefiles_target(
 }
 
 struct Makefile2 {
-    deps: BTreeMap<String, Vec<String>>,
-    recipes: BTreeMap<String, Vec<String>>,
+    deps: HashMap<String, Vec<String>>,
+    recipes: HashMap<String, Vec<String>>,
+}
+
+fn make_target_lookup_key(token: &str) -> String {
+    let norm = token.replace('\\', "/");
+    if cfg!(windows) {
+        let lower = norm.to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    } else {
+        norm
+    }
 }
 
 fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
@@ -205,8 +217,8 @@ fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
     }
     let text = fs::read_to_string(&mf2_path)
         .map_err(|err| PortError::new(format!("cannot read {}: {err}", mf2_path.display())))?;
-    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut recipes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut recipes: HashMap<String, Vec<String>> = HashMap::new();
     let mut current_targets: Vec<String> = Vec::new();
     for line in join_make_continuations(&text) {
         if line.starts_with('\t') {
@@ -218,19 +230,22 @@ fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
             }
             continue;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some((lhs, rhs)) = split_make_rule_header(&line) {
-            let lhs_words = split_make_words(lhs);
+            let lhs_keys: Vec<String> = split_make_words(lhs)
+                .into_iter()
+                .map(|tok| make_target_lookup_key(&tok))
+                .collect();
             let rhs_words = split_make_words(rhs);
-            for rule_target in &lhs_words {
+            for rule_target in &lhs_keys {
                 deps.entry(rule_target.clone())
                     .or_default()
                     .extend(rhs_words.iter().cloned());
             }
-            current_targets = lhs_words;
+            current_targets = lhs_keys;
         } else {
             current_targets.clear();
         }
@@ -243,41 +258,139 @@ fn resolve_makefile2_target_dir(
     mf2: &Makefile2,
     target: &str,
 ) -> Result<(String, PathBuf), PortError> {
-    let target_norm = target.replace('\\', "/");
-    let rule_prereqs: Vec<String> = mf2
-        .deps
-        .iter()
-        .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &target_norm))
-        .flat_map(|(_, prereqs)| prereqs.iter().cloned())
-        .collect();
+    let target_key = make_target_lookup_key(target);
+    let Some(rule_prereqs) = mf2.deps.get(&target_key) else {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} has no verifiable active build.make dispatch in CMakeFiles/Makefile2 at {}",
+            abs_build.display()
+        )));
+    };
+    let mut rule_dirs: Vec<String> = Vec::new();
     for prereq in rule_prereqs {
         let norm_prereq = prereq.replace('\\', "/");
         let Some(dir_token) = norm_prereq.strip_suffix("/rule") else {
             continue;
         };
-        if verify_makefile2_all_dispatch(abs_build, mf2, dir_token) {
-            let target_dir = resolve_build_artifact(abs_build, dir_token);
-            return Ok((dir_token.to_owned(), target_dir));
+        if !rule_dirs.iter().any(|existing| existing == dir_token) {
+            rule_dirs.push(dir_token.to_owned());
         }
     }
-    Err(PortError::new(format!(
-        "CMake target {target:?} has no verifiable active build.make dispatch in CMakeFiles/Makefile2 at {}",
-        abs_build.display()
-    )))
+    if rule_dirs.len() != 1 {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} has missing or conflicting /rule dispatch in CMakeFiles/Makefile2 at {}",
+            abs_build.display()
+        )));
+    }
+    let dir_token = &rule_dirs[0];
+    if !verify_makefile2_rule_dispatch(mf2, dir_token) {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} rule {dir_token}/rule does not dispatch CMakeFiles/Makefile2 {dir_token}/all"
+        )));
+    }
+    if !verify_makefile2_all_dispatch(abs_build, mf2, dir_token) {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} has no verifiable active build.make dispatch in CMakeFiles/Makefile2 at {}",
+            abs_build.display()
+        )));
+    }
+    let target_dir = resolve_build_artifact(abs_build, dir_token);
+    Ok((dir_token.clone(), target_dir))
+}
+
+fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
+    let rule_key = make_target_lookup_key(&format!("{dir_token}/rule"));
+    let Some(lines) = mf2.recipes.get(&rule_key) else {
+        return false;
+    };
+    let expected_all = format!("{dir_token}/all");
+    let mut saw_expected = false;
+    for recipe in lines {
+        let tokens = split_recipe_tokens(recipe);
+        if !recipe_is_recursive_make(&tokens) {
+            continue;
+        }
+        let Some((manifest, goals)) = parse_recursive_make_invocation(&tokens) else {
+            return false;
+        };
+        if !same_target_token(&manifest.replace('\\', "/"), "CMakeFiles/Makefile2") {
+            return false;
+        }
+        if goals.len() != 1 || !same_target_token(&goals[0].replace('\\', "/"), &expected_all) {
+            return false;
+        }
+        saw_expected = true;
+    }
+    saw_expected
+}
+
+fn recipe_is_recursive_make(tokens: &[String]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let stripped = first.trim_start_matches(['@', '-', '+']);
+    if matches!(stripped, "$(MAKE)" | "${MAKE}") {
+        return true;
+    }
+    let base = stripped.rsplit(['/', '\\']).next().unwrap_or(stripped);
+    let lower = base.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "make" | "make.exe" | "gmake" | "gmake.exe" | "mingw32-make" | "mingw32-make.exe"
+    )
+}
+
+fn parse_recursive_make_invocation(tokens: &[String]) -> Option<(String, Vec<String>)> {
+    let mut manifest: Option<String> = None;
+    let mut goals = Vec::new();
+    let mut idx = 1usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "-f" || tok == "--file" || tok == "--makefile" {
+            let next = tokens.get(idx + 1)?;
+            if manifest.is_some() {
+                return None;
+            }
+            manifest = Some(next.clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("-f")
+            && !rest.is_empty()
+        {
+            if manifest.is_some() {
+                return None;
+            }
+            manifest = Some(rest.to_owned());
+            idx += 1;
+            continue;
+        }
+        if matches!(tok, "-C" | "-I" | "-j" | "-l" | "-o" | "-W") {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-')
+            || tok.starts_with("$(")
+            || tok.starts_with("${")
+            || tok.contains('=')
+        {
+            idx += 1;
+            continue;
+        }
+        goals.push(tok.to_owned());
+        idx += 1;
+    }
+    Some((manifest?, goals))
 }
 
 fn verify_makefile2_all_dispatch(abs_build: &Path, mf2: &Makefile2, dir_token: &str) -> bool {
-    let all_key = format!("{dir_token}/all");
+    let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
     let expected_build_make = format!("{dir_token}/build.make");
     let expected_build_goal = format!("{dir_token}/build");
-    let has_recipe = mf2
-        .recipes
-        .iter()
-        .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &all_key))
-        .flat_map(|(_, lines)| lines.iter())
-        .any(|recipe| {
+    let has_recipe = mf2.recipes.get(&all_key).is_some_and(|lines| {
+        lines.iter().any(|recipe| {
             recipe_dispatches_build_make(recipe, &expected_build_make, &expected_build_goal)
-        });
+        })
+    });
     if !has_recipe {
         return false;
     }
@@ -551,6 +664,10 @@ fn join_make_continuations(text: &str) -> Vec<String> {
     lines
 }
 
+pub(crate) fn is_make_ascii_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
 fn split_make_words(rhs: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -559,12 +676,12 @@ fn split_make_words(rhs: &str) -> Vec<String> {
         if ch == '\\'
             && chars
                 .peek()
-                .is_some_and(|next| next.is_whitespace() || *next == '#')
+                .is_some_and(|next| is_make_ascii_whitespace(*next) || *next == '#')
         {
             if let Some(escaped) = chars.next() {
                 cur.push(escaped);
             }
-        } else if ch.is_whitespace() {
+        } else if is_make_ascii_whitespace(ch) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -631,15 +748,19 @@ fn verify_ninja_target(
 
 struct NinjaBuildEdge {
     outputs: Vec<String>,
+    implicit_outputs: Vec<String>,
     rule: String,
     inputs: Vec<String>,
+    implicit_inputs: Vec<String>,
+    order_only_inputs: Vec<String>,
+    has_depfile: bool,
 }
 
 fn load_ninja_build_edges(
     abs_build: &Path,
     ninja_path: &Path,
 ) -> Result<Vec<NinjaBuildEdge>, PortError> {
-    const MAX_NINJA_FILES: usize = 64;
+    const MAX_NINJA_FILES: usize = 4_096;
     let build_key = canonical_key(abs_build);
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -652,12 +773,14 @@ fn load_ninja_build_edges(
             .map_err(|err| PortError::new(format!("cannot read {}: {err}", path.display())))?;
         let includes = parse_ninja_manifest_into(&text, &mut edges);
         for inc in includes {
-            if visited.len() >= MAX_NINJA_FILES {
-                break;
-            }
             let resolved = resolve_build_artifact(abs_build, &inc);
             let key = canonical_key(&resolved);
             if key.starts_with(&build_key) && resolved.is_file() && visited.insert(key) {
+                if visited.len() > MAX_NINJA_FILES {
+                    return Err(PortError::new(format!(
+                        "Ninja build manifest include graph exceeds {MAX_NINJA_FILES} files; cannot verify build graph"
+                    )));
+                }
                 queue.push_back(resolved);
             }
         }
@@ -668,11 +791,23 @@ fn load_ninja_build_edges(
 fn parse_ninja_manifest_into(ninja_text: &str, edges: &mut Vec<NinjaBuildEdge>) -> Vec<String> {
     let mut includes = Vec::new();
     let mut lines = ninja_text.lines().peekable();
+    let mut in_build_edge = false;
     while let Some(raw_line) = lines.next() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if in_build_edge && (line.starts_with(' ') || line.starts_with('\t')) {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("DEP_FILE")
+                && rest.trim_start().starts_with('=')
+                && let Some(last) = edges.last_mut()
+            {
+                last.has_depfile = true;
+            }
+            continue;
+        }
         let is_build = line.starts_with("build ");
         let is_include = line.starts_with("include ") || line.starts_with("subninja ");
         if !is_build && !is_include {
+            in_build_edge = false;
             continue;
         }
         let mut stmt = line.to_owned();
@@ -687,13 +822,19 @@ fn parse_ninja_manifest_into(ninja_text: &str, edges: &mut Vec<NinjaBuildEdge>) 
         if is_build {
             if let Some(edge) = parse_one_ninja_edge(&stmt) {
                 edges.push(edge);
+                in_build_edge = true;
+            } else {
+                in_build_edge = false;
             }
-        } else if let Some(rest) = stmt
-            .strip_prefix("include ")
-            .or_else(|| stmt.strip_prefix("subninja "))
-            && let Some(path) = split_ninja_words(rest).into_iter().next()
-        {
-            includes.push(path);
+        } else {
+            in_build_edge = false;
+            if let Some(rest) = stmt
+                .strip_prefix("include ")
+                .or_else(|| stmt.strip_prefix("subninja "))
+                && let Some(path) = split_ninja_words(rest).into_iter().next()
+            {
+                includes.push(path);
+            }
         }
     }
     includes
@@ -707,20 +848,45 @@ fn ends_with_unescaped_dollar(line: &str) -> bool {
 fn parse_one_ninja_edge(stmt: &str) -> Option<NinjaBuildEdge> {
     let rest = stmt.strip_prefix("build ")?;
     let (lhs, rhs) = split_first_unescaped(rest, ':')?;
-    let (explicit_lhs, _) = split_first_unescaped(lhs, '|').unwrap_or((lhs, ""));
+    let (explicit_lhs, implicit_lhs) = split_first_unescaped(lhs, '|').unwrap_or((lhs, ""));
     let outputs = split_ninja_words(explicit_lhs);
     if outputs.is_empty() {
         return None;
     }
-    let (explicit_rhs, _) = split_first_unescaped(rhs, '|').unwrap_or((rhs, ""));
+    let implicit_outputs = split_ninja_words(implicit_lhs);
+    let (before_order, order_only_str) =
+        split_first_unescaped_pair(rhs, '|', '|').unwrap_or((rhs, ""));
+    let (explicit_rhs, implicit_rhs) =
+        split_first_unescaped(before_order, '|').unwrap_or((before_order, ""));
     let mut rhs_words = split_ninja_words(explicit_rhs).into_iter();
     let rule = rhs_words.next()?;
     let inputs = rhs_words.collect();
+    let implicit_inputs = split_ninja_words(implicit_rhs);
+    let order_only_inputs = split_ninja_words(order_only_str);
     Some(NinjaBuildEdge {
         outputs,
+        implicit_outputs,
         rule,
         inputs,
+        implicit_inputs,
+        order_only_inputs,
+        has_depfile: false,
     })
+}
+
+fn split_first_unescaped_pair(input: &str, first: char, second: char) -> Option<(&str, &str)> {
+    let mut iter = input.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == '$' {
+            iter.next();
+        } else if ch == first
+            && let Some(&(next_idx, next_ch)) = iter.peek()
+            && next_ch == second
+        {
+            return Some((&input[..idx], &input[next_idx + next_ch.len_utf8()..]));
+        }
+    }
+    None
 }
 
 fn split_first_unescaped(input: &str, needle: char) -> Option<(&str, &str)> {
@@ -1188,7 +1354,14 @@ pub(crate) fn verify_registrations(
             candidate_abs
         };
         if let Some(inputs) = matched_inputs.get(name) {
-            verify_post_build_freshness(abs_build, &mapping.target, name, &verified_exe, inputs)?;
+            verify_post_build_freshness(
+                abs_build,
+                &mapping.target,
+                configuration,
+                name,
+                &verified_exe,
+                inputs,
+            )?;
         }
     }
     Ok(unique)
@@ -1197,6 +1370,7 @@ pub(crate) fn verify_registrations(
 fn verify_post_build_freshness(
     abs_build: &Path,
     target: &str,
+    configuration: Option<&str>,
     name: &str,
     exe_path: &Path,
     matched_inputs: &[PathBuf],
@@ -1214,11 +1388,492 @@ fn verify_post_build_freshness(
         ActiveGenerator::UnixMakefiles => {
             verify_unix_makefiles_freshness(abs_build, target, name, &resolved_exe, matched_inputs)
         }
-        // Ninja and Ninja Multi-Config track subsecond timestamps natively and support runtime
-        // dependencies (such as `add_library(plugin MODULE)` + `add_dependencies(unit plugin)`)
-        // that rebuild without relinking the test harness executable.
-        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => Ok(()),
+        ActiveGenerator::Ninja => {
+            let ninja_path = abs_build.join("build.ninja");
+            verify_ninja_freshness(
+                abs_build,
+                &ninja_path,
+                target,
+                None,
+                name,
+                &resolved_exe,
+                matched_inputs,
+            )
+        }
+        ActiveGenerator::NinjaMultiConfig => {
+            let ninja_path = ninja_multi_config_manifest_path(abs_build, configuration)?;
+            verify_ninja_freshness(
+                abs_build,
+                &ninja_path,
+                target,
+                configuration,
+                name,
+                &resolved_exe,
+                matched_inputs,
+            )
+        }
     }
+}
+
+struct NinjaDepRecord {
+    valid: bool,
+    raw_deps: Vec<String>,
+}
+
+fn verify_ninja_freshness(
+    abs_build: &Path,
+    ninja_path: &Path,
+    target: &str,
+    configuration: Option<&str>,
+    name: &str,
+    resolved_exe: &Path,
+    matched_inputs: &[PathBuf],
+) -> Result<(), PortError> {
+    const MAX_ACTIVE_EDGES: usize = 16_384;
+    let exe_mtime = fs::metadata(resolved_exe)
+        .and_then(|meta| meta.modified())
+        .map_err(|err| {
+            PortError::new(format!(
+                "cannot read timestamp of built executable {} for ctest {name:?}: {err}",
+                resolved_exe.display()
+            ))
+        })?;
+    let edges = load_ninja_build_edges(abs_build, ninja_path)?;
+    let mut producers: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, edge) in edges.iter().enumerate() {
+        for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
+            producers.entry(ninja_node_key(out)).or_default().push(idx);
+        }
+    }
+
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut visited_nodes: BTreeSet<String> = BTreeSet::new();
+    let mut enqueue = |key: String| {
+        if visited_nodes.insert(key.clone()) {
+            queue.push_back(key);
+        }
+    };
+    enqueue(ninja_node_key(target));
+    if let Some(cfg) = configuration {
+        enqueue(ninja_node_key(&format!("{target}:{cfg}")));
+    }
+    for edge in &edges {
+        if edge.rule == "phony" {
+            continue;
+        }
+        for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
+            if artifact_matches_abs(abs_build, out, resolved_exe) {
+                enqueue(ninja_node_key(out));
+            }
+        }
+    }
+
+    let mut active_edge_set: BTreeSet<usize> = BTreeSet::new();
+    while let Some(node_key) = queue.pop_front() {
+        let Some(edge_indices) = producers.get(&node_key) else {
+            continue;
+        };
+        for &ei in edge_indices {
+            if !active_edge_set.insert(ei) {
+                continue;
+            }
+            if active_edge_set.len() > MAX_ACTIVE_EDGES {
+                return Err(PortError::new(format!(
+                    "Ninja dependency graph for ctest {name:?} exceeds {MAX_ACTIVE_EDGES} edges; cannot prove freshness"
+                )));
+            }
+            let edge = &edges[ei];
+            for inp in edge
+                .inputs
+                .iter()
+                .chain(&edge.implicit_inputs)
+                .chain(&edge.order_only_inputs)
+            {
+                let key = ninja_node_key(inp);
+                if visited_nodes.insert(key.clone()) {
+                    queue.push_back(key);
+                }
+            }
+        }
+    }
+
+    let active_edges: Vec<usize> = active_edge_set.into_iter().collect();
+    let needs_dep_query = active_edges
+        .iter()
+        .any(|&ei| edges[ei].rule != "phony" && edges[ei].has_depfile);
+    let ninja_deps = if needs_dep_query {
+        query_ninja_deps(abs_build, ninja_path)?
+    } else {
+        HashMap::new()
+    };
+
+    let mut edge_dep_keys: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
+    let mut data_flow_consumers: HashMap<String, Vec<usize>> = HashMap::new();
+    for &ei in &active_edges {
+        let edge = &edges[ei];
+        for inp in edge.inputs.iter().chain(&edge.implicit_inputs) {
+            data_flow_consumers
+                .entry(ninja_node_key(inp))
+                .or_default()
+                .push(ei);
+        }
+        if edge.rule == "phony" {
+            continue;
+        }
+        let mut deps = BTreeSet::new();
+        for inp in edge.inputs.iter().chain(&edge.implicit_inputs) {
+            deps.insert(resolve_ninja_dep_path(abs_build, inp)?);
+        }
+        if edge.has_depfile {
+            let primary_key = ninja_node_key(&edge.outputs[0]);
+            let Some(record) = ninja_deps.get(&primary_key) else {
+                return Err(PortError::new(format!(
+                    "Ninja dependency record for {} (ctest {name:?}) is missing after build; cannot prove freshness",
+                    edge.outputs[0]
+                )));
+            };
+            if !record.valid {
+                return Err(PortError::new(format!(
+                    "Ninja dependency record for {} (ctest {name:?}) is stale after build; cannot prove freshness",
+                    edge.outputs[0]
+                )));
+            }
+            for raw_dep in &record.raw_deps {
+                deps.insert(resolve_ninja_dep_path(abs_build, raw_dep)?);
+            }
+        }
+        edge_dep_keys.insert(ei, deps);
+    }
+
+    let mut required_artifacts: Vec<(usize, PathBuf, SystemTime)> = Vec::new();
+    for &ei in &active_edges {
+        let edge = &edges[ei];
+        if edge.rule == "phony" || !is_required_ninja_artifact_edge(abs_build, edge, resolved_exe) {
+            continue;
+        }
+        for out in &edge.outputs {
+            let out_path = resolve_build_artifact(abs_build, out);
+            let existing = resolve_existing_executable(&out_path).ok_or_else(|| {
+                PortError::new(format!(
+                    "built artifact {} for ctest {name:?} is missing after build",
+                    out_path.display()
+                ))
+            })?;
+            let mtime = fs::metadata(&existing)
+                .and_then(|meta| meta.modified())
+                .map_err(|err| {
+                    PortError::new(format!(
+                        "cannot read timestamp of built artifact {} for ctest {name:?}: {err}",
+                        existing.display()
+                    ))
+                })?;
+            required_artifacts.push((ei, existing, mtime));
+        }
+    }
+
+    let ctx = NinjaFreshnessCtx {
+        abs_build,
+        edges: &edges,
+        data_flow_consumers: &data_flow_consumers,
+        resolved_exe,
+        exe_mtime,
+        name,
+    };
+    for input in matched_inputs {
+        let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        let input_key = canonical_key(input);
+        let mut matched_any_edge = false;
+        for &ei in &active_edges {
+            if !edge_dep_keys
+                .get(&ei)
+                .is_some_and(|deps| deps.contains(&input_key))
+            {
+                continue;
+            }
+            matched_any_edge = true;
+            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
+        }
+        if !matched_any_edge {
+            if input_mtime > exe_mtime {
+                return Err(PortError::new(format!(
+                    "built executable {} for ctest {name:?} predates changed input {}; cannot prove freshness",
+                    resolved_exe.display(),
+                    input.display()
+                )));
+            }
+            for &(_, ref artifact_path, artifact_mtime) in &required_artifacts {
+                if input_mtime > artifact_mtime {
+                    return Err(PortError::new(format!(
+                        "built artifact {} for ctest {name:?} predates changed input {}; cannot prove freshness because Ninja dependency tracking does not cover the changed input",
+                        artifact_path.display(),
+                        input.display()
+                    )));
+                }
+            }
+            for &(ei, _, artifact_mtime) in &required_artifacts {
+                verify_ninja_downstream_fresh(&ctx, ei, artifact_mtime, input)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct NinjaFreshnessCtx<'a> {
+    abs_build: &'a Path,
+    edges: &'a [NinjaBuildEdge],
+    data_flow_consumers: &'a HashMap<String, Vec<usize>>,
+    resolved_exe: &'a Path,
+    exe_mtime: SystemTime,
+    name: &'a str,
+}
+
+fn is_required_ninja_artifact_edge(
+    abs_build: &Path,
+    edge: &NinjaBuildEdge,
+    resolved_exe: &Path,
+) -> bool {
+    edge.has_depfile
+        || edge.rule.contains("_COMPILER__")
+        || edge.rule.contains("_LINKER__")
+        || edge.rule.contains("_ARCHIVE")
+        || edge
+            .outputs
+            .iter()
+            .any(|out| artifact_matches_abs(abs_build, out, resolved_exe))
+}
+
+fn verify_ninja_edge_and_consumers_fresh(
+    ctx: &NinjaFreshnessCtx<'_>,
+    ei: usize,
+    input: &Path,
+    input_mtime: SystemTime,
+) -> Result<(), PortError> {
+    let edge = &ctx.edges[ei];
+    let mut latest_out_mtime: Option<SystemTime> = None;
+    for out in &edge.outputs {
+        let out_path = resolve_build_artifact(ctx.abs_build, out);
+        let existing = resolve_existing_executable(&out_path).ok_or_else(|| {
+            PortError::new(format!(
+                "built artifact {} for ctest {:?} predates changed input {}; artifact is missing after build",
+                out_path.display(),
+                ctx.name,
+                input.display()
+            ))
+        })?;
+        let out_mtime = fs::metadata(&existing)
+            .and_then(|meta| meta.modified())
+            .map_err(|err| {
+                PortError::new(format!(
+                    "cannot read timestamp of built artifact {} for ctest {:?}: {err}",
+                    existing.display(),
+                    ctx.name
+                ))
+            })?;
+        if input_mtime > out_mtime {
+            return Err(PortError::new(format!(
+                "built artifact {} for ctest {:?} predates changed input {}; rebuild did not refresh the artifact",
+                existing.display(),
+                ctx.name,
+                input.display()
+            )));
+        }
+        latest_out_mtime = Some(latest_out_mtime.map_or(out_mtime, |prev| prev.max(out_mtime)));
+    }
+    if let Some(out_mtime) = latest_out_mtime {
+        verify_ninja_downstream_fresh(ctx, ei, out_mtime, input)?;
+    }
+    Ok(())
+}
+
+fn verify_ninja_downstream_fresh(
+    ctx: &NinjaFreshnessCtx<'_>,
+    start_edge: usize,
+    start_mtime: SystemTime,
+    input: &Path,
+) -> Result<(), PortError> {
+    let mut queue: VecDeque<(usize, SystemTime)> = VecDeque::new();
+    let mut best_seen: HashMap<usize, SystemTime> = HashMap::new();
+    queue.push_back((start_edge, start_mtime));
+    best_seen.insert(start_edge, start_mtime);
+    while let Some((producer_idx, producer_mtime)) = queue.pop_front() {
+        let producer = &ctx.edges[producer_idx];
+        for out in producer.outputs.iter().chain(&producer.implicit_outputs) {
+            let out_key = ninja_node_key(out);
+            let Some(consumers) = ctx.data_flow_consumers.get(&out_key) else {
+                continue;
+            };
+            for &consumer_idx in consumers {
+                let consumer = &ctx.edges[consumer_idx];
+                if consumer.rule == "phony" {
+                    let should_visit = best_seen
+                        .get(&consumer_idx)
+                        .is_none_or(|prev| producer_mtime > *prev);
+                    if should_visit {
+                        best_seen.insert(consumer_idx, producer_mtime);
+                        queue.push_back((consumer_idx, producer_mtime));
+                    }
+                    continue;
+                }
+                let mut consumer_max: Option<SystemTime> = None;
+                for c_out in &consumer.outputs {
+                    if artifact_matches_abs(ctx.abs_build, c_out, ctx.resolved_exe) {
+                        if producer_mtime > ctx.exe_mtime {
+                            return Err(PortError::new(format!(
+                                "built executable {} for ctest {:?} predates changed input {}; rebuild did not relink the binary",
+                                ctx.resolved_exe.display(),
+                                ctx.name,
+                                input.display()
+                            )));
+                        }
+                        consumer_max = Some(
+                            consumer_max.map_or(ctx.exe_mtime, |prev| prev.max(ctx.exe_mtime)),
+                        );
+                        continue;
+                    }
+                    let c_path = resolve_build_artifact(ctx.abs_build, c_out);
+                    let existing = resolve_existing_executable(&c_path).ok_or_else(|| {
+                        PortError::new(format!(
+                            "built artifact {} for ctest {:?} predates changed input {}; artifact is missing after build",
+                            c_path.display(),
+                            ctx.name,
+                            input.display()
+                        ))
+                    })?;
+                    let c_mtime = fs::metadata(&existing)
+                        .and_then(|meta| meta.modified())
+                        .map_err(|err| {
+                            PortError::new(format!(
+                                "cannot read timestamp of built artifact {} for ctest {:?}: {err}",
+                                existing.display(),
+                                ctx.name
+                            ))
+                        })?;
+                    if producer_mtime > c_mtime {
+                        return Err(PortError::new(format!(
+                            "built artifact {} for ctest {:?} predates changed input {}; rebuild did not refresh the artifact",
+                            existing.display(),
+                            ctx.name,
+                            input.display()
+                        )));
+                    }
+                    consumer_max = Some(consumer_max.map_or(c_mtime, |prev| prev.max(c_mtime)));
+                }
+                if let Some(c_mtime) = consumer_max {
+                    let should_visit = best_seen
+                        .get(&consumer_idx)
+                        .is_none_or(|prev| c_mtime > *prev);
+                    if should_visit {
+                        best_seen.insert(consumer_idx, c_mtime);
+                        queue.push_back((consumer_idx, c_mtime));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn query_ninja_deps(
+    abs_build: &Path,
+    ninja_path: &Path,
+) -> Result<HashMap<String, NinjaDepRecord>, PortError> {
+    let ninja_program = resolve_ninja_program(abs_build);
+    let mut args = vec![
+        Arg::Literal("-C".into()),
+        Arg::Literal(abs_build.to_string_lossy().into_owned()),
+    ];
+    if let Some(file_name) = ninja_path.file_name().and_then(|n| n.to_str())
+        && file_name != "build.ninja"
+    {
+        args.push(Arg::Literal("-f".into()));
+        args.push(Arg::Literal(file_name.to_owned()));
+    }
+    args.push(Arg::Literal("-t".into()));
+    args.push(Arg::Literal("deps".into()));
+    let spec = CommandSpec::new(ninja_program, args, abs_build, INSPECT_TIMEOUT);
+    let output = ProcessRunner.run(&spec, &[]).map_err(|err| {
+        PortError::new(format!(
+            "cannot query Ninja dependencies in {}: {err}",
+            abs_build.display()
+        ))
+    })?;
+    if output.timed_out || output.output_incomplete || output.exit_code != Some(0) {
+        return Err(PortError::new(format!(
+            "ninja -t deps failed or returned incomplete output in {}; cannot prove freshness",
+            abs_build.display()
+        )));
+    }
+    Ok(parse_ninja_deps_output(&output.stdout))
+}
+
+fn resolve_ninja_program(abs_build: &Path) -> String {
+    if let Ok(cache_text) = fs::read_to_string(abs_build.join("CMakeCache.txt"))
+        && let Some(prog) = parse_cmake_cache_value(&cache_text, "CMAKE_MAKE_PROGRAM")
+        && !prog.is_empty()
+        && Path::new(&prog).is_file()
+    {
+        return prog;
+    }
+    "ninja".into()
+}
+
+fn parse_ninja_deps_output(stdout: &str) -> HashMap<String, NinjaDepRecord> {
+    let mut records: HashMap<String, NinjaDepRecord> = HashMap::new();
+    let mut current_key: Option<String> = None;
+    for raw_line in stdout.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            current_key = None;
+            continue;
+        }
+        if let Some(dep_path) = line.strip_prefix("    ") {
+            if let Some(ref key) = current_key
+                && let Some(rec) = records.get_mut(key)
+            {
+                rec.raw_deps.push(dep_path.to_owned());
+            }
+            continue;
+        }
+        if let Some((target_raw, meta)) = line.split_once(": #deps ") {
+            let key = ninja_node_key(target_raw);
+            let valid = meta.trim_end().ends_with("(VALID)");
+            records.insert(
+                key.clone(),
+                NinjaDepRecord {
+                    valid,
+                    raw_deps: Vec::new(),
+                },
+            );
+            current_key = Some(key);
+        } else {
+            current_key = None;
+        }
+    }
+    records
+}
+
+fn resolve_ninja_dep_path(abs_build: &Path, raw: &str) -> Result<PathBuf, PortError> {
+    let path = Path::new(raw);
+    let candidate = if path.is_absolute() || has_drive_prefix(raw) {
+        path.to_path_buf()
+    } else {
+        abs_build.join(path)
+    };
+    if let Ok(canon) = dunce::canonicalize(&candidate) {
+        return Ok(canonical_key_from_canonical(canon));
+    }
+    if candidate
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(PortError::new(format!(
+            "cannot resolve Ninja dependency path {raw:?} against {}; cannot prove freshness",
+            abs_build.display()
+        )));
+    }
+    Ok(canonical_key_from_canonical(normalize(&candidate)))
 }
 
 struct MakeObjectNode {
@@ -1230,7 +1885,7 @@ struct MakeTargetGraph {
     is_root: bool,
     concrete_outputs: Vec<PathBuf>,
     objects: Vec<MakeObjectNode>,
-    exe_link_deps: BTreeSet<PathBuf>,
+    link_deps: BTreeSet<PathBuf>,
 }
 
 fn verify_unix_makefiles_freshness(
@@ -1250,18 +1905,13 @@ fn verify_unix_makefiles_freshness(
         })?;
     let mf2 = parse_makefile2(abs_build)?;
     let (root_dir_token, _) = resolve_makefile2_target_dir(abs_build, &mf2, target)?;
-    let closure = collect_makefile2_closure(abs_build, &mf2, &root_dir_token);
+    let closure = collect_makefile2_closure(abs_build, &mf2, &root_dir_token)?;
     let mut graphs = Vec::with_capacity(closure.len());
     for dir_token in closure {
         let is_root = dir_token == root_dir_token;
         let graph = parse_make_target_graph(abs_build, &dir_token, is_root, resolved_exe)?;
         graphs.push(graph);
     }
-    let root_link_deps: BTreeSet<PathBuf> = graphs
-        .iter()
-        .find(|g| g.is_root)
-        .map(|g| g.exe_link_deps.clone())
-        .unwrap_or_default();
 
     for input in matched_inputs {
         let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
@@ -1269,6 +1919,7 @@ fn verify_unix_makefiles_freshness(
         };
         let input_key = canonical_key(input);
         let mut matched_any_object = false;
+        let mut refreshed_deps: VecDeque<(PathBuf, SystemTime)> = VecDeque::new();
         for graph in &graphs {
             for obj in &graph.objects {
                 if !obj.deps.contains(&input_key) {
@@ -1291,6 +1942,7 @@ fn verify_unix_makefiles_freshness(
                         input.display()
                     )));
                 }
+                refreshed_deps.push_back((canonical_key(&obj.path), obj_mtime));
                 for artifact in &graph.concrete_outputs {
                     let existing = resolve_existing_executable(artifact).ok_or_else(|| {
                         PortError::new(format!(
@@ -1314,25 +1966,104 @@ fn verify_unix_makefiles_freshness(
                             input.display()
                         )));
                     }
-                    if !graph.is_root
-                        && root_link_deps.contains(&canonical_key(&existing))
-                        && artifact_mtime > exe_mtime
-                    {
+                    refreshed_deps.push_back((canonical_key(&existing), artifact_mtime));
+                }
+            }
+        }
+        verify_make_consumer_link_freshness(
+            &graphs,
+            refreshed_deps,
+            resolved_exe,
+            exe_mtime,
+            input,
+            name,
+        )?;
+        if !matched_any_object {
+            if input_mtime > exe_mtime {
+                return Err(PortError::new(format!(
+                    "built executable {} for ctest {name:?} predates changed input {}; rebuild did not refresh the binary",
+                    resolved_exe.display(),
+                    input.display()
+                )));
+            }
+            for graph in &graphs {
+                for obj in &graph.objects {
+                    let obj_mtime = fs::metadata(&obj.path)
+                        .and_then(|meta| meta.modified())
+                        .map_err(|_| {
+                            PortError::new(format!(
+                                "built object {} for ctest {name:?} is missing after build; cannot prove freshness for {}",
+                                obj.path.display(),
+                                input.display()
+                            ))
+                        })?;
+                    if input_mtime > obj_mtime {
                         return Err(PortError::new(format!(
-                            "built executable {} for ctest {name:?} predates changed input {}; rebuild did not relink the binary",
-                            resolved_exe.display(),
+                            "built object {} for ctest {name:?} predates changed input {}; cannot prove freshness",
+                            obj.path.display(),
                             input.display()
                         )));
                     }
                 }
             }
         }
-        if !matched_any_object && input_mtime > exe_mtime {
-            return Err(PortError::new(format!(
-                "built executable {} for ctest {name:?} predates changed input {}; rebuild did not refresh the binary",
-                resolved_exe.display(),
-                input.display()
-            )));
+    }
+    Ok(())
+}
+
+fn verify_make_consumer_link_freshness(
+    graphs: &[MakeTargetGraph],
+    mut queue: VecDeque<(PathBuf, SystemTime)>,
+    resolved_exe: &Path,
+    exe_mtime: SystemTime,
+    input: &Path,
+    name: &str,
+) -> Result<(), PortError> {
+    let mut best_seen: HashMap<PathBuf, SystemTime> = HashMap::new();
+    while let Some((dep_key, dep_mtime)) = queue.pop_front() {
+        if best_seen
+            .get(&dep_key)
+            .is_some_and(|prev| *prev >= dep_mtime)
+        {
+            continue;
+        }
+        best_seen.insert(dep_key.clone(), dep_mtime);
+        for consumer in graphs {
+            if !consumer.link_deps.contains(&dep_key) {
+                continue;
+            }
+            if consumer.is_root && dep_mtime > exe_mtime {
+                return Err(PortError::new(format!(
+                    "built executable {} for ctest {name:?} predates changed input {}; rebuild did not relink the binary",
+                    resolved_exe.display(),
+                    input.display()
+                )));
+            }
+            for artifact in &consumer.concrete_outputs {
+                let existing = resolve_existing_executable(artifact).ok_or_else(|| {
+                    PortError::new(format!(
+                        "built artifact {} for ctest {name:?} predates changed input {}; artifact is missing after build",
+                        artifact.display(),
+                        input.display()
+                    ))
+                })?;
+                let artifact_mtime = fs::metadata(&existing)
+                    .and_then(|meta| meta.modified())
+                    .map_err(|err| {
+                        PortError::new(format!(
+                            "cannot read timestamp of built artifact {} for ctest {name:?}: {err}",
+                            existing.display()
+                        ))
+                    })?;
+                if dep_mtime > artifact_mtime {
+                    return Err(PortError::new(format!(
+                        "built artifact {} for ctest {name:?} predates changed input {}; rebuild did not relink the artifact",
+                        existing.display(),
+                        input.display()
+                    )));
+                }
+                queue.push_back((canonical_key(&existing), artifact_mtime));
+            }
         }
     }
     Ok(())
@@ -1342,39 +2073,39 @@ fn collect_makefile2_closure(
     abs_build: &Path,
     mf2: &Makefile2,
     root_dir_token: &str,
-) -> Vec<String> {
-    const MAX_MAKE_TARGETS: usize = 64;
+) -> Result<Vec<String>, PortError> {
+    const MAX_MAKE_TARGETS: usize = 4_096;
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     let mut out = Vec::new();
-    visited.insert(root_dir_token.to_owned());
+    visited.insert(make_target_lookup_key(root_dir_token));
     queue.push_back(root_dir_token.to_owned());
     while let Some(dir_token) = queue.pop_front() {
         out.push(dir_token.clone());
-        if out.len() >= MAX_MAKE_TARGETS {
-            break;
-        }
-        let all_key = format!("{dir_token}/all");
-        let prereqs: Vec<String> = mf2
-            .deps
-            .iter()
-            .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &all_key))
-            .flat_map(|(_, list)| list.iter().cloned())
-            .collect();
+        let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
+        let Some(prereqs) = mf2.deps.get(&all_key) else {
+            continue;
+        };
         for prereq in prereqs {
             let norm = prereq.replace('\\', "/");
             let Some(dep_dir_token) = norm.strip_suffix("/all") else {
                 continue;
             };
-            if !visited.contains(dep_dir_token)
+            let dep_key = make_target_lookup_key(dep_dir_token);
+            if !visited.contains(&dep_key)
                 && verify_makefile2_all_dispatch(abs_build, mf2, dep_dir_token)
             {
-                visited.insert(dep_dir_token.to_owned());
+                if visited.len() >= MAX_MAKE_TARGETS {
+                    return Err(PortError::new(format!(
+                        "CMakeFiles/Makefile2 dependency graph exceeds {MAX_MAKE_TARGETS} targets; cannot prove freshness"
+                    )));
+                }
+                visited.insert(dep_key);
                 queue.push_back(dep_dir_token.to_owned());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_make_target_graph(
@@ -1409,7 +2140,7 @@ fn parse_make_target_graph(
             }
             continue;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1456,7 +2187,7 @@ fn parse_make_target_graph(
         target_dir.join("depend.make"),
     ] {
         if let Ok(text) = fs::read_to_string(&dep_file) {
-            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut extra_obj_deps);
+            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut extra_obj_deps)?;
         }
     }
 
@@ -1469,11 +2200,7 @@ fn parse_make_target_graph(
         let obj_key = canonical_key(&obj_path);
         let mut deps = BTreeSet::new();
         for prereq in prereqs {
-            deps.insert(canonical_key(&resolve_make_dep_path(
-                abs_build,
-                subdir_base,
-                prereq,
-            )));
+            deps.insert(resolve_make_dep_path(abs_build, subdir_base, prereq)?);
         }
         if let Some(from_depend_make) = extra_obj_deps.get(&obj_key) {
             deps.extend(from_depend_make.iter().cloned());
@@ -1481,7 +2208,7 @@ fn parse_make_target_graph(
         let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
         if let Ok(text) = fs::read_to_string(&dot_d) {
             let mut per_obj = BTreeMap::new();
-            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj);
+            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
             for dep_set in per_obj.into_values() {
                 deps.extend(dep_set);
             }
@@ -1492,17 +2219,16 @@ fn parse_make_target_graph(
         });
     }
 
-    let mut exe_link_deps = BTreeSet::new();
-    if is_root {
-        for (rule_target, prereqs) in &rule_deps {
-            if artifact_matches_abs(abs_build, rule_target, resolved_exe) {
-                for prereq in prereqs {
-                    exe_link_deps.insert(canonical_key(&resolve_make_dep_path(
-                        abs_build,
-                        subdir_base,
-                        prereq,
-                    )));
-                }
+    let mut link_deps = BTreeSet::new();
+    for (rule_target, prereqs) in &rule_deps {
+        let matches_consumer = (is_root
+            && artifact_matches_abs(abs_build, rule_target, resolved_exe))
+            || concrete_outputs
+                .iter()
+                .any(|out| artifact_matches_abs(abs_build, rule_target, out));
+        if matches_consumer {
+            for prereq in prereqs {
+                link_deps.insert(resolve_make_dep_path(abs_build, subdir_base, prereq)?);
             }
         }
     }
@@ -1511,7 +2237,7 @@ fn parse_make_target_graph(
         is_root,
         concrete_outputs,
         objects,
-        exe_link_deps,
+        link_deps,
     })
 }
 
@@ -1520,20 +2246,47 @@ fn is_object_target(token: &str) -> bool {
     lower.ends_with(".o") || lower.ends_with(".obj")
 }
 
-fn resolve_make_dep_path(abs_build: &Path, subdir_base: &Path, raw: &str) -> PathBuf {
+/// Resolves a Make dependency path against its actual working directory (`abs_build`, then
+/// `subdir_base`) using filesystem canonicalization BEFORE any lexical `..` collapse so
+/// symlinked parent traversals such as `link/../a.hpp` resolve to their real physical target.
+fn resolve_make_dep_path(
+    abs_build: &Path,
+    subdir_base: &Path,
+    raw: &str,
+) -> Result<PathBuf, PortError> {
     let path = Path::new(raw);
     if path.is_absolute() || has_drive_prefix(raw) {
-        return normalize(path);
+        if let Ok(canon) = dunce::canonicalize(path) {
+            return Ok(canonical_key_from_canonical(canon));
+        }
+        if path
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return Err(PortError::new(format!(
+                "cannot resolve Make dependency path {raw:?}; cannot prove freshness"
+            )));
+        }
+        return Ok(canonical_key_from_canonical(normalize(path)));
     }
-    let from_build = normalize(&abs_build.join(path));
-    if from_build.exists() {
-        return from_build;
+    let from_build = abs_build.join(path);
+    if let Ok(canon) = dunce::canonicalize(&from_build) {
+        return Ok(canonical_key_from_canonical(canon));
     }
-    let from_subdir = normalize(&subdir_base.join(path));
-    if from_subdir.exists() {
-        return from_subdir;
+    let from_subdir = subdir_base.join(path);
+    if let Ok(canon) = dunce::canonicalize(&from_subdir) {
+        return Ok(canonical_key_from_canonical(canon));
     }
-    from_build
+    if path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(PortError::new(format!(
+            "cannot resolve Make dependency path {raw:?} against {}; cannot prove freshness",
+            abs_build.display()
+        )));
+    }
+    Ok(canonical_key_from_canonical(normalize(&from_build)))
 }
 
 fn collect_make_depfile_edges(
@@ -1541,9 +2294,9 @@ fn collect_make_depfile_edges(
     subdir_base: &Path,
     text: &str,
     out: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-) {
+) -> Result<(), PortError> {
     for line in join_make_continuations(text) {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1555,21 +2308,24 @@ fn collect_make_depfile_edges(
         if rhs_words.is_empty() {
             continue;
         }
-        let rhs_keys: Vec<PathBuf> = rhs_words
-            .iter()
-            .map(|dep| canonical_key(&resolve_make_dep_path(abs_build, subdir_base, dep)))
-            .collect();
+        let mut rhs_keys = Vec::with_capacity(rhs_words.len());
+        for dep in &rhs_words {
+            rhs_keys.push(resolve_make_dep_path(abs_build, subdir_base, dep)?);
+        }
         for target in lhs_words {
-            let target_path = resolve_make_dep_path(abs_build, subdir_base, &target);
-            out.entry(canonical_key(&target_path))
+            let target_key = resolve_make_dep_path(abs_build, subdir_base, &target)?;
+            out.entry(target_key)
                 .or_default()
                 .extend(rhs_keys.iter().cloned());
         }
     }
+    Ok(())
 }
 
-/// Splits Make dependency-file tokens, unescaping `$$` -> `$`, `\ ` -> ` `, `\#` -> `#`, and
-/// doubled backslashes preceding whitespace or `#` per GNU Make / Clang `DependencyFile` rules.
+/// Splits Make dependency-file tokens strictly on ASCII whitespace (`' '`, `'\t'`, `'\r'`,
+/// `'\n'`), unescaping `$$` -> `$`, `\ ` -> ` `, `\#` -> `#`, and doubled backslashes preceding
+/// ASCII whitespace or `#` per GNU Make / Clang `DependencyFile` rules while preserving Unicode
+/// whitespace characters such as U+00A0 and U+2003 verbatim.
 pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -1589,7 +2345,7 @@ pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
             }
             let count = i - start;
             if let Some(&next) = chars.get(i)
-                && (next.is_whitespace() || next == '#')
+                && (is_make_ascii_whitespace(next) || next == '#')
             {
                 for _ in 0..(count / 2) {
                     cur.push('\\');
@@ -1605,7 +2361,7 @@ pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
             }
             continue;
         }
-        if ch.is_whitespace() {
+        if is_make_ascii_whitespace(ch) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -1895,6 +2651,8 @@ mod tests {
                 "CMakeFiles/math_test.dir/all:\n",
                 "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/depend\n",
                 "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/build\n",
+                "CMakeFiles/math_test.dir/rule:\n",
+                "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/math_test.dir/all\n",
                 "math_test: CMakeFiles/math_test.dir/rule\n",
             ),
         )
@@ -2090,10 +2848,14 @@ mod tests {
                 "CMakeFiles/unit.dir/all:\n",
                 "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/depend\n",
                 "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/build\n",
+                "CMakeFiles/unit.dir/rule:\n",
+                "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all\n",
                 "unit: CMakeFiles/unit.dir/rule\n",
                 "CMakeFiles/noop.dir/all:\n",
                 "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/depend\n",
                 "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/build\n",
+                "CMakeFiles/noop.dir/rule:\n",
+                "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/noop.dir/all\n",
                 "noop: CMakeFiles/noop.dir/rule\n",
             ),
         )

@@ -34,8 +34,8 @@ use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
 use compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, RequestProbeCache, TargetResolution, TidyProbeConfig,
-    is_header, resolve_target,
+    HeaderProbeCache, HeaderProbeContext, RequestProbeBudget, RequestProbeCache, TargetResolution,
+    TidyProbeConfig, is_header, resolve_target,
 };
 use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
@@ -51,6 +51,7 @@ pub struct CppEcosystem {
     tidy_configs: specialize::TidyConfigCache,
     request_probes: RequestProbeCache,
     request_tidy_failures: specialize::RequestTidyFailureCache,
+    request_budget: RequestProbeBudget,
 }
 
 impl std::fmt::Debug for CppEcosystem {
@@ -82,14 +83,16 @@ impl CppEcosystem {
             tidy_configs: specialize::TidyConfigCache::default(),
             request_probes: RequestProbeCache::default(),
             request_tidy_failures: specialize::RequestTidyFailureCache::default(),
+            request_budget: RequestProbeBudget::default(),
         }
     }
 
-    /// Clears request-local compiler probe and `clang-tidy --dump-config` failure caches while
-    /// retaining verified cross-request caches.
+    /// Clears request-local compiler probe, `clang-tidy --dump-config` failure, and shared lazy
+    /// deadline caches while retaining verified cross-request caches.
     pub(crate) fn clear_request_caches(&self) {
         self.request_probes.clear();
         self.request_tidy_failures.clear();
+        self.request_budget.clear();
     }
 
     /// Returns bounded baseline targets while sharing this adapter's include-trace probe cache so
@@ -115,6 +118,7 @@ impl CppEcosystem {
                 tidy_configs: Some(&self.tidy_configs),
                 request_probes: Some(&self.request_probes),
                 request_tidy_failures: Some(&self.request_tidy_failures),
+                request_budget: None,
             },
         )
     }
@@ -385,6 +389,7 @@ impl ToolchainDetector for CppEcosystem {
                 tidy_configs: Some(&self.tidy_configs),
                 request_probes: Some(&self.request_probes),
                 request_tidy_failures: Some(&self.request_tidy_failures),
+                request_budget: Some(&self.request_budget),
             },
         )
     }

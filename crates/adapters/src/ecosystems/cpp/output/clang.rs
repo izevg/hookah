@@ -30,13 +30,18 @@ enum DiagSeverity {
     Note,
 }
 
-/// Parses `clang-format` output. Exit 0 succeeds with no findings; non-zero emits parsed
-/// diagnostics or a compact port error.
+/// Parses `clang-format` output. Exit 0 with complete capture succeeds with no findings;
+/// incomplete capture or non-zero exit emits parsed diagnostics or a compact port error.
 pub(crate) fn parse_clang_format(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
 ) -> Result<Vec<Finding>, PortError> {
+    if output.output_incomplete {
+        return Err(PortError::new(
+            "clang-format output was incomplete (pipe capture timed out or failed)",
+        ));
+    }
     if output.exit_code == Some(0) {
         return Ok(Vec::new());
     }
@@ -71,7 +76,9 @@ pub(crate) fn parse_clang_diagnostics(
 }
 
 /// Parses `clang-tidy` and `clang -fsyntax-only` diagnostics while preserving verified findings
-/// alongside any anchored `clang-tidy` skipped-command or compilation-database error status line.
+/// alongside any incomplete-capture failure, anchored `clang-tidy` skipped-command or
+/// compilation-database error status line, unexplained non-zero exit, or uncertified header
+/// discovery probe.
 pub(crate) fn parse_clang_diagnostics_with_coverage(
     project: &Project,
     tool: &Tool,
@@ -81,17 +88,17 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
     let run_ctx = build_run_context(project, tool, aliases);
     let extracted =
         extract_diagnostics_with_stats(project, &tool.command.cwd, tool.kind, output, &run_ctx);
+    let mut incomplete_reasons: Vec<String> = Vec::new();
+    if output.output_incomplete {
+        incomplete_reasons.push(format!(
+            "{} output was incomplete (pipe capture timed out or failed)",
+            tool.name
+        ));
+    }
     if tool.name == "clang-tidy"
         && let Some(skip_msg) = tidy_skipped_command_line(output)
     {
-        let reason = format!("clang-tidy: {skip_msg}");
-        if extracted.findings.is_empty() {
-            return Err(PortError::new(reason));
-        }
-        return Ok(ParseOutcome {
-            findings: extracted.findings,
-            incomplete: Some(reason),
-        });
+        incomplete_reasons.push(format!("clang-tidy: {skip_msg}"));
     }
     if output.exit_code != Some(0) {
         let has_retained_error = extracted
@@ -100,45 +107,28 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
             .any(|f| f.severity == Severity::Error);
         let exit_explained = has_retained_error || extracted.excluded_promoted_errors > 0;
         if !exit_explained {
-            let reason = compact_tool_error(&tool.name, output);
-            if extracted.findings.is_empty() {
-                return Err(PortError::new(reason));
-            }
-            return Ok(ParseOutcome {
-                findings: extracted.findings,
-                incomplete: Some(reason),
-            });
+            incomplete_reasons.push(compact_tool_error(&tool.name, output));
         }
     }
     if !run_ctx.uncertified_targets.is_empty() {
-        let missing_error: Vec<String> = run_ctx
-            .uncertified_targets
-            .iter()
-            .filter(|target| !target_has_error_finding(&project.root, target, &extracted.findings))
-            .cloned()
-            .collect();
-        if !missing_error.is_empty() {
-            return Ok(ParseOutcome {
-                findings: extracted.findings,
-                incomplete: Some(format!(
-                    "header discovery probe exited non-zero for {}; coverage cannot be certified",
-                    missing_error.join(", ")
-                )),
-            });
-        }
+        incomplete_reasons.push(format!(
+            "header discovery probe exited non-zero for {}; coverage cannot be certified",
+            run_ctx.uncertified_targets.join(", ")
+        ));
+    }
+    if incomplete_reasons.is_empty() {
+        return Ok(ParseOutcome {
+            findings: extracted.findings,
+            incomplete: None,
+        });
+    }
+    let reason = incomplete_reasons.join("; ");
+    if extracted.findings.is_empty() && run_ctx.uncertified_targets.is_empty() {
+        return Err(PortError::new(reason));
     }
     Ok(ParseOutcome {
         findings: extracted.findings,
-        incomplete: None,
-    })
-}
-
-fn target_has_error_finding(project_root: &Path, target: &str, findings: &[Finding]) -> bool {
-    let target_key = canonical_key(&project_root.join(target));
-    findings.iter().any(|f| {
-        f.severity == Severity::Error
-            && (f.location.path == Path::new(target)
-                || canonical_key(&project_root.join(&f.location.path)) == target_key)
+        incomplete: Some(reason),
     })
 }
 

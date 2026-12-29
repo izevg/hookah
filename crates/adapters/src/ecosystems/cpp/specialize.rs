@@ -28,14 +28,14 @@ use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::compilation::database::{
-    CompilationDatabase, CompileEntry, LookupResult, canonical_key, join_entry_path,
+    CandidateEntry, CompilationDatabase, CompileEntry, LookupResult, canonical_key, join_entry_path,
 };
 use super::compilation::driver::{
     build_syntax_command, has_unsafe_flags, resolve_clang_driver, validate_sole_input,
 };
 use super::compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, ProbeBudget, RequestProbeCache, TargetResolution,
-    TidyProbeConfig, resolve_target,
+    HeaderProbeCache, HeaderProbeContext, ProbeBudget, RequestProbeBudget, RequestProbeCache,
+    TargetResolution, TidyProbeConfig, resolve_target,
 };
 use super::detect::{
     CLANG, CLANG_FORMAT, CLANG_TIDY, CTEST, ValidatedDb, find_on_path, path_dirs_from_host,
@@ -163,6 +163,7 @@ pub(crate) struct EffectiveTidyConfig {
     pub(crate) header_filter: EffectiveHeaderFilter,
     pub(crate) extra_args_before: Vec<String>,
     pub(crate) extra_args: Vec<String>,
+    pub(crate) raw_fingerprint: Option<String>,
 }
 
 /// Caches **verified** `clang-tidy --dump-config` successes (`HeaderFilterRegex`,
@@ -233,6 +234,7 @@ pub(crate) struct CppCaches<'a> {
     pub(crate) tidy_configs: Option<&'a TidyConfigCache>,
     pub(crate) request_probes: Option<&'a RequestProbeCache>,
     pub(crate) request_tidy_failures: Option<&'a RequestTidyFailureCache>,
+    pub(crate) request_budget: Option<&'a RequestProbeBudget>,
 }
 
 pub(crate) fn tu_path_from_tool(tool: &Tool) -> Option<PathBuf> {
@@ -442,6 +444,7 @@ struct TidyGroup {
     tu_path: PathBuf,
     entry_dir: PathBuf,
     entry: CompileEntry,
+    spellings: Vec<PathBuf>,
     covered: Vec<String>,
     header_filters: BTreeSet<String>,
     uncertified_targets: Vec<String>,
@@ -495,6 +498,7 @@ fn specialize_tidy_with_services(
         services.caches.probe_cache,
     )
     .with_request_cache(services.caches.request_probes)
+    .with_request_budget(services.caches.request_budget)
     .with_tidy_config(TidyProbeConfig {
         tool,
         cache: services.caches.tidy_configs,
@@ -513,7 +517,9 @@ fn specialize_tidy_with_services(
                 continue;
             }
         };
-        let LookupResult::Unique(entry) = db.lookup(&resolved.tu_path) else {
+        let Some(CandidateEntry::Unique { entry, spellings }) =
+            db.lookup_with_spellings(&resolved.tu_path)
+        else {
             push_skipped(
                 &mut skipped,
                 target.clone(),
@@ -547,6 +553,7 @@ fn specialize_tidy_with_services(
                     tu_path: resolved.tu_path,
                     entry_dir: entry.directory.clone(),
                     entry: entry.clone(),
+                    spellings: spellings.to_vec(),
                     covered: Vec::new(),
                     header_filters: BTreeSet::new(),
                     uncertified_targets: Vec::new(),
@@ -641,12 +648,16 @@ fn resolve_tidy_header_plan(
     ctx: &TidyConfigLookup<'_>,
 ) -> Result<TidyHeaderPlan, String> {
     if group.header_filters.is_empty() {
+        if distinct_spelling_directories(&group.entry, &group.spellings, ctx.project_root).len() > 1
+        {
+            let _ = resolve_unique_effective_tidy_config(&group.entry, &group.spellings, ctx)?;
+        }
         return Ok(TidyHeaderPlan {
             header_filter_arg: None,
             filter_mode: TidyHeaderFilterMode::Passthrough,
         });
     }
-    let effective = resolve_effective_tidy_config(&group.tu_path, ctx)?;
+    let effective = resolve_unique_effective_tidy_config(&group.entry, &group.spellings, ctx)?;
     match effective.header_filter {
         EffectiveHeaderFilter::All => Ok(TidyHeaderPlan {
             header_filter_arg: Some(".*".into()),
@@ -665,6 +676,54 @@ fn resolve_tidy_header_plan(
             })
         }
     }
+}
+
+fn distinct_spelling_directories<'a>(
+    entry: &'a CompileEntry,
+    spellings: &'a [PathBuf],
+    project_root: &Path,
+) -> Vec<&'a Path> {
+    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut reps: Vec<&'a Path> = Vec::new();
+    let iter_paths: &[PathBuf] = if spellings.is_empty() {
+        std::slice::from_ref(&entry.file)
+    } else {
+        spellings
+    };
+    for path in iter_paths {
+        let dir = normalize(path.parent().unwrap_or(project_root));
+        if seen_dirs.insert(dir) {
+            reps.push(path.as_path());
+        }
+    }
+    reps
+}
+
+/// Resolves the effective `clang-tidy` configuration across every distinct lexical directory
+/// represented by `spellings` (for example `view/a.cpp` and `real/a.cpp`). Returns an error when
+/// aliases disagree on their effective configuration so conflicting `.clang-tidy` files never
+/// collapse silently by row insertion order.
+pub(crate) fn resolve_unique_effective_tidy_config(
+    entry: &CompileEntry,
+    spellings: &[PathBuf],
+    ctx: &TidyConfigLookup<'_>,
+) -> Result<EffectiveTidyConfig, String> {
+    let reps = distinct_spelling_directories(entry, spellings, ctx.project_root);
+    let mut first: Option<EffectiveTidyConfig> = None;
+    for path in reps {
+        let cfg = resolve_effective_tidy_config(path, ctx)?;
+        if let Some(ref baseline) = first {
+            if baseline != &cfg {
+                return Err(format!(
+                    "aliased compilation database entries for {} have conflicting effective .clang-tidy configurations",
+                    entry.file.display()
+                ));
+            }
+        } else {
+            first = Some(cfg);
+        }
+    }
+    first.ok_or_else(|| "cannot resolve effective .clang-tidy configuration".into())
 }
 
 fn prepare_tidy_db(
@@ -782,7 +841,7 @@ pub(crate) fn resolve_effective_tidy_config(
     }
     let effective_env: Vec<(String, String)> = env_map.into_iter().collect();
     let key = TidyConfigKey {
-        tu_dir: canonical_key(tu_dir),
+        tu_dir: normalize(tu_dir),
         program: ctx.tool.command.program.clone(),
         stamps,
         effective_env: effective_env.clone(),
@@ -943,6 +1002,7 @@ fn parse_dumped_tidy_config(stdout: &str) -> Option<EffectiveTidyConfig> {
         header_filter: header_filter?,
         extra_args_before,
         extra_args,
+        raw_fingerprint: Some(stdout.trim().to_owned()),
     })
 }
 
@@ -1054,6 +1114,7 @@ fn read_project_tidy_config_fallback(
         header_filter,
         extra_args_before,
         extra_args,
+        raw_fingerprint: None,
     })
 }
 
@@ -1332,7 +1393,8 @@ fn specialize_clang(
         tool.command.timeout,
         caches.probe_cache,
     )
-    .with_request_cache(caches.request_probes);
+    .with_request_cache(caches.request_probes)
+    .with_request_budget(caches.request_budget);
     let mut groups: Vec<ClangGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -1839,9 +1901,13 @@ mod tests {
                 {
                     let _ = fs::write(mf_path, format!("probe: {}\n", self.1.display()));
                 }
+                let hdr_str = self.1.to_string_lossy();
+                let tu = args.last().cloned().unwrap_or_default();
                 Ok(ProcessOutput {
                     exit_code: Some(0),
-                    stdout: String::new(),
+                    stdout: format!(
+                        "#include \"{hdr_str}\" /* clang -E -dI */\n# 1 \"{tu}\"\n# 1 \"{hdr_str}\" 1\n"
+                    ),
                     stderr: self.0.clone(),
                     timed_out: false,
                     output_incomplete: false,

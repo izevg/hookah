@@ -288,17 +288,15 @@ pub(crate) fn sanitize_syntax_args(
 /// rejects order-sensitive trailing `-x` flags when the input starts with `-` (where `--` cannot
 /// be omitted).
 ///
-/// Returns `(program, args, uses_forced_include)`. When `uses_forced_include` is `false`, `-o`
-/// redirects preprocessed output to the platform null device so only `-H` stderr lines are
-/// produced; when `-include` is present, stdout is kept so linemarkers capture command-line
-/// forced includes too.
+/// Returns `(program, args)`. Preprocessed stdout is always retained (never redirected to the null
+/// device) so `-dI` include directives and linemarkers can be verified alongside `-H` and `-MD`.
 pub(crate) fn sanitize_dep_args_with_extra(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
     extra_before: &[String],
     extra_after: &[String],
-) -> Option<(String, Vec<String>, bool)> {
+) -> Option<(String, Vec<String>)> {
     let base = sanitize_base_args(directory, arguments, abs_tu)?;
     let before_kept = sanitize_extra_args(extra_before)?;
     let after_kept = sanitize_extra_args(extra_after)?;
@@ -311,9 +309,6 @@ pub(crate) fn sanitize_dep_args_with_extra(
     {
         return None;
     }
-    let uses_forced_include = has_forced_include_flag(&before_kept)
-        || has_forced_include_flag(&base.kept_before)
-        || has_forced_include_flag(&trailing);
     let trailing_has_lang = has_language_flag(&trailing);
     if trailing_has_lang && base.raw_input.starts_with('-') {
         return None;
@@ -329,10 +324,6 @@ pub(crate) fn sanitize_dep_args_with_extra(
     kept.push("-H".into());
     kept.push("-fno-color-diagnostics".into());
     kept.push("-fno-caret-diagnostics".into());
-    if !uses_forced_include {
-        kept.push("-o".into());
-        kept.push(null_device().into());
-    }
     if trailing_has_lang {
         kept.push(base.raw_input);
         kept.extend(trailing);
@@ -340,7 +331,7 @@ pub(crate) fn sanitize_dep_args_with_extra(
         kept.push("--".into());
         kept.push(base.raw_input);
     }
-    Some((base.program, kept, uses_forced_include))
+    Some((base.program, kept))
 }
 
 /// Convenience wrapper for [`sanitize_dep_args_with_extra`] with no extra `clang-tidy` arguments.
@@ -350,8 +341,7 @@ pub(crate) fn sanitize_dep_args(
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, kept, _) = sanitize_dep_args_with_extra(directory, arguments, abs_tu, &[], &[])?;
-    Some((program, kept))
+    sanitize_dep_args_with_extra(directory, arguments, abs_tu, &[], &[])
 }
 
 fn sanitize_extra_args(extra: &[String]) -> Option<Vec<String>> {
@@ -375,12 +365,6 @@ fn sanitize_extra_args(extra: &[String]) -> Option<Vec<String>> {
     Some(filter.kept_before)
 }
 
-fn has_forced_include_flag(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        arg == "-include" || (arg.starts_with("-include") && arg.len() > "-include".len())
-    })
-}
-
 fn has_imacros_flag(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "-imacros" || (arg.starts_with("-imacros") && arg.len() > "-imacros".len())
@@ -390,10 +374,6 @@ fn has_imacros_flag(args: &[String]) -> bool {
 fn has_language_flag(args: &[String]) -> bool {
     args.iter()
         .any(|arg| arg == "-x" || (arg.starts_with("-x") && arg.len() > "-x".len()))
-}
-
-fn null_device() -> &'static str {
-    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
 struct SanitizedBaseArgs {

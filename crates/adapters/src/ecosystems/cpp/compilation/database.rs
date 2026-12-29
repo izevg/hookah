@@ -1,6 +1,7 @@
 //! `compile_commands.json` discovery, validation, and TU indexing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,6 +76,7 @@ enum TuRecord {
 pub(crate) struct CompilationDatabase {
     pub(crate) location: DatabaseLocation,
     records: BTreeMap<PathBuf, TuRecord>,
+    unresolvable_stems: BTreeSet<OsString>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,13 +179,34 @@ impl CompilationDatabase {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(&location.build_dir);
         let mut records: BTreeMap<PathBuf, TuRecord> = BTreeMap::new();
+        let mut unresolvable_stems: BTreeSet<OsString> = BTreeSet::new();
         for item in raw {
-            let Some(entry) = decode_entry(item, db_dir)? else {
-                continue;
-            };
-            insert_entry(&mut records, entry);
+            match decode_entry(item, db_dir)? {
+                DecodedRow::Valid(entry) => insert_entry(&mut records, entry),
+                DecodedRow::Unresolvable { abs_file, raw_file } => {
+                    if let Some(path) = abs_file {
+                        insert_unresolvable(&mut records, path);
+                    }
+                    if is_compiled_source(&raw_file)
+                        && let Some(stem) = raw_file.file_stem()
+                    {
+                        unresolvable_stems.insert(stem.to_os_string());
+                    }
+                }
+                DecodedRow::Skip => {}
+            }
         }
-        Ok(Self { location, records })
+        Ok(Self {
+            location,
+            records,
+            unresolvable_stems,
+        })
+    }
+
+    /// Returns `true` when any unresolvable row in the compilation database named a compiled
+    /// source file with `stem`.
+    pub(crate) fn has_unresolvable_stem(&self, stem: &OsStr) -> bool {
+        self.unresolvable_stems.contains(stem)
     }
 
     /// Looks up `abs_file` in the compilation database.
@@ -304,6 +327,58 @@ fn insert_entry(records: &mut BTreeMap<PathBuf, TuRecord>, entry: CompileEntry) 
     }
 }
 
+fn insert_unresolvable(records: &mut BTreeMap<PathBuf, TuRecord>, path: PathBuf) {
+    let key = canonical_key_best_effort(&path);
+    match records.get_mut(&key) {
+        None => {
+            records.insert(key, TuRecord::Ambiguous(vec![path]));
+        }
+        Some(TuRecord::Unique { spellings, .. }) => {
+            let mut paths = std::mem::take(spellings);
+            push_unique_path(&mut paths, path);
+            if let Ok(canon) = dunce::canonicalize(&key) {
+                push_unique_path(&mut paths, canon);
+            }
+            records.insert(key, TuRecord::Ambiguous(paths));
+        }
+        Some(TuRecord::Ambiguous(paths)) => {
+            push_unique_path(paths, path);
+        }
+    }
+}
+
+fn canonical_key_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = dunce::canonicalize(path) {
+        return canonical_key_from_canonical(canon);
+    }
+    let mut suffix: Vec<Component<'_>> = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(last) = cur.components().next_back() {
+            suffix.push(last);
+        }
+        if parent == cur {
+            break;
+        }
+        if let Ok(canon_parent) = dunce::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for comp in suffix.into_iter().rev() {
+                rebuilt.push(comp.as_os_str());
+            }
+            let has_parent_dir = rebuilt
+                .components()
+                .any(|comp| matches!(comp, Component::ParentDir));
+            return if has_parent_dir {
+                canonical_key_from_canonical(rebuilt)
+            } else {
+                canonical_key_from_canonical(normalize(&rebuilt))
+            };
+        }
+        cur = parent;
+    }
+    canonical_key(path)
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !paths.contains(&candidate) {
         paths.push(candidate);
@@ -344,28 +419,43 @@ fn display_relative_path(entry_file: &Path, rel_key: &Path) -> String {
     rel_key.to_string_lossy().replace('\\', "/")
 }
 
-fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, PortError> {
-    let dir_raw = item.directory.trim();
-    let file_raw = item.file.trim();
+enum DecodedRow {
+    Valid(CompileEntry),
+    Unresolvable {
+        abs_file: Option<PathBuf>,
+        raw_file: PathBuf,
+    },
+    Skip,
+}
+
+fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<DecodedRow, PortError> {
+    let dir_raw = item.directory.as_str();
+    let file_raw = item.file.as_str();
     if dir_raw.is_empty() || file_raw.is_empty() {
-        return Ok(None);
+        return Ok(DecodedRow::Skip);
     }
-    let directory_was_relative = !(Path::new(dir_raw).is_absolute() || has_windows_drive(dir_raw));
-    let Some(directory) = resolve_entry_directory(db_dir, dir_raw) else {
-        return Ok(None);
-    };
-    let file = resolve_entry_file(&directory, file_raw);
     let arguments = match item.arguments {
         Some(args) if !args.is_empty() => args,
         _ => match item.command {
             Some(cmd) => parse_command_string(&cmd)?,
-            None => return Ok(None),
+            None => return Ok(DecodedRow::Skip),
         },
     };
     if arguments.is_empty() || contains_shell_operator(&arguments) {
-        return Ok(None);
+        return Ok(DecodedRow::Skip);
     }
-    Ok(Some(CompileEntry {
+    let directory_was_relative = !(Path::new(dir_raw).is_absolute() || has_windows_drive(dir_raw));
+    let Some(directory) = resolve_entry_directory(db_dir, dir_raw) else {
+        let raw_file = PathBuf::from(file_raw);
+        let abs_file = if raw_file.is_absolute() || has_windows_drive(file_raw) {
+            Some(resolve_entry_file(db_dir, file_raw))
+        } else {
+            None
+        };
+        return Ok(DecodedRow::Unresolvable { abs_file, raw_file });
+    };
+    let file = resolve_entry_file(&directory, file_raw);
+    Ok(DecodedRow::Valid(CompileEntry {
         directory,
         file,
         arguments,

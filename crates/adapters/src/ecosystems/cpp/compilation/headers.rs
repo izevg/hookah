@@ -26,9 +26,10 @@ use hookah_domain::toolchain::{Arg, CommandSpec, Tool};
 use crate::config::cpp::CppConfig;
 use crate::config::env::{self, Host};
 use crate::ecosystems::cpp::specialize::{
-    RequestTidyFailureCache, TidyConfigCache, TidyConfigLookup, resolve_effective_tidy_config,
+    RequestTidyFailureCache, TidyConfigCache, TidyConfigLookup,
+    resolve_unique_effective_tidy_config,
 };
-use crate::ecosystems::cpp::tests::cmake::split_make_dep_words;
+use crate::ecosystems::cpp::tests::cmake::{is_make_ascii_whitespace, split_make_dep_words};
 use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
@@ -60,11 +61,12 @@ struct HeaderProbeKey {
 #[derive(Debug, Clone)]
 struct CachedVerifiedProbe {
     deps: BTreeMap<PathBuf, Vec<String>>,
+    inconclusive: BTreeSet<PathBuf>,
     tu_stamp: FileStamp,
     dep_stamps: Vec<(PathBuf, FileStamp)>,
 }
 
-/// Shared, thread-safe cache for **verified** compiler `-E -H` include-trace probes across
+/// Shared, thread-safe cache for **verified** compiler `-E -H -dI` include-trace probes across
 /// baseline discovery and semantic tool specializations in a single process. Inconclusive and
 /// timed-out probes are never stored here so distinct edit requests retry on their own budget.
 #[derive(Default)]
@@ -80,7 +82,10 @@ impl HeaderProbeCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = guard.get(key)?;
         if is_cached_probe_fresh(entry, tu_path) {
-            return Some(CompilerDepProbe::Complete(entry.deps.clone()));
+            return Some(CompilerDepProbe::Complete {
+                deps: entry.deps.clone(),
+                inconclusive: entry.inconclusive.clone(),
+            });
         }
         guard.remove(key);
         None
@@ -155,23 +160,54 @@ pub(crate) struct TidyProbeConfig<'a> {
     pub(crate) request_failures: Option<&'a RequestTidyFailureCache>,
 }
 
-/// Lazy bounded deadline shared across `clang-tidy --dump-config` queries and compiler `-E -H`
-/// probes within a single discovery context.
+/// Request-local shared lazy deadline across all semantic specializations (`clang-tidy` and
+/// `clang`) within one logical check request (`CheckEdit` or `CheckSession`), reset at the start
+/// of each new request via `begin_request`.
+#[derive(Default)]
+pub(crate) struct RequestProbeBudget {
+    deadline: Mutex<Option<Instant>>,
+}
+
+impl RequestProbeBudget {
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    pub(crate) fn remaining(&self, total_budget: Duration) -> Duration {
+        let now = Instant::now();
+        let mut guard = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = *guard.get_or_insert_with(|| now + total_budget);
+        deadline.saturating_duration_since(now).min(total_budget)
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        let guard = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+}
+
+/// Lazy bounded deadline shared across `clang-tidy --dump-config` queries and compiler `-E -H -dI`
+/// probes within a single discovery context or logical request.
 #[derive(Clone, Copy)]
 pub(crate) struct ProbeBudget<'a> {
-    deadline: &'a RefCell<Option<Instant>>,
+    budget: &'a RequestProbeBudget,
     per_probe_timeout: Duration,
     total_budget: Duration,
 }
 
 impl ProbeBudget<'_> {
     pub(crate) fn remaining(&self) -> Duration {
-        let now = Instant::now();
-        let deadline = *self
-            .deadline
-            .borrow_mut()
-            .get_or_insert_with(|| now + self.total_budget);
-        deadline.saturating_duration_since(now)
+        self.budget.remaining(self.total_budget)
     }
 
     pub(crate) fn per_probe_timeout(&self) -> Duration {
@@ -179,15 +215,13 @@ impl ProbeBudget<'_> {
     }
 
     pub(crate) fn is_exhausted(&self) -> bool {
-        self.deadline
-            .borrow()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.budget.is_exhausted()
     }
 }
 
-/// Per-request bounded context and cache for compiler `-E -H -MD` include-trace probes.
+/// Per-request bounded context and cache for compiler `-E -H -dI -MD` include-trace probes.
 /// The request deadline starts lazily only when the first actual subprocess executes (whether
-/// `clang-tidy --dump-config` or `clang -E -H`) so source-only checks never consume a later
+/// `clang-tidy --dump-config` or `clang -E -H -dI`) so source-only checks never consume a later
 /// header's probe budget.
 pub(crate) struct HeaderProbeContext<'a> {
     project_root: PathBuf,
@@ -196,7 +230,8 @@ pub(crate) struct HeaderProbeContext<'a> {
     base_env: &'a [(String, String)],
     per_probe_timeout: Duration,
     total_budget: Duration,
-    deadline: RefCell<Option<Instant>>,
+    shared_budget: Option<&'a RequestProbeBudget>,
+    local_budget: RequestProbeBudget,
     shared: Option<&'a HeaderProbeCache>,
     request_cache: Option<&'a RequestProbeCache>,
     local_cache: RefCell<BTreeMap<HeaderProbeKey, CompilerDepProbe>>,
@@ -206,8 +241,12 @@ pub(crate) struct HeaderProbeContext<'a> {
 
 #[derive(Debug, Clone)]
 enum CompilerDepProbe {
-    /// Exit 0 with complete capture and verified `-MD` depfile: Present => Included, Absent => Excluded.
-    Complete(BTreeMap<PathBuf, Vec<String>>),
+    /// Exit 0 with complete capture, verified `-dI` include events, and validated `probe:` `-MD`
+    /// depfile: `inconclusive` => Inconclusive, `deps` => Included, Absent => Excluded.
+    Complete {
+        deps: BTreeMap<PathBuf, Vec<String>>,
+        inconclusive: BTreeSet<PathBuf>,
+    },
     /// Non-zero exit (not timed out, complete capture): partial include trace. Present =>
     /// DiagnosticOnly (may surface real compiler errors such as `#error`, but NEVER certifies
     /// passing coverage, uniqueness, or complete baseline coverage), Absent => Inconclusive.
@@ -249,7 +288,8 @@ impl<'a> HeaderProbeContext<'a> {
             base_env,
             per_probe_timeout: tool_timeout.min(MAX_PROBE_TIMEOUT),
             total_budget: tool_timeout.min(MAX_TOTAL_PROBE_BUDGET),
-            deadline: RefCell::new(None),
+            shared_budget: None,
+            local_budget: RequestProbeBudget::default(),
             shared,
             request_cache: None,
             local_cache: RefCell::new(BTreeMap::new()),
@@ -288,6 +328,14 @@ impl<'a> HeaderProbeContext<'a> {
         self
     }
 
+    pub(crate) fn with_request_budget(
+        mut self,
+        request_budget: Option<&'a RequestProbeBudget>,
+    ) -> Self {
+        self.shared_budget = request_budget;
+        self
+    }
+
     pub(crate) fn with_tidy_config(mut self, tidy: TidyProbeConfig<'a>) -> Self {
         self.tidy = Some(tidy);
         self
@@ -300,7 +348,7 @@ impl<'a> HeaderProbeContext<'a> {
 
     pub(crate) fn budget(&self) -> ProbeBudget<'_> {
         ProbeBudget {
-            deadline: &self.deadline,
+            budget: self.shared_budget.unwrap_or(&self.local_budget),
             per_probe_timeout: self.per_probe_timeout,
             total_budget: self.total_budget,
         }
@@ -538,7 +586,8 @@ fn same_stem_candidates<'a>(
         return Vec::new();
     };
     let root_key = canonical_key(root);
-    db.candidate_entries()
+    let mut candidates: Vec<HeaderCandidate<'a>> = db
+        .candidate_entries()
         .into_iter()
         .filter_map(|record| match record {
             CandidateEntry::Unique { entry, spellings }
@@ -551,7 +600,11 @@ fn same_stem_candidates<'a>(
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    if db.has_unresolvable_stem(stem) {
+        candidates.push(HeaderCandidate::Ambiguous);
+    }
+    candidates
 }
 
 struct IncludedCandidate<'a> {
@@ -574,7 +627,7 @@ fn partition_including<'a>(
             HeaderCandidate::Unique { entry, spellings } => (entry, spellings),
             HeaderCandidate::Ambiguous => return (included, true),
         };
-        match entry_includes_header(entry, header_key, probe) {
+        match entry_includes_header(entry, spellings, header_key, probe) {
             IncludeStatus::Included(raw_spellings) => {
                 included.push(IncludedCandidate {
                     entry,
@@ -659,14 +712,20 @@ fn pick_unique_candidate<'a>(
 
 fn entry_includes_header(
     entry: &CompileEntry,
+    spellings: &[PathBuf],
     header_key: &Path,
     probe: &HeaderProbeContext<'_>,
 ) -> IncludeStatus {
-    match probe_compiler_deps(entry, probe) {
-        CompilerDepProbe::Complete(deps) => match deps.get(header_key) {
-            Some(raw_spellings) => IncludeStatus::Included(raw_spellings.clone()),
-            None => IncludeStatus::Excluded,
-        },
+    match probe_compiler_deps(entry, spellings, probe) {
+        CompilerDepProbe::Complete { deps, inconclusive } => {
+            if inconclusive.contains(header_key) {
+                IncludeStatus::Inconclusive
+            } else if let Some(raw_spellings) = deps.get(header_key) {
+                IncludeStatus::Included(raw_spellings.clone())
+            } else {
+                IncludeStatus::Excluded
+            }
+        }
         CompilerDepProbe::Partial(deps) => match deps.get(header_key) {
             Some(raw_spellings) => IncludeStatus::DiagnosticOnly(raw_spellings.clone()),
             None => IncludeStatus::Inconclusive,
@@ -689,7 +748,11 @@ fn effective_env_for_entry(
     merged.into_iter().collect()
 }
 
-fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> CompilerDepProbe {
+fn probe_compiler_deps(
+    entry: &CompileEntry,
+    spellings: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
+) -> CompilerDepProbe {
     let Some(prog) = entry.arguments.first() else {
         return CompilerDepProbe::Inconclusive;
     };
@@ -707,14 +770,14 @@ fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> 
             request_failures: tidy.request_failures,
             budget: Some(&budget),
         };
-        match resolve_effective_tidy_config(&entry.file, &lookup) {
+        match resolve_unique_effective_tidy_config(entry, spellings, &lookup) {
             Ok(effective) => (effective.extra_args_before, effective.extra_args),
             Err(_) => return CompilerDepProbe::Inconclusive,
         }
     } else {
         (Vec::new(), Vec::new())
     };
-    let Some((_, dep_args, uses_forced_include)) = sanitize_dep_args_with_extra(
+    let Some((_, dep_args)) = sanitize_dep_args_with_extra(
         &entry.directory,
         &entry.arguments,
         &entry.file,
@@ -741,23 +804,20 @@ fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> 
         probe.put_request_cached(key, cached.clone());
         return cached;
     }
-    let result = run_compiler_dep_probe(
-        entry,
-        &driver,
-        dep_args,
-        uses_forced_include,
-        effective_env,
-        probe,
-    );
+    let result = run_compiler_dep_probe(entry, &driver, dep_args, effective_env, probe);
     probe.put_request_cached(key.clone(), result.clone());
     if let Some(shared) = probe.shared
-        && let CompilerDepProbe::Complete(ref deps) = result
+        && let CompilerDepProbe::Complete {
+            ref deps,
+            ref inconclusive,
+        } = result
     {
         let dep_stamps = collect_dep_stamps(deps, &probe.project_root);
         shared.insert_verified(
             key,
             CachedVerifiedProbe {
                 deps: deps.clone(),
+                inconclusive: inconclusive.clone(),
                 tu_stamp: file_stamp(&entry.file),
                 dep_stamps,
             },
@@ -800,12 +860,13 @@ fn allocate_probe_depfile(project_root: &Path) -> Option<TempDepfileGuard> {
 }
 
 fn inject_depfile_flags(dep_args: Vec<String>, depfile: &Path) -> Vec<String> {
-    let mut out = Vec::with_capacity(dep_args.len() + 5);
+    let mut out = Vec::with_capacity(dep_args.len() + 6);
     let mut inserted = false;
     for arg in dep_args {
         let is_h = !inserted && arg == "-H";
         out.push(arg);
         if is_h {
+            out.push("-dI".into());
             out.push("-MD".into());
             out.push("-MF".into());
             out.push(depfile.to_string_lossy().into_owned());
@@ -821,7 +882,6 @@ fn run_compiler_dep_probe(
     entry: &CompileEntry,
     driver: &Path,
     dep_args: Vec<String>,
-    uses_forced_include: bool,
     effective_env: Vec<(String, String)>,
     probe: &HeaderProbeContext<'_>,
 ) -> CompilerDepProbe {
@@ -853,12 +913,13 @@ fn run_compiler_dep_probe(
     if output.exit_code == Some(0) && opened_keys.is_none() {
         return CompilerDepProbe::Inconclusive;
     }
-    let mut raw_paths = parse_include_trace_paths(&output.stderr);
-    if uses_forced_include {
-        raw_paths.extend(parse_linemarker_entered_paths(&output.stdout));
-    }
+
+    let genuine_di_paths = parse_di_entered_paths(&output.stdout);
+    let trace_paths = parse_include_trace_paths(&output.stderr);
     let mut deps: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    for raw in raw_paths {
+    let mut inconclusive: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for raw in genuine_di_paths {
         // Resolve symlinks and `..` segments using real filesystem semantics BEFORE any lexical
         // collapse so `link/../include/a.hpp` credits the symlink's real parent.
         let joined = join_entry_path(&entry.directory, &raw);
@@ -869,16 +930,39 @@ fn run_compiler_dep_probe(
         if let Some(ref opened) = opened_keys
             && !opened.contains(&key)
         {
-            // Reject synthetic GNU `# 1 "a.hpp" 1` linemarkers that never opened the file on disk.
-            continue;
+            // A genuinely entered include missing from the validated depfile proves inconsistent
+            // dependency evidence and must never silently turn an inclusion into an exclusion.
+            return CompilerDepProbe::Inconclusive;
         }
         let spellings = deps.entry(key).or_default();
         if !spellings.contains(&raw) {
             spellings.push(raw);
         }
     }
+
+    for raw in trace_paths {
+        let joined = join_entry_path(&entry.directory, &raw);
+        let Ok(canon) = dunce::canonicalize(&joined) else {
+            return CompilerDepProbe::Inconclusive;
+        };
+        let key = canonical_key_from_canonical(canon);
+        if let Some(spellings) = deps.get_mut(&key) {
+            if !spellings.contains(&raw) {
+                spellings.push(raw);
+            }
+        } else if opened_keys
+            .as_ref()
+            .is_some_and(|opened| opened.contains(&key))
+        {
+            // Present in `-H` trace AND `-MD` depfile without an executed `-dI` include event
+            // (for example `__has_include("a.hpp")` paired with synthetic `# 1 "a.hpp" 1`):
+            // cannot certify genuine header content parsing.
+            inconclusive.insert(key);
+        }
+    }
+
     if output.exit_code == Some(0) {
-        CompilerDepProbe::Complete(deps)
+        CompilerDepProbe::Complete { deps, inconclusive }
     } else {
         CompilerDepProbe::Partial(deps)
     }
@@ -897,24 +981,25 @@ fn parse_make_depfile_keys(directory: &Path, dep_text: &str) -> Option<BTreeSet<
         }
     }
     let mut keys = BTreeSet::new();
-    let mut saw_rule = false;
+    let mut saw_probe_rule = false;
     for line in joined.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Some((_, rhs)) = split_depfile_colon(trimmed) else {
-            continue;
-        };
-        saw_rule = true;
+        let (lhs, rhs) = split_depfile_colon(trimmed)?;
+        let lhs_words = split_make_dep_words(lhs);
+        if lhs_words.as_slice() != ["probe"] {
+            return None;
+        }
+        saw_probe_rule = true;
         for word in split_make_dep_words(rhs) {
             let path = join_entry_path(directory, &word);
-            if let Ok(canon) = dunce::canonicalize(&path) {
-                keys.insert(canonical_key_from_canonical(canon));
-            }
+            let canon = dunce::canonicalize(&path).ok()?;
+            keys.insert(canonical_key_from_canonical(canon));
         }
     }
-    saw_rule.then_some(keys)
+    saw_probe_rule.then_some(keys)
 }
 
 fn split_depfile_colon(line: &str) -> Option<(&str, &str)> {
@@ -943,8 +1028,9 @@ fn split_depfile_colon(line: &str) -> Option<(&str, &str)> {
 
 /// Parses Clang `-H` include trace lines (`^\\.+ <raw_path>$`) from stderr without any Make
 /// unescaping, preserving raw paths containing `$`, `#`, spaces, and relative segments verbatim.
-/// Every returned path is subsequently cross-checked against `-MD -MF` real-open dependency keys
-/// so synthetic GNU `# 1 "file" 1` linemarkers are rejected while raw `-H` spellings remain intact.
+/// Every returned path is subsequently cross-checked against `-dI` executed include events and
+/// `-MD -MF` real-open dependency keys so synthetic GNU `# 1 "file" 1` linemarkers (even paired
+/// with `__has_include`) are rejected while raw `-H` spellings remain intact.
 fn parse_include_trace_paths(stderr: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for raw_line in stderr.lines() {
@@ -962,36 +1048,95 @@ fn parse_include_trace_paths(stderr: &str) -> Vec<String> {
     paths
 }
 
-/// Parses Clang `-E` preprocessor linemarkers (`# <line> "<path>" ... 1 ...`) that carry the
-/// enter-file flag (`1`) so headers forced via `-include` (which Clang omits from `-H` stderr)
-/// are also captured before `-MD -MF` real-open verification.
-fn parse_linemarker_entered_paths(stdout: &str) -> Vec<String> {
-    let mut paths = Vec::new();
+enum DiEnterState {
+    Idle,
+    AfterDirective { expected_name: String },
+    AfterIncluderReset { expected_name: String },
+}
+
+/// Extracts header paths entered by an actual executed `#include`, `#include_next`, `#import`, or
+/// `-include` directive from `clang -E -dI` stdout. Clang emits a 3-line sequence for every real
+/// header entry: `#<dir> <target> /* clang -E -dI */`, followed by `# <line> "<includer>"` (no
+/// enter/return flags), followed by `# 1 "<entered_path>" 1` (enter flag `1`). Synthetic source
+/// `# 1 "a.hpp" 1` markers lack this executed directive sequence and are never returned here.
+fn parse_di_entered_paths(stdout: &str) -> Vec<String> {
+    let mut entered = Vec::new();
+    let mut state = DiEnterState::Idle;
     for raw_line in stdout.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let Some(rest) = line.strip_prefix("# ") else {
-            continue;
-        };
-        let Some((num, after_num)) = rest.split_once(' ') else {
-            continue;
-        };
-        if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(expected_name) = parse_di_include_directive(line) {
+            state = DiEnterState::AfterDirective { expected_name };
             continue;
         }
-        let Some(after_quote) = after_num.strip_prefix('"') else {
-            continue;
-        };
-        let Some((path, tail)) = parse_c_quoted_string(after_quote) else {
-            continue;
-        };
-        if path.is_empty() || (path.starts_with('<') && path.ends_with('>')) {
+        if let Some((line_num, path, flags)) = parse_linemarker(line) {
+            let has_enter = flags.contains(&"1");
+            let has_return = flags.contains(&"2");
+            state = match state {
+                DiEnterState::AfterDirective { expected_name } if !has_enter && !has_return => {
+                    DiEnterState::AfterIncluderReset { expected_name }
+                }
+                DiEnterState::AfterIncluderReset { expected_name }
+                    if line_num == 1
+                        && has_enter
+                        && !(path.starts_with('<') && path.ends_with('>'))
+                        && di_basename_matches(&expected_name, &path) =>
+                {
+                    entered.push(path);
+                    DiEnterState::Idle
+                }
+                _ => DiEnterState::Idle,
+            };
             continue;
         }
-        if tail.split_whitespace().any(|flag| flag == "1") {
-            paths.push(path);
-        }
+        state = DiEnterState::Idle;
     }
-    paths
+    entered
+}
+
+fn parse_di_include_directive(line: &str) -> Option<String> {
+    const MARKER: &str = " /* clang -E -dI */";
+    let body = line.strip_suffix(MARKER)?;
+    let trimmed = body.trim_start_matches(is_make_ascii_whitespace);
+    let after_hash = trimmed.strip_prefix('#')?;
+    let after_hash = after_hash.trim_start_matches(is_make_ascii_whitespace);
+    let rest = after_hash
+        .strip_prefix("include_next")
+        .or_else(|| after_hash.strip_prefix("include"))
+        .or_else(|| after_hash.strip_prefix("import"))?;
+    let rest = rest.trim_matches(is_make_ascii_whitespace);
+    let target = rest
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| rest.strip_prefix('<').and_then(|s| s.strip_suffix('>')))?;
+    let name = target.rsplit(['/', '\\']).next().unwrap_or(target);
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn di_basename_matches(expected_name: &str, entered_path: &str) -> bool {
+    let actual = entered_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(entered_path);
+    actual.eq_ignore_ascii_case(expected_name)
+}
+
+fn parse_linemarker(line: &str) -> Option<(u32, String, Vec<&str>)> {
+    let rest = line.strip_prefix("# ")?;
+    let (num_str, after_num) = rest.split_once(' ')?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line_num = num_str.parse::<u32>().ok()?;
+    let after_quote = after_num.strip_prefix('"')?;
+    let (path, tail) = parse_c_quoted_string(after_quote)?;
+    if path.is_empty() {
+        return None;
+    }
+    let flags: Vec<&str> = tail
+        .split(is_make_ascii_whitespace)
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some((line_num, path, flags))
 }
 
 fn parse_c_quoted_string(rest: &str) -> Option<(String, &str)> {
@@ -1256,17 +1401,23 @@ mod tests {
             let mut outputs = BTreeMap::new();
             for (tu, deps) in pairs {
                 let mut trace = String::new();
+                let mut di_stdout = String::new();
                 for dep in &deps {
+                    let dep_str = dep.to_string_lossy();
                     trace.push_str(". ");
-                    trace.push_str(&dep.to_string_lossy());
+                    trace.push_str(&dep_str);
                     trace.push('\n');
+                    di_stdout.push_str(&format!(
+                        "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{}\"\n# 1 \"{dep_str}\" 1\n",
+                        tu.to_string_lossy()
+                    ));
                 }
                 outputs.insert(
                     canonical_key(&tu),
                     (
                         ProcessOutput {
                             exit_code: Some(0),
-                            stdout: String::new(),
+                            stdout: di_stdout,
                             stderr: trace,
                             timed_out: false,
                             output_incomplete: false,

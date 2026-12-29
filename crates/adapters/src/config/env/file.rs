@@ -36,8 +36,9 @@ pub struct ConfigFile {
     /// Source writes through the shell are reported by default.
     #[serde(default)]
     pub shell_guard: ShellGuardSection,
-    /// Typed C/C++ toolchain and test mapping settings (`[cpp]`).
-    #[serde(default)]
+    /// Typed C/C++ toolchain and test mapping settings (`[cpp]`), decoded independently so a
+    /// type error inside `[cpp]` never discards unrelated policy, env, model, or slop settings.
+    #[serde(skip)]
     pub cpp: crate::config::cpp::CppSection,
 }
 
@@ -72,8 +73,8 @@ pub struct ProjectSection {
     /// Verification policy overrides for matching projects (`[project.policy]`).
     #[serde(default)]
     pub policy: PolicySection,
-    /// Typed C/C++ overrides for matching projects (`[project.cpp]`).
-    #[serde(default)]
+    /// Typed C/C++ overrides for matching projects (`[project.cpp]`), decoded independently.
+    #[serde(skip)]
     pub cpp: crate::config::cpp::CppSection,
 }
 
@@ -235,8 +236,47 @@ slop_overrides!(SlopRulesSection => SlopRules {
 });
 
 /// Parses `text`; the error is a one-line reason.
+///
+/// The `[cpp]` and `[project.cpp]` tables are decoded independently after the main structure so
+/// a type error in a C/C++ field emits a field-level diagnostic without discarding valid policy,
+/// env, model, or slop settings.
 pub fn parse(text: &str) -> Result<ConfigFile, String> {
-    toml_edit::de::from_str(text).map_err(|e| e.to_string().replace('\n', " ").trim().to_string())
+    let mut parsed: ConfigFile = toml_edit::de::from_str(text)
+        .map_err(|e| e.to_string().replace('\n', " ").trim().to_string())?;
+    if let Ok(doc) = text.parse::<toml_edit::DocumentMut>() {
+        if let Some(cpp_item) = doc.get("cpp") {
+            parsed.cpp = crate::config::cpp::parse_cpp_item(cpp_item);
+        }
+        decode_project_cpp_sections(&doc, &mut parsed.project);
+    }
+    Ok(parsed)
+}
+
+fn decode_project_cpp_sections(doc: &toml_edit::DocumentMut, sections: &mut [ProjectSection]) {
+    let Some(project_item) = doc.get("project") else {
+        return;
+    };
+    if let Some(tables) = project_item.as_array_of_tables() {
+        for (section, table) in sections.iter_mut().zip(tables.iter()) {
+            if let Some(cpp_item) = table.get("cpp") {
+                section.cpp = crate::config::cpp::parse_cpp_item(cpp_item);
+            }
+        }
+    } else if let Some(array) = project_item.as_array() {
+        for (section, value) in sections.iter_mut().zip(array.iter()) {
+            if let Some(table) = value.as_inline_table()
+                && let Some(cpp_val) = table.get("cpp")
+            {
+                section.cpp = match cpp_val.as_inline_table() {
+                    Some(cpp_table) => crate::config::cpp::parse_cpp_table(cpp_table),
+                    None => crate::config::cpp::CppSection {
+                        parse_warnings: vec!["cpp must be a table; ignoring it".into()],
+                        ..crate::config::cpp::CppSection::default()
+                    },
+                };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,5 +438,40 @@ mod tests {
         assert!(applied);
         assert_eq!(target.engines, Some(vec![ExternalSlopEngine::Pyscn]));
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn invalid_cpp_type_does_not_reject_policy_or_env_in_project_or_user_sections() {
+        let toml = r#"
+[env]
+A = "1"
+[policy]
+mode = "strict"
+required_checks = ["typecheck"]
+[cpp]
+lint = 2
+build_dir = "build"
+
+[[project]]
+path = "/x/**"
+[project.policy]
+mode = "strict"
+required_checks = ["lint"]
+[project.cpp]
+typecheck = false
+lint = "clang-tidy"
+"#;
+
+        let file = parse(toml).unwrap();
+
+        assert_eq!(file.env["A"], "1");
+        assert_eq!(file.policy.mode.as_deref(), Some("strict"));
+        assert_eq!(file.cpp.lint, None);
+        assert_eq!(file.cpp.build_dir.as_deref(), Some("build"));
+        assert_eq!(file.cpp.parse_warnings.len(), 1);
+        assert_eq!(file.project[0].policy.mode.as_deref(), Some("strict"));
+        assert_eq!(file.project[0].cpp.typecheck, None);
+        assert_eq!(file.project[0].cpp.lint.as_deref(), Some("clang-tidy"));
+        assert_eq!(file.project[0].cpp.parse_warnings.len(), 1);
     }
 }

@@ -80,9 +80,21 @@ impl ReportingFilter {
     }
 
     /// Returns a boolean mask (same length as `findings`) indicating which findings are reportable.
+    ///
+    /// When a baseline is present, kinds completely covered by the baseline use fingerprint count
+    /// comparison; kinds explicitly marked uncovered in the baseline fall back to changed-lines
+    /// filtering.
     pub fn keep_mask(&self, findings: &[Finding]) -> Vec<bool> {
         match &self.baseline {
-            Some(baseline) => baseline.introduced_mask(findings),
+            Some(baseline) => {
+                let mut mask = baseline.introduced_mask(findings);
+                for (finding, keep) in findings.iter().zip(mask.iter_mut()) {
+                    if !baseline.covers_kind(finding.kind) {
+                        *keep = self.keeps(finding);
+                    }
+                }
+                mask
+            }
             None => findings.iter().map(|f| self.keeps(f)).collect(),
         }
     }

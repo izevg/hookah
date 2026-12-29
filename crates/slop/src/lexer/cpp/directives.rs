@@ -1,7 +1,7 @@
 //! Preprocessor directive scanner for C/C++ with backslash line continuations.
 
-use super::super::{Language, Scanner, TokenClass, symbol_class, word_class, word_len};
-use super::{comment, cpp_symbol, line_splice_len, literals};
+use super::super::{Language, Scanner, TokenClass, symbol_class, word_class};
+use super::{comment, cpp_symbol, line_splice_len, literals, scan_spliced_word};
 
 /// Scans one preprocessor directive beginning at `#`, continuing across `\` + newline splices
 /// until an unescaped newline or EOF.
@@ -58,10 +58,9 @@ fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> boo
         scanner.token(literals::number_len(input), TokenClass::LITERAL);
         return false;
     }
-    if let n @ 1.. = word_len(input) {
-        let word = &input[..n];
-        scanner.token(n, word_class(Language::Cpp, word));
-        return matches!(word, "include" | "include_next");
+    if let Some((physical_len, logical)) = scan_spliced_word(input) {
+        scanner.token(physical_len, word_class(Language::Cpp, &logical));
+        return matches!(logical.as_str(), "include" | "include_next");
     }
     let text = cpp_symbol(input);
     scanner.token(text.len(), symbol_class(text));
@@ -70,13 +69,19 @@ fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> boo
 
 fn scan_angle_header(input: &str) -> (usize, bool) {
     let bytes = input.as_bytes();
-    for (i, &b) in bytes.iter().enumerate().skip(1) {
-        if b == b'>' {
+    let mut i = 1;
+    while i < bytes.len() {
+        if let Some(splice) = line_splice_len(&input[i..]) {
+            i += splice;
+            continue;
+        }
+        if bytes[i] == b'>' {
             return (i + 1, true);
         }
-        if b == b'\n' {
+        if bytes[i] == b'\n' {
             return (i, false);
         }
+        i += 1;
     }
     (bytes.len(), false)
 }

@@ -255,3 +255,52 @@ fn nested_roots_skips_generated_cpp_build_directories() {
 
     assert_eq!(found, vec![root.join("sub")]);
 }
+
+#[test]
+fn nested_roots_skips_configured_custom_cpp_build_dir_and_keeps_sibling_project() {
+    let root = temp_dir("cpp-custom-build-skip");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("CMakeLists.txt"), "project(parent)\n").unwrap();
+    fs::write(
+        root.join(".hookah.toml"),
+        "[cpp]\nbuild_dir = \"out/debug\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("out/debug")).unwrap();
+    fs::write(root.join("out/debug/compile_commands.json"), "[]\n").unwrap();
+    fs::create_dir_all(root.join("out/sibling")).unwrap();
+    fs::write(
+        root.join("out/sibling/CMakeLists.txt"),
+        "project(sibling)\n",
+    )
+    .unwrap();
+
+    let loc = FsLocator::with_home(None);
+    let found = loc.nested_roots(&root, 3).unwrap();
+
+    assert_eq!(found, vec![root.join("out/sibling")]);
+}
+
+#[test]
+fn cmake_child_with_project_only_inside_function_does_not_claim_nested_root() {
+    let root = temp_dir("cpp-fn-child");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(
+        root.join("CMakeLists.txt"),
+        "set(VAR foo\\()\nproject(parent LANGUAGES NONE)\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(
+        root.join("sub/CMakeLists.txt"),
+        "function(helper)\n  project(Other)\nendfunction()\n",
+    )
+    .unwrap();
+    let src = root.join("sub/main.cpp");
+    fs::write(&src, "int main() { return 0; }\n").unwrap();
+
+    let loc = FsLocator::with_home(None);
+    let manifests = loc.manifests_above(&src).unwrap();
+
+    assert_eq!(paths(manifests), vec![root.join("CMakeLists.txt")]);
+}

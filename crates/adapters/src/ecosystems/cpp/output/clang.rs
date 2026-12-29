@@ -81,6 +81,9 @@ fn parse_diagnostic_line(
     cwd: &Path,
     kind: CheckKind,
 ) -> Option<Finding> {
+    if is_non_diagnostic_line(line) {
+        return None;
+    }
     let (prefix, diag_sev, rest) = split_severity(line)?;
     let severity = match diag_sev {
         DiagSeverity::Error => Severity::Error,
@@ -104,6 +107,25 @@ fn parse_diagnostic_line(
     Some(finding)
 }
 
+fn is_non_diagnostic_line(line: &str) -> bool {
+    if line.is_empty() || line.starts_with(|ch: char| ch.is_whitespace()) {
+        return true;
+    }
+    if line.starts_with(['|', '^', '~'])
+        || line.starts_with("In file included from ")
+        || line.starts_with("In member function ")
+        || line.starts_with("In function ")
+    {
+        return true;
+    }
+    is_numbered_gutter(line)
+}
+
+fn is_numbered_gutter(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && line[digits..].trim_start().starts_with('|')
+}
+
 fn split_severity(line: &str) -> Option<(&str, DiagSeverity, &str)> {
     SEVERITY_MARKERS
         .iter()
@@ -122,14 +144,18 @@ fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
     let last_num = parse_positive_u32(last_str)?;
     if let Some((path, line_str)) = before_last.rsplit_once(':')
         && let Some(line_num) = parse_positive_u32(line_str)
-        && !path.trim().is_empty()
+        && is_plausible_path(path.trim())
     {
         return Some((path.trim(), line_num, Some(last_num)));
     }
-    if before_last.trim().is_empty() {
+    if !is_plausible_path(before_last.trim()) {
         return None;
     }
     Some((before_last.trim(), last_num, None))
+}
+
+fn is_plausible_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains(['|', '"', '\n', '\r'])
 }
 
 fn parse_positive_u32(raw: &str) -> Option<u32> {
@@ -393,5 +419,29 @@ mod tests {
         assert_eq!(outside, PathBuf::from("D:/other/a.cpp"));
         assert_eq!(sibling_prefix, PathBuf::from("C:/proj2/a.cpp"));
         assert_eq!(not_drive, (false, false, false));
+    }
+
+    #[test]
+    fn ignores_numbered_source_gutters_and_excerpts_containing_diagnostic_like_strings() {
+        let proj = cpp_project(abs("/ws/my proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/my proj"));
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: rooted(concat!(
+                "/ws/my proj/src/foo.cpp:1:14: warning: use nullptr [modernize-use-nullptr]\n",
+                "    1 | const char *foo = \"foo.cpp:10:5: error: diagnostic text\";\n",
+                "1 | const char *bar = \"bar.cpp:20:3: error: fabricated\";\n",
+                "      |              ^\n",
+                "  foo.cpp:30:1: error: indented excerpt\n",
+            )),
+            stderr: String::new(),
+            timed_out: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location, Location::at("src/foo.cpp", 1, 14));
+        assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
     }
 }

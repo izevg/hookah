@@ -1,5 +1,5 @@
-//! CMake build directory ownership checks, command builders, regex escaping, and registration
-//! verification for the ordered CTest barrier.
+//! CMake build directory ownership checks, generator target validation, command builders, regex
+//! escaping, and filtered CTest registration verification for the ordered barrier.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -55,6 +55,53 @@ pub(crate) fn validated_build_dir(
     }
     verify_cmake_cache_owner(&abs_build, &root_key)?;
     Ok(rel)
+}
+
+/// Verifies `target` exists in the configured generator files (`Makefile` or `build.ninja`) when
+/// present in `abs_build`.
+pub(crate) fn verify_configured_build_target(
+    abs_build: &Path,
+    target: &str,
+) -> Result<(), PortError> {
+    let makefile = abs_build.join("Makefile");
+    if makefile.is_file() {
+        let text = fs::read_to_string(&makefile)
+            .map_err(|err| PortError::new(format!("cannot read Makefile: {err}")))?;
+        let rule_prefix = format!("{target}:");
+        let defined = text.lines().any(|line| line.starts_with(&rule_prefix))
+            || abs_build
+                .join("CMakeFiles")
+                .join(format!("{target}.dir"))
+                .is_dir();
+        if !defined {
+            return Err(PortError::new(format!(
+                "CMake target {target:?} is not defined in {}",
+                abs_build.display()
+            )));
+        }
+        return Ok(());
+    }
+    let ninja = abs_build.join("build.ninja");
+    if ninja.is_file() {
+        let text = fs::read_to_string(&ninja)
+            .map_err(|err| PortError::new(format!("cannot read build.ninja: {err}")))?;
+        let phony_prefix = format!("build {target}:");
+        let defined = text.lines().any(|line| {
+            line.starts_with(&phony_prefix)
+                || line.contains(&format!(" {target}: "))
+                || line.contains(&format!("/{target}: "))
+        }) || abs_build
+            .join("CMakeFiles")
+            .join(format!("{target}.dir"))
+            .is_dir();
+        if !defined {
+            return Err(PortError::new(format!(
+                "CMake target {target:?} is not defined in {}",
+                abs_build.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn verify_cmake_cache_owner(abs_build: &Path, root_key: &Path) -> Result<(), PortError> {
@@ -113,12 +160,14 @@ pub(crate) fn build_command(
     }
 }
 
-/// Builds a `ctest --test-dir <build_dir> [-C <cfg>] --show-only=json-v1` inspection command.
+/// Builds a filtered `ctest --test-dir <build_dir> [-C <cfg>] -R <regex> --show-only=json-v1`
+/// inspection command so CTest itself reveals the exact plan including any fixture dependencies.
 pub(crate) fn inspect_command(
     ctest_program: &str,
     project_root: &Path,
     build_dir: &Path,
     configuration: Option<&str>,
+    anchored_regex: &str,
 ) -> Tool {
     let mut args = vec![
         Arg::Literal("--test-dir".into()),
@@ -128,7 +177,11 @@ pub(crate) fn inspect_command(
         args.push(Arg::Literal("-C".into()));
         args.push(Arg::Literal(cfg.into()));
     }
-    args.push(Arg::Literal("--show-only=json-v1".into()));
+    args.extend([
+        Arg::Literal("-R".into()),
+        Arg::Literal(anchored_regex.into()),
+        Arg::Literal("--show-only=json-v1".into()),
+    ]);
     Tool {
         name: "ctest-inspect".into(),
         kind: CheckKind::Test,
@@ -174,17 +227,61 @@ pub(crate) fn anchored_exact_regex(names: &[String]) -> String {
     format!("^({})$", escaped.join("|"))
 }
 
-/// Verifies every selected test is registered with a non-empty executable command, matches any
-/// declared `executable`, and causes no overselection against the anchored regex.
+/// Decodes an anchored exact alternation regex produced by [`anchored_exact_regex`] back into the
+/// exact list of unescaped test names.
+pub(crate) fn parse_anchored_exact_regex(pattern: &str) -> Option<Vec<String>> {
+    let inner = pattern
+        .strip_prefix("^(")
+        .and_then(|p| p.strip_suffix(")$"))?;
+    if inner.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = split_unescaped_alternates(inner)
+        .into_iter()
+        .map(|alt| unescape_regex_literal(&alt))
+        .collect();
+    (!names.is_empty() && names.iter().all(|name| !name.is_empty())).then_some(names)
+}
+
+/// Deduplicates non-empty selected CTest target names in stable order.
+pub(crate) fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, PortError> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for target in targets {
+        if !target.is_empty() && seen.insert(target.clone()) {
+            out.push(target.clone());
+        }
+    }
+    if out.is_empty() {
+        return Err(PortError::new("no ctest targets selected"));
+    }
+    Ok(out)
+}
+
+/// Verifies every selected test is present in the filtered CTest plan with a non-empty command,
+/// matches any declared `executable`, and that CTest's filtered plan adds no unmapped extra tests
+/// (such as `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
 pub(crate) fn verify_registrations(
     project_root: &Path,
     cfg: &CppConfig,
     targets: &[String],
-    registered: &[RegisteredTest],
+    planned: &[RegisteredTest],
 ) -> Result<Vec<String>, PortError> {
     let unique = deduplicate_targets(targets)?;
+    let allowed: BTreeSet<&str> = unique.iter().map(String::as_str).collect();
+    let extras: Vec<&str> = planned
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .filter(|name| !allowed.contains(name))
+        .collect();
+    if !extras.is_empty() {
+        return Err(PortError::new(format!(
+            "ctest filtered plan includes unmapped test(s) or fixture dependencies: {}",
+            extras.join(", ")
+        )));
+    }
     for name in &unique {
-        let reg = find_unique_registration(registered, name)?;
+        let reg = find_unique_registration(planned, name)?;
         let exe = reg
             .command
             .first()
@@ -198,23 +295,7 @@ pub(crate) fn verify_registrations(
             verify_executable_path(project_root, name, exe, expected_rel)?;
         }
     }
-    let pattern = anchored_exact_regex(&unique);
-    verify_no_overselection(&pattern, &unique, registered)?;
     Ok(unique)
-}
-
-fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, PortError> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for target in targets {
-        if !target.is_empty() && seen.insert(target.clone()) {
-            out.push(target.clone());
-        }
-    }
-    if out.is_empty() {
-        return Err(PortError::new("no ctest targets selected"));
-    }
-    Ok(out)
 }
 
 fn find_unique_registration<'a>(
@@ -265,47 +346,6 @@ fn resolve_against_root(root: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn verify_no_overselection(
-    anchored_pattern: &str,
-    expected_names: &[String],
-    registered: &[RegisteredTest],
-) -> Result<(), PortError> {
-    let allowed: BTreeSet<&str> = expected_names.iter().map(String::as_str).collect();
-    let mut matched = 0usize;
-    for entry in registered {
-        if matches_anchored_alternation(anchored_pattern, &entry.name) {
-            if !allowed.contains(entry.name.as_str()) {
-                return Err(PortError::new(format!(
-                    "ctest regex would overselect unintended test {:?}",
-                    entry.name
-                )));
-            }
-            matched += 1;
-        }
-    }
-    if matched != expected_names.len() {
-        return Err(PortError::new(format!(
-            "ctest regex matched {matched} registered tests, expected {}",
-            expected_names.len()
-        )));
-    }
-    Ok(())
-}
-
-/// Evaluates an anchored literal alternation `^(escaped1|escaped2)$` produced by
-/// [`anchored_exact_regex`].
-fn matches_anchored_alternation(pattern: &str, candidate: &str) -> bool {
-    let Some(inner) = pattern
-        .strip_prefix("^(")
-        .and_then(|p| p.strip_suffix(")$"))
-    else {
-        return false;
-    };
-    split_unescaped_alternates(inner)
-        .into_iter()
-        .any(|alt| unescape_regex_literal(&alt) == candidate)
-}
-
 fn split_unescaped_alternates(inner: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -343,15 +383,30 @@ fn unescape_regex_literal(raw: &str) -> String {
     out
 }
 
-/// Allocates a unique temporary JUnit XML file path inside Hookah's project cache directory.
-pub(crate) fn allocate_junit_path(project_root: &Path) -> PathBuf {
+/// Allocates a unique temporary JUnit XML file path strictly inside Hookah's project cache
+/// directory. Never redirects outside the cache boundary.
+pub(crate) fn allocate_junit_path(project_root: &Path) -> Result<PathBuf, PortError> {
+    allocate_junit_path_in(project_cache_dir(project_root))
+}
+
+fn allocate_junit_path_in(cache_dir: Result<PathBuf, PortError>) -> Result<PathBuf, PortError> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let base = project_cache_dir(project_root).unwrap_or_else(|_| std::env::temp_dir());
+    let base = cache_dir.map_err(|err| {
+        PortError::new(format!(
+            "cannot allocate ctest JUnit report inside project cache: {err}"
+        ))
+    })?;
+    fs::create_dir_all(&base).map_err(|err| {
+        PortError::new(format!(
+            "cannot create project cache directory {}: {err}",
+            base.display()
+        ))
+    })?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    base.join(format!("ctest-{}-{nanos}-{seq}.xml", std::process::id()))
+    Ok(base.join(format!("ctest-{}-{nanos}-{seq}.xml", std::process::id())))
 }
 
 #[cfg(test)]
@@ -398,56 +453,22 @@ mod tests {
     }
 
     #[test]
-    fn anchored_exact_regex_escapes_all_metacharacters() {
+    fn anchored_exact_regex_round_trips_all_metacharacters() {
         let names = vec![r"Foo.Case[0]+(a|b)?*\^${}".to_owned(), "Bar.Two".to_owned()];
 
         let regex = anchored_exact_regex(&names);
+        let parsed = parse_anchored_exact_regex(&regex).unwrap();
 
         assert_eq!(
             regex,
             r"^(Foo\.Case\[0\]\+\(a\|b\)\?\*\\\^\$\{\}|Bar\.Two)$"
         );
+        assert_eq!(parsed, names);
     }
 
     #[test]
-    fn verify_registrations_rejects_missing_command_and_mismatched_executable() {
-        let proj = scratch_dir("verify");
-        let expected_exe = proj.join("build/unit_bin");
-        let wrong_exe = proj.join("build/other_bin");
-        fs::create_dir_all(proj.join("build")).unwrap();
-        fs::write(&expected_exe, "").unwrap();
-        fs::write(&wrong_exe, "").unwrap();
-        let cfg = CppConfig {
-            test: vec![CppTestMapping {
-                target: "unit".into(),
-                executable: Some(PathBuf::from("build/unit_bin")),
-                names: vec!["Unit.A".into(), "Unit.B".into()],
-                ..CppTestMapping::default()
-            }],
-            ..CppConfig::default()
-        };
-        let registered = vec![
-            RegisteredTest {
-                name: "Unit.A".into(),
-                command: vec![],
-            },
-            RegisteredTest {
-                name: "Unit.B".into(),
-                command: vec![wrong_exe.to_string_lossy().into_owned()],
-            },
-        ];
-
-        let no_cmd = verify_registrations(&proj, &cfg, &["Unit.A".into()], &registered);
-        let bad_exe = verify_registrations(&proj, &cfg, &["Unit.B".into()], &registered);
-        let _ = fs::remove_dir_all(&proj);
-
-        assert!(no_cmd.unwrap_err().message().contains("no executable"));
-        assert!(bad_exe.unwrap_err().message().contains("expected"));
-    }
-
-    #[test]
-    fn verify_registrations_accepts_exact_match_and_ignores_unrelated_tests() {
-        let proj = scratch_dir("exact");
+    fn verify_registrations_rejects_unmapped_fixture_dependency_in_filtered_plan() {
+        let proj = scratch_dir("fixture-extra");
         let exe = proj.join("build/unit_bin");
         fs::create_dir_all(proj.join("build")).unwrap();
         fs::write(&exe, "").unwrap();
@@ -455,173 +476,87 @@ mod tests {
             test: vec![CppTestMapping {
                 target: "unit".into(),
                 executable: Some(PathBuf::from("build/unit_bin")),
-                names: vec!["Unit.A".into()],
+                names: vec!["CaseC".into()],
                 ..CppTestMapping::default()
             }],
             ..CppConfig::default()
         };
-        let registered = vec![
+        let planned = vec![
             RegisteredTest {
-                name: "Unit.A".into(),
+                name: "FixtureSetup".into(),
                 command: vec![exe.to_string_lossy().into_owned()],
             },
             RegisteredTest {
-                name: "Unit.AB".into(),
+                name: "CaseC".into(),
+                command: vec![exe.to_string_lossy().into_owned()],
+            },
+            RegisteredTest {
+                name: "FixtureCleanup".into(),
                 command: vec![exe.to_string_lossy().into_owned()],
             },
         ];
 
-        let verified = verify_registrations(&proj, &cfg, &["Unit.A".into()], &registered).unwrap();
+        let err = verify_registrations(&proj, &cfg, &["CaseC".into()], &planned).unwrap_err();
         let _ = fs::remove_dir_all(&proj);
 
-        assert_eq!(verified, vec!["Unit.A"]);
+        assert!(err.message().contains("FixtureSetup"));
+        assert!(err.message().contains("FixtureCleanup"));
     }
 
     #[test]
-    fn validated_build_dir_checks_default_unsafe_missing_and_matching_cache() {
-        let proj = scratch_dir("val");
-        let missing = validated_build_dir(&proj, &CppConfig::default());
-        let unsafe_dir = validated_build_dir(
-            &proj,
-            &CppConfig {
-                build_dir: Some(PathBuf::from("../escape")),
-                ..CppConfig::default()
-            },
-        );
-        let build = proj.join("build");
-        fs::create_dir_all(&build).unwrap();
-        let no_cache = validated_build_dir(&proj, &CppConfig::default());
-        fs::write(build.join("CMakeCache.txt"), "OTHER:STRING=1\n").unwrap();
-        let cache_no_home = validated_build_dir(&proj, &CppConfig::default());
+    fn verify_configured_build_target_checks_makefile_and_ninja() {
+        let proj = scratch_dir("gen-target");
+        let make_build = proj.join("make_build");
+        fs::create_dir_all(&make_build).unwrap();
+        fs::write(make_build.join("Makefile"), "math_test:\n\t@true\n").unwrap();
+        let ninja_build = proj.join("ninja_build");
+        fs::create_dir_all(&ninja_build).unwrap();
         fs::write(
-            build.join("CMakeCache.txt"),
-            format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", proj.display()),
+            ninja_build.join("build.ninja"),
+            "build math_test: phony bin/math_test\n",
         )
         .unwrap();
-        let cache_match = validated_build_dir(&proj, &CppConfig::default());
-        let _ = fs::remove_dir_all(&proj);
 
-        assert!(missing.is_err());
-        assert!(unsafe_dir.is_err());
-        assert_eq!(no_cache.unwrap(), PathBuf::from("build"));
-        assert_eq!(cache_no_home.unwrap(), PathBuf::from("build"));
-        assert_eq!(cache_match.unwrap(), PathBuf::from("build"));
+        assert!(verify_configured_build_target(&make_build, "math_test").is_ok());
+        assert!(verify_configured_build_target(&make_build, "missing").is_err());
+        assert!(verify_configured_build_target(&ninja_build, "math_test").is_ok());
+        assert!(verify_configured_build_target(&ninja_build, "missing").is_err());
+        let _ = fs::remove_dir_all(&proj);
     }
 
     #[test]
-    fn command_builders_include_optional_configuration_flags() {
+    fn allocate_junit_path_fails_cleanly_when_cache_dir_is_unavailable() {
+        let err = allocate_junit_path_in(Err(PortError::new("no cache dir"))).unwrap_err();
+
+        assert!(err.message().contains("project cache"));
+    }
+
+    #[test]
+    fn command_builders_include_filtered_regex_and_optional_configuration_flags() {
         let root = Path::new("/proj");
         let build = Path::new("build");
-        let junit = Path::new("/tmp/j.xml");
+        let junit = Path::new("/cache/j.xml");
 
-        let b_no_cfg = build_command("cmake", root, build, None, "t")
+        let inspect = inspect_command("ctest", root, build, Some("Rel"), "^(A)$")
             .command
             .expand_args(&[]);
-        let b_cfg = build_command("cmake", root, build, Some("Rel"), "t")
-            .command
-            .expand_args(&[]);
-        let i_no_cfg = inspect_command("ctest", root, build, None)
-            .command
-            .expand_args(&[]);
-        let i_cfg = inspect_command("ctest", root, build, Some("Rel"))
-            .command
-            .expand_args(&[]);
-        let r_no_cfg = run_command("ctest", root, build, None, "^(A)$", junit)
-            .command
-            .expand_args(&[]);
-        let r_cfg = run_command("ctest", root, build, Some("Rel"), "^(A)$", junit)
+        let run = run_command("ctest", root, build, Some("Rel"), "^(A)$", junit)
             .command
             .expand_args(&[]);
 
-        assert_eq!(b_no_cfg, vec!["--build", "build", "--target", "t"]);
         assert_eq!(
-            b_cfg,
-            vec!["--build", "build", "--config", "Rel", "--target", "t"]
+            inspect,
+            vec![
+                "--test-dir",
+                "build",
+                "-C",
+                "Rel",
+                "-R",
+                "^(A)$",
+                "--show-only=json-v1"
+            ]
         );
-        assert_eq!(i_no_cfg, vec!["--test-dir", "build", "--show-only=json-v1"]);
-        assert_eq!(
-            i_cfg,
-            vec!["--test-dir", "build", "-C", "Rel", "--show-only=json-v1"]
-        );
-        assert!(!r_no_cfg.contains(&"-C".to_owned()));
-        assert!(r_cfg.contains(&"-C".to_owned()));
-    }
-
-    #[test]
-    fn verify_registrations_handles_duplicates_missing_escaped_names_and_relative_exe() {
-        let proj = scratch_dir("reg-edge");
-        fs::create_dir_all(proj.join("build")).unwrap();
-        fs::write(proj.join("build/t_bin"), "").unwrap();
-        let cfg = CppConfig {
-            test: vec![CppTestMapping {
-                target: "t".into(),
-                executable: Some(PathBuf::from("build/t_bin")),
-                names: vec!["A|B\\C".into(), "D".into()],
-                ..CppTestMapping::default()
-            }],
-            ..CppConfig::default()
-        };
-        let registered = vec![
-            RegisteredTest {
-                name: "A|B\\C".into(),
-                command: vec!["build/t_bin".into()],
-            },
-            RegisteredTest {
-                name: "D".into(),
-                command: vec!["build/t_bin".into()],
-            },
-        ];
-        let dup_registered = vec![
-            RegisteredTest {
-                name: "D".into(),
-                command: vec!["build/t_bin".into()],
-            },
-            RegisteredTest {
-                name: "D".into(),
-                command: vec!["build/t_bin".into()],
-            },
-        ];
-
-        let empty_err = verify_registrations(&proj, &cfg, &[], &registered);
-        let missing_err = verify_registrations(&proj, &cfg, &["Z".into()], &registered);
-        let dup_err = verify_registrations(&proj, &cfg, &["D".into()], &dup_registered);
-        let ok = verify_registrations(
-            &proj,
-            &cfg,
-            &["A|B\\C".into(), "A|B\\C".into(), "D".into()],
-            &registered,
-        )
-        .unwrap();
-        let p1 = allocate_junit_path(&proj);
-        let p2 = allocate_junit_path(&proj);
-        let _ = fs::remove_dir_all(&proj);
-
-        assert!(empty_err.is_err());
-        assert!(missing_err.is_err());
-        assert!(dup_err.is_err());
-        assert_eq!(ok, vec!["A|B\\C", "D"]);
-        assert_ne!(p1, p2);
-        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("xml"));
-    }
-
-    #[test]
-    fn verify_no_overselection_rejects_unintended_and_missing_matches() {
-        let registered = vec![
-            RegisteredTest {
-                name: "Unit.A".into(),
-                command: vec!["bin".into()],
-            },
-            RegisteredTest {
-                name: "Unit.AB".into(),
-                command: vec!["bin".into()],
-            },
-        ];
-
-        let over =
-            verify_no_overselection("^(Unit\\.A|Unit\\.AB)$", &["Unit.A".into()], &registered);
-        let under = verify_no_overselection("^(Other)$", &["Unit.A".into()], &registered);
-
-        assert!(over.unwrap_err().message().contains("overselect"));
-        assert!(under.unwrap_err().message().contains("matched 0"));
+        assert!(run.contains(&"-R".to_owned()));
+        assert!(run.contains(&"^(A)$".to_owned()));
     }
 }

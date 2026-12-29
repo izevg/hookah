@@ -24,25 +24,68 @@ pub(super) fn scan_literal(input: &str) -> Option<(usize, bool)> {
 }
 
 /// Returns the byte length of a C/C++ numeric literal starting at `input`, supporting C++14
-/// single-quote digit separators (`1'000'000`, `0xFF'FF`) and hex/decimal exponents.
+/// single-quote digit separators (`1'000'000`, `0xFF'FF`), decimal fractional forms (`1.`,
+/// `1.e+2`), and hexadecimal floating-point literals (`0x1.fp3`).
 pub(super) fn number_len(input: &str) -> usize {
     let bytes = input.as_bytes();
+    let is_hex = bytes.starts_with(b"0x") || bytes.starts_with(b"0X");
+    let mut seen_dot = bytes.first() == Some(&b'.');
+    let mut seen_exp = false;
     let mut end = 1;
     while end < bytes.len() {
         let byte = bytes[end];
-        let previous = bytes[end - 1];
-        if byte.is_ascii_alphanumeric()
-            || byte == b'_'
-            || (byte == b'\'' && bytes.get(end + 1).is_some_and(u8::is_ascii_alphanumeric))
-            || (byte == b'.' && bytes.get(end + 1).is_some_and(u8::is_ascii_digit))
-            || (matches!(byte, b'+' | b'-') && matches!(previous, b'e' | b'E' | b'p' | b'P'))
-        {
+        if byte == b'.' && !seen_dot && !seen_exp && is_fractional_dot(bytes, end, is_hex) {
+            seen_dot = true;
             end += 1;
-            continue;
+        } else if is_exp_marker(byte, is_hex) && !seen_exp {
+            seen_exp = true;
+            end += 1;
+        } else if is_number_continuation(bytes, end, is_hex) {
+            end += 1;
+        } else {
+            return end;
         }
-        return end;
     }
     bytes.len().max(1)
+}
+
+fn is_fractional_dot(bytes: &[u8], dot_at: usize, is_hex: bool) -> bool {
+    let Some(&next) = bytes.get(dot_at + 1) else {
+        return true;
+    };
+    if next == b'.' {
+        return false;
+    }
+    if is_hex {
+        return next.is_ascii_hexdigit() || matches!(next, b'p' | b'P');
+    }
+    if next.is_ascii_digit() || matches!(next, b'e' | b'E') {
+        return true;
+    }
+    if matches!(next, b'f' | b'F' | b'l' | b'L') {
+        return !bytes
+            .get(dot_at + 2)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    !(next.is_ascii_alphabetic() || next == b'_')
+}
+
+fn is_exp_marker(byte: u8, is_hex: bool) -> bool {
+    if is_hex {
+        matches!(byte, b'p' | b'P')
+    } else {
+        matches!(byte, b'e' | b'E')
+    }
+}
+
+fn is_number_continuation(bytes: &[u8], end: usize, is_hex: bool) -> bool {
+    let byte = bytes[end];
+    if matches!(byte, b'+' | b'-') {
+        return is_exp_marker(bytes[end - 1], is_hex);
+    }
+    byte.is_ascii_alphanumeric()
+        || byte == b'_'
+        || (byte == b'\'' && bytes.get(end + 1).is_some_and(u8::is_ascii_alphanumeric))
 }
 
 fn literal_prefix_len(input: &str) -> usize {

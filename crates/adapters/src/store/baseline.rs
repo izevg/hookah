@@ -29,6 +29,7 @@ use hookah_application::error::PortError;
 use hookah_application::ports::{BaselineState, BaselineStore};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
+use hookah_domain::light::parse_check_kind;
 use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,8 @@ enum Record {
         counts: BTreeMap<String, u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         slop: Option<StoredSlopSnapshot>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uncovered_kinds: Vec<String>,
     },
 }
 
@@ -168,6 +171,10 @@ impl BaselineStore for FileBaselineStore {
             .counts()
             .map(|(f, c)| (f.as_str().to_string(), c))
             .collect();
+        let uncovered_kinds = baseline
+            .uncovered_kinds()
+            .map(|kind| kind.name().to_owned())
+            .collect();
         write_in(
             &self.dir(root)?,
             session,
@@ -175,6 +182,7 @@ impl BaselineStore for FileBaselineStore {
                 v: VERSION,
                 counts,
                 slop: baseline.slop().map(StoredSlopSnapshot::from),
+                uncovered_kinds,
             },
         )
     }
@@ -233,11 +241,21 @@ fn state_in(dir: &Path, session: &str, now: SystemTime) -> BaselineState {
             }
         }
         Record::Failed { reason, .. } => BaselineState::Failed(reason),
-        Record::Ready { counts, slop, .. } => {
+        Record::Ready {
+            counts,
+            slop,
+            uncovered_kinds,
+            ..
+        } => {
             let baseline = Baseline::from_counts(
                 counts
                     .into_iter()
                     .map(|(f, c)| (Fingerprint::from_stored(f), c)),
+            )
+            .with_uncovered_kinds(
+                uncovered_kinds
+                    .iter()
+                    .filter_map(|name| parse_check_kind(name)),
             );
             BaselineState::Ready(match slop {
                 Some(slop) => baseline.with_slop(slop.into()),

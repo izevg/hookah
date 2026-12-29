@@ -45,12 +45,46 @@ fn scan_code_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) {
         || (byte == b'.' && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
     {
         scanner.token(literals::number_len(input), TokenClass::LITERAL);
-    } else if let n @ 1.. = word_len(input) {
-        scanner.token(n, word_class(Language::Cpp, &input[..n]));
+    } else if let Some((physical_len, logical)) = scan_spliced_word(input) {
+        scanner.token(physical_len, word_class(Language::Cpp, &logical));
     } else {
         let text = cpp_symbol(input);
         scanner.token(text.len(), symbol_class(text));
     }
+}
+
+pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, String)> {
+    let first_len = word_len(input);
+    if first_len == 0 {
+        return None;
+    }
+    let mut end = first_len;
+    let mut logical = String::new();
+    let mut spliced = false;
+    while let Some(splice) = line_splice_len(&input[end..]) {
+        let after = skip_splices(input, end + splice);
+        let next_len = word_continue_len(&input[after..]);
+        if next_len == 0 {
+            break;
+        }
+        if !spliced {
+            logical.push_str(&input[..end]);
+            spliced = true;
+        }
+        logical.push_str(&input[after..after + next_len]);
+        end = after + next_len;
+    }
+    if !spliced {
+        logical.push_str(&input[..end]);
+    }
+    Some((end, logical))
+}
+
+fn word_continue_len(input: &str) -> usize {
+    input
+        .char_indices()
+        .find(|&(_, ch)| !(ch.is_alphanumeric() || ch == '_'))
+        .map_or(input.len(), |(i, _)| i)
 }
 
 pub(super) fn line_splice_len(input: &str) -> Option<usize> {
@@ -65,45 +99,79 @@ pub(super) fn line_splice_len(input: &str) -> Option<usize> {
     }
 }
 
+fn skip_splices(input: &str, mut at: usize) -> usize {
+    while let Some(splice) = line_splice_len(&input[at..]) {
+        at += splice;
+    }
+    at
+}
+
 pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
-    if input.starts_with("//") {
-        let end = line_comment_end(input);
-        let doc =
-            input.starts_with("//!") || (input.starts_with("///") && !input.starts_with("////"));
-        Some((end, true, doc))
-    } else if input.starts_with("/*") {
-        let (end, closed) = block_comment_end(input);
-        let doc =
-            (input.starts_with("/**") && !input.starts_with("/***")) || input.starts_with("/*!");
-        Some((end, closed, doc))
-    } else {
-        None
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return None;
+    }
+    let second = skip_splices(input, 1);
+    match bytes.get(second) {
+        Some(b'/') => {
+            let third = skip_splices(input, second + 1);
+            let fourth = third
+                .checked_add(1)
+                .filter(|&p| p <= bytes.len())
+                .map(|p| skip_splices(input, p));
+            let doc = bytes.get(third) == Some(&b'!')
+                || (bytes.get(third) == Some(&b'/')
+                    && fourth.and_then(|p| bytes.get(p)) != Some(&b'/'));
+            let end = line_comment_end_from(input, second + 1);
+            Some((end, true, doc))
+        }
+        Some(b'*') => {
+            let third = skip_splices(input, second + 1);
+            let fourth = third
+                .checked_add(1)
+                .filter(|&p| p <= bytes.len())
+                .map(|p| skip_splices(input, p));
+            let doc = bytes.get(third) == Some(&b'!')
+                || (bytes.get(third) == Some(&b'*')
+                    && fourth.and_then(|p| bytes.get(p)) != Some(&b'*'));
+            let (end, closed) = block_comment_end_from(input, second + 1);
+            Some((end, closed, doc))
+        }
+        _ => None,
     }
 }
 
-fn line_comment_end(input: &str) -> usize {
+fn line_comment_end_from(input: &str, mut i: usize) -> usize {
     let bytes = input.as_bytes();
-    let mut i = 2;
     while i < bytes.len() {
+        if let Some(splice) = line_splice_len(&input[i..]) {
+            i += splice;
+            continue;
+        }
         if bytes[i] == b'\n' {
-            let before_nl = if bytes[i - 1] == b'\r' { i - 1 } else { i };
-            if bytes[before_nl - 1] == b'\\' {
-                i += 1;
-                continue;
-            }
-            return before_nl;
+            return if i > 0 && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
         }
         i += 1;
     }
     bytes.len()
 }
 
-fn block_comment_end(input: &str) -> (usize, bool) {
+fn block_comment_end_from(input: &str, mut i: usize) -> (usize, bool) {
     let bytes = input.as_bytes();
-    let mut i = 2;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            return (i + 2, true);
+    while i < bytes.len() {
+        if let Some(splice) = line_splice_len(&input[i..]) {
+            i += splice;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            let next = skip_splices(input, i + 1);
+            if bytes.get(next) == Some(&b'/') {
+                return (next + 1, true);
+            }
         }
         i += 1;
     }
@@ -585,5 +653,85 @@ mod tests {
                 (";", false),
             ]
         );
+    }
+
+    #[test]
+    fn line_splicing_handles_split_comment_delimiters_and_angle_headers_lf_and_crlf() {
+        let lf_comment = lex("/* hi *\\\n/\nint after = 1;\n");
+        let crlf_comment = lex("/* hi *\\\r\n/\r\nint after = 1;\r\n");
+        let split_openers = lex("/\\\n/ line\n/\\\r\n* block *\\\r\n/\nint ok = 2;\n");
+        let lf_header = lex("#inc\\\nlude <std\\\ndef.h>\nint x = 0;\n");
+        let crlf_header = lex("#inc\\\r\nlude <std\\\r\ndef.h>\r\nint x = 0;\r\n");
+
+        assert!(!lf_comment.incomplete);
+        assert_eq!(lf_comment.code_lines, [3]);
+        assert!(!crlf_comment.incomplete);
+        assert_eq!(crlf_comment.code_lines, [3]);
+        assert!(!split_openers.incomplete);
+        assert_eq!(split_openers.comments.len(), 2);
+        assert_eq!(split_openers.code_lines, [6]);
+        assert!(!lf_header.incomplete);
+        assert!(
+            lf_header
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "<std\\\ndef.h>")
+        );
+        assert!(!crlf_header.incomplete);
+        assert!(
+            crlf_header
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "<std\\\r\ndef.h>")
+        );
+    }
+
+    #[test]
+    fn fractional_numeric_literals_and_cpp_keywords_preserve_token_identity() {
+        let nums = lex("double a = 1.; double b = 1.e+2; double c = 0x1.fp3;");
+        let literals: Vec<&str> = nums
+            .tokens
+            .iter()
+            .filter(|t| t.literal())
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(literals, ["1.", "1.e+2", "0x1.fp3"]);
+
+        let ops = lex("bool r = (not a) and (b or c); auto x = static_cast<int>(a);");
+        let find_code = |text: &str| {
+            let Some(tok) = ops.tokens.iter().find(|t| t.text == text) else {
+                panic!("missing token {text}");
+            };
+            assert!(!tok.ident(), "{text} must be a keyword, not an identifier");
+            tok.clone_code()
+        };
+        assert_ne!(find_code("and"), find_code("or"));
+        assert_ne!(find_code("not"), find_code("and"));
+        let _ = find_code("static_cast");
+
+        // Differing literal spellings normalize to the same clone code, while differing
+        // logical operators retain distinct clone codes.
+        let lit_a: Vec<u32> = lex("double v = 1.;")
+            .tokens
+            .iter()
+            .map(|t| t.clone_code())
+            .collect();
+        let lit_b: Vec<u32> = lex("double v = 0x1.fp3;")
+            .tokens
+            .iter()
+            .map(|t| t.clone_code())
+            .collect();
+        let op_and: Vec<u32> = lex("bool v = a and b;")
+            .tokens
+            .iter()
+            .map(|t| t.clone_code())
+            .collect();
+        let op_or: Vec<u32> = lex("bool v = a or b;")
+            .tokens
+            .iter()
+            .map(|t| t.clone_code())
+            .collect();
+        assert_eq!(lit_a, lit_b);
+        assert_ne!(op_and, op_or);
     }
 }

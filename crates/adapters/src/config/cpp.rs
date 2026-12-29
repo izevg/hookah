@@ -96,13 +96,21 @@ pub struct CppSetting {
     pub config: CppConfig,
     /// Config source that last contributed a valid `[cpp]` field.
     pub source: Option<String>,
+    /// Validation and parse warnings emitted while resolving `[cpp]` layers.
+    pub warnings: Vec<String>,
 }
 
 impl CppSetting {
     /// Merges one raw `[cpp]` layer into `self`, recording warnings for invalid entries.
     pub fn apply(&mut self, section: CppSection, source: &str, warnings: &mut Vec<String>) {
+        let start = warnings.len();
         if section.apply(&mut self.config, source, warnings) {
             self.source = Some(source.to_owned());
+        }
+        for warning in &warnings[start..] {
+            if !self.warnings.contains(warning) {
+                self.warnings.push(warning.clone());
+            }
         }
     }
 }
@@ -123,6 +131,9 @@ pub struct CppSection {
     pub tests: Option<String>,
     /// Optional explicit test mappings.
     pub test: Option<Vec<CppTestSection>>,
+    /// Field-level parse diagnostics collected when decoding the raw TOML item.
+    #[serde(skip)]
+    pub parse_warnings: Vec<String>,
 }
 
 /// Raw deserialized `[[cpp.test]]` entry.
@@ -139,11 +150,20 @@ pub struct CppTestSection {
     pub executable: Option<String>,
     /// Registered test names.
     pub names: Vec<String>,
+    /// Set when `target` was present with a non-string TOML value.
+    #[serde(skip)]
+    pub target_invalid: bool,
+    /// Set when `executable` was present with a non-string TOML value.
+    #[serde(skip)]
+    pub executable_invalid: bool,
 }
 
 impl CppSection {
     /// Validates and applies fields from `self` onto `target`, warning on invalid values.
     pub fn apply(self, target: &mut CppConfig, source: &str, warnings: &mut Vec<String>) -> bool {
+        for raw in self.parse_warnings {
+            warnings.push(format!("{source}: {raw}"));
+        }
         let mut applied = apply_field(
             self.build_dir,
             "cpp.build_dir",
@@ -185,31 +205,56 @@ impl CppSection {
             warnings,
         );
         if let Some(entries) = self.test {
-            target.test = entries
-                .into_iter()
-                .filter_map(|entry| validate_test_mapping(entry, source, warnings))
-                .collect();
+            let mut accepted: Vec<CppTestMapping> = Vec::new();
+            for entry in entries {
+                let Some(mapping) = validate_test_mapping(entry, source, warnings) else {
+                    continue;
+                };
+                if let Some(conflict) = conflicting_test_name(&accepted, &mapping) {
+                    warnings.push(format!(
+                        "{source}: conflicting [[cpp.test]] owner for CTest name {conflict:?} (target {:?}); skipping mapping",
+                        mapping.target
+                    ));
+                    continue;
+                }
+                accepted.push(mapping);
+            }
+            target.test = accepted;
             applied = true;
         }
         applied
     }
 }
 
+fn conflicting_test_name<'a>(
+    existing: &[CppTestMapping],
+    candidate: &'a CppTestMapping,
+) -> Option<&'a str> {
+    for name in &candidate.names {
+        let conflict = existing.iter().any(|prev| {
+            prev.names.iter().any(|n| n == name)
+                && (prev.target != candidate.target || prev.executable != candidate.executable)
+        });
+        if conflict {
+            return Some(name.as_str());
+        }
+    }
+    None
+}
+
 /// Returns `true` when `path` is a safe project-relative path (non-empty, non-absolute, no `..`
-/// traversal, and no Windows drive or root prefix).
+/// traversal, no raw backslashes, and no Windows drive or root prefix).
 pub fn is_safe_relative_path(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
-    if has_windows_drive_prefix(raw) {
+    if raw.is_empty() || raw.contains(['\\', '\0']) || has_windows_drive_prefix(raw) {
         return false;
     }
     let mut has_normal = false;
     for component in path.components() {
         match component {
-            Component::Normal(part) if part.to_str().is_some_and(|s| !s.contains('\\')) => {
-                has_normal = true;
-            }
+            Component::Normal(_) => has_normal = true,
             Component::CurDir => {}
             _ => return false,
         }
@@ -217,14 +262,72 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
     has_normal
 }
 
-/// Returns `true` when `target` is a concrete single build target name (non-empty, not starting
-/// with `-`, and not a broad pseudo-target such as `all`, `ALL_BUILD`, `test`, `install`, or
-/// `clean`).
+/// Returns `true` when `target` is a single concrete build target token (non-empty, no
+/// whitespace, control characters, path separators, or CMake list separators `;`, not starting
+/// with `-`, and not a CMake/generator pseudo-target such as `all`, `ALL_BUILD`, `help`, `test`,
+/// `install`, `clean`, or `edit_cache`).
 pub fn is_safe_build_target(target: &str) -> bool {
-    if target.is_empty() || target != target.trim() || target.starts_with('-') {
+    if target.is_empty()
+        || target.starts_with('-')
+        || target
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, ';' | '/' | '\\'))
+    {
         return false;
     }
-    !matches!(target, "all" | "ALL_BUILD" | "test" | "install" | "clean")
+    !is_cmake_pseudo_target(target)
+}
+
+const CMAKE_PSEUDO_TARGETS: &[&str] = &[
+    "all",
+    "all_build",
+    "build_all",
+    "clean",
+    "help",
+    "test",
+    "run_tests",
+    "install",
+    "preinstall",
+    "edit_cache",
+    "rebuild_cache",
+    "list_install_components",
+    "depend",
+    "package",
+    "package_source",
+    "zero_check",
+    "continuous",
+    "experimental",
+    "nightly",
+    "continuousbuild",
+    "continuousconfigure",
+    "continuouscoverage",
+    "continuousmemcheck",
+    "continuousstart",
+    "continuoussubmit",
+    "continuoustest",
+    "continuousupdate",
+    "experimentalbuild",
+    "experimentalconfigure",
+    "experimentalcoverage",
+    "experimentalmemcheck",
+    "experimentalstart",
+    "experimentalsubmit",
+    "experimentaltest",
+    "experimentalupdate",
+    "nightlybuild",
+    "nightlyconfigure",
+    "nightlycoverage",
+    "nightlymemcheck",
+    "nightlymemorycheck",
+    "nightlystart",
+    "nightlysubmit",
+    "nightlytest",
+    "nightlyupdate",
+];
+
+fn is_cmake_pseudo_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("cmakefiles") || CMAKE_PSEUDO_TARGETS.contains(&lower.as_str())
 }
 
 /// Returns `true` when `path` is a readable TOML file containing a `[cpp]` table.
@@ -263,21 +366,46 @@ pub fn parse_project_toml(text: &str, source: &str) -> (CppConfig, Vec<String>) 
             );
         }
     };
-    let Some(cpp_table) = doc.get("cpp").and_then(|item| item.as_table_like()) else {
+    let Some(cpp_item) = doc.get("cpp") else {
         return (CppConfig::default(), Vec::new());
     };
+    let section = parse_cpp_item(cpp_item);
     let mut warnings = Vec::new();
-    let section = CppSection {
-        build_dir: read_string(cpp_table, "build_dir", source, &mut warnings),
-        configuration: read_string(cpp_table, "configuration", source, &mut warnings),
-        lint: read_string(cpp_table, "lint", source, &mut warnings),
-        typecheck: read_string(cpp_table, "typecheck", source, &mut warnings),
-        tests: read_string(cpp_table, "tests", source, &mut warnings),
-        test: read_test_sections(cpp_table, source, &mut warnings),
-    };
     let mut config = CppConfig::default();
     section.apply(&mut config, source, &mut warnings);
     (config, warnings)
+}
+
+/// Decodes a raw TOML `[cpp]` item independently with field-level diagnostics, so a type error
+/// inside `[cpp]` never rejects sibling configuration tables.
+pub(crate) fn parse_cpp_item(item: &toml_edit::Item) -> CppSection {
+    let Some(table) = item.as_table_like() else {
+        return CppSection {
+            parse_warnings: vec!["cpp must be a table; ignoring it".into()],
+            ..CppSection::default()
+        };
+    };
+    parse_cpp_table(table)
+}
+
+/// Decodes a raw TOML `[cpp]` table-like value with field-level diagnostics.
+pub(crate) fn parse_cpp_table(table: &dyn toml_edit::TableLike) -> CppSection {
+    let mut warnings = Vec::new();
+    let build_dir = read_string(table, "build_dir", "cpp.build_dir", &mut warnings);
+    let configuration = read_string(table, "configuration", "cpp.configuration", &mut warnings);
+    let lint = read_string(table, "lint", "cpp.lint", &mut warnings);
+    let typecheck = read_string(table, "typecheck", "cpp.typecheck", &mut warnings);
+    let tests = read_string(table, "tests", "cpp.tests", &mut warnings);
+    let test = read_test_sections(table, &mut warnings);
+    CppSection {
+        build_dir,
+        configuration,
+        lint,
+        typecheck,
+        tests,
+        test,
+        parse_warnings: warnings,
+    }
 }
 
 fn has_windows_drive_prefix(raw: &str) -> bool {
@@ -319,6 +447,9 @@ fn validate_test_mapping(
     source: &str,
     warnings: &mut Vec<String>,
 ) -> Option<CppTestMapping> {
+    if entry.target_invalid || entry.executable_invalid {
+        return None;
+    }
     let target = entry.target.unwrap_or_default();
     if !is_safe_build_target(&target) {
         warnings.push(format!(
@@ -396,21 +527,36 @@ fn filter_non_empty_names(
 fn read_string(
     table: &dyn toml_edit::TableLike,
     key: &str,
-    source: &str,
+    field: &str,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     let item = table.get(key)?;
     if let Some(value) = item.as_str() {
         return Some(value.to_owned());
     }
-    warnings.push(format!("{source}: cpp.{key} must be a string; ignoring it"));
+    warnings.push(format!("{field} must be a string; ignoring it"));
     None
+}
+
+fn read_mapping_string(
+    table: &dyn toml_edit::TableLike,
+    key: &str,
+    field: &str,
+    warnings: &mut Vec<String>,
+) -> (Option<String>, bool) {
+    let Some(item) = table.get(key) else {
+        return (None, false);
+    };
+    if let Some(value) = item.as_str() {
+        return (Some(value.to_owned()), false);
+    }
+    warnings.push(format!("{field} must be a string; skipping mapping"));
+    (None, true)
 }
 
 fn read_string_list(
     table: &dyn toml_edit::TableLike,
     key: &str,
-    source: &str,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
     let Some(item) = table.get(key) else {
@@ -418,7 +564,7 @@ fn read_string_list(
     };
     let Some(array) = item.as_array() else {
         warnings.push(format!(
-            "{source}: cpp.test.{key} must be an array of strings; ignoring it"
+            "cpp.test.{key} must be an array of strings; ignoring it"
         ));
         return Vec::new();
     };
@@ -428,7 +574,7 @@ fn read_string_list(
             out.push(text.to_owned());
         } else {
             warnings.push(format!(
-                "{source}: cpp.test.{key} entry must be a string; ignoring it"
+                "cpp.test.{key} entry must be a string; ignoring it"
             ));
         }
     }
@@ -437,27 +583,49 @@ fn read_string_list(
 
 fn read_test_sections(
     table: &dyn toml_edit::TableLike,
-    source: &str,
     warnings: &mut Vec<String>,
 ) -> Option<Vec<CppTestSection>> {
     let item = table.get("test")?;
-    let Some(entries) = item.as_array_of_tables() else {
-        warnings.push(format!(
-            "{source}: cpp.test must be an array of tables; ignoring it"
-        ));
-        return None;
-    };
-    let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
-        out.push(CppTestSection {
-            sources: read_string_list(entry, "sources", source, warnings),
-            test_sources: read_string_list(entry, "test_sources", source, warnings),
-            target: read_string(entry, "target", source, warnings),
-            executable: read_string(entry, "executable", source, warnings),
-            names: read_string_list(entry, "names", source, warnings),
-        });
+    if let Some(entries) = item.as_array_of_tables() {
+        return Some(
+            entries
+                .iter()
+                .map(|entry| read_one_test_section(entry, warnings))
+                .collect(),
+        );
     }
-    Some(out)
+    if let Some(array) = item.as_array() {
+        let mut out = Vec::with_capacity(array.len());
+        for value in array {
+            if let Some(inline) = value.as_inline_table() {
+                out.push(read_one_test_section(inline, warnings));
+            } else {
+                warnings.push("cpp.test entry must be a table; ignoring it".into());
+            }
+        }
+        return Some(out);
+    }
+    warnings.push("cpp.test must be an array of tables; ignoring it".into());
+    None
+}
+
+fn read_one_test_section(
+    entry: &dyn toml_edit::TableLike,
+    warnings: &mut Vec<String>,
+) -> CppTestSection {
+    let (target, target_invalid) =
+        read_mapping_string(entry, "target", "cpp.test.target", warnings);
+    let (executable, executable_invalid) =
+        read_mapping_string(entry, "executable", "cpp.test.executable", warnings);
+    CppTestSection {
+        sources: read_string_list(entry, "sources", warnings),
+        test_sources: read_string_list(entry, "test_sources", warnings),
+        target,
+        executable,
+        names: read_string_list(entry, "names", warnings),
+        target_invalid,
+        executable_invalid,
+    }
 }
 
 #[cfg(test)]
@@ -781,5 +949,58 @@ lint = "clang-tidy"
         assert_eq!(cfg_lint.lint, Some(CppLintTool::ClangTidy));
         assert_eq!(cfg_typecheck.typecheck, Some(CppTypecheckTool::Clang));
         assert_eq!(cfg_tests.tests, Some(CppTestRunner::Ctest));
+    }
+
+    #[test]
+    fn non_string_executable_skips_mapping_and_preserves_valid_sibling() {
+        let toml = r#"
+[cpp]
+tests = "ctest"
+
+[[cpp.test]]
+sources = ["src/bad.cpp"]
+target = "bad_unit"
+executable = 5
+names = ["Bad.Case"]
+
+[[cpp.test]]
+sources = ["src/good.cpp"]
+target = "good_unit"
+executable = "build/good_unit"
+names = ["Good.Case"]
+"#;
+
+        let (cfg, warnings) = parse_project_toml(toml, ".hookah.toml");
+
+        assert_eq!(cfg.test.len(), 1);
+        assert_eq!(cfg.test[0].target, "good_unit");
+        assert_eq!(cfg.test[0].names, vec!["Good.Case"]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("cpp.test.executable"));
+    }
+
+    #[test]
+    fn safe_build_target_rejects_semicolons_spaces_slashes_and_generator_pseudo_targets() {
+        let rejected = (
+            is_safe_build_target("aaa;bbb"),
+            is_safe_build_target("foo bar"),
+            is_safe_build_target("help"),
+            is_safe_build_target("HELP"),
+            is_safe_build_target("edit_cache"),
+            is_safe_build_target("rebuild_cache"),
+            is_safe_build_target("list_install_components"),
+            is_safe_build_target("install/local"),
+            is_safe_build_target("ZERO_CHECK"),
+            is_safe_build_target("RUN_TESTS"),
+            is_safe_build_target("package"),
+            is_safe_build_target("Nightly"),
+        );
+
+        assert_eq!(
+            rejected,
+            (
+                false, false, false, false, false, false, false, false, false, false, false, false
+            )
+        );
     }
 }

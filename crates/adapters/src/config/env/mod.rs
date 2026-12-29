@@ -222,6 +222,12 @@ pub fn shell_guard_enabled(dir: Option<&Path>, host: &Host) -> bool {
     .unwrap_or(true)
 }
 
+/// Resolves the layered `[cpp]` configuration and its validation warnings for `dir`.
+pub fn resolve_cpp(dir: &Path, host: &Host) -> (crate::config::cpp::CppConfig, Vec<String>) {
+    let resolved = resolve(dir, host);
+    (resolved.cpp.config, resolved.cpp.warnings)
+}
+
 /// Resolves the environment for tools that run in `dir`.
 pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -3496,5 +3502,125 @@ duplication = true
             false,
         );
         assert!(!shell_guard_enabled(None, &invalid));
+    }
+
+    #[test]
+    fn invalid_cpp_field_in_project_layer_preserves_strict_policy_env_models_and_slop() {
+        use hookah_domain::light::PolicyMode;
+        use hookah_domain::toolchain::CheckKind;
+
+        let d = Scratch::new();
+        d.write(
+            ".hookah.toml",
+            concat!(
+                "models = [\"claude-*\"]\n",
+                "[env]\n",
+                "CC = \"clang\"\n",
+                "[policy]\n",
+                "mode = \"strict\"\n",
+                "required_checks = [\"typecheck\"]\n",
+                "[slop]\n",
+                "mode = \"block\"\n",
+                "[cpp]\n",
+                "lint = 2\n",
+                "typecheck = \"clang\"\n",
+            ),
+        );
+
+        let resolved = resolve(&d.0, &host(&[], false));
+
+        assert_eq!(resolved.policy.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            resolved.policy.policy.required_checks,
+            vec![CheckKind::Typecheck]
+        );
+        assert_eq!(resolved.pairs(), vec![("CC".into(), "clang".into())]);
+        assert!(!resolved.models.filter.is_all());
+        assert_eq!(resolved.slop.config.mode, SlopMode::Block);
+        assert_eq!(
+            resolved.cpp.config.typecheck,
+            Some(crate::config::cpp::CppTypecheckTool::Clang)
+        );
+        assert_eq!(resolved.cpp.config.lint, None);
+        assert!(resolved.cpp.warnings.iter().any(|w| w.contains("cpp.lint")));
+        assert!(resolved.warnings.iter().any(|w| w.contains("cpp.lint")));
+    }
+
+    #[test]
+    fn invalid_cpp_field_in_user_project_layer_preserves_strict_policy_and_required_checks() {
+        use hookah_domain::light::PolicyMode;
+        use hookah_domain::toolchain::CheckKind;
+
+        let d = Scratch::new();
+        let repo = d.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let user = d.write(
+            "user.toml",
+            &format!(
+                concat!(
+                    "[[project]]\n",
+                    "path = {:?}\n",
+                    "[project.env]\n",
+                    "CXX = \"clang++\"\n",
+                    "[project.policy]\n",
+                    "mode = \"strict\"\n",
+                    "required_checks = [\"lint\", \"typecheck\"]\n",
+                    "[project.cpp]\n",
+                    "lint = 99\n",
+                    "build_dir = \"out/debug\"\n",
+                ),
+                repo.display().to_string()
+            ),
+        );
+        let user_str = user.to_string_lossy().into_owned();
+
+        let resolved = resolve(&repo, &host(&[(CONFIG_VAR, &user_str)], false));
+
+        assert_eq!(resolved.policy.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            resolved.policy.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Typecheck]
+        );
+        assert_eq!(resolved.pairs(), vec![("CXX".into(), "clang++".into())]);
+        assert_eq!(
+            resolved.cpp.config.build_dir,
+            Some(PathBuf::from("out/debug"))
+        );
+        assert!(resolved.cpp.warnings.iter().any(|w| w.contains("cpp.lint")));
+    }
+
+    #[test]
+    fn resolve_cpp_applies_local_and_matching_user_project_overrides() {
+        let d = Scratch::new();
+        let repo = d.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        d.write("repo/.hookah.toml", "[cpp]\nbuild_dir = \"build\"\n");
+        d.write(
+            "repo/.hookah.local.toml",
+            "[cpp]\nbuild_dir = \"out/local\"\ntypecheck = \"clang\"\n",
+        );
+        let user = d.write(
+            "user.toml",
+            &format!(
+                concat!(
+                    "[[project]]\n",
+                    "path = {:?}\n",
+                    "[project.cpp]\n",
+                    "lint = \"clang-tidy\"\n",
+                ),
+                repo.display().to_string()
+            ),
+        );
+        let user_str = user.to_string_lossy().into_owned();
+
+        let (cfg, warnings) = resolve_cpp(&repo, &host(&[(CONFIG_VAR, &user_str)], false));
+
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.build_dir, Some(PathBuf::from("out/local")));
+        assert_eq!(
+            cfg.typecheck,
+            Some(crate::config::cpp::CppTypecheckTool::Clang)
+        );
+        assert_eq!(cfg.lint, Some(crate::config::cpp::CppLintTool::ClangTidy));
     }
 }

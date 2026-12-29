@@ -93,6 +93,9 @@ pub fn detection(style: Style, project: Option<(&Project, &Toolchain, Origin)>) 
             m.hint
         ));
     }
+    for n in toolchain.notes() {
+        out.push_str(&format!("note: {}: {}\n", n.kind.name(), n.text));
+    }
     if toolchain.tools().is_empty() {
         out.push_str("tools: none detected\n");
         return out;

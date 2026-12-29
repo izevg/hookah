@@ -11,7 +11,15 @@ use hookah_application::error::PortError;
 
 /// Decodes a `compile_commands.json` `command` string without invoking a shell.
 pub(crate) fn parse_command_string(cmd: &str) -> Result<Vec<String>, PortError> {
-    if cfg!(windows) || looks_like_windows_command(cmd) {
+    parse_command_string_for(cmd, cfg!(windows))
+}
+
+/// Decodes a `compile_commands.json` `command` string using explicit host platform rules.
+pub(crate) fn parse_command_string_for(
+    cmd: &str,
+    windows_host: bool,
+) -> Result<Vec<String>, PortError> {
+    if windows_host || looks_like_windows_command(cmd) {
         parse_windows_command(cmd)
     } else {
         parse_posix_command(cmd)
@@ -29,7 +37,19 @@ fn looks_like_windows_command(cmd: &str) -> bool {
         .strip_prefix('"')
         .and_then(|rest| rest.split('"').next())
         .unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or_default());
-    has_windows_drive(first) || first.to_ascii_lowercase().ends_with(".exe") || first.contains('\\')
+    let lower = first.to_ascii_lowercase();
+    if has_windows_drive(first)
+        || first.starts_with(r"\\")
+        || lower.ends_with(".exe")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".bat")
+    {
+        return true;
+    }
+    first.contains('\\')
+        && !first.starts_with('/')
+        && !first.contains('/')
+        && !first.ends_with('\\')
 }
 
 #[derive(Default)]
@@ -80,18 +100,40 @@ impl PosixState {
                 self.in_double = true;
                 self.in_token = true;
             }
-            '\\' => {
-                self.in_token = true;
-                if let Some(next) = chars.next()
-                    && next != '\n'
-                {
-                    self.current.push(next);
-                }
-            }
+            '\\' => self.step_unquoted_escape(chars),
             c if c.is_whitespace() => self.flush(),
             other => {
                 self.in_token = true;
                 self.current.push(other);
+            }
+        }
+    }
+
+    fn step_unquoted_escape(&mut self, chars: &mut Peekable<Chars<'_>>) {
+        match chars.peek().copied() {
+            Some('\n') => {
+                chars.next();
+            }
+            Some('\r') => {
+                let mut look = chars.clone();
+                look.next();
+                if look.peek() == Some(&'\n') {
+                    chars.next();
+                    chars.next();
+                } else {
+                    chars.next();
+                    self.in_token = true;
+                    self.current.push('\r');
+                }
+            }
+            Some(next) => {
+                chars.next();
+                self.in_token = true;
+                self.current.push(next);
+            }
+            None => {
+                self.in_token = true;
+                self.current.push('\\');
             }
         }
     }
@@ -261,22 +303,37 @@ mod tests {
 
     #[test]
     fn parse_command_string_dispatches_windows_drive_exe_and_backslash_commands() {
-        let by_drive = parse_command_string(r#"C:/LLVM/clang++ C:\proj\src\a.cpp"#).unwrap();
-        let by_exe = parse_command_string(r#"clang++.exe C:\proj\src\b.cpp"#).unwrap();
-        let by_slash = parse_command_string(r#"tools\clang++ C:\proj\src\c.cpp"#).unwrap();
+        let by_drive =
+            parse_command_string_for(r#"C:/LLVM/clang++ C:\proj\src\a.cpp"#, false).unwrap();
+        let by_exe = parse_command_string_for(r#"clang++.exe C:\proj\src\b.cpp"#, false).unwrap();
+        let by_slash =
+            parse_command_string_for(r#"tools\clang++ C:\proj\src\c.cpp"#, false).unwrap();
+        let win_host = parse_command_string_for(r#"clang++ C:\proj\src\d.cpp"#, true).unwrap();
 
         assert_eq!(by_drive, vec!["C:/LLVM/clang++", r"C:\proj\src\a.cpp"]);
         assert_eq!(by_exe, vec!["clang++.exe", r"C:\proj\src\b.cpp"]);
         assert_eq!(by_slash, vec![r"tools\clang++", r"C:\proj\src\c.cpp"]);
+        assert_eq!(win_host, vec!["clang++", r"C:\proj\src\d.cpp"]);
     }
 
     #[test]
-    fn parse_command_string_uses_posix_rules_for_unix_and_short_commands() {
-        let unix = parse_command_string(r#"clang++ src/a\ b.cpp"#).unwrap();
-        let short = parse_command_string(r#"a src/x\ y.cpp"#).unwrap();
-        let digit_colon = parse_command_string(r#"1:cc src/z\ w.cpp"#).unwrap();
+    fn parse_command_string_uses_posix_rules_for_unix_escaped_paths_and_continuations() {
+        let unix = parse_command_string_for(r#"clang++ src/a\ b.cpp"#, false).unwrap();
+        let escaped_prog =
+            parse_command_string_for(r#"/opt/test\ toolchain/clang++ -c a.cpp"#, false).unwrap();
+        let quoted_prog =
+            parse_command_string_for(r#""/opt/test toolchain/clang++" -c a.cpp"#, false).unwrap();
+        let continued = parse_posix_command("clang++ \\\n-c \\\r\na.cpp").unwrap();
+        let short = parse_command_string_for(r#"a src/x\ y.cpp"#, false).unwrap();
+        let digit_colon = parse_command_string_for(r#"1:cc src/z\ w.cpp"#, false).unwrap();
 
         assert_eq!(unix, vec!["clang++", "src/a b.cpp"]);
+        assert_eq!(
+            escaped_prog,
+            vec!["/opt/test toolchain/clang++", "-c", "a.cpp"]
+        );
+        assert_eq!(escaped_prog, quoted_prog);
+        assert_eq!(continued, vec!["clang++", "-c", "a.cpp"]);
         assert_eq!(short, vec!["a", "src/x y.cpp"]);
         assert_eq!(digit_colon, vec!["1:cc", "src/z w.cpp"]);
     }

@@ -138,9 +138,26 @@ fn clang_tidy_skips_orphan_header_and_never_synthesizes_standalone_header_run() 
 
 #[test]
 fn clang_typecheck_specializes_sanitized_semantic_flags_and_strips_output_flags() {
+    use hookah_adapters::config::env::Host;
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+
     let tree = Tree::new("clang-syntax");
     let src = tree.write("src/foo.cpp", "int f() { return 42; }\n");
     let build_dir = tree.0.join("build");
+    let exe = if cfg!(windows) {
+        "clang++.exe"
+    } else {
+        "clang++"
+    };
+    let bin_file = tree.write(&format!("bin/{exe}"), "");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    drop(bin_file);
+    let bin_dir = tree.0.join("bin").to_string_lossy().into_owned();
     write_compdb(
         &tree,
         "build/compile_commands.json",
@@ -160,13 +177,22 @@ fn clang_typecheck_specializes_sanitized_semantic_flags_and_strips_output_flags(
             ],
         }]),
     );
-    let adapter = Ecosystems::from_env();
+    let adapter = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        Host {
+            var: Box::new(move |k| (k == "PATH").then(|| bin_dir.clone())),
+            windows: cfg!(windows),
+        },
+    );
     let clang = cpp_tool(&tree, "clang", CheckKind::Typecheck);
 
     let specialized = adapter.specialize(&tree.project(), &clang, &["src/foo.cpp".into()]);
 
     assert_eq!(specialized.len(), 1);
-    assert_eq!(specialized[0].command.program, "clang++");
+    assert_eq!(
+        std::path::Path::new(&specialized[0].command.program).file_stem(),
+        Some(std::ffi::OsStr::new("clang++"))
+    );
     assert_eq!(specialized[0].command.cwd, build_dir);
     assert_eq!(
         specialized[0].command.expand_args(&[]),

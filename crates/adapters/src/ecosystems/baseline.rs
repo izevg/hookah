@@ -23,18 +23,26 @@
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::Tool;
 
+use crate::config::env::Host;
+
 use super::node::detect::DEPCRUISE;
 use super::python::detect::{IMPORT_LINTER, MYPY, TY};
 
 /// The targets that make `tool` cover all of `project`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn targets(project: &Project, tool: &Tool) -> Vec<String> {
+    targets_with_host(project, tool, &Host::from_process())
+}
+
+/// The targets that make `tool` cover all of `project`, resolving layered config via `host`.
+pub fn targets_with_host(project: &Project, tool: &Tool, host: &Host) -> Vec<String> {
     let whole = vec![".".to_string()];
     match project.ecosystem {
         Ecosystem::Python if is_python_whole_project_tool(&tool.name) => vec![],
         Ecosystem::Node if tool.name == DEPCRUISE && project.root.join("src").is_dir() => {
             vec!["src".to_string()]
         }
-        Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets(project, tool),
+        Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets_with_host(project, tool, host),
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
         Ecosystem::Java | Ecosystem::Rust | Ecosystem::Node | Ecosystem::Python => whole,
     }

@@ -121,8 +121,7 @@ fn deterministic_barrier_builds_inspects_and_reports_failing_test_without_stale_
     let (tree, src, exe) = setup_mapped_project("barrier-fail");
     let show_only = serde_json::json!({
         "tests": [
-            {"name": "Math.Adds", "command": [exe.to_string_lossy()]},
-            {"name": "Math.AddsExtra", "command": [exe.to_string_lossy()]}
+            {"name": "Math.Adds", "command": [exe.to_string_lossy()]}
         ]
     })
     .to_string();
@@ -181,7 +180,15 @@ fn deterministic_barrier_builds_inspects_and_reports_failing_test_without_stale_
     );
     assert_eq!(
         runner.args_for(1),
-        vec!["--test-dir", "build", "-C", "Debug", "--show-only=json-v1"]
+        vec![
+            "--test-dir",
+            "build",
+            "-C",
+            "Debug",
+            "-R",
+            r"^(Math\.Adds)$",
+            "--show-only=json-v1"
+        ]
     );
     assert!(runner.args_for(2).contains(&r"^(Math\.Adds)$".to_owned()));
     assert!(matches!(
@@ -252,6 +259,64 @@ fn deterministic_barrier_rejects_cmake_cache_pointing_to_different_root() {
     ));
 }
 
+#[test]
+fn deterministic_barrier_cleans_up_partial_junit_file_after_timeout() {
+    let (tree, src, exe) = setup_mapped_project("barrier-timeout-cleanup");
+    let show_only = serde_json::json!({
+        "tests": [{"name": "Math.Adds", "command": [exe.to_string_lossy()]}]
+    })
+    .to_string();
+    let runner = KeyedBarrierRunner::new(BTreeMap::from([
+        (
+            "build",
+            ScriptedStep {
+                output: ProcessOutput {
+                    exit_code: Some(0),
+                    ..ProcessOutput::default()
+                },
+                junit_xml: None,
+            },
+        ),
+        (
+            "inspect",
+            ScriptedStep {
+                output: ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: show_only,
+                    ..ProcessOutput::default()
+                },
+                junit_xml: None,
+            },
+        ),
+        (
+            "run",
+            ScriptedStep {
+                output: ProcessOutput {
+                    exit_code: None,
+                    timed_out: true,
+                    ..ProcessOutput::default()
+                },
+                junit_xml: Some("<testsuite tests=\"1\"><testcase name=\"Math.Adds\">".into()),
+            },
+        ),
+    ]));
+    let detector = injected_detector();
+    let locator = FsLocator::with_home(None);
+
+    let verdict = run_session(&locator, &detector, &runner, vec![src], &tree.0);
+    let run_args = runner.args_for(2);
+    let junit_path = PathBuf::from(junit_arg(&run_args).unwrap());
+
+    assert!(matches!(
+        verdict,
+        Verdict::Degraded(ref msg) if msg.contains("timed out")
+    ));
+    assert!(
+        !junit_path.exists(),
+        "partial JUnit file must be cleaned up on timeout"
+    );
+}
+
 #[cfg(unix)]
 mod real_cmake {
     use std::process::Command;
@@ -261,20 +326,39 @@ mod real_cmake {
     use super::*;
 
     fn has_real_cmake_toolchain() -> bool {
-        Command::new("cmake")
+        let has_cmake = Command::new("cmake")
             .arg("--version")
             .output()
-            .is_ok_and(|o| o.status.success())
-            && Command::new("ctest")
+            .is_ok_and(|o| o.status.success());
+        let has_ctest = Command::new("ctest")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let has_cxx = ["c++", "clang++", "g++"].iter().any(|cc| {
+            Command::new(cc)
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success())
+        });
+        has_cmake && has_ctest && has_cxx
     }
 
-    fn init_real_cmake_project(label: &str) -> Option<(Tree, PathBuf, PathBuf)> {
-        if !has_real_cmake_toolchain() {
-            return None;
-        }
+    fn run_checked_cmake(root: &Path, args: &[&str]) {
+        let out = Command::new("cmake")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap_or_else(|err| panic!("failed to launch cmake {args:?}: {err}"));
+        assert!(
+            out.status.success(),
+            "cmake {args:?} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    fn init_real_cmake_project(label: &str) -> (Tree, PathBuf, PathBuf) {
         let tree = Tree::new(label);
         tree.write(
             "CMakeLists.txt",
@@ -315,21 +399,8 @@ executable = "build/math_test"
 names = ["Math.Adds"]
 "#,
         );
-        let configured = Command::new("cmake")
-            .args(["-S", ".", "-B", "build"])
-            .current_dir(&tree.0)
-            .status()
-            .ok()?
-            .success();
-        let built = Command::new("cmake")
-            .args(["--build", "build", "--target", "math_test"])
-            .current_dir(&tree.0)
-            .status()
-            .ok()?
-            .success();
-        if !configured || !built {
-            return None;
-        }
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "math_test"]);
         // Backdate initial build outputs so GNU Make (1-second mtime resolution on macOS) always
         // sees the subsequent edit as strictly newer for both compile and link steps.
         let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
@@ -341,32 +412,29 @@ names = ["Math.Adds"]
                 let _ = file.set_modified(past);
             }
         }
-        Some((tree, src, unmapped))
+        (tree, src, unmapped)
     }
 
     fn run_real_case(
         label: &str,
         new_src: Option<&str>,
         edit_unmapped: bool,
-    ) -> Option<hookah_application::usecases::request::CheckRun> {
-        let (tree, src, unmapped) = init_real_cmake_project(label)?;
+    ) -> hookah_application::usecases::request::CheckRun {
+        let (tree, src, unmapped) = init_real_cmake_project(label);
         if let Some(code) = new_src {
             fs::write(&src, code).unwrap();
         }
         let target = if edit_unmapped { unmapped } else { src };
         let locator = FsLocator::with_home(None);
         let detector = Ecosystems::from_env();
-        Some(crate::run_session_detailed(
-            &locator,
-            &detector,
-            &ProcessRunner,
-            vec![target],
-            &tree.0,
-        ))
+        crate::run_session_detailed(&locator, &detector, &ProcessRunner, vec![target], &tree.0)
     }
 
     #[test]
     fn real_cmake_rebuilds_before_ctest_and_prevents_stale_green() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
         let run = run_real_case(
             "real-stale",
             Some("int add(int a, int b) { return a + b + 1; }\n"),
@@ -374,19 +442,22 @@ names = ["Math.Adds"]
         );
 
         assert!(
-            run.as_ref().is_none_or(|run| matches!(
+            matches!(
                 run.outcome.verdict,
                 Verdict::Fail(ref r)
                     if r.findings().len() == 1
                         && r.findings()[0].rule.as_deref() == Some("ctest/Math.Adds")
                         && r.findings()[0].location.path == Path::new("tests/math_test.cpp")
-            )),
+            ),
             "unexpected run: {run:?}"
         );
     }
 
     #[test]
     fn real_cmake_build_failure_blocks_ctest_and_degrades() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
         let run = run_real_case(
             "real-build-err",
             Some("int add(int a, int b) { broken_syntax }\n"),
@@ -394,26 +465,83 @@ names = ["Math.Adds"]
         );
 
         assert!(
-            run.as_ref().is_none_or(|run| matches!(
+            matches!(
                 run.outcome.verdict,
                 Verdict::Degraded(ref msg) if msg.contains("cmake-build")
-            )),
+            ),
             "unexpected run: {run:?}"
         );
     }
 
     #[test]
     fn real_cmake_unmapped_edit_runs_neither_build_nor_ctest() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
         let run = run_real_case("real-unmapped", None, true);
 
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
         assert!(
-            run.as_ref()
-                .is_none_or(|run| run.outcome.verdict == Verdict::Pass
-                    && run
-                        .checks
-                        .iter()
-                        .all(|check| check.kind != hookah_domain::toolchain::CheckKind::Test)),
-            "unexpected run: {run:?}"
+            run.checks
+                .iter()
+                .all(|check| check.kind != hookah_domain::toolchain::CheckKind::Test),
+            "unexpected checks: {:?}",
+            run.checks
+        );
+    }
+
+    #[test]
+    fn real_cmake_fixture_setup_and_cleanup_blocks_unmapped_fixture_execution() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        let tree = Tree::new("real-fixture");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(hookah_fixture_cpp LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(case_c src/case_c.cpp)\n",
+                "add_executable(helper src/helper.cpp)\n",
+                "add_test(NAME SetupHelper COMMAND helper)\n",
+                "add_test(NAME CleanupHelper COMMAND helper)\n",
+                "add_test(NAME CaseC COMMAND case_c)\n",
+                "set_tests_properties(SetupHelper PROPERTIES FIXTURES_SETUP my_fix)\n",
+                "set_tests_properties(CleanupHelper PROPERTIES FIXTURES_CLEANUP my_fix)\n",
+                "set_tests_properties(CaseC PROPERTIES FIXTURES_REQUIRED my_fix)\n",
+            ),
+        );
+        let src = tree.write("src/case_c.cpp", "int main() { return 0; }\n");
+        tree.write("src/helper.cpp", "int main() { return 1; }\n");
+        tree.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["src/case_c.cpp"]
+target = "case_c"
+names = ["CaseC"]
+"#,
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "case_c"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "helper"]);
+
+        let locator = FsLocator::with_home(None);
+        let detector = Ecosystems::from_env();
+        let run =
+            crate::run_session_detailed(&locator, &detector, &ProcessRunner, vec![src], &tree.0);
+
+        assert!(
+            matches!(
+                run.outcome.verdict,
+                Verdict::Degraded(ref msg)
+                    if msg.contains("SetupHelper") && msg.contains("CleanupHelper")
+            ),
+            "expected unmapped fixture setup/cleanup to be rejected before ctest runs, got: {run:?}"
         );
     }
 }

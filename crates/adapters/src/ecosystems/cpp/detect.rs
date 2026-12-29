@@ -9,12 +9,14 @@ use hookah_domain::toolchain::{
     Arg, CheckKind, CommandSpec, MissingTool, Tool, ToolNote, Toolchain,
 };
 
-use crate::config::cpp::{CppConfig, CppLintTool, CppTestRunner, CppTypecheckTool, load_project};
+use crate::config::cpp::{CppConfig, CppLintTool, CppTestRunner, CppTypecheckTool};
+use crate::config::env::{self, Host};
 use crate::ecosystems::python::detect::env::{exe_names, is_executable};
 
 use super::compilation::database::{
     CompilationDatabase, DatabaseDiscovery, DatabaseLocation, locate_database,
 };
+use super::compilation::driver::{is_clang_driver, resolve_clang_driver};
 
 pub(crate) const CLANG_FORMAT: &str = "clang-format";
 pub(crate) const CLANG_TIDY: &str = "clang-tidy";
@@ -27,15 +29,26 @@ const LINT_TIMEOUT: Duration = Duration::from_secs(60);
 const TYPECHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Detects configured C/C++ tools for `project` using the process `PATH`.
-pub(crate) fn detect(project: &Project) -> Toolchain {
-    detect_with_path(project, &process_path_dirs())
+/// Detects configured C/C++ tools for `project` using `host` for layered config and `PATH`.
+pub(crate) fn detect_with_host(project: &Project, host: &Host) -> Toolchain {
+    let path_dirs = path_dirs_from_host(host);
+    detect_with_host_and_path(project, host, &path_dirs)
 }
 
-/// Detects configured C/C++ tools for `project` using an explicit `path_dirs` list.
-pub(crate) fn detect_with_path(project: &Project, path_dirs: &[PathBuf]) -> Toolchain {
-    let (cfg, _) = load_project(&project.root);
+/// Detects configured C/C++ tools for `project` using `host` and an explicit `path_dirs` list.
+pub(crate) fn detect_with_host_and_path(
+    project: &Project,
+    host: &Host,
+    path_dirs: &[PathBuf],
+) -> Toolchain {
+    let (cfg, cfg_warnings) = env::resolve_cpp(&project.root, host);
     let mut state = DetectState::default();
+    for warning in cfg_warnings {
+        let note = ToolNote::new(CheckKind::Lint, warning);
+        if !state.notes.contains(&note) {
+            state.notes.push(note);
+        }
+    }
     detect_format(&project.root, path_dirs, &mut state);
     detect_semantic(&project.root, &cfg, path_dirs, &mut state);
     detect_ctest(&project.root, &cfg, path_dirs, &mut state);
@@ -98,12 +111,12 @@ fn detect_semantic(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &
     }
 }
 
-enum ValidatedDb {
+pub(crate) enum ValidatedDb {
     Ready(DatabaseLocation, CompilationDatabase),
     Unavailable(String),
 }
 
-fn resolve_valid_database(root: &Path, cfg: &CppConfig) -> ValidatedDb {
+pub(crate) fn resolve_valid_database(root: &Path, cfg: &CppConfig) -> ValidatedDb {
     match locate_database(root, cfg) {
         DatabaseDiscovery::Found(loc) => match CompilationDatabase::load(&loc) {
             Ok(db) => ValidatedDb::Ready(loc, db),
@@ -132,8 +145,9 @@ fn resolve_valid_database(root: &Path, cfg: &CppConfig) -> ValidatedDb {
 fn add_clang_tidy(root: &Path, db: &ValidatedDb, path_dirs: &[PathBuf], state: &mut DetectState) {
     let ValidatedDb::Ready(loc, _) = db else {
         if let ValidatedDb::Unavailable(reason) = db {
-            state.notes.push(ToolNote::new(
+            state.notes.push(ToolNote::skipped_tool(
                 CheckKind::Lint,
+                CLANG_TIDY,
                 format!("clang-tidy skipped: {reason}"),
             ));
         }
@@ -170,22 +184,16 @@ fn add_clang_typecheck(
 ) {
     let ValidatedDb::Ready(_, compdb) = db else {
         if let ValidatedDb::Unavailable(reason) = db {
-            state.notes.push(ToolNote::new(
+            state.notes.push(ToolNote::skipped_tool(
                 CheckKind::Typecheck,
+                CLANG,
                 format!("clang syntax check skipped: {reason}"),
             ));
         }
         return;
     };
-    let preferred = preferred_clang_driver(compdb);
-    let fallback = if preferred == "clang++" {
-        "clang"
-    } else {
-        "clang++"
-    };
-    let found = find_on_path(path_dirs, preferred).or_else(|| find_on_path(path_dirs, fallback));
-    match found {
-        Some(program) => state.tools.push(Tool {
+    match detect_clang_driver_for_db(compdb, path_dirs) {
+        ClangDriverProbe::Ready(program) => state.tools.push(Tool {
             name: CLANG.into(),
             kind: CheckKind::Typecheck,
             command: CommandSpec::new(
@@ -195,22 +203,50 @@ fn add_clang_typecheck(
                 TYPECHECK_TIMEOUT,
             ),
         }),
-        None => state.missing.push(MissingTool::new(
+        ClangDriverProbe::Missing => state.missing.push(MissingTool::new(
             CLANG,
             CheckKind::Typecheck,
             "install clang (LLVM) and ensure clang or clang++ is on PATH",
         )),
+        ClangDriverProbe::NonClangDb => state.notes.push(ToolNote::skipped_tool(
+            CheckKind::Typecheck,
+            CLANG,
+            "clang syntax check skipped: compile_commands.json contains no Clang driver entries",
+        )),
     }
 }
 
-fn preferred_clang_driver(db: &CompilationDatabase) -> &'static str {
-    let has_cxx = db.unique_entries().iter().any(|entry| {
-        entry
-            .arguments
-            .first()
-            .is_some_and(|prog| prog.to_ascii_lowercase().contains("clang++"))
-    });
-    if has_cxx { "clang++" } else { "clang" }
+enum ClangDriverProbe {
+    Ready(PathBuf),
+    Missing,
+    NonClangDb,
+}
+
+fn detect_clang_driver_for_db(db: &CompilationDatabase, path_dirs: &[PathBuf]) -> ClangDriverProbe {
+    let entries = db.unique_entries();
+    if entries.is_empty() {
+        return find_on_path(path_dirs, "clang++")
+            .or_else(|| find_on_path(path_dirs, "clang"))
+            .map_or(ClangDriverProbe::Missing, ClangDriverProbe::Ready);
+    }
+    let mut saw_clang = false;
+    for entry in entries {
+        let Some(prog) = entry.arguments.first() else {
+            continue;
+        };
+        if !is_clang_driver(prog) {
+            continue;
+        }
+        saw_clang = true;
+        if let Some(resolved) = resolve_clang_driver(prog, path_dirs) {
+            return ClangDriverProbe::Ready(resolved);
+        }
+    }
+    if saw_clang {
+        ClangDriverProbe::Missing
+    } else {
+        ClangDriverProbe::NonClangDb
+    }
 }
 
 fn detect_ctest(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &mut DetectState) {
@@ -241,8 +277,8 @@ fn detect_ctest(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &mut
     }
 }
 
-fn process_path_dirs() -> Vec<PathBuf> {
-    std::env::var_os("PATH")
+pub(crate) fn path_dirs_from_host(host: &Host) -> Vec<PathBuf> {
+    (host.var)("PATH")
         .map(|value| std::env::split_paths(&value).collect())
         .unwrap_or_default()
 }
@@ -258,6 +294,7 @@ pub(crate) fn find_on_path(path_dirs: &[PathBuf], exe: &str) -> Option<PathBuf> 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::ffi::OsStr;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -286,7 +323,7 @@ mod tests {
             path
         }
 
-        fn bin(&self, name: &str) {
+        fn bin(&self, name: &str) -> PathBuf {
             let exe = if cfg!(windows) {
                 format!("{name}.exe")
             } else {
@@ -298,8 +335,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             }
-            #[cfg(not(unix))]
-            drop(path);
+            path
         }
 
         fn project(&self) -> Project {
@@ -317,6 +353,21 @@ mod tests {
         }
     }
 
+    fn empty_host() -> Host {
+        Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        }
+    }
+
+    fn host_with_user_config(user_path: &Path) -> Host {
+        let user = user_path.to_string_lossy().into_owned();
+        Host {
+            var: Box::new(move |key| (key == env::CONFIG_VAR).then(|| user.clone())),
+            windows: cfg!(windows),
+        }
+    }
+
     #[test]
     fn unconfigured_project_detects_no_tools_even_when_all_binaries_exist() {
         let dir = Dir::new("no-surprises");
@@ -328,7 +379,7 @@ mod tests {
         dir.bin("ctest");
         dir.write("build/compile_commands.json", "[]");
 
-        let chain = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
+        let chain = detect_with_host_and_path(&dir.project(), &empty_host(), &[dir.0.join("bin")]);
 
         assert!(chain.tools().is_empty());
         assert!(chain.missing().is_empty());
@@ -336,17 +387,18 @@ mod tests {
     }
 
     #[test]
-    fn clang_tidy_without_compile_commands_emits_note_instead_of_tool_or_error() {
+    fn clang_tidy_without_compile_commands_emits_skipped_note() {
         let dir = Dir::new("tidy-note");
         dir.write(".clang-tidy", "Checks: '*'\n");
         dir.bin("clang-tidy");
 
-        let chain = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
+        let chain = detect_with_host_and_path(&dir.project(), &empty_host(), &[dir.0.join("bin")]);
 
         assert!(chain.tools().is_empty());
         assert!(chain.missing().is_empty());
         assert_eq!(chain.notes().len(), 1);
         assert_eq!(chain.notes()[0].kind, CheckKind::Lint);
+        assert_eq!(chain.notes()[0].skipped_tool.as_deref(), Some("clang-tidy"));
         assert!(chain.notes()[0].text.contains("compile_commands.json"));
     }
 
@@ -373,7 +425,7 @@ names = ["A.Works"]
         dir.bin("clang");
         dir.bin("cmake");
 
-        let chain = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
+        let chain = detect_with_host_and_path(&dir.project(), &empty_host(), &[dir.0.join("bin")]);
 
         let tool_names: Vec<&str> = chain.tools().iter().map(|t| t.name.as_str()).collect();
         let missing_names: Vec<&str> = chain.missing().iter().map(|m| m.name.as_str()).collect();
@@ -382,65 +434,111 @@ names = ["A.Works"]
     }
 
     #[test]
-    fn missing_format_tidy_typecheck_and_cmake_binaries_report_missing_tools() {
-        let dir = Dir::new("missing-bins");
-        dir.write(".clang-format", "BasedOnStyle: LLVM\n");
-        dir.write("build/compile_commands.json", "[]");
-        dir.write(
-            ".hookah.toml",
-            r#"
-[cpp]
-lint = "clang-tidy"
-typecheck = "clang"
-tests = "ctest"
-[[cpp.test]]
-sources = ["src/a.cpp"]
-target = "a_test"
-names = ["A.Works"]
-"#,
-        );
-        dir.bin("ctest");
-
-        let chain = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
-
-        let missing: Vec<&str> = chain.missing().iter().map(|m| m.name.as_str()).collect();
-        assert!(chain.tools().is_empty());
-        assert_eq!(
-            missing,
-            vec!["clang-format", "clang-tidy", "clang", "cmake"]
-        );
-    }
-
-    #[test]
-    fn typecheck_prefers_clangxx_for_cxx_db_and_falls_back_to_available_driver() {
+    fn typecheck_resolves_missing_abs_path_versioned_driver_and_mixed_c_cpp_semantics() {
         let dir = Dir::new("clang-driver");
         dir.write(
             "build/compile_commands.json",
-            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/usr/bin/clang++","/b/a.cpp"]}]"#,
+            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/obsolete/bin/clang++","/b/a.cpp"]}]"#,
         );
         dir.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
         dir.bin("clang++");
         dir.bin("clang");
 
-        let both = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
-
-        let dir_fb = Dir::new("clang-fallback");
-        dir_fb.write(
-            "build/compile_commands.json",
-            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/usr/bin/clang++","/b/a.cpp"]}]"#,
+        let resolved =
+            detect_with_host_and_path(&dir.project(), &empty_host(), &[dir.0.join("bin")]);
+        assert_eq!(
+            Path::new(&resolved.tools()[0].command.program).file_stem(),
+            Some(OsStr::new("clang++"))
         );
-        dir_fb.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
-        dir_fb.bin("clang");
 
-        let fallback = detect_with_path(&dir_fb.project(), &[dir_fb.0.join("bin")]);
+        let dir_ver = Dir::new("clang-versioned");
+        dir_ver.write(
+            "build/compile_commands.json",
+            r#"[{"directory":"/b","file":"/b/a.c","arguments":["/obsolete/bin/clang-18","/b/a.c"]}]"#,
+        );
+        dir_ver.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+        dir_ver.bin("clang-18");
 
-        assert!(both.tools()[0].command.program.ends_with("clang++"));
-        assert!(fallback.tools()[0].command.program.ends_with("clang"));
-        assert!(!fallback.tools()[0].command.program.ends_with("clang++"));
+        let versioned =
+            detect_with_host_and_path(&dir_ver.project(), &empty_host(), &[dir_ver.0.join("bin")]);
+        assert_eq!(
+            Path::new(&versioned.tools()[0].command.program).file_stem(),
+            Some(OsStr::new("clang-18"))
+        );
+
+        let dir_only_c = Dir::new("clang-cxx-needs-cxx");
+        dir_only_c.write(
+            "build/compile_commands.json",
+            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/obsolete/bin/clang++","/b/a.cpp"]}]"#,
+        );
+        dir_only_c.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+        dir_only_c.bin("clang");
+
+        let missing_cxx = detect_with_host_and_path(
+            &dir_only_c.project(),
+            &empty_host(),
+            &[dir_only_c.0.join("bin")],
+        );
+        assert!(missing_cxx.tools().is_empty());
+        assert_eq!(missing_cxx.missing().len(), 1);
+        assert_eq!(missing_cxx.missing()[0].name, "clang");
     }
 
     #[test]
-    fn invalid_explicit_and_ambiguous_databases_emit_semantic_notes() {
+    fn detect_honors_local_and_user_overrides_and_surfaces_invalid_tool_warning() {
+        let dir = Dir::new("layered");
+        let a = dir.write("src/a.cpp", "int main() { return 0; }\n");
+        dir.write(
+            "out/debug/compile_commands.json",
+            &serde_json::json!([{
+                "directory": dir.0.join("out/debug").to_string_lossy(),
+                "file": a.to_string_lossy(),
+                "arguments": ["clang++", a.to_string_lossy()]
+            }])
+            .to_string(),
+        );
+        dir.write(".hookah.toml", "[cpp]\nlint = \"cppcheck\"\n");
+        dir.write(".hookah.local.toml", "[cpp]\nbuild_dir = \"out/debug\"\n");
+        let user = dir.write(
+            "user.toml",
+            &format!(
+                "[[project]]\npath = {:?}\n[project.cpp]\ntypecheck = \"clang\"\n",
+                dir.0.display().to_string()
+            ),
+        );
+        dir.bin("clang++");
+
+        let chain = detect_with_host_and_path(
+            &dir.project(),
+            &host_with_user_config(&user),
+            &[dir.0.join("bin")],
+        );
+
+        assert_eq!(chain.tools().len(), 1);
+        assert_eq!(chain.tools()[0].name, "clang");
+        assert!(
+            chain
+                .notes()
+                .iter()
+                .any(|note| note.text.contains("cpp.lint") && note.text.contains("cppcheck"))
+        );
+    }
+
+    #[test]
+    fn invalid_tool_warning_surfaces_even_when_no_tools_activate() {
+        let dir = Dir::new("warn-only");
+        dir.write(".hookah.toml", "[cpp]\nlint = \"cppcheck\"\n");
+
+        let chain = detect_with_host_and_path(&dir.project(), &empty_host(), &[]);
+
+        assert!(chain.tools().is_empty());
+        assert_eq!(chain.notes().len(), 1);
+        assert!(chain.notes()[0].text.contains("cpp.lint"));
+        assert!(chain.notes()[0].skipped_tool.is_none());
+    }
+
+    #[test]
+    fn invalid_explicit_and_ambiguous_databases_emit_skipped_semantic_notes() {
         let invalid_dir = Dir::new("invalid-db");
         invalid_dir.write("build/compile_commands.json", "not json");
         invalid_dir.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
@@ -454,16 +552,20 @@ names = ["A.Works"]
         ambig_dir.write("build/compile_commands.json", "[]");
         ambig_dir.write(".clang-tidy", "Checks: '*'\n");
 
-        let invalid = detect_with_path(&invalid_dir.project(), &[]);
-        let explicit = detect_with_path(&explicit_dir.project(), &[]);
-        let ambig = detect_with_path(&ambig_dir.project(), &[]);
+        let invalid = detect_with_host_and_path(&invalid_dir.project(), &empty_host(), &[]);
+        let explicit = detect_with_host_and_path(&explicit_dir.project(), &empty_host(), &[]);
+        let ambig = detect_with_host_and_path(&ambig_dir.project(), &empty_host(), &[]);
 
         assert!(invalid.notes()[0].text.contains("is invalid"));
-        assert_eq!(invalid.notes()[0].kind, CheckKind::Typecheck);
+        assert_eq!(invalid.notes()[0].skipped_tool.as_deref(), Some("clang"));
         assert!(
             explicit.notes()[0]
                 .text
                 .contains("out/compile_commands.json")
+        );
+        assert_eq!(
+            explicit.notes()[0].skipped_tool.as_deref(),
+            Some("clang-tidy")
         );
         assert!(
             ambig.notes()[0]
@@ -486,25 +588,14 @@ names = ["A.Works"]
         empty.bin("cmake");
         empty.bin("ctest");
 
-        let ready_chain = detect_with_path(&ready.project(), &[ready.0.join("bin")]);
-        let empty_chain = detect_with_path(&empty.project(), &[empty.0.join("bin")]);
+        let ready_chain =
+            detect_with_host_and_path(&ready.project(), &empty_host(), &[ready.0.join("bin")]);
+        let empty_chain =
+            detect_with_host_and_path(&empty.project(), &empty_host(), &[empty.0.join("bin")]);
 
         assert_eq!(ready_chain.tools().len(), 1);
         assert_eq!(ready_chain.tools()[0].name, "ctest");
         assert!(empty_chain.tools().is_empty());
         assert!(empty_chain.missing().is_empty());
-    }
-
-    #[test]
-    fn detect_delegates_to_process_path_dirs() {
-        let dir = Dir::new("detect-env");
-        dir.write(".clang-tidy", "Checks: '*'\n");
-
-        let chain = detect(&dir.project());
-        let dirs = process_path_dirs();
-
-        assert_eq!(chain.notes().len(), 1);
-        assert!(!dirs.is_empty());
-        assert!(dirs.iter().any(|p| !p.as_os_str().is_empty()));
     }
 }

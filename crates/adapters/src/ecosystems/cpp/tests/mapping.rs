@@ -1,6 +1,6 @@
 //! Explicit `[[cpp.test]]` matching, deduplication, and build target validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
@@ -98,7 +98,9 @@ fn mapping_matches(mapping: &CppTestMapping, norm_rel: &str) -> bool {
         .any(|path| normalized_rel(path) == norm_rel)
 }
 
-/// Returns every `[[cpp.test]]` mapping owning at least one target in `targets`.
+/// Returns every `[[cpp.test]]` mapping owning at least one target in `targets`, rejecting
+/// conflicting owners (different `target` or `executable`) for the same CTest name while allowing
+/// equivalent duplicate entries to deduplicate.
 pub(crate) fn mappings_for_targets<'a>(
     cfg: &'a CppConfig,
     targets: &[String],
@@ -106,15 +108,28 @@ pub(crate) fn mappings_for_targets<'a>(
     if targets.is_empty() {
         return Err(PortError::new("no ctest targets selected"));
     }
+    let mut owners: BTreeMap<&str, (&str, Option<&Path>)> = BTreeMap::new();
     let mut chosen_indices = Vec::new();
     for target_name in targets {
         let mut matched_any = false;
         for (idx, mapping) in cfg.test.iter().enumerate() {
-            if mapping.names.iter().any(|name| name == target_name) {
-                matched_any = true;
-                if !chosen_indices.contains(&idx) {
-                    chosen_indices.push(idx);
+            if !mapping.names.iter().any(|name| name == target_name) {
+                continue;
+            }
+            matched_any = true;
+            let owner = (mapping.target.as_str(), mapping.executable.as_deref());
+            if let Some(&prev) = owners.get(target_name.as_str()) {
+                if prev != owner {
+                    return Err(PortError::new(format!(
+                        "conflicting [[cpp.test]] owners for ctest target {target_name:?}: target {:?} vs {:?}",
+                        prev.0, owner.0
+                    )));
                 }
+            } else {
+                owners.insert(target_name.as_str(), owner);
+            }
+            if !chosen_indices.contains(&idx) {
+                chosen_indices.push(idx);
             }
         }
         if !matched_any {
@@ -189,15 +204,25 @@ mod tests {
                     names: vec!["Math.Adds".into(), "Math.Subs".into()],
                 },
                 CppTestMapping {
-                    sources: vec![PathBuf::from("src/math.cpp")],
+                    sources: vec![PathBuf::from("src/extra.cpp")],
                     test_sources: vec![PathBuf::from("tests/extra_test.cpp")],
                     target: "extra_unit".into(),
                     executable: None,
-                    names: vec!["Math.Subs".into(), "Extra.Runs".into()],
+                    names: vec!["Extra.Runs".into()],
                 },
             ],
             ..CppConfig::default()
         }
+    }
+
+    fn numbered_mappings(count: usize) -> Vec<CppTestMapping> {
+        (0..count)
+            .map(|i| CppTestMapping {
+                target: format!("unit_{i}"),
+                names: vec![format!("T.{i}")],
+                ..CppTestMapping::default()
+            })
+            .collect()
     }
 
     #[test]
@@ -206,9 +231,13 @@ mod tests {
 
         let explicit = is_test_file(Path::new("specs/math_spec.cpp"), &cfg);
         let heuristic = is_test_file(Path::new("src/foo_test.cpp"), &cfg);
+        let dunder_dir = is_test_file(Path::new("__tests__/a.cpp"), &cfg);
         let prod = is_test_file(Path::new("src/math.cpp"), &cfg);
 
-        assert_eq!((explicit, heuristic, prod), (true, true, false));
+        assert_eq!(
+            (explicit, heuristic, dunder_dir, prod),
+            (true, true, true, false)
+        );
     }
 
     #[test]
@@ -218,7 +247,6 @@ mod tests {
             ecosystem: Ecosystem::Cpp,
             manifests: vec![],
         };
-        let cfg = sample_cfg();
 
         let names = select_test_names(
             &proj,
@@ -226,51 +254,14 @@ mod tests {
                 abs("/ws/proj/src/math.cpp"),
                 abs("/ws/proj/include/math.hpp"),
             ],
-            &cfg,
+            &sample_cfg(),
         );
 
-        assert_eq!(names, vec!["Math.Adds", "Math.Subs", "Extra.Runs"]);
+        assert_eq!(names, vec!["Math.Adds", "Math.Subs"]);
     }
 
     #[test]
-    fn select_test_names_returns_empty_for_unmapped_file() {
-        let proj = Project {
-            root: abs("/ws/proj"),
-            ecosystem: Ecosystem::Cpp,
-            manifests: vec![],
-        };
-
-        let names = select_test_names(&proj, &[abs("/ws/proj/src/other.cpp")], &sample_cfg());
-
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn mappings_for_targets_rejects_undeclared_test_name() {
-        let err = mappings_for_targets(&sample_cfg(), &["Unknown.Case".into()]).unwrap_err();
-
-        assert!(err.message().contains("Unknown.Case"));
-    }
-
-    #[test]
-    fn unique_build_targets_deduplicates_and_enforces_cap() {
-        let many: Vec<CppTestMapping> = (0..=MAX_BUILD_TARGETS)
-            .map(|i| CppTestMapping {
-                target: format!("unit_{i}"),
-                names: vec![format!("T.{i}")],
-                ..CppTestMapping::default()
-            })
-            .collect();
-        let refs: Vec<&CppTestMapping> = many.iter().collect();
-
-        let err = unique_build_targets(&refs).unwrap_err();
-
-        assert!(err.message().contains("max 16"));
-    }
-
-    #[test]
-    fn mapping_helpers_handle_boundaries_dedup_unsafe_targets_and_expected_executable() {
-        let cfg = sample_cfg();
+    fn select_test_names_returns_empty_when_unmapped_or_ctest_disabled() {
         let proj = Project {
             root: abs("/ws/proj"),
             ecosystem: Ecosystem::Cpp,
@@ -280,46 +271,104 @@ mod tests {
             tests: None,
             ..sample_cfg()
         };
-        let exact_cap: Vec<CppTestMapping> = (0..MAX_BUILD_TARGETS)
-            .map(|i| CppTestMapping {
-                target: format!("unit_{i}"),
-                names: vec![format!("T.{i}")],
-                ..CppTestMapping::default()
-            })
-            .collect();
-        let exact_refs: Vec<&CppTestMapping> = exact_cap.iter().collect();
-        let dup_refs = [&cfg.test[0], &cfg.test[0]];
+
+        let unmapped = select_test_names(&proj, &[abs("/ws/proj/src/other.cpp")], &sample_cfg());
+        let disabled = select_test_names(&proj, &[abs("/ws/proj/src/math.cpp")], &disabled_cfg);
+
+        assert!(unmapped.is_empty());
+        assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn mappings_for_targets_rejects_empty_and_undeclared_names() {
+        let cfg = sample_cfg();
+
+        let empty = mappings_for_targets(&cfg, &[]);
+        let unknown = mappings_for_targets(&cfg, &["Unknown.Case".into()]);
+
+        assert!(empty.is_err());
+        assert!(unknown.unwrap_err().message().contains("Unknown.Case"));
+    }
+
+    #[test]
+    fn mappings_for_targets_deduplicates_equivalent_owners_and_rejects_conflicting_owners() {
+        let equivalent = CppConfig {
+            tests: Some(CppTestRunner::Ctest),
+            test: vec![
+                CppTestMapping {
+                    sources: vec![PathBuf::from("src/a.cpp")],
+                    target: "shared_unit".into(),
+                    executable: Some(PathBuf::from("build/shared_unit")),
+                    names: vec!["CaseA".into()],
+                    ..CppTestMapping::default()
+                },
+                CppTestMapping {
+                    sources: vec![PathBuf::from("src/b.cpp")],
+                    target: "shared_unit".into(),
+                    executable: Some(PathBuf::from("build/shared_unit")),
+                    names: vec!["CaseA".into()],
+                    ..CppTestMapping::default()
+                },
+            ],
+            ..CppConfig::default()
+        };
+        let conflicting = CppConfig {
+            tests: Some(CppTestRunner::Ctest),
+            test: vec![
+                CppTestMapping {
+                    sources: vec![PathBuf::from("src/a.cpp")],
+                    target: "unit_a".into(),
+                    names: vec!["CaseA".into()],
+                    ..CppTestMapping::default()
+                },
+                CppTestMapping {
+                    sources: vec![PathBuf::from("src/b.cpp")],
+                    target: "unused".into(),
+                    names: vec!["CaseA".into()],
+                    ..CppTestMapping::default()
+                },
+            ],
+            ..CppConfig::default()
+        };
+
+        let eq_mappings = mappings_for_targets(&equivalent, &["CaseA".into()]).unwrap();
+        let eq_targets = unique_build_targets(&eq_mappings).unwrap();
+        let conflict_err = mappings_for_targets(&conflicting, &["CaseA".into()]).unwrap_err();
+
+        assert_eq!(eq_targets, vec!["shared_unit"]);
+        assert!(conflict_err.message().contains("conflicting"));
+    }
+
+    #[test]
+    fn unique_build_targets_accepts_literal_16_and_rejects_literal_17() {
+        let sixteen = numbered_mappings(16);
+        let seventeen = numbered_mappings(17);
+        let refs_16: Vec<&CppTestMapping> = sixteen.iter().collect();
+        let refs_17: Vec<&CppTestMapping> = seventeen.iter().collect();
+
+        let ok = unique_build_targets(&refs_16).unwrap();
+        let err = unique_build_targets(&refs_17).unwrap_err();
+
+        assert_eq!(ok.len(), 16);
+        assert!(err.message().contains("max 16"));
+    }
+
+    #[test]
+    fn unique_build_targets_rejects_empty_and_unsafe_targets() {
         let unsafe_mapping = CppTestMapping {
-            target: "all".into(),
+            target: "help".into(),
             names: vec!["X".into()],
             ..CppTestMapping::default()
         };
 
-        assert!(is_test_file(
-            Path::new("__tests__/a.cpp"),
-            &CppConfig::default()
-        ));
-        assert!(
-            select_test_names(&proj, &[abs("/ws/proj/src/math.cpp")], &disabled_cfg).is_empty()
-        );
-        assert_eq!(
-            select_test_names(&proj, &[abs("/ws/proj/specs/math_spec.cpp")], &cfg),
-            vec!["Math.Adds", "Math.Subs"]
-        );
-        assert!(mappings_for_targets(&cfg, &[]).is_err());
-        assert_eq!(
-            mappings_for_targets(&cfg, &["Math.Adds".into(), "Math.Adds".into()])
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            unique_build_targets(&exact_refs).unwrap().len(),
-            MAX_BUILD_TARGETS
-        );
-        assert_eq!(unique_build_targets(&dup_refs).unwrap(), vec!["math_unit"]);
         assert!(unique_build_targets(&[]).is_err());
         assert!(unique_build_targets(&[&unsafe_mapping]).is_err());
+    }
+
+    #[test]
+    fn expected_executable_returns_declared_path_or_none() {
+        let cfg = sample_cfg();
+
         assert_eq!(
             expected_executable(&cfg, "Math.Adds"),
             Some(Path::new("build/math_unit"))

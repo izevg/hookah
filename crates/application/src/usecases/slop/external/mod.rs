@@ -87,7 +87,7 @@ fn run_detected_toolchain(
     state: &mut RunState,
 ) {
     for tool in toolchain.of_kind(CheckKind::Slop) {
-        let tool_targets = targets_for_engine(ctx, &project.root, &tool.name, project_targets);
+        let tool_targets = targets_for_engine(ctx, project, &tool.name, project_targets);
         if tool_targets.is_empty() {
             continue;
         }
@@ -115,7 +115,7 @@ fn run_detected_toolchain(
         .iter()
         .filter(|item| item.kind == CheckKind::Slop)
     {
-        if targets_for_engine(ctx, &project.root, &missing.name, project_targets).is_empty() {
+        if targets_for_engine(ctx, project, &missing.name, project_targets).is_empty() {
             continue;
         }
         if !state
@@ -149,9 +149,8 @@ fn has_supported_target(
     project: &Project,
     targets: &[GroupedTarget],
 ) -> bool {
-    ecosystem_engine(project.ecosystem).is_some_and(|engine| {
-        !targets_for_engine(ctx, &project.root, engine.name(), targets).is_empty()
-    })
+    ecosystem_engine(project.ecosystem)
+        .is_some_and(|engine| !targets_for_engine(ctx, project, engine.name(), targets).is_empty())
 }
 
 fn ecosystem_engine(ecosystem: Ecosystem) -> Option<ExternalSlopEngine> {
@@ -160,39 +159,76 @@ fn ecosystem_engine(ecosystem: Ecosystem) -> Option<ExternalSlopEngine> {
 
 fn targets_for_engine(
     ctx: &AuditContext<'_>,
-    project_root: &Path,
+    project: &Project,
     engine_name: &str,
     targets: &[GroupedTarget],
 ) -> Vec<String> {
     let engine = ExternalSlopEngine::from_name(engine_name);
     let mut out = Vec::new();
     for target in targets {
-        let item = match target {
-            GroupedTarget::Dir(dir)
-                if engine.is_none_or(|eng| {
+        match target {
+            GroupedTarget::Dir(dir) => {
+                if project.ecosystem == Ecosystem::Cpp
+                    && engine == Some(ExternalSlopEngine::Polyscan)
+                {
+                    for rel in supported_files_in_dir(
+                        ctx.audit_root,
+                        &project.root,
+                        dir,
+                        ExternalSlopEngine::Polyscan,
+                        ctx.discovered_files,
+                    ) {
+                        push_unique(&mut out, rel);
+                    }
+                } else if engine.is_none_or(|eng| {
                     dir_has_supported_file(
                         ctx.audit_root,
-                        project_root,
+                        &project.root,
                         dir,
                         eng,
                         ctx.discovered_files,
                     )
-                }) =>
-            {
-                Some(dir)
+                }) {
+                    push_unique(&mut out, dir.clone());
+                }
             }
             GroupedTarget::File(file)
                 if engine.is_none_or(|eng| eng.supports_file(Path::new(file))) =>
             {
-                Some(file)
+                push_unique(&mut out, file.clone());
             }
-            GroupedTarget::Dir(_) | GroupedTarget::File(_) => None,
-        };
-        if let Some(value) = item {
-            push_unique(&mut out, value.clone());
+            GroupedTarget::File(_) => {}
         }
     }
     out
+}
+
+fn supported_files_in_dir(
+    audit_root: &Path,
+    project_root: &Path,
+    dir: &str,
+    engine: ExternalSlopEngine,
+    discovered_files: &[PathBuf],
+) -> Vec<String> {
+    let target_abs = if dir == "." {
+        project_root.to_path_buf()
+    } else {
+        project_root.join(dir)
+    };
+    let mut files: Vec<String> = discovered_files
+        .iter()
+        .filter(|rel| engine.supports_file(rel))
+        .filter_map(|rel| {
+            let abs = audit_root.join(rel);
+            if !abs.starts_with(&target_abs) {
+                return None;
+            }
+            let proj_rel = abs.strip_prefix(project_root).ok()?;
+            Some(proj_rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 fn dir_has_supported_file(

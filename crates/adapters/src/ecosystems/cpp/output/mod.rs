@@ -9,18 +9,30 @@ use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::toolchain::Tool;
 
+use crate::config::env::Host;
 use crate::ecosystems::output::{first_line, strip_ansi};
 
-/// Parses output from any C/C++ tool into normalized [`Finding`]s.
+/// Parses output from any C/C++ tool into normalized [`Finding`]s using process config.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
 ) -> Result<Vec<Finding>, PortError> {
+    parse_with_host(project, tool, output, &Host::from_process())
+}
+
+/// Parses output from any C/C++ tool into normalized [`Finding`]s using layered `host` config.
+pub(crate) fn parse_with_host(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+    host: &Host,
+) -> Result<Vec<Finding>, PortError> {
     match tool.name.as_str() {
         "clang-format" => clang::parse_clang_format(project, tool, output),
         "clang-tidy" | "clang" => clang::parse_clang_diagnostics(project, tool, output),
-        "ctest" => ctest::parse_ctest(project, tool, output),
+        "ctest" => ctest::parse_ctest_with_host(project, tool, output, host),
         other => Err(PortError::new(format!("unsupported C/C++ tool: {other}"))),
     }
 }

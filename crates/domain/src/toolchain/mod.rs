@@ -9,7 +9,9 @@ pub mod tool;
 
 pub use check::CheckKind;
 pub use selection::{MutationSelection, TestPreparation, TestSelection};
-pub use tool::{Arg, CommandSpec, MissingTool, Tool, ToolNote};
+pub use tool::{
+    Arg, CommandSpec, MissingTool, SkippedTargets, Specialization, SpecializedTool, Tool, ToolNote,
+};
 
 /// The tools configured for a project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

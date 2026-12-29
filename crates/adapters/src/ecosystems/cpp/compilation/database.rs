@@ -155,9 +155,14 @@ impl CompilationDatabase {
                 raw.len()
             )));
         }
+        let db_dir = location
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&location.build_dir);
         let mut records: BTreeMap<PathBuf, TuRecord> = BTreeMap::new();
         for item in raw {
-            let Some(entry) = decode_entry(item)? else {
+            let Some(entry) = decode_entry(item, db_dir)? else {
                 continue;
             };
             insert_entry(&mut records, entry);
@@ -184,10 +189,25 @@ impl CompilationDatabase {
             })
             .collect()
     }
+}
 
-    /// Returns up to `limit` project-relative compiled TUs inside `project_root` for baseline
-    /// checks. Returns empty if no TUs qualify or if the count exceeds `limit`.
-    pub(crate) fn project_tus(&self, project_root: &Path, limit: usize) -> Vec<String> {
+/// Outcome of selecting project TUs for a whole-project baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BaselineTuSelection {
+    /// Complete list of project-owned compiled TUs within the configured limit.
+    Complete(Vec<String>),
+    /// Project has more eligible TUs than `limit`; baseline cannot cover every TU.
+    ExceedsLimit { limit: usize },
+}
+
+impl CompilationDatabase {
+    /// Returns all project-relative compiled TUs inside `project_root`, or `ExceedsLimit` when
+    /// the count exceeds `limit`.
+    pub(crate) fn select_project_tus(
+        &self,
+        project_root: &Path,
+        limit: usize,
+    ) -> BaselineTuSelection {
         let root_key = canonical_key(project_root);
         let build_key = canonical_key(&self.location.build_dir);
         let exclude_build = build_key != root_key && build_key.starts_with(&root_key);
@@ -196,11 +216,21 @@ impl CompilationDatabase {
             if let Some(rel) = eligible_baseline_rel(entry, &root_key, &build_key, exclude_build) {
                 tus.insert(rel);
                 if tus.len() > limit {
-                    return Vec::new();
+                    return BaselineTuSelection::ExceedsLimit { limit };
                 }
             }
         }
-        tus.into_iter().collect()
+        BaselineTuSelection::Complete(tus.into_iter().collect())
+    }
+
+    /// Returns up to `limit` project-relative compiled TUs inside `project_root` for baseline
+    /// checks. Returns empty if no TUs qualify or if the count exceeds `limit`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn project_tus(&self, project_root: &Path, limit: usize) -> Vec<String> {
+        match self.select_project_tus(project_root, limit) {
+            BaselineTuSelection::Complete(tus) => tus,
+            BaselineTuSelection::ExceedsLimit { .. } => Vec::new(),
+        }
     }
 }
 
@@ -230,19 +260,35 @@ fn eligible_baseline_rel(
     if exclude_build && file_key.starts_with(build_key) {
         return None;
     }
-    let rel = file_key.strip_prefix(root_key).ok()?;
-    if is_generated_rel_path(rel) {
+    let rel_key = file_key.strip_prefix(root_key).ok()?;
+    if is_generated_rel_path(rel_key, cfg!(windows)) {
         return None;
     }
-    Some(rel.to_string_lossy().replace('\\', "/"))
+    Some(display_relative_path(&entry.file, rel_key))
 }
 
-fn decode_entry(item: RawEntry) -> Result<Option<CompileEntry>, PortError> {
-    if item.directory.trim().is_empty() || item.file.trim().is_empty() {
+fn display_relative_path(entry_file: &Path, rel_key: &Path) -> String {
+    let display_abs = dunce::canonicalize(entry_file).unwrap_or_else(|_| normalize(entry_file));
+    let rel_len = rel_key.components().count();
+    let abs_parts: Vec<Component<'_>> = display_abs.components().collect();
+    if rel_len > 0 && abs_parts.len() >= rel_len {
+        let mut rel = PathBuf::new();
+        for comp in &abs_parts[abs_parts.len() - rel_len..] {
+            rel.push(comp.as_os_str());
+        }
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    rel_key.to_string_lossy().replace('\\', "/")
+}
+
+fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, PortError> {
+    let dir_raw = item.directory.trim();
+    let file_raw = item.file.trim();
+    if dir_raw.is_empty() || file_raw.is_empty() {
         return Ok(None);
     }
-    let directory = normalize(Path::new(&item.directory));
-    let file = resolve_entry_file(&directory, &item.file);
+    let directory = resolve_entry_file(db_dir, dir_raw);
+    let file = resolve_entry_file(&directory, file_raw);
     let arguments = match item.arguments {
         Some(args) if !args.is_empty() => args,
         _ => match item.command {
@@ -264,7 +310,7 @@ fn same_effective_command(a: &CompileEntry, b: &CompileEntry) -> bool {
     canonical_key(&a.directory) == canonical_key(&b.directory) && a.arguments == b.arguments
 }
 
-fn resolve_entry_file(directory: &Path, file: &str) -> PathBuf {
+pub(crate) fn resolve_entry_file(directory: &Path, file: &str) -> PathBuf {
     let raw = Path::new(file);
     if raw.is_absolute() || has_windows_drive(file) {
         normalize(raw)
@@ -288,14 +334,24 @@ pub(crate) fn canonical_key(path: &Path) -> PathBuf {
     }
 }
 
-fn is_generated_rel_path(rel: &Path) -> bool {
+fn is_generated_rel_path(rel: &Path, ignore_case: bool) -> bool {
     rel.components().any(|comp| match comp {
-        Component::Normal(part) => part.to_str().is_some_and(|name| {
-            matches!(name, "CMakeFiles" | "_deps" | "build") || name.starts_with("cmake-build-")
-        }),
+        Component::Normal(part) => part
+            .to_str()
+            .is_some_and(|name| is_generated_component(name, ignore_case)),
         Component::ParentDir | Component::RootDir | Component::Prefix(_) => true,
         Component::CurDir => false,
     })
+}
+
+fn is_generated_component(name: &str, ignore_case: bool) -> bool {
+    if ignore_case {
+        let lower = name.to_ascii_lowercase();
+        matches!(lower.as_str(), "cmakefiles" | "_deps" | "build")
+            || lower.starts_with("cmake-build-")
+    } else {
+        matches!(name, "CMakeFiles" | "_deps" | "build") || name.starts_with("cmake-build-")
+    }
 }
 
 fn contains_shell_operator(args: &[String]) -> bool {
@@ -512,5 +568,38 @@ mod tests {
         assert!(matches!(ambig, DatabaseDiscovery::Ambiguous(paths) if paths.len() == 2));
         assert!(matches!(explicit_found, DatabaseDiscovery::Found(_)));
         assert!(load_missing.is_err());
+    }
+
+    #[test]
+    fn relative_directory_dot_resolves_against_database_location_not_process_cwd() {
+        let loc = DatabaseLocation {
+            db_path: abs("/ws/proj/compile_commands.json"),
+            build_dir: abs("/ws/proj"),
+        };
+        let json =
+            r#"[{"directory":".","file":"src/a.cpp","arguments":["clang++","-c","src/a.cpp"]}]"#;
+
+        let db = CompilationDatabase::parse(json, loc).unwrap();
+        let entry = db.lookup(&abs("/ws/proj/src/a.cpp"));
+
+        assert_eq!(
+            entry,
+            LookupResult::Unique(&CompileEntry {
+                directory: abs("/ws/proj"),
+                file: abs("/ws/proj/src/a.cpp"),
+                arguments: vec!["clang++".into(), "-c".into(), "src/a.cpp".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn generated_rel_path_matches_lowercased_cmakefiles_for_windows_keys() {
+        assert!(is_generated_rel_path(Path::new("cmakefiles/x.cpp"), true));
+        assert!(is_generated_rel_path(Path::new("CMakeFiles/x.cpp"), false));
+        assert!(is_generated_rel_path(
+            Path::new("CMAKE-BUILD-DEBUG/z.cpp"),
+            true
+        ));
+        assert!(!is_generated_rel_path(Path::new("src/Main.cpp"), true));
     }
 }

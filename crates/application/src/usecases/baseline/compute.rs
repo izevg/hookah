@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
-use hookah_domain::session::Phase;
+use hookah_domain::session::{ChangedLines, FileRole, Phase};
 use hookah_domain::slop::{ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project};
 use hookah_domain::toolchain::CheckKind;
 
@@ -72,14 +72,26 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut log = RunLog::default();
         let mut ran = false;
+        let mut uncovered_kinds = BTreeSet::new();
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
-                ran = true;
                 let targets = self.ports.detector.baseline_targets(&project, tool);
-                log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
+                let scoped = tool.for_phase(Phase::Stop);
+                let spec = self
+                    .ports
+                    .detector
+                    .specialize_with_coverage(&project, &scoped, &targets);
+                if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                    uncovered_kinds.insert(kind);
+                    continue;
+                }
+                ran = true;
+                for item in &spec.commands {
+                    log.run_tool_direct(&self.ports, &project, &item.tool, &item.covered);
+                }
             }
         }
-        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran);
+        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran, &mut uncovered_kinds);
         // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
@@ -87,7 +99,8 @@ impl<'a> ComputeBaseline<'a> {
         if !ran {
             return Err("the project has no static check tools".into());
         }
-        let baseline = Baseline::from_findings(&log.findings);
+        log.dedup_cross_check_findings();
+        let baseline = Baseline::from_findings(&log.findings).with_uncovered_kinds(uncovered_kinds);
         Ok(match slop_snapshot {
             Some(snapshot) => baseline.with_slop(snapshot),
             None => baseline,
@@ -99,6 +112,7 @@ impl<'a> ComputeBaseline<'a> {
         project: &Project,
         log: &mut RunLog,
         ran: &mut bool,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
     ) -> Option<hookah_domain::slop::SlopSnapshot> {
         let slop_config = self.ports.slop.config_for(project);
         if slop_config.mode == SlopMode::Off {
@@ -106,7 +120,15 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut slop_snapshot = None;
         let mut discovered_files = Vec::new();
-        match self.ports.slop.analyze_project(project, &slop_config) {
+        match self
+            .ports
+            .slop
+            .analyze_project_with_roles(project, &slop_config, &|rel| {
+                self.ports
+                    .detector
+                    .classify(project, &project.root.join(rel), &ChangedLines::All)
+                    == FileRole::Test
+            }) {
             Ok(project_slop) => {
                 *ran = true;
                 discovered_files = project_slop
@@ -128,7 +150,7 @@ impl<'a> ComputeBaseline<'a> {
             Err(e) => log.fail(format!("slop: {e}")),
         }
         if slop_config.external.enabled && !discovered_files.is_empty() {
-            self.collect_external_slop(project, &discovered_files, log, ran);
+            self.collect_external_slop(project, &discovered_files, log, ran, uncovered_kinds);
         }
         slop_snapshot
     }
@@ -139,6 +161,7 @@ impl<'a> ComputeBaseline<'a> {
         discovered_files: &[PathBuf],
         log: &mut RunLog,
         ran: &mut bool,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
     ) {
         let mut seen = BTreeSet::new();
         for ecosystem in root_ecosystems(project) {
@@ -155,9 +178,26 @@ impl<'a> ComputeBaseline<'a> {
                         {
                             continue;
                         }
-                        *ran = true;
                         let targets = self.ports.detector.baseline_targets(&eco_project, tool);
-                        log.run_tool(&self.ports, &eco_project, Phase::Stop, tool, &targets);
+                        let scoped = tool.for_phase(Phase::Stop);
+                        let spec = self.ports.detector.specialize_with_coverage(
+                            &eco_project,
+                            &scoped,
+                            &targets,
+                        );
+                        if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                            uncovered_kinds.insert(CheckKind::Slop);
+                            continue;
+                        }
+                        *ran = true;
+                        for item in &spec.commands {
+                            log.run_tool_direct(
+                                &self.ports,
+                                &eco_project,
+                                &item.tool,
+                                &item.covered,
+                            );
+                        }
                     }
                 }
                 Err(err) => log.fail(format!("detecting external slop: {err}")),

@@ -49,6 +49,15 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         NativeSlopAnalyzer.analyze_project(project, config)
     }
 
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
+        NativeSlopAnalyzer.analyze_project_with_roles(project, config, is_test_override)
+    }
+
     fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
         crate::ecosystems::external_slop::health_score(tool, output)
     }

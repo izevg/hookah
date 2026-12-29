@@ -278,7 +278,8 @@ impl RunLog {
     }
 
     /// Runs `tool` on `targets` for `phase`, then parses its output. The detector may turn the
-    /// tool into several commands, or none. Every error becomes a failure entry and check record.
+    /// tool into several commands with narrowed scopes, or skip uncovered targets. Every error
+    /// becomes a failure entry and check record; uncovered targets become skipped check records.
     /// Returns whether at least one specialized command executed.
     pub fn run_tool(
         &mut self,
@@ -289,11 +290,16 @@ impl RunLog {
         targets: &[String],
     ) -> bool {
         let scoped = tool.for_phase(phase);
-        let specialized = ports.detector.specialize(project, &scoped, targets);
-        for tool in &specialized {
-            self.run_tool_direct(ports, project, tool, targets);
+        let spec = ports
+            .detector
+            .specialize_with_coverage(project, &scoped, targets);
+        for item in &spec.commands {
+            self.run_tool_direct(ports, project, &item.tool, &item.covered);
         }
-        !specialized.is_empty()
+        for skip in spec.skipped {
+            self.record_skipped(tool.kind, &tool.name, skip.targets, skip.reason);
+        }
+        !spec.commands.is_empty()
     }
 
     /// Runs one already-specialized `tool` on `targets` without calling `specialize` again.
@@ -304,6 +310,21 @@ impl RunLog {
         tool: &Tool,
         targets: &[String],
     ) {
+        struct ToolCleanupGuard<'a> {
+            detector: &'a dyn crate::ports::ToolchainDetector,
+            project: &'a Project,
+            tool: &'a Tool,
+        }
+        impl Drop for ToolCleanupGuard<'_> {
+            fn drop(&mut self) {
+                self.detector.cleanup_tool(self.project, self.tool);
+            }
+        }
+        let _cleanup = ToolCleanupGuard {
+            detector: ports.detector,
+            project,
+            tool,
+        };
         let started = Instant::now();
         let result = ports.runner.run(&tool.command, targets);
         let duration_ms = elapsed_ms(started);
@@ -517,6 +538,35 @@ impl RunLog {
         self.push_check(rec);
     }
 
+    /// Drops duplicate findings at the exact same location emitted across distinct check runs of
+    /// the same tool (such as multiple C/C++ translation units including the same header), keeping
+    /// the first occurrence while preserving distinct locations and within-process findings.
+    pub fn dedup_cross_check_findings(&mut self) {
+        let findings = std::mem::take(&mut self.findings);
+        let mut owners = std::mem::take(&mut self.finding_checks);
+        owners.resize(findings.len(), None);
+        let mut kept_findings = Vec::with_capacity(findings.len());
+        let mut kept_owners = Vec::with_capacity(owners.len());
+        let mut seen: Vec<(String, Finding, Option<usize>)> = Vec::new();
+        for (finding, owner) in findings.into_iter().zip(owners) {
+            let tool_name = owner
+                .and_then(|idx| self.checks.get(idx))
+                .map(|record| record.tool.as_str())
+                .unwrap_or_default();
+            let duplicate = seen.iter().any(|(prev_tool, prev_finding, prev_owner)| {
+                prev_tool == tool_name && prev_owner != &owner && prev_finding == &finding
+            });
+            if duplicate {
+                continue;
+            }
+            seen.push((tool_name.to_owned(), finding.clone(), owner));
+            kept_findings.push(finding);
+            kept_owners.push(owner);
+        }
+        self.findings = kept_findings;
+        self.finding_checks = kept_owners;
+    }
+
     /// Keeps reportable findings (by project-relative path), drops waived findings, updates
     /// post-filter per-check counts, and renders finding paths relative to `display_root`.
     pub fn filter(
@@ -526,6 +576,7 @@ impl RunLog {
         project_root: &Path,
         display_root: &Path,
     ) {
+        self.dedup_cross_check_findings();
         let findings = std::mem::take(&mut self.findings);
         let mut owners = std::mem::take(&mut self.finding_checks);
         owners.resize(findings.len(), None);
@@ -595,12 +646,16 @@ impl RunLog {
     }
 
     /// Adds a `MissingTool` notice and `Skipped` check record for each missing tool whose kind
-    /// satisfies `wanted`, and a notice for each tool note of such a kind.
+    /// satisfies `wanted`, and a notice (plus `Skipped` record when `skipped_tool` is set) for
+    /// each tool note of such a kind.
     pub fn report_missing(&mut self, toolchain: &Toolchain, wanted: impl Fn(CheckKind) -> bool) {
         for note in toolchain.notes().iter().filter(|n| wanted(n.kind)) {
             let notice = Notice::Degraded(note.text.clone());
             if !self.notices.contains(&notice) {
                 self.notices.push(notice);
+            }
+            if let Some(tool_name) = &note.skipped_tool {
+                self.record_skipped(note.kind, tool_name.clone(), Vec::new(), note.text.clone());
             }
         }
         for tool in toolchain.missing().iter().filter(|t| wanted(t.kind)) {

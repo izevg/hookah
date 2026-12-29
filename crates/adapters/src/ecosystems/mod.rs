@@ -22,6 +22,7 @@ mod testing;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{ProcessOutput, ToolchainDetector};
@@ -29,7 +30,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::toolchain::{
-    CheckKind, MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+    CheckKind, MutationSelection, Specialization, TestPreparation, TestSelection, Tool, Toolchain,
 };
 
 use crate::config::env::{self, Host};
@@ -50,7 +51,7 @@ pub struct Ecosystems {
     php: PhpEcosystem,
     rust: RustEcosystem,
     cache: CacheConfig,
-    host: Host,
+    host: Arc<Host>,
 }
 
 impl fmt::Debug for Ecosystems {
@@ -74,8 +75,9 @@ impl Ecosystems {
 
     /// Creates the registry with explicit cache and host environment lookup.
     pub fn with_cache_and_host(cache: CacheConfig, host: Host) -> Self {
+        let host = Arc::new(host);
         Self {
-            cpp: CppEcosystem::new(),
+            cpp: CppEcosystem::with_host(Arc::clone(&host)),
             java: JavaEcosystem::new(),
             node: NodeEcosystem::new(),
             python: PythonEcosystem::new(),
@@ -185,12 +187,22 @@ impl ToolchainDetector for Ecosystems {
     }
 
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
-        baseline::targets(project, tool)
+        baseline::targets_with_host(project, tool, &self.host)
     }
 
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
         self.detector(project.ecosystem)
             .specialize(project, tool, targets)
+    }
+
+    fn specialize_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Specialization {
+        self.detector(project.ecosystem)
+            .specialize_with_coverage(project, tool, targets)
     }
 
     fn prepare_tests(
@@ -226,6 +238,10 @@ impl ToolchainDetector for Ecosystems {
         self.detector(project.ecosystem)
             .parse(project, tool, output)
     }
+
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        self.detector(project.ecosystem).cleanup_tool(project, tool);
+    }
 }
 
 #[cfg(test)]
@@ -252,10 +268,32 @@ mod tests {
             command: CommandSpec::new("x", vec![], "/r", Duration::from_secs(1)),
         };
         let reg = Ecosystems::from_env();
-        for ecosystem in Ecosystem::ALL {
-            let out = reg.specialize(&project(*ecosystem), &tool, &["a".into()]);
-            assert_eq!(out, std::slice::from_ref(&tool), "{ecosystem:?}");
-        }
+        let expected = std::slice::from_ref(&tool);
+
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Cpp), &tool, &["a".into()]),
+            expected
+        );
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Java), &tool, &["a".into()]),
+            expected
+        );
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Node), &tool, &["a".into()]),
+            expected
+        );
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Php), &tool, &["a".into()]),
+            expected
+        );
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Python), &tool, &["a".into()]),
+            expected
+        );
+        assert_eq!(
+            reg.specialize(&project(Ecosystem::Rust), &tool, &["a".into()]),
+            expected
+        );
     }
 
     #[test]
@@ -407,22 +445,68 @@ mod tests {
         use hookah_domain::toolchain::{CheckKind, CommandSpec};
         use std::time::Duration;
 
-        let reg = Ecosystems::from_env();
-        let proj = project(Ecosystem::Cpp);
+        let dir = std::env::temp_dir().join(format!("hookah-reg-cpp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        let exe = dir.join("build/math_unit");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            dir.join(".hookah.toml"),
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["src/math.cpp"]
+target = "math_unit"
+executable = "build/math_unit"
+names = ["Math.Adds"]
+"#,
+        )
+        .unwrap();
+        let reg = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            Host {
+                var: Box::new(|_| None),
+                windows: cfg!(windows),
+            },
+        );
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
         let tool = Tool {
             name: "ctest".into(),
             kind: CheckKind::Test,
-            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+            command: CommandSpec::new("ctest", vec![], &dir, Duration::from_secs(1)),
+        };
+        let inspect_out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: serde_json::json!({
+                "tests": [{"name": "Math.Adds", "command": [exe.to_string_lossy()]}]
+            })
+            .to_string(),
+            stderr: String::new(),
+            timed_out: false,
         };
 
         let prep = reg
-            .prepare_tests(&proj, &tool, &["Foo.Case".into()])
+            .prepare_tests(&proj, &tool, &["Math.Adds".into()])
             .unwrap();
         let finalized = reg
-            .finalize_tests(&proj, &tool, &["Foo.Case".into()], &[])
+            .finalize_tests(&proj, &tool, &["Math.Adds".into()], &[inspect_out])
             .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(prep, TestPreparation::Direct);
-        assert_eq!(finalized, vec![tool]);
+        assert!(matches!(
+            prep,
+            TestPreparation::Ordered { ref builds, ref inspect }
+                if builds.len() == 1 && inspect.len() == 1
+        ));
+        assert_eq!(finalized.len(), 1);
+        let args = finalized[0].command.expand_args(&[]);
+        assert!(args.contains(&r"^(Math\.Adds)$".to_owned()));
+        assert!(args.contains(&"--output-junit".to_owned()));
     }
 }

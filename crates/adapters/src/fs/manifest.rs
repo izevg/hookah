@@ -53,27 +53,72 @@ fn is_valid_manifest(manifest: &Manifest) -> bool {
 
 /// Returns `true` when CMake source text contains a top-level `project(...)` command call
 /// outside `#` line comments, `#[[...]]` / `#[=[...]=]` bracket comments, bracket arguments,
-/// and double-quoted strings.
+/// double-quoted strings, and `function(...)...endfunction()` / `macro(...)...endmacro()` bodies.
 pub(crate) fn cmake_has_project(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut i = 0;
     let mut paren_depth = 0_usize;
+    let mut def_depth = 0_usize;
     while i < bytes.len() {
         if let Some(next) = skip_cmake_non_code(bytes, i) {
             i = next;
+        } else if paren_depth > 0 && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
         } else if bytes[i] == b'(' {
             paren_depth += 1;
             i += 1;
         } else if bytes[i] == b')' {
             paren_depth = paren_depth.saturating_sub(1);
             i += 1;
-        } else if paren_depth == 0 && matches_project_call(bytes, i, true) {
-            return true;
+        } else if paren_depth == 0 {
+            match step_cmake_top_level(bytes, i, &mut def_depth) {
+                TopLevelStep::FoundProject => return true,
+                TopLevelStep::Advance(next) => i = next,
+            }
         } else {
             i += 1;
         }
     }
     false
+}
+
+enum TopLevelStep {
+    FoundProject,
+    Advance(usize),
+}
+
+fn step_cmake_top_level(bytes: &[u8], i: usize, def_depth: &mut usize) -> TopLevelStep {
+    if let Some(next) = match_cmake_command(bytes, i, b"function")
+        .or_else(|| match_cmake_command(bytes, i, b"macro"))
+    {
+        *def_depth += 1;
+        return TopLevelStep::Advance(next);
+    }
+    if let Some(next) = match_cmake_command(bytes, i, b"endfunction")
+        .or_else(|| match_cmake_command(bytes, i, b"endmacro"))
+    {
+        *def_depth = def_depth.saturating_sub(1);
+        return TopLevelStep::Advance(next);
+    }
+    if *def_depth == 0 && matches_project_call(bytes, i, true) {
+        return TopLevelStep::FoundProject;
+    }
+    TopLevelStep::Advance(i + 1)
+}
+
+fn match_cmake_command(bytes: &[u8], at: usize, keyword: &[u8]) -> Option<usize> {
+    if at > 0 && is_ident_byte(bytes[at - 1]) {
+        return None;
+    }
+    let slice = bytes.get(at..at + keyword.len())?;
+    if !slice.eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let mut next = at + keyword.len();
+    while bytes.get(next).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        next += 1;
+    }
+    (bytes.get(next) == Some(&b'(')).then_some(at + keyword.len())
 }
 
 fn skip_cmake_non_code(bytes: &[u8], i: usize) -> Option<usize> {
@@ -350,5 +395,24 @@ mod tests {
             ),
             (true, true, true, true, true)
         );
+    }
+
+    #[test]
+    fn cmake_handles_escaped_unquoted_parens_and_skips_function_and_macro_bodies() {
+        let escaped_paren = cmake_has_project("set(VAR foo\\()\nproject(real LANGUAGES NONE)\n");
+        let in_function = cmake_has_project(
+            "function(make_sub)\n  project(Other)\nendfunction()\nadd_library(a a.cpp)\n",
+        );
+        let in_macro = cmake_has_project(
+            "MACRO(make_sub)\n  project(Other)\nENDMACRO()\nadd_library(a a.cpp)\n",
+        );
+        let after_function = cmake_has_project(
+            "function(helper)\n  project(Ignored)\nendfunction()\nproject(real)\n",
+        );
+
+        assert!(escaped_paren);
+        assert!(!in_function);
+        assert!(!in_macro);
+        assert!(after_function);
     }
 }

@@ -158,6 +158,8 @@ names = ["Math.Adds", "Math.Subs"]
         CheckKind::Test,
         tree.0.clone(),
         vec![
+            Arg::Literal("-R".into()),
+            Arg::Literal(r"^(Math\.Adds|Math\.Subs)$".into()),
             Arg::Literal("--output-junit".into()),
             Arg::Literal(junit.to_string_lossy().into_owned()),
         ],
@@ -198,6 +200,8 @@ fn ctest_parse_rejects_zero_executed_tests_and_missing_junit_report() {
         CheckKind::Test,
         tree.0.clone(),
         vec![
+            Arg::Literal("-R".into()),
+            Arg::Literal("^(Math\\.Adds)$".into()),
             Arg::Literal("--output-junit".into()),
             Arg::Literal(empty_xml.to_string_lossy().into_owned()),
         ],
@@ -207,6 +211,8 @@ fn ctest_parse_rejects_zero_executed_tests_and_missing_junit_report() {
         CheckKind::Test,
         tree.0.clone(),
         vec![
+            Arg::Literal("-R".into()),
+            Arg::Literal("^(Math\\.Adds)$".into()),
             Arg::Literal("--output-junit".into()),
             Arg::Literal(missing_xml.to_string_lossy().into_owned()),
         ],

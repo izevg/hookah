@@ -13,7 +13,8 @@ use hookah_domain::finding::Finding;
 use hookah_domain::project::{Manifest, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::toolchain::{
-    MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+    MutationSelection, Specialization, SpecializedTool, TestPreparation, TestSelection, Tool,
+    Toolchain,
 };
 
 use super::execution::ProcessOutput;
@@ -113,6 +114,29 @@ pub trait ToolchainDetector {
         vec![tool.clone()]
     }
 
+    /// Specializes `tool` for `targets` while preserving per-command target coverage and any
+    /// uncovered targets with skip reasons. Default wraps [`ToolchainDetector::specialize`],
+    /// attributing all `targets` to each returned command.
+    fn specialize_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Specialization {
+        let commands = self
+            .specialize(project, tool, targets)
+            .into_iter()
+            .map(|tool| SpecializedTool {
+                tool,
+                covered: targets.to_vec(),
+            })
+            .collect();
+        Specialization {
+            commands,
+            skipped: Vec::new(),
+        }
+    }
+
     /// Prepares how a test `tool` runs for selected `targets`. Default: [`TestPreparation::Direct`],
     /// which executes through [`ToolchainDetector::specialize`]. Ecosystems that must build and
     /// inspect fresh test registrations before running return [`TestPreparation::Ordered`].
@@ -148,6 +172,12 @@ pub trait ToolchainDetector {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError>;
+
+    /// Releases any temporary files allocated for `tool` after execution completes (including
+    /// after process launch errors or timeouts when `parse` is not called). Default is a no-op.
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        let _ = (project, tool);
+    }
 }
 
 /// Reports what changed since the last commit, including untracked files.
@@ -279,6 +309,33 @@ mod tests {
 
     #[test]
     fn finalize_tests_defaults_to_specialize() {
+        struct CustomSpecialize;
+
+        impl ToolchainDetector for CustomSpecialize {
+            fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
+                Ok(Toolchain::default())
+            }
+
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+
+            fn specialize(&self, _: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
+                let mut specialized = tool.clone();
+                specialized.name = format!("{}:{}", tool.name, targets.join(","));
+                vec![specialized]
+            }
+
+            fn parse(
+                &self,
+                _: &Project,
+                _: &Tool,
+                _: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                Ok(vec![])
+            }
+        }
+
         let tool = Tool {
             name: "ctest".into(),
             kind: CheckKind::Test,
@@ -290,10 +347,11 @@ mod tests {
             manifests: vec![],
         };
 
-        let finalized = Plain::default()
+        let finalized = CustomSpecialize
             .finalize_tests(&project, &tool, &["Foo.Case".into()], &[])
             .unwrap();
 
-        assert_eq!(finalized, vec![tool]);
+        assert_eq!(finalized.len(), 1);
+        assert_eq!(finalized[0].name, "ctest:Foo.Case");
     }
 }

@@ -1,11 +1,13 @@
 //! Positive semantic flag allowlist and Clang `-fsyntax-only` command builder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hookah_domain::toolchain::{Arg, CommandSpec};
 
-use super::database::CompileEntry;
+use crate::ecosystems::python::detect::env::{exe_names, is_executable};
+
+use super::database::{CompileEntry, canonical_key, resolve_entry_file};
 
 const UNSAFE_PREFIXES: &[&str] = &[
     "@",
@@ -85,37 +87,108 @@ fn is_dotted_digits(version: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Resolves the actual Clang driver executable for a `compile_commands.json` entry's program
+/// token, preserving C vs C++ driver semantics and version suffixes.
+///
+/// If `program` contains a path separator and is directly executable, it is used verbatim.
+/// If an explicit path no longer exists (e.g. a relocated or stale build tree), or if `program`
+/// is a bare name, the driver basename is resolved on `path_dirs` (exact versioned name first,
+/// then unversioned same-family driver when a versioned name was given).
+pub(crate) fn resolve_clang_driver(program: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+    if !is_clang_driver(program) {
+        return None;
+    }
+    if let Some(direct) = resolve_explicit_driver_path(program) {
+        return Some(direct);
+    }
+    let base = driver_base_name(program);
+    if let Some(found) = find_driver_on_path(path_dirs, base) {
+        return Some(found);
+    }
+    let fallback = base
+        .starts_with("clang++-")
+        .then_some("clang++")
+        .or_else(|| base.starts_with("clang-").then_some("clang"))?;
+    find_driver_on_path(path_dirs, fallback)
+}
+
+fn resolve_explicit_driver_path(program: &str) -> Option<PathBuf> {
+    if !program.contains(['/', '\\']) {
+        return None;
+    }
+    let candidate = PathBuf::from(program);
+    if is_executable(&candidate) {
+        return Some(candidate);
+    }
+    if cfg!(windows) && candidate.extension().is_none() {
+        let with_exe = candidate.with_extension("exe");
+        if is_executable(&with_exe) {
+            return Some(with_exe);
+        }
+    }
+    None
+}
+
+fn driver_base_name(program: &str) -> &str {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base)
+}
+
+fn find_driver_on_path(path_dirs: &[PathBuf], exe: &str) -> Option<PathBuf> {
+    let names = exe_names(exe, cfg!(windows));
+    path_dirs
+        .iter()
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| is_executable(path))
+}
+
 /// Returns `true` when `args` contains flags unsafe to replay (plugins, frontend forwarding,
 /// unverified response files, or side-output emitters).
 pub(crate) fn has_unsafe_flags(args: &[String]) -> bool {
     args.iter().any(|arg| is_explicitly_unsafe(arg))
 }
 
-/// Builds a sanitized `-fsyntax-only` [`CommandSpec`] from a compilation database entry.
+/// Builds a sanitized `-fsyntax-only` [`CommandSpec`] from a compilation database entry using an
+/// already-resolved Clang `program`.
 pub(crate) fn build_syntax_command(
     entry: &CompileEntry,
     abs_tu: &Path,
+    program: &Path,
     timeout: Duration,
 ) -> Option<CommandSpec> {
-    let (program, sanitized) = sanitize_syntax_args(&entry.arguments, abs_tu)?;
+    let (_, sanitized) = sanitize_syntax_args(&entry.directory, &entry.arguments, abs_tu)?;
     let args = sanitized.into_iter().map(Arg::Literal).collect();
-    Some(CommandSpec::new(program, args, &entry.directory, timeout))
+    Some(CommandSpec::new(
+        program.to_string_lossy(),
+        args,
+        &entry.directory,
+        timeout,
+    ))
 }
 
-/// Filters `arguments` through the positive semantic allowlist and appends `-fsyntax-only` flags
-/// plus `abs_tu`.
+/// Filters `arguments` through the positive semantic allowlist, verifies the sole positional
+/// input resolves to `abs_tu` relative to `directory`, and appends `-fsyntax-only` flags plus
+/// `abs_tu`.
 pub(crate) fn sanitize_syntax_args(
+    directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
     let (program, rest) = arguments.split_first()?;
-    if !is_clang_driver(program) {
+    if !is_clang_driver(program) || has_unsafe_flags(arguments) {
         return None;
     }
     let mut filter = ArgFilter::default();
     let mut idx = 0usize;
     while idx < rest.len() {
         idx = filter.consume(rest, idx)?;
+    }
+    let raw_input = filter.input?;
+    let resolved_input = resolve_entry_file(directory, &raw_input);
+    if canonical_key(&resolved_input) != canonical_key(abs_tu) {
+        return None;
     }
     filter.kept.push("-fsyntax-only".into());
     filter.kept.push("-fno-color-diagnostics".into());
@@ -127,15 +200,12 @@ pub(crate) fn sanitize_syntax_args(
 #[derive(Default)]
 struct ArgFilter {
     kept: Vec<String>,
-    inputs: usize,
+    input: Option<String>,
 }
 
 impl ArgFilter {
     fn consume(&mut self, rest: &[String], idx: usize) -> Option<usize> {
         let arg = &rest[idx];
-        if is_explicitly_unsafe(arg) {
-            return None;
-        }
         if arg == "--" {
             return self.consume_double_dash(&rest[idx + 1..], rest.len());
         }
@@ -155,8 +225,12 @@ impl ArgFilter {
         self.consume_positional(arg, idx)
     }
 
-    fn consume_double_dash(&self, remaining: &[String], end: usize) -> Option<usize> {
-        (remaining.len() == 1 && self.inputs == 0).then_some(end)
+    fn consume_double_dash(&mut self, remaining: &[String], end: usize) -> Option<usize> {
+        if remaining.len() != 1 || self.input.is_some() || remaining[0].is_empty() {
+            return None;
+        }
+        self.input = Some(remaining[0].clone());
+        Some(end)
     }
 
     fn consume_two_token(&mut self, flag: &str, value: &str, idx: usize) -> Option<usize> {
@@ -169,10 +243,10 @@ impl ArgFilter {
     }
 
     fn consume_positional(&mut self, arg: &str, idx: usize) -> Option<usize> {
-        if arg.starts_with('-') || self.inputs >= 1 {
+        if arg.is_empty() || arg.starts_with('-') || self.input.is_some() {
             return None;
         }
-        self.inputs += 1;
+        self.input = Some(arg.to_owned());
         Some(idx + 1)
     }
 }
@@ -405,8 +479,9 @@ mod tests {
             "../src/foo.cpp",
         ]);
         let tu = abs("/ws/proj/src/foo.cpp");
+        let dir = abs("/ws/proj/build");
 
-        let (program, out) = sanitize_syntax_args(&args, &tu).unwrap();
+        let (program, out) = sanitize_syntax_args(&dir, &args, &tu).unwrap();
 
         assert_eq!(program, "/usr/bin/clang++");
         assert_eq!(
@@ -433,34 +508,67 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_plugin_response_file_xclang_and_save_temps() {
+        let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/src/foo.cpp");
 
         let results = (
-            sanitize_syntax_args(&vec_s(&["clang++", "-fplugin=bad.so", "src/foo.cpp"]), &tu),
             sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-fplugin=bad.so", "src/foo.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(
+                &dir,
                 &vec_s(&["clang++", "-fpass-plugin=bad.so", "src/foo.cpp"]),
                 &tu,
             ),
-            sanitize_syntax_args(&vec_s(&["clang++", "-Xclang", "-load", "src/foo.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "@flags.rsp", "src/foo.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-save-temps", "src/foo.cpp"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-Xclang", "-load", "src/foo.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "@flags.rsp", "src/foo.cpp"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-D", "@flags.rsp", "src/foo.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-o", "@out.rsp", "src/foo.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "--", "@flags.rsp"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-save-temps", "src/foo.cpp"]),
+                &tu,
+            ),
         );
 
-        assert_eq!(results, (None, None, None, None, None));
+        assert_eq!(results, (None, None, None, None, None, None, None, None));
     }
 
     #[test]
-    fn sanitize_rejects_multiple_inputs_unknown_flags_and_missing_operands() {
+    fn sanitize_rejects_absent_mismatched_and_multiple_inputs() {
+        let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/src/a.cpp");
 
         let results = (
-            sanitize_syntax_args(&vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-funknown-flag", "src/a.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-I"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-o"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-c", "src/bogus.cpp"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "--", "src/bogus.cpp"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-funknown-flag", "src/a.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-I"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-o"]), &tu),
         );
 
-        assert_eq!(results, (None, None, None, None));
+        assert_eq!(results, (None, None, None, None, None, None, None));
     }
 
     #[test]
@@ -484,6 +592,7 @@ mod tests {
 
     #[test]
     fn sanitize_handles_double_dash_joined_flags_language_arch_and_misc_allowlist() {
+        let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/src/a.cpp");
         let args = vec_s(&[
             "clang++",
@@ -501,7 +610,7 @@ mod tests {
             "src/a.cpp",
         ]);
 
-        let (_, kept) = sanitize_syntax_args(&args, &tu).unwrap();
+        let (_, kept) = sanitize_syntax_args(&dir, &args, &tu).unwrap();
 
         assert_eq!(
             kept,
@@ -523,18 +632,35 @@ mod tests {
 
     #[test]
     fn sanitize_rejects_empty_args_bad_double_dash_bad_language_and_bare_prefixes() {
+        let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/src/a.cpp");
 
         let rejected = (
-            sanitize_syntax_args(&[], &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "--"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "--", "a.cpp", "b.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "a.cpp", "--", "b.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-x", "fortran", "a.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-xfortran", "a.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-m", "a.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-mllvm", "a.cpp"]), &tu),
-            sanitize_syntax_args(&vec_s(&["clang++", "-fvisibility=", "a.cpp"]), &tu),
+            sanitize_syntax_args(&dir, &[], &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "--"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "--", "src/a.cpp", "src/b.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "src/a.cpp", "--", "src/b.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-x", "fortran", "src/a.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-xfortran", "src/a.cpp"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-m", "src/a.cpp"]), &tu),
+            sanitize_syntax_args(&dir, &vec_s(&["clang++", "-mllvm", "src/a.cpp"]), &tu),
+            sanitize_syntax_args(
+                &dir,
+                &vec_s(&["clang++", "-fvisibility=", "src/a.cpp"]),
+                &tu,
+            ),
         );
 
         assert_eq!(
@@ -544,17 +670,23 @@ mod tests {
     }
 
     #[test]
-    fn build_syntax_command_sets_directory_and_timeout() {
+    fn build_syntax_command_sets_directory_resolved_program_and_timeout() {
         let tu = abs("/ws/proj/src/a.cpp");
         let entry = CompileEntry {
             directory: abs("/ws/proj/build"),
             file: tu.clone(),
-            arguments: vec_s(&["clang++", "-std=c++20", "src/a.cpp"]),
+            arguments: vec_s(&["/old/clang++", "-std=c++20", "../src/a.cpp"]),
         };
 
-        let spec = build_syntax_command(&entry, &tu, Duration::from_secs(45)).unwrap();
+        let spec = build_syntax_command(
+            &entry,
+            &tu,
+            Path::new("/opt/llvm/bin/clang++"),
+            Duration::from_secs(45),
+        )
+        .unwrap();
 
-        assert_eq!(spec.program, "clang++");
+        assert_eq!(spec.program, "/opt/llvm/bin/clang++");
         assert_eq!(spec.cwd, abs("/ws/proj/build"));
         assert_eq!(spec.timeout, Duration::from_secs(45));
     }

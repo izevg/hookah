@@ -149,9 +149,11 @@ fn run_barrier_step(
     }
 }
 
+const MAX_DIAGNOSTIC_CHARS: usize = 200;
+
 fn failure_detail(step: &Tool, out: &ProcessOutput) -> String {
     if let Some(line) = first_diagnostic_line(out) {
-        return prefixed_error(&step.name, line);
+        return prefixed_error(&step.name, &line);
     }
     match out.exit_code {
         Some(code) => format!("{} failed with exit code {code}", step.name),
@@ -159,18 +161,53 @@ fn failure_detail(step: &Tool, out: &ProcessOutput) -> String {
     }
 }
 
-fn first_diagnostic_line(output: &ProcessOutput) -> Option<&str> {
-    let lines = || {
-        output
-            .stderr
-            .lines()
-            .chain(output.stdout.lines())
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-    };
-    lines()
+fn first_diagnostic_line(output: &ProcessOutput) -> Option<String> {
+    let lines: Vec<String> = output
+        .stderr
+        .lines()
+        .chain(output.stdout.lines())
+        .map(sanitize_diagnostic_line)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let chosen = lines
+        .iter()
         .find(|line| line.contains("fatal error:") || line.contains("error:"))
-        .or_else(|| lines().next())
+        .or_else(|| lines.first())?;
+    Some(cap_line(chosen, MAX_DIAGNOSTIC_CHARS))
+}
+
+fn sanitize_diagnostic_line(raw: &str) -> String {
+    let clean = strip_ansi(raw);
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn cap_line(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{trimmed}...")
+    } else {
+        head
+    }
 }
 
 #[cfg(test)]
@@ -588,5 +625,39 @@ mod tests {
             run.checks[0].reason.as_deref(),
             Some("cmake-build terminated by signal")
         );
+    }
+
+    #[test]
+    fn build_failure_strips_ansi_compacts_whitespace_and_caps_long_output() {
+        let mut w = cpp_world();
+        let build = literal_tool("cmake-build", "cmake", "--build");
+        w.test_preparations.insert(
+            "ctest".into(),
+            Ok(TestPreparation::Ordered {
+                builds: vec![build],
+                inspect: vec![],
+            }),
+        );
+        let long_tail = "x".repeat(400);
+        w.run_outputs.insert(
+            "cmake".into(),
+            ProcessOutput {
+                exit_code: Some(1),
+                stdout: format!(
+                    "\u{1b}[32m[1/2]\u{1b}[0m   building\n\u{1b}[1;31msrc/a.cpp:7:3:\u{1b}[0m   error:   boom {long_tail}\n"
+                ),
+                stderr: String::new(),
+                timed_out: false,
+            },
+        );
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        let reason = run.checks[0].reason.as_deref().unwrap();
+        assert!(!reason.contains('\u{1b}'));
+        assert!(reason.starts_with("cmake-build: src/a.cpp:7:3: error: boom "));
+        assert!(reason.ends_with("..."));
+        assert!(reason.len() <= "cmake-build: ".len() + 200);
     }
 }

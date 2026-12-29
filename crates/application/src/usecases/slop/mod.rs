@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::Finding;
 use hookah_domain::path::normalize;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
+use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::{
     ExternalSlopReport, FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopScore, SlopThresholds,
     clone_findings, hotspot_findings, index_regression_notice, is_hotspot_rule, score_file,
@@ -130,7 +131,7 @@ impl<'a> AuditSlop<'a> {
         let measured = if touched.is_empty() {
             ProjectSlop::default()
         } else {
-            self.ports.slop.analyze_project(project, config)?
+            self.analyze_project_classified(project, config)?
         };
         let external_targets = touched.iter().cloned().map(ExternalTarget::File).collect();
         let (score, files, findings) = measure_project(measured, Some(&touched), config);
@@ -159,10 +160,16 @@ impl<'a> AuditSlop<'a> {
                 .collect()
         };
         if let [SlopTarget::File { path, is_test }] = targets.as_slice() {
+            let effective_is_test = *is_test
+                || self.ports.detector.classify(
+                    project,
+                    &project.root.join(path),
+                    &ChangedLines::All,
+                ) == FileRole::Test;
             let file = self
                 .ports
                 .slop
-                .analyze_file(project, path, *is_test, config)?;
+                .analyze_file(project, path, effective_is_test, config)?;
             let score = score_file(&file, &config.thresholds);
             let row = file_row(&file, score.index, file.findings.len());
             return Ok((
@@ -173,7 +180,7 @@ impl<'a> AuditSlop<'a> {
                 Vec::new(),
             ));
         }
-        let measured = self.ports.slop.analyze_project(project, config)?;
+        let measured = self.analyze_project_classified(project, config)?;
         let discovered_files: Vec<PathBuf> = measured
             .files
             .iter()
@@ -194,6 +201,21 @@ impl<'a> AuditSlop<'a> {
         });
         let (score, files, findings) = measure_project(measured, touched.as_ref(), config);
         Ok((score, files, findings, external_targets, discovered_files))
+    }
+
+    fn analyze_project_classified(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<ProjectSlop, PortError> {
+        self.ports
+            .slop
+            .analyze_project_with_roles(project, config, &|rel| {
+                self.ports
+                    .detector
+                    .classify(project, &project.root.join(rel), &ChangedLines::All)
+                    == FileRole::Test
+            })
     }
 }
 

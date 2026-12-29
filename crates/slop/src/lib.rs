@@ -116,10 +116,19 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError> {
+        self.analyze_project_with_roles(project, config, &|_| false)
+    }
+
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
         if config.mode == SlopMode::Off {
             return Ok(ProjectSlop::default());
         }
-        let entries = discover(&project.root, config)?;
+        let entries = discover(&project.root, config, is_test_override)?;
         analyze::project(entries, config, |path| read(&project.root.join(path)))
     }
 }
@@ -138,7 +147,11 @@ fn io_error(path: &Path, error: &std::io::Error) -> PortError {
     PortError::new(format!("Could not read {}: {error}", path.display()))
 }
 
-fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortError> {
+fn discover(
+    root: &Path,
+    config: &SlopConfig,
+    is_test_override: &dyn Fn(&Path) -> bool,
+) -> Result<Vec<SourceFile>, PortError> {
     let mut dirs = vec![PathBuf::new()];
     let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
@@ -159,7 +172,7 @@ fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortErr
                 && let Some(language) = source_language(&path, config)
             {
                 files.push(SourceFile {
-                    is_test: is_test(&path, language),
+                    is_test: is_test(&path, language) || is_test_override(&path),
                     language,
                     path,
                 });

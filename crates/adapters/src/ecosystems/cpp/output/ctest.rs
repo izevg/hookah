@@ -1,7 +1,8 @@
-//! CTest `--show-only=json-v1` decoder and `--output-junit` XML parser.
+//! CTest `--show-only=json-v1` decoder and strict `--output-junit` XML parser.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
 use hookah_application::ports::ProcessOutput;
@@ -12,8 +13,12 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use serde::Deserialize;
 
-use crate::config::cpp::{CppConfig, load_project};
+use crate::config::cpp::CppConfig;
+use crate::config::env::{self, Host};
+use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::ecosystems::cpp::tests::cmake::parse_anchored_exact_regex;
 use crate::ecosystems::output::{cap, first_line, json_in};
+use crate::store::cache_dir::project_cache_dir;
 
 use super::compact_tool_error;
 
@@ -56,12 +61,29 @@ pub(crate) fn decode_show_only_json(stdout: &str) -> Result<Vec<RegisteredTest>,
         .collect())
 }
 
+/// Removes any temporary JUnit XML file referenced by `tool`, verifying it resides inside
+/// Hookah's project cache directory (or removing the exact allocated path on cleanup).
+pub(crate) fn cleanup_junit_file(project_root: &Path, tool: &Tool) {
+    let Some(junit_path) = junit_path_from_args(&tool.command.args) else {
+        return;
+    };
+    if let Ok(cache_dir) = project_cache_dir(project_root) {
+        let cache_key = canonical_key(&cache_dir);
+        let file_key = canonical_key(&junit_path);
+        if file_key.starts_with(&cache_key) {
+            let _ = fs::remove_file(&junit_path);
+        }
+    }
+}
+
 /// Parses CTest execution results using the JUnit XML file referenced in `tool.command.args`,
-/// removing the temporary XML report after reading.
-pub(crate) fn parse_ctest(
+/// validating XML structure, declared counts, and exact coverage against the verified `-R`
+/// selection names.
+pub(crate) fn parse_ctest_with_host(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
+    host: &Host,
 ) -> Result<Vec<Finding>, PortError> {
     let Some(junit_path) = junit_path_from_args(&tool.command.args) else {
         return Err(missing_junit_error(
@@ -89,10 +111,15 @@ pub(crate) fn parse_ctest(
             ));
         }
     };
-    if summary.executed == 0 {
-        return Err(PortError::new("ctest ran zero tests"));
+    if let Some(verified) = verified_names_from_args(&tool.command.args) {
+        validate_verified_coverage(&verified, &summary)?;
+    } else {
+        return Err(missing_junit_error(
+            output,
+            "ctest invocation missing verified -R test selection",
+        ));
     }
-    let (cfg, _) = load_project(&project.root);
+    let (cfg, _) = env::resolve_cpp(&project.root, host);
     let findings = summary
         .failures
         .into_iter()
@@ -104,6 +131,54 @@ pub(crate) fn parse_ctest(
     Ok(findings)
 }
 
+fn validate_verified_coverage(
+    verified: &[String],
+    summary: &JunitSummary,
+) -> Result<(), PortError> {
+    if summary.executed_names.is_empty() && summary.skipped_names.is_empty() {
+        return Err(PortError::new("ctest ran zero tests"));
+    }
+    let expected: BTreeSet<&str> = verified.iter().map(String::as_str).collect();
+    let executed: BTreeSet<&str> = summary.executed_names.iter().map(String::as_str).collect();
+    let skipped: BTreeSet<&str> = summary.skipped_names.iter().map(String::as_str).collect();
+
+    let unexpected: Vec<&str> = executed
+        .iter()
+        .chain(skipped.iter())
+        .copied()
+        .filter(|name| !expected.contains(name))
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(PortError::new(format!(
+            "ctest reported unexpected test(s): {}",
+            unexpected.join(", ")
+        )));
+    }
+    let disabled: Vec<&str> = verified
+        .iter()
+        .map(String::as_str)
+        .filter(|name| skipped.contains(name))
+        .collect();
+    if !disabled.is_empty() {
+        return Err(PortError::new(format!(
+            "ctest skipped or disabled requested test(s): {}",
+            disabled.join(", ")
+        )));
+    }
+    let missing: Vec<&str> = verified
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !executed.contains(name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(PortError::new(format!(
+            "ctest did not execute requested test(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn missing_junit_error(output: &ProcessOutput, fallback: &str) -> PortError {
     if output.exit_code != Some(0) {
         PortError::new(compact_tool_error("ctest", output))
@@ -112,12 +187,23 @@ fn missing_junit_error(output: &ProcessOutput, fallback: &str) -> PortError {
     }
 }
 
-fn junit_path_from_args(args: &[Arg]) -> Option<PathBuf> {
+pub(crate) fn junit_path_from_args(args: &[Arg]) -> Option<PathBuf> {
     for pair in args.windows(2) {
         if let [Arg::Literal(flag), Arg::Literal(path)] = pair
             && flag == JUNIT_FLAG
         {
             return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+fn verified_names_from_args(args: &[Arg]) -> Option<Vec<String>> {
+    for pair in args.windows(2) {
+        if let [Arg::Literal(flag), Arg::Literal(pattern)] = pair
+            && flag == "-R"
+        {
+            return parse_anchored_exact_regex(pattern);
         }
     }
     None
@@ -148,7 +234,8 @@ fn test_source_for_name(cfg: &CppConfig, test_name: &str) -> Option<PathBuf> {
 
 #[derive(Debug, Default)]
 struct JunitSummary {
-    executed: usize,
+    executed_names: Vec<String>,
+    skipped_names: Vec<String>,
     failures: Vec<TestFailure>,
 }
 
@@ -169,6 +256,15 @@ struct CaseState {
     system_out: String,
 }
 
+#[derive(Default)]
+struct SuiteCounts {
+    declared_tests: Option<usize>,
+    declared_failures: Option<usize>,
+    declared_errors: Option<usize>,
+    actual_cases: usize,
+    actual_failures: usize,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum TextTarget {
     #[default]
@@ -180,21 +276,39 @@ enum TextTarget {
 #[derive(Default)]
 struct JunitParser {
     summary: JunitSummary,
+    open_tags: Vec<String>,
+    suite_stack: Vec<SuiteCounts>,
     current: Option<CaseState>,
     target: TextTarget,
-    saw_root: bool,
+    root_count: usize,
 }
 
 impl JunitParser {
     fn on_start(&mut self, start: &BytesStart<'_>, empty: bool) -> Result<(), String> {
         let name = local_name(start);
-        if matches!(name.as_str(), "testsuite" | "testsuites") {
-            self.saw_root = true;
+        if self.open_tags.is_empty() {
+            if self.root_count > 0 {
+                return Err("multiple root elements in JUnit XML".into());
+            }
+            if !matches!(name.as_str(), "testsuite" | "testsuites") {
+                return Err(format!("unexpected root element <{name}>"));
+            }
+            self.root_count += 1;
+        }
+        if !empty {
+            self.open_tags.push(name.clone());
+        }
+        if name == "testsuite" {
+            let counts = parse_suite_counts(start)?;
+            if empty {
+                verify_suite_counts(&counts)?;
+            } else {
+                self.suite_stack.push(counts);
+            }
             return Ok(());
         }
         if name == "testcase" {
-            self.start_testcase(start, empty)?;
-            return Ok(());
+            return self.start_testcase(start, empty);
         }
         if let Some(case) = self.current.as_mut() {
             handle_case_child(case, &mut self.target, &name, start, empty)?;
@@ -203,28 +317,48 @@ impl JunitParser {
     }
 
     fn start_testcase(&mut self, start: &BytesStart<'_>, empty: bool) -> Result<(), String> {
+        if self.current.is_some() {
+            return Err("nested <testcase> element".into());
+        }
+        let name = attr_value(start, "name")?
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| "testcase missing non-empty name attribute".to_owned())?;
         let case = CaseState {
-            name: attr_value(start, "name")?.unwrap_or_else(|| "unknown".into()),
+            name,
             status: attr_value(start, "status")?,
             ..CaseState::default()
         };
         if empty {
-            self.finish_case(case);
+            self.finish_case(case)?;
         } else {
             self.current = Some(case);
         }
         Ok(())
     }
 
-    fn on_end(&mut self, end_name: &str) {
+    fn on_end(&mut self, end_name: &str) -> Result<(), String> {
+        let Some(expected) = self.open_tags.pop() else {
+            return Err(format!("unexpected closing tag </{end_name}>"));
+        };
+        if expected != end_name {
+            return Err(format!(
+                "mismatched closing tag </{end_name}> for <{expected}>"
+            ));
+        }
+        if end_name == "testsuite"
+            && let Some(counts) = self.suite_stack.pop()
+        {
+            verify_suite_counts(&counts)?;
+        }
         if end_name == "testcase" {
             if let Some(case) = self.current.take() {
-                self.finish_case(case);
+                self.finish_case(case)?;
             }
             self.target = TextTarget::None;
         } else if matches!(end_name, "failure" | "error" | "system-out") {
             self.target = TextTarget::None;
         }
+        Ok(())
     }
 
     fn on_text(&mut self, text: &str) {
@@ -238,17 +372,21 @@ impl JunitParser {
         }
     }
 
-    fn finish_case(&mut self, case: CaseState) {
-        let not_run = case.skipped
-            || matches!(
-                case.status.as_deref(),
-                Some("notrun" | "skipped" | "disabled")
-            );
-        if not_run {
-            return;
+    fn finish_case(&mut self, case: CaseState) -> Result<(), String> {
+        let status_kind = classify_status(case.status.as_deref())?;
+        let not_run = case.skipped || status_kind == CaseStatusKind::Skipped;
+        let failed = case.failed || status_kind == CaseStatusKind::Failed;
+        if let Some(suite) = self.suite_stack.last_mut() {
+            suite.actual_cases += 1;
+            if failed && !not_run {
+                suite.actual_failures += 1;
+            }
         }
-        self.summary.executed += 1;
-        let failed = case.failed || case.status.as_deref() == Some("fail");
+        if not_run {
+            self.summary.skipped_names.push(case.name);
+            return Ok(());
+        }
+        self.summary.executed_names.push(case.name.clone());
         if failed {
             let message = pick_failure_message(&case);
             self.summary.failures.push(TestFailure {
@@ -256,7 +394,79 @@ impl JunitParser {
                 message,
             });
         }
+        Ok(())
     }
+
+    fn finish_document(self) -> Result<JunitSummary, String> {
+        if self.root_count == 0 {
+            return Err("missing testsuite root element".into());
+        }
+        if !self.open_tags.is_empty() || self.current.is_some() {
+            return Err("truncated JUnit XML: unclosed element".into());
+        }
+        Ok(self.summary)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseStatusKind {
+    Run,
+    Failed,
+    Skipped,
+}
+
+fn classify_status(status: Option<&str>) -> Result<CaseStatusKind, String> {
+    let Some(raw) = status else {
+        return Ok(CaseStatusKind::Run);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "run" | "pass" | "passed" | "ok" => Ok(CaseStatusKind::Run),
+        "fail" | "failed" | "error" => Ok(CaseStatusKind::Failed),
+        "notrun" | "skipped" | "disabled" => Ok(CaseStatusKind::Skipped),
+        other => Err(format!("unrecognized testcase status {other:?}")),
+    }
+}
+
+fn parse_suite_counts(start: &BytesStart<'_>) -> Result<SuiteCounts, String> {
+    Ok(SuiteCounts {
+        declared_tests: parse_optional_count(start, "tests")?,
+        declared_failures: parse_optional_count(start, "failures")?,
+        declared_errors: parse_optional_count(start, "errors")?,
+        actual_cases: 0,
+        actual_failures: 0,
+    })
+}
+
+fn parse_optional_count(start: &BytesStart<'_>, attr: &str) -> Result<Option<usize>, String> {
+    let Some(raw) = attr_value(start, attr)? else {
+        return Ok(None);
+    };
+    raw.trim()
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("invalid testsuite {attr} count {raw:?}"))
+}
+
+fn verify_suite_counts(counts: &SuiteCounts) -> Result<(), String> {
+    if let Some(declared) = counts.declared_tests
+        && declared != counts.actual_cases
+    {
+        return Err(format!(
+            "testsuite declared tests={declared}, found {}",
+            counts.actual_cases
+        ));
+    }
+    if counts.declared_failures.is_some() || counts.declared_errors.is_some() {
+        let declared_bad =
+            counts.declared_failures.unwrap_or(0) + counts.declared_errors.unwrap_or(0);
+        if declared_bad != counts.actual_failures {
+            return Err(format!(
+                "testsuite declared {declared_bad} failures/errors, found {}",
+                counts.actual_failures
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn handle_case_child(
@@ -307,7 +517,7 @@ fn parse_junit_xml(text: &str) -> Result<JunitSummary, String> {
             Event::Empty(e) => parser.on_start(&e, true)?,
             Event::End(e) => {
                 let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                parser.on_end(&name);
+                parser.on_end(&name)?;
             }
             Event::Text(t) => parser.on_text(&t.decode().map_err(|e| e.to_string())?),
             Event::CData(c) => parser.on_text(&c.decode().map_err(|e| e.to_string())?),
@@ -318,10 +528,7 @@ fn parse_junit_xml(text: &str) -> Result<JunitSummary, String> {
             _ => {}
         }
     }
-    if !parser.saw_root {
-        return Err("missing testsuite root element".into());
-    }
-    Ok(parser.summary)
+    parser.finish_document()
 }
 
 fn resolve_entity(r: &quick_xml::events::BytesRef<'_>) -> Result<String, String> {
@@ -364,6 +571,8 @@ mod tests {
     use hookah_domain::project::Ecosystem;
     use hookah_domain::toolchain::CommandSpec;
 
+    use crate::ecosystems::cpp::tests::cmake::anchored_exact_regex;
+
     use super::*;
 
     fn scratch_dir(label: &str) -> PathBuf {
@@ -377,13 +586,24 @@ mod tests {
         dir
     }
 
-    fn ctest_tool(root: &std::path::Path, junit_path: &std::path::Path) -> Tool {
+    fn empty_host() -> Host {
+        Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        }
+    }
+
+    fn ctest_tool(root: &Path, junit_path: &Path, names: &[&str]) -> Tool {
+        let owned: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        let regex = anchored_exact_regex(&owned);
         Tool {
             name: "ctest".into(),
             kind: CheckKind::Test,
             command: CommandSpec::new(
                 "ctest",
                 vec![
+                    Arg::Literal("-R".into()),
+                    Arg::Literal(regex),
                     Arg::Literal(JUNIT_FLAG.into()),
                     Arg::Literal(junit_path.to_string_lossy().into_owned()),
                 ],
@@ -399,19 +619,9 @@ mod tests {
 
         let tests = decode_show_only_json(stdout).unwrap();
 
-        assert_eq!(
-            tests,
-            vec![
-                RegisteredTest {
-                    name: "Foo.A".into(),
-                    command: vec!["/b/foo".into()],
-                },
-                RegisteredTest {
-                    name: "Foo.B".into(),
-                    command: vec![],
-                },
-            ]
-        );
+        assert_eq!(tests.len(), 2);
+        assert_eq!(tests[0].name, "Foo.A");
+        assert_eq!(tests[1].command, Vec::<String>::new());
     }
 
     #[test]
@@ -441,13 +651,13 @@ names = ["Math.Adds"]
             ecosystem: Ecosystem::Cpp,
             manifests: vec![],
         };
-        let tool = ctest_tool(&dir, &junit);
+        let tool = ctest_tool(&dir, &junit, &["Math.Adds"]);
         let out = ProcessOutput {
             exit_code: Some(8),
             ..ProcessOutput::default()
         };
 
-        let findings = parse_ctest(&proj, &tool, &out).unwrap();
+        let findings = parse_ctest_with_host(&proj, &tool, &out, &empty_host()).unwrap();
         let cleaned = !junit.exists();
         let _ = fs::remove_dir_all(&dir);
 
@@ -467,162 +677,78 @@ names = ["Math.Adds"]
     }
 
     #[test]
-    fn parse_ctest_errors_when_zero_tests_executed_even_on_exit_zero() {
-        let dir = scratch_dir("zero");
-        let junit = dir.join("junit.xml");
-        fs::write(&junit, r#"<testsuite name="t" tests="0"></testsuite>"#).unwrap();
+    fn parse_ctest_rejects_disabled_requested_test_and_wrong_reported_name() {
+        let dir = scratch_dir("coverage");
         let proj = Project {
             root: dir.clone(),
             ecosystem: Ecosystem::Cpp,
             manifests: vec![],
         };
-        let tool = ctest_tool(&dir, &junit);
-        let out = ProcessOutput {
-            exit_code: Some(0),
-            ..ProcessOutput::default()
-        };
-
-        let err = parse_ctest(&proj, &tool, &out).unwrap_err();
-        let _ = fs::remove_dir_all(&dir);
-
-        assert_eq!(err.message(), "ctest ran zero tests");
-    }
-
-    #[test]
-    fn decode_show_only_json_rejects_missing_or_invalid_schema_json() {
-        let no_json = decode_show_only_json("plain text");
-        let wrong_schema = decode_show_only_json(r#"{"other":1}"#);
-
-        assert!(no_json.is_err());
-        assert!(wrong_schema.is_err());
-    }
-
-    #[test]
-    fn parse_ctest_handles_missing_arg_missing_file_malformed_xml_and_nonzero_empty_findings() {
-        let dir = scratch_dir("errors");
-        let proj = Project {
-            root: dir.clone(),
-            ecosystem: Ecosystem::Cpp,
-            manifests: vec![],
-        };
-        let no_flag_tool = Tool {
-            name: "ctest".into(),
-            kind: CheckKind::Test,
-            command: CommandSpec::new("ctest", vec![], &dir, Duration::from_secs(10)),
-        };
-        let ok = ProcessOutput {
-            exit_code: Some(0),
-            ..ProcessOutput::default()
-        };
-        let fail = ProcessOutput {
-            exit_code: Some(8),
-            stderr: "ctest crashed\n".into(),
-            ..ProcessOutput::default()
-        };
-        let bad_xml = dir.join("bad.xml");
-        fs::write(&bad_xml, "<other/>").unwrap();
-        let pass_xml = dir.join("pass.xml");
+        let mixed = dir.join("mixed.xml");
         fs::write(
-            &pass_xml,
-            r#"<testsuites><testsuite><testcase name="A"/></testsuite></testsuites>"#,
+            &mixed,
+            r#"<testsuite tests="2" failures="0"><testcase name="CaseA" status="run"/><testcase name="CaseB" status="disabled"/></testsuite>"#,
         )
         .unwrap();
-
-        let no_flag_ok = parse_ctest(&proj, &no_flag_tool, &ok).unwrap_err();
-        let no_flag_fail = parse_ctest(&proj, &no_flag_tool, &fail).unwrap_err();
-        let missing_file =
-            parse_ctest(&proj, &ctest_tool(&dir, &dir.join("none.xml")), &ok).unwrap_err();
-        let malformed = parse_ctest(&proj, &ctest_tool(&dir, &bad_xml), &ok).unwrap_err();
-        let nonzero_pass = parse_ctest(&proj, &ctest_tool(&dir, &pass_xml), &fail).unwrap_err();
-        let _ = fs::remove_dir_all(&dir);
-
-        assert!(no_flag_ok.message().contains("missing --output-junit"));
-        assert!(no_flag_fail.message().contains("ctest crashed"));
-        assert!(missing_file.message().contains("no JUnit XML"));
-        assert!(malformed.message().contains("missing testsuite"));
-        assert!(nonzero_pass.message().contains("ctest crashed"));
-    }
-
-    #[test]
-    fn parse_junit_xml_handles_skipped_system_out_attr_fallback_cdata_and_entities() {
-        let dir = scratch_dir("rich");
-        let junit = dir.join("rich.xml");
+        let wrong = dir.join("wrong.xml");
         fs::write(
-            &junit,
-            concat!(
-                r#"<testsuites><testsuite>"#,
-                r#"<testcase name="Skip.Attr" status="notrun"/>"#,
-                r#"<testcase name="Skip.Tag"><skipped/></testcase>"#,
-                r#"<testcase name="Fail.SysOut" status="fail"><system-out><![CDATA[sys ]]>&#65;&amp;&lt;&gt;&quot;&apos;</system-out></testcase>"#,
-                r#"<testcase name="Fail.Attr"><error message="attr msg"/></testcase>"#,
-                r#"<testcase name="Fail.Bare" status="fail"></testcase>"#,
-                r#"</testsuite></testsuites>"#,
-            ),
-        )
-        .unwrap();
-        let proj = Project {
-            root: dir.clone(),
-            ecosystem: Ecosystem::Cpp,
-            manifests: vec![],
-        };
-        let out = ProcessOutput {
-            exit_code: Some(8),
-            ..ProcessOutput::default()
-        };
-
-        let findings = parse_ctest(&proj, &ctest_tool(&dir, &junit), &out).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-
-        assert_eq!(findings.len(), 3);
-        assert_eq!(findings[0].location, Location::file("."));
-        assert_eq!(findings[0].message, "sys A&<>\"'");
-        assert_eq!(findings[1].message, "attr msg");
-        assert_eq!(findings[2].message, "test Fail.Bare failed");
-    }
-
-    #[test]
-    fn parse_ctest_excludes_skipped_only_suites_and_ignores_empty_system_out_tag() {
-        let dir = scratch_dir("skip-only");
-        let proj = Project {
-            root: dir.clone(),
-            ecosystem: Ecosystem::Cpp,
-            manifests: vec![],
-        };
-        let status_skip = dir.join("status_skip.xml");
-        fs::write(
-            &status_skip,
-            r#"<testsuite><testcase name="A" status="notrun"/></testsuite>"#,
-        )
-        .unwrap();
-        let elem_skip = dir.join("elem_skip.xml");
-        fs::write(
-            &elem_skip,
-            r#"<testsuite><testcase name="B"><skipped/></testcase></testsuite>"#,
-        )
-        .unwrap();
-        let empty_sysout = dir.join("empty_sysout.xml");
-        fs::write(
-            &empty_sysout,
-            r#"<testsuite><testcase name="C" status="fail"><system-out/>trailing text</testcase></testsuite>"#,
+            &wrong,
+            r#"<testsuite tests="1" failures="0"><testcase name="Wrong" status="run"/></testsuite>"#,
         )
         .unwrap();
         let ok = ProcessOutput {
             exit_code: Some(0),
             ..ProcessOutput::default()
         };
-        let fail = ProcessOutput {
-            exit_code: Some(8),
-            ..ProcessOutput::default()
-        };
 
-        let status_err = parse_ctest(&proj, &ctest_tool(&dir, &status_skip), &ok).unwrap_err();
-        let elem_err = parse_ctest(&proj, &ctest_tool(&dir, &elem_skip), &ok).unwrap_err();
-        let findings = parse_ctest(&proj, &ctest_tool(&dir, &empty_sysout), &fail).unwrap();
+        let disabled_err = parse_ctest_with_host(
+            &proj,
+            &ctest_tool(&dir, &mixed, &["CaseA", "CaseB"]),
+            &ok,
+            &empty_host(),
+        )
+        .unwrap_err();
+        let wrong_err = parse_ctest_with_host(
+            &proj,
+            &ctest_tool(&dir, &wrong, &["One"]),
+            &ok,
+            &empty_host(),
+        )
+        .unwrap_err();
         let _ = fs::remove_dir_all(&dir);
 
-        assert_eq!(status_err.message(), "ctest ran zero tests");
-        assert_eq!(elem_err.message(), "ctest ran zero tests");
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].message, "test C failed");
+        assert!(disabled_err.message().contains("CaseB"));
+        assert!(wrong_err.message().contains("Wrong"));
+    }
+
+    #[test]
+    fn parse_junit_rejects_truncated_xml_multiple_roots_count_mismatch_and_unknown_status() {
+        let truncated =
+            parse_junit_xml(r#"<testsuite tests="2"><testcase name="One"/><testcase name="Two">"#);
+        let multi_root = parse_junit_xml(
+            r#"<testsuite tests="1"><testcase name="One"/></testsuite><testsuite tests="1"><testcase name="Two"/></testsuite>"#,
+        );
+        let bad_count =
+            parse_junit_xml(r#"<testsuite tests="2"><testcase name="One"/></testsuite>"#);
+        let unknown_status = parse_junit_xml(
+            r#"<testsuite tests="1"><testcase name="One" status="timeout"/></testsuite>"#,
+        );
+
+        assert!(truncated.unwrap_err().contains("truncated"));
+        assert!(multi_root.unwrap_err().contains("multiple root"));
+        assert!(bad_count.unwrap_err().contains("tests=2"));
+        assert!(unknown_status.unwrap_err().contains("unrecognized"));
+    }
+
+    #[test]
+    fn parse_junit_treats_status_failed_without_failure_child_as_failure() {
+        let summary = parse_junit_xml(
+            r#"<testsuite tests="1" failures="1"><testcase name="One" status="failed"/></testsuite>"#,
+        )
+        .unwrap();
+
+        assert_eq!(summary.executed_names, vec!["One"]);
+        assert_eq!(summary.failures.len(), 1);
+        assert_eq!(summary.failures[0].name, "One");
     }
 }

@@ -10,59 +10,185 @@ pub(crate) mod output;
 mod specialize;
 pub(crate) mod tests;
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::session::{ChangedLines, FileRole};
+use hookah_domain::slop::ExternalSlopEngine;
 use hookah_domain::toolchain::{
-    MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+    MutationSelection, Specialization, TestPreparation, TestSelection, Tool, Toolchain,
 };
 
-use crate::config::cpp::load_project;
+use crate::config::cpp::CppConfig;
+use crate::config::env::{self, Host};
 
-use compilation::database::{CompilationDatabase, DatabaseDiscovery, locate_database};
+use compilation::database::{
+    BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
+};
+use compilation::headers::{TargetResolution, is_header, resolve_target};
 use detect::{CLANG, CLANG_TIDY};
 
 const BASELINE_TU_LIMIT: usize = 32;
 
 /// C and C++ toolchain detector and output parser.
-#[derive(Debug, Default)]
-pub struct CppEcosystem;
+pub struct CppEcosystem {
+    host: Arc<Host>,
+    snapshots: tests::TestConfigSnapshots,
+}
+
+impl std::fmt::Debug for CppEcosystem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CppEcosystem").finish_non_exhaustive()
+    }
+}
+
+impl Default for CppEcosystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CppEcosystem {
-    /// Creates a new C/C++ ecosystem adapter.
+    /// Creates a new C/C++ ecosystem adapter using the current process environment.
     pub fn new() -> Self {
-        Self
+        Self::with_host(Arc::new(Host::from_process()))
     }
 
-    /// Returns bounded project-relative TUs from a validated `compile_commands.json` for baseline
-    /// checks. Never returns `.`; falls back to empty when no valid DB exists or TU count exceeds
-    /// the limit.
-    pub(crate) fn baseline_targets(project: &Project, tool: &Tool) -> Vec<String> {
+    /// Creates a new C/C++ ecosystem adapter sharing `host` for layered config and `PATH`.
+    pub fn with_host(host: Arc<Host>) -> Self {
+        Self {
+            host,
+            snapshots: tests::TestConfigSnapshots::default(),
+        }
+    }
+
+    /// Returns bounded project-relative TUs (plus uniquely resolvable project headers for
+    /// `clang-tidy`) from a validated `compile_commands.json` for baseline checks, or filtered
+    /// supported files for `polyscan`. Never returns `.`; returns empty when no valid DB exists
+    /// or TU count exceeds the limit (which marks the check kind uncovered in baseline).
+    pub(crate) fn baseline_targets_with_host(
+        project: &Project,
+        tool: &Tool,
+        host: &Host,
+    ) -> Vec<String> {
+        if tool.name == ExternalSlopEngine::Polyscan.name() {
+            let (cfg, _) = env::resolve_cpp(&project.root, host);
+            return discover_polyscan_cpp_files(&project.root, &cfg);
+        }
         if !matches!(tool.name.as_str(), CLANG_TIDY | CLANG) {
             return Vec::new();
         }
-        let (cfg, _) = load_project(&project.root);
+        let (cfg, _) = env::resolve_cpp(&project.root, host);
         let DatabaseDiscovery::Found(loc) = locate_database(&project.root, &cfg) else {
             return Vec::new();
         };
         let Ok(db) = CompilationDatabase::load(&loc) else {
             return Vec::new();
         };
-        db.project_tus(&project.root, BASELINE_TU_LIMIT)
+        let BaselineTuSelection::Complete(mut tus) =
+            db.select_project_tus(&project.root, BASELINE_TU_LIMIT)
+        else {
+            return Vec::new();
+        };
+        if tool.name == CLANG_TIDY && !tus.is_empty() {
+            append_resolvable_project_headers(&project.root, &cfg, &db, &mut tus);
+        }
+        tus
     }
+}
+
+fn append_resolvable_project_headers(
+    root: &Path,
+    cfg: &CppConfig,
+    db: &CompilationDatabase,
+    targets: &mut Vec<String>,
+) {
+    let tu_keys: BTreeSet<PathBuf> = targets
+        .iter()
+        .map(|rel| canonical_key(&root.join(rel)))
+        .collect();
+    let excluded = excluded_build_key(root, cfg);
+    for rel in discover_project_files(root, excluded.as_deref()) {
+        if !is_header(Path::new(&rel)) || targets.contains(&rel) {
+            continue;
+        }
+        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db)
+            && tu_keys.contains(&canonical_key(&resolved.tu_path))
+        {
+            targets.push(rel);
+        }
+    }
+}
+
+fn discover_polyscan_cpp_files(root: &Path, cfg: &CppConfig) -> Vec<String> {
+    let excluded = excluded_build_key(root, cfg);
+    discover_project_files(root, excluded.as_deref())
+        .into_iter()
+        .filter(|rel| ExternalSlopEngine::Polyscan.supports_file(Path::new(rel)))
+        .collect()
+}
+
+fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf> {
+    let build = cfg.build_dir.as_deref()?;
+    let root_key = canonical_key(root);
+    let build_key = canonical_key(&root.join(build));
+    (build_key != root_key && build_key.starts_with(&root_key)).then_some(build_key)
+}
+
+fn discover_project_files(root: &Path, excluded_build: Option<&Path>) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let abs_dir = root.join(&rel_dir);
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let child_rel = rel_dir.join(&name);
+            if ft.is_dir() {
+                if is_skipped_dir(&name_str) {
+                    continue;
+                }
+                if excluded_build.is_some_and(|ex| canonical_key(&entry.path()) == ex) {
+                    continue;
+                }
+                stack.push(child_rel);
+            } else if ft.is_file() {
+                files.push(child_rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || name.starts_with("cmake-build-")
+        || matches!(
+            name,
+            "build" | "CMakeFiles" | "_deps" | "node_modules" | "target" | "vendor" | "dist"
+        )
 }
 
 impl ToolchainDetector for CppEcosystem {
     fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
-        Ok(detect::detect(project))
+        Ok(detect::detect_with_host(project, &self.host))
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
-        tests::classify(project, file)
+        tests::classify_with_host(project, file, &self.host)
     }
 
     fn select_tests(
@@ -70,7 +196,7 @@ impl ToolchainDetector for CppEcosystem {
         project: &Project,
         changed: &[PathBuf],
     ) -> Result<TestSelection, PortError> {
-        tests::select_tests(project, changed)
+        tests::select_tests_with_host(project, changed, &self.host, &self.snapshots)
     }
 
     fn select_mutants(
@@ -83,7 +209,20 @@ impl ToolchainDetector for CppEcosystem {
     }
 
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
-        specialize::specialize(project, tool, targets)
+        self.specialize_with_coverage(project, tool, targets)
+            .commands
+            .into_iter()
+            .map(|item| item.tool)
+            .collect()
+    }
+
+    fn specialize_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Specialization {
+        specialize::specialize_with_coverage(project, &self.host, tool, targets)
     }
 
     fn prepare_tests(
@@ -92,7 +231,7 @@ impl ToolchainDetector for CppEcosystem {
         tool: &Tool,
         targets: &[String],
     ) -> Result<TestPreparation, PortError> {
-        tests::prepare_tests(project, tool, targets)
+        tests::prepare_tests_with_host(project, tool, targets, &self.host, &self.snapshots)
     }
 
     fn finalize_tests(
@@ -102,7 +241,14 @@ impl ToolchainDetector for CppEcosystem {
         targets: &[String],
         inspect_outputs: &[ProcessOutput],
     ) -> Result<Vec<Tool>, PortError> {
-        tests::finalize_tests(project, tool, targets, inspect_outputs)
+        tests::finalize_tests_with_host(
+            project,
+            tool,
+            targets,
+            inspect_outputs,
+            &self.host,
+            &self.snapshots,
+        )
     }
 
     fn parse(
@@ -111,7 +257,13 @@ impl ToolchainDetector for CppEcosystem {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        output::parse(project, tool, output)
+        output::parse_with_host(project, tool, output, &self.host)
+    }
+
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        if tool.name == detect::CTEST {
+            output::ctest::cleanup_junit_file(&project.root, tool);
+        }
     }
 }
 
@@ -186,13 +338,19 @@ mod unit_tests {
     }
 
     #[test]
-    fn baseline_targets_returns_tus_only_for_semantic_cpp_tools_with_valid_db() {
+    fn baseline_targets_returns_tus_only_for_semantic_cpp_tools_and_filters_polyscan_files() {
         let dir = std::env::temp_dir().join(format!("hookah-cpp-mod-{}", std::process::id()));
         let build = dir.join("build");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(&build).unwrap();
         let src = dir.join("src/a.cpp");
         std::fs::write(&src, "int a() { return 0; }\n").unwrap();
+        std::fs::write(dir.join("src/c_file.c"), "int c(void) { return 0; }\n").unwrap();
+        std::fs::write(
+            dir.join("src/tpl.tpp"),
+            "template<class T> T id(T x) { return x; }\n",
+        )
+        .unwrap();
         std::fs::write(
             build.join("compile_commands.json"),
             serde_json::json!([{
@@ -207,6 +365,10 @@ mod unit_tests {
             root: dir.clone(),
             ecosystem: Ecosystem::Cpp,
             manifests: vec![],
+        };
+        let host = Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
         };
         let fmt = Tool {
             name: "clang-format".into(),
@@ -228,12 +390,24 @@ mod unit_tests {
                 std::time::Duration::from_secs(10),
             ),
         };
+        let poly = Tool {
+            name: "polyscan".into(),
+            kind: hookah_domain::toolchain::CheckKind::Slop,
+            command: hookah_domain::toolchain::CommandSpec::new(
+                "polyscan",
+                vec![],
+                &dir,
+                std::time::Duration::from_secs(10),
+            ),
+        };
 
-        let fmt_targets = CppEcosystem::baseline_targets(&proj, &fmt);
-        let tidy_targets = CppEcosystem::baseline_targets(&proj, &tidy);
+        let fmt_targets = CppEcosystem::baseline_targets_with_host(&proj, &fmt, &host);
+        let tidy_targets = CppEcosystem::baseline_targets_with_host(&proj, &tidy, &host);
+        let poly_targets = CppEcosystem::baseline_targets_with_host(&proj, &poly, &host);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(fmt_targets.is_empty());
         assert_eq!(tidy_targets, vec!["src/a.cpp"]);
+        assert_eq!(poly_targets, vec!["src/a.cpp"]);
     }
 }

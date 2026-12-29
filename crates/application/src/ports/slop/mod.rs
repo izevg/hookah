@@ -38,6 +38,19 @@ pub trait SlopAnalyzer {
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError>;
 
+    /// Like [`SlopAnalyzer::analyze_project`], allowing the caller to mark additional files as
+    /// tests (using project-relative paths) from adapter-level configuration without coupling the
+    /// analyzer to any adapter. Default delegates to [`SlopAnalyzer::analyze_project`].
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
+        let _ = is_test_override;
+        self.analyze_project(project, config)
+    }
+
     /// Extracts an optional 0-100 health score from an external sloppiness analyzer output.
     fn external_health_score(&self, _tool: &Tool, _output: &ProcessOutput) -> Option<u8> {
         None

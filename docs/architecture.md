@@ -9,6 +9,10 @@ of the harness configs (JSON, TOML, YAML, the opencode, Hermes, and OpenClaw plu
 files of a multi-file plugin (`hookah plugin orca --out`), which keeps
 config-file editing out of the crates that run on every hook call. The rules themselves are in [AGENTS.md](../AGENTS.md#architecture-ddd--clean--hexagonal).
 
+The [`formal/` directory](../formal/) contains the Z3 policy checks, independent Baker oracle,
+TLA+ models and TLC configs, and Lean 4 proofs. See [Formal verification](slop/verification.md)
+for the claims each artifact checks and the separate obligations of the Rust implementation.
+
 <!-- hookah:start architecture -->
 
 - **Agent integrations.** For example, Claude Code, Codex, Cursor, and opencode call Hookah from
@@ -133,16 +137,17 @@ shell `sed`. Format never runs at stop.
 
 `CheckKind::Slop` identifies findings from the application layer's `SlopAnalyzer` port.
 The configured adapter resolves per-project settings and delegates to a pure-Rust analyzer
-that reads and tokenizes source directly. The domain computes scores and compares numeric
-hotspots. `CheckEdit` analyzes the edited file, and `CheckSession` analyzes across files for
-production clone groups and scopes findings to the changed files. The default `warn` mode
-emits `Notice::Advisory`. In `block` mode, new sloppiness can contribute to a failing verdict.
-Analysis errors follow the hooks' normal fail-open path.
+that reads and tokenizes source directly. The domain's `evidence.rs` replaces `score.rs` and
+aggregates the structural, duplication, and review observations into an `EvidenceVector`.
+The domain's `policy.rs` compares structural excess per entity. `CheckEdit` analyzes the edited
+file. `CheckSession` analyzes the project and scopes findings to changed files. Structural
+regressions are advisory in `warn` mode and can fail a verdict in `block` mode. Native
+duplication and review findings are advisory. An unavailable comparison produces a diagnostic.
 
 `AuditSlop` runs the same port independently of hooks. It resolves explicit paths inside the
-audit root, selects the requested scope, and evaluates CLI gates. Its regression gate reads the
-latest recorded `slop_index` through `StatusStore`. The CLI handles text and versioned JSON
-rendering. See the [sloppiness reference](slop/index.md) for scoring and output details.
+audit root, selects the requested scope, and renders text or v2 JSON through the CLI. Its
+optional structural gate reads a snapshot through `BaselineStore` using the project root and
+session ID. See the [sloppiness reference](slop/index.md) for the evidence fields and gate.
 
 ### File roles and mutation testing
 
@@ -190,8 +195,10 @@ a `Status` (phase, `Standing` of `Pass`/`Degraded`/`Fail`, problem count, the fi
 the `StatusStore` port, keyed by project root; the `FileStatusStore` adapter keeps one
 `status.json` per project in the cache directory and stamps it with the time. The domain owns the
 rules: a status is derived from a `Verdict`, and the worst of several standings is their maximum.
-A failing store never changes a verdict. A stop run that measures sloppiness also records
-the project index in `slop_index`.
+A failing store never changes a verdict. A stop run that measures native sloppiness also
+records a `SlopSummary` in `Status.slop`. It contains structural excess, over-limit entity
+count, duplicated lines, review sites, finding count, and a partial flag. The status envelope
+stays at `v: 1` and discards legacy score data when loading older records.
 
 - **Latest run wins.** The record is replaced on every run, so it is not a history. A stop-phase
   run in a project with no changed files records a `Pass`: a fixed problem stops showing once the
@@ -260,11 +267,13 @@ make a tool cover the whole project (`ToolchainDetector::baseline_targets`): the
 tools such as eslint, biome, and ruff; none for tools whose command is already project-wide
 (clippy, `tsc`, mypy, import-linter); `src` for dependency-cruiser when the package has one.
 
-When sloppiness analysis is enabled, `ComputeBaseline` stores discrete sloppiness fingerprints
-and a `SlopSnapshot` with the project index, file SLOC, and per-function complexity, nesting,
-size, and parameter count. Hooks compare measurements to that snapshot so existing hotspots
-surface only when they worsen. The stop hook also compares the project index to the snapshot's
-index.
+When native sloppiness analysis is enabled, `ComputeBaseline` stores discrete advisory
+fingerprints and a v2 `SlopSnapshot`. The snapshot records schema and rule versions, production
+scope, a rules and thresholds fingerprint, file SLOC by path, and CC, nesting, SLOC, and parameter
+count by unique `(file, name)`. It records ambiguous keys and incomplete files separately.
+`FileBaselineStore` rejects legacy envelopes, incompatible snapshot schemas, and records with
+duplicate entity keys. The domain verifies snapshot compatibility before comparing excess for
+each eligible entity.
 
 Spawning: on Unix the child leads its own process group and its three standard streams are the null
 device, so a harness waiting for the hook's pipes never waits for it. On Windows the same code

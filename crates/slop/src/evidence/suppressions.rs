@@ -2,35 +2,9 @@ use crate::comments::content;
 use crate::lexer::{Comment, Language, Lexed, Token};
 use crate::structure::{Delimiters, rust};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SuppressionBreadth {
-    Named(Vec<String>),
-    Blanket,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SuppressionScope {
-    Line(u32),
-    File,
-    Region { start_line: u32, end_line: u32 },
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuppressionSite {
-    pub line: u32,
-    pub directive: &'static str,
-    pub breadth: SuppressionBreadth,
-    pub scope: SuppressionScope,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct SuppressionReport {
-    pub sites: Vec<SuppressionSite>,
-    /// Sorted distinct code-line IDs in known affected scopes.
-    pub affected_code_lines: Vec<u32>,
-}
+use hookah_domain::slop::{
+    SuppressionBreadth, SuppressionReport, SuppressionScope, SuppressionSite,
+};
 
 pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
     let mut sites = match language {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use hookah_adapters::config::env::{Host, resolve};
 use hookah_application::{AuditSlop, CheckSession, ReadStatus, SlopRequest, StopRequest};
 use hookah_domain::path::slashed;
-use hookah_domain::verdict::{Report, Verdict};
+use hookah_domain::verdict::Verdict;
 use hookah_setup::{Detection, Env, Program, Scope, Target};
 use serde_json::{Value, json};
 
@@ -54,16 +54,16 @@ impl Dashboard {
             .map_or(self.root.as_path(), |tree| tree.path.as_path());
         let adapters = wiring::build();
         let statuses = ReadStatus::new(adapters.ports()).run(root);
-        let score = statuses
+        let summary = statuses
             .iter()
             .filter_map(|project| project.recorded.as_ref())
-            .filter_map(|record| record.status.slop_index.map(|index| (record.at_ms, index)))
-            .max()
-            .map(|(_, index)| index);
+            .filter_map(|record| record.status.slop.map(|summary| (record.at_ms, summary)))
+            .max_by_key(|(at_ms, _)| *at_ms)
+            .map(|(_, summary)| summary);
         let check = self.check_state(root);
         Ok(json!({
             "status": standings(&statuses),
-            "slop_index": score,
+            "slop": crate::slop::render::summary_json(summary),
             "check": { "running": check.running, "last_error": check.last_error },
         }))
     }
@@ -83,6 +83,8 @@ impl Dashboard {
         let check = self.check_state(&tree.path);
         let config = resolve(&tree.path, &Host::from_process());
         let slop = AuditSlop::new(ports);
+        let (overall_evidence, overall_findings) = audit(&slop, &tree.path, false, self.limit);
+        let (changed_evidence, changed_findings) = audit(&slop, &tree.path, true, self.limit);
         let agents: Vec<_> = installed(&setup_env(&tree.path))
             .map(|d| agent(&d))
             .collect();
@@ -92,8 +94,9 @@ impl Dashboard {
             "status": status,
             "changed_files": changed_files(&tree.path),
             "slop": {
-                "overall": audit(&slop, &tree.path, false, self.limit),
-                "changed": audit(&slop, &tree.path, true, self.limit),
+                "overall": overall_evidence,
+                "changed": changed_evidence,
+                "finding_details": { "overall": overall_findings, "changed": changed_findings },
             },
             "agents": agents,
             "config": {
@@ -121,21 +124,21 @@ impl Dashboard {
                 .into_iter()
                 .map(|tree| {
                     let changed = changed_files(&tree.path);
-                    let score = slop
+                    let summary = slop
                         .run(&SlopRequest {
                             root: tree.path.clone(),
                             changed: true,
                             ..Default::default()
                         })
                         .ok()
-                        .map(|audit| audit.score.index);
+                        .map(|audit| audit.evidence.summary());
                     let mut row = standings(&status.run(&tree.path));
                     row["path"] = json!(slashed(&tree.path));
                     row["name"] = json!(tree.name());
                     row["branch"] = json!(tree.branch);
                     row["current"] = json!(tree.path == self.root);
                     row["changed_files"] = json!(changed);
-                    row["diff_slop"] = json!(score);
+                    row["diff_slop"] = crate::slop::render::summary_json(summary);
                     row["running"] = json!(self.check_state(&tree.path).running);
                     row
                 })
@@ -343,37 +346,29 @@ fn changed_files(root: &Path) -> usize {
     .map_or(0, |bytes| bytes.iter().filter(|byte| **byte == 0).count())
 }
 
-fn audit(use_case: &AuditSlop<'_>, root: &Path, changed: bool, limit: usize) -> Value {
-    let result = use_case.run(&SlopRequest {
+fn audit(use_case: &AuditSlop<'_>, root: &Path, changed: bool, limit: usize) -> (Value, Value) {
+    let report = match use_case.run(&SlopRequest {
         root: root.to_path_buf(),
         changed,
         ..Default::default()
-    });
-    let report = match result {
+    }) {
         Ok(report) => report,
-        Err(error) => return json!({"error": error.to_string()}),
+        Err(error) => return (json!({"error": error.to_string()}), json!([])),
     };
-    let lines =
-        Report::new(report.findings.clone(), limit).map_or_else(Vec::new, |report| report.lines());
-    json!({
-        "v": 1, "root": slashed(&report.root), "scoring_version": report.score.scoring_version,
-        "direction": "lower-is-better", "index": report.score.index, "partial": report.score.partial,
-        "changed_only": report.changed_only,
-        "dimensions": report.score.dimensions.iter().map(|d| json!({
-            "dimension": d.dimension, "weight": d.weight, "points": d.points,
-            "normalized": (d.normalized * 10.0).round() / 10.0,
-            "degraded": d.degraded, "summary": d.summary,
-        })).collect::<Vec<_>>(),
-        "files": report.files.iter().map(|f| json!({
-            "path": slashed(&f.path), "score": f.score, "sloc": f.sloc, "max_cc": f.max_cc,
-            "findings": f.findings, "is_test": f.is_test,
-        })).collect::<Vec<_>>(),
-        "findings": lines,
-        "finding_details": report.findings.iter().map(|f| json!({
-            "path": slashed(&f.location.path), "line": f.location.line,
-            "message": f.message, "rule": f.rule,
-        })).collect::<Vec<_>>(),
-    })
+    let details = json!(
+        report
+            .findings
+            .iter()
+            .map(|f| json!({
+                "path": slashed(&f.location.path), "line": f.location.line,
+                "message": f.message, "rule": f.rule,
+            }))
+            .collect::<Vec<_>>()
+    );
+    (
+        crate::slop::render::document(&report, &report.files, limit),
+        details,
+    )
 }
 
 fn setup_env(root: &Path) -> Env {

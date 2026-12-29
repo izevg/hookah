@@ -1,6 +1,6 @@
 //! Wiring and presentation for `hookah slop`.
 
-mod render;
+pub(crate) mod render;
 
 use std::io::Write;
 
@@ -10,16 +10,33 @@ use hookah_harness::protocol::canonical_dir;
 use crate::{absolute_dir, args::SlopArgs, print_out, wiring};
 
 pub fn run(args: SlopArgs, report_limit: usize) -> i32 {
+    if args.max_score.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "hookah slop: --max-score was retired with the composite score in v2"
+        );
+        return 2;
+    }
+    let root = canonical_dir(&absolute_dir(args.root.as_deref()));
+    let policy = if args.fail_on_regression {
+        crate::check::resolve_policy(&root, None)
+    } else {
+        Default::default()
+    };
     let request = SlopRequest {
-        root: canonical_dir(&absolute_dir(args.root.as_deref())),
+        root,
         paths: args.paths,
         changed: args.changed,
-        max_score: args.max_score,
         fail_on_regression: args.fail_on_regression,
+        session: args.session,
+        policy,
     };
     let adapters = wiring::build();
     match AuditSlop::new(adapters.ports()).run(&request) {
         Ok(audit) => {
+            for diagnostic in &audit.diagnostics {
+                let _ = writeln!(std::io::stderr(), "{diagnostic}");
+            }
             print_out(&render::report(
                 &audit,
                 args.json,
@@ -58,6 +75,7 @@ mod tests {
             json: true,
             max_score: None,
             fail_on_regression: false,
+            session: None,
             top: Some(0),
             include_tests: false,
         };

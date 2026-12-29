@@ -9,13 +9,16 @@ mod lexer;
 mod structure;
 
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 use std::{collections::BTreeMap, fs};
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::session::FileRole;
-use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, SlopMode};
+use hookah_domain::slop::{
+    AnalysisState, FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode,
+};
 
 use evidence::{Language, SlopEvidence};
 
@@ -92,8 +95,8 @@ impl NativeSlopAnalyzer {
         if config.mode == SlopMode::Off {
             return Ok((ProjectSlop::default(), SlopEvidence::default()));
         }
-        let entries = discover(&project.root, config)?;
-        Ok(analyze::scan(entries, config, |path| {
+        let discovery = discover(&project.root, config)?;
+        Ok(analyze::scan(discovery.files, config, |path| {
             read(&project.root.join(path))
         }))
     }
@@ -138,6 +141,17 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
         is_test: bool,
         config: &SlopConfig,
     ) -> Result<FileSlop, PortError> {
+        self.analyze_file_evidence(project, file, is_test, config)
+            .map(|(file, _)| file)
+    }
+
+    fn analyze_file_evidence(
+        &self,
+        project: &Project,
+        file: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<(FileSlop, NativeEvidence), PortError> {
         let path = if file.is_absolute() {
             file.strip_prefix(&project.root).map_err(|_| {
                 PortError::new(format!("File is outside the project: {}", file.display()))
@@ -155,12 +169,15 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
             )));
         }
         let Some(language) = source_language(path, config) else {
-            return Ok(FileSlop {
-                path: path.into(),
-                is_test,
-                state: AnalysisState::Unsupported,
-                ..FileSlop::default()
-            });
+            return Ok((
+                FileSlop {
+                    path: path.into(),
+                    is_test,
+                    state: AnalysisState::Unsupported,
+                    ..FileSlop::default()
+                },
+                NativeEvidence::new(),
+            ));
         };
         if config.mode == SlopMode::Off
             || path.ancestors().skip(1).any(|ancestor| {
@@ -169,24 +186,33 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
                     .is_some_and(|name| !walkable(&name.to_string_lossy()))
             })
         {
-            return Ok(FileSlop {
-                path: path.into(),
-                is_test,
-                ..FileSlop::default()
-            });
+            return Ok((
+                FileSlop {
+                    path: path.into(),
+                    is_test,
+                    ..FileSlop::default()
+                },
+                NativeEvidence::new(),
+            ));
         }
         let absolute = project.root.join(path);
         let metadata =
             fs::symlink_metadata(&absolute).map_err(|error| io_error(&absolute, &error))?;
         if !metadata.is_file() {
-            return Ok(FileSlop {
-                path: path.into(),
-                is_test,
-                ..FileSlop::default()
-            });
+            return Ok((
+                FileSlop {
+                    path: path.into(),
+                    is_test,
+                    ..FileSlop::default()
+                },
+                NativeEvidence::new(),
+            ));
         }
         let source = read(&absolute)?;
-        Ok(analyze::file(path, is_test, language, &source, config))
+        let (file, evidence) =
+            analyze::file_with_evidence(path, is_test, language, &source, config);
+        let facts = evidence.project(std::slice::from_ref(&file));
+        Ok((file, facts))
     }
 
     fn analyze_project(
@@ -197,6 +223,50 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
         self.analyze_project_with_evidence(project, config)
             .map(|(report, _)| report)
     }
+
+    fn analyze_project_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        let (report, evidence) = self.analyze_project_with_evidence(project, config)?;
+        let facts = evidence.project(&report.files);
+        Ok((report, facts))
+    }
+
+    fn analyze_baseline_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        pre_edit_at: Option<SystemTime>,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        let Some(epoch) = pre_edit_at else {
+            return self
+                .analyze_project_evidence(project, config)
+                .map(|(report, native)| (report, native, false));
+        };
+        let discovery = discover(&project.root, config)?;
+        let paths: Vec<_> = discovery
+            .files
+            .iter()
+            .filter(|file| !file.is_test && file.language != Language::Ui)
+            .map(|file| project.root.join(&file.path))
+            .chain(discovery.directories)
+            .collect();
+        let coherent_before = paths.iter().all(|path| observed_at(path, epoch));
+        let (report, evidence) = analyze::scan(discovery.files, config, |path| {
+            read(&project.root.join(path))
+        });
+        let coherent = coherent_before && paths.iter().all(|path| observed_at(path, epoch));
+        let facts = evidence.project(&report.files);
+        Ok((report, facts, coherent))
+    }
+}
+
+fn observed_at(path: &Path, epoch: SystemTime) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified <= epoch)
 }
 
 struct SourceFile {
@@ -213,11 +283,18 @@ fn io_error(path: &Path, error: &std::io::Error) -> PortError {
     PortError::new(format!("Could not read {}: {error}", path.display()))
 }
 
-fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortError> {
+#[derive(Default)]
+struct Discovery {
+    files: Vec<SourceFile>,
+    directories: Vec<PathBuf>,
+}
+
+fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
     let mut dirs = vec![PathBuf::new()];
-    let mut files = Vec::new();
+    let mut discovery = Discovery::default();
     while let Some(dir) = dirs.pop() {
         let absolute = root.join(&dir);
+        discovery.directories.push(absolute.clone());
         for entry in fs::read_dir(&absolute).map_err(|error| io_error(&absolute, &error))? {
             let entry = entry.map_err(|error| io_error(&absolute, &error))?;
             let name = entry.file_name();
@@ -233,7 +310,7 @@ fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortErr
             } else if kind.is_file()
                 && let Some(language) = source_language(&path, config)
             {
-                files.push(SourceFile {
+                discovery.files.push(SourceFile {
                     is_test: is_test(&path, language),
                     language,
                     path,
@@ -241,7 +318,7 @@ fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortErr
             }
         }
     }
-    Ok(files)
+    Ok(discovery)
 }
 
 fn walkable(name: &str) -> bool {

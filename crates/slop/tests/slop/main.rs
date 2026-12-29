@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hookah_application::ports::SlopAnalyzer;
 use hookah_domain::project::{Ecosystem, Project};
-use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, score_project};
+use hookah_domain::slop::{AnalysisState, EvidenceVector, FileSlop, ProjectSlop, SlopConfig};
 use hookah_slop::NativeSlopAnalyzer;
 use hookah_slop::evidence::CommentTag;
 
@@ -163,35 +163,24 @@ fn corpus_recall_and_precision() {
                 == targets
     }));
 
-    let clean_score = score_project(&clean, &config.thresholds);
-    let sloppy_score = score_project(&sloppy, &config.thresholds);
-    assert!(clean_score.index <= 2, "clean index: {}", clean_score.index);
-    assert!(
-        sloppy_score.index >= clean_score.index + 40,
-        "sloppy index: {}",
-        sloppy_score.index
-    );
+    let measure = |project: &ProjectSlop| {
+        EvidenceVector::from_project(project, &Default::default(), &config, None).summary()
+    };
+    let clean_evidence = measure(&clean);
+    let sloppy_evidence = measure(&sloppy);
+    assert_eq!(clean_evidence.structural_excess, 0);
+    assert!(sloppy_evidence.structural_excess > clean_evidence.structural_excess);
+    assert!(sloppy_evidence.duplicated_lines > clean_evidence.duplicated_lines);
 
     let mut without_tests = clean.clone();
     without_tests.files.retain(|file| !file.is_test);
     assert_eq!(without_tests.files.len(), 5);
-    assert_eq!(
-        score_project(&without_tests, &config.thresholds),
-        clean_score
-    );
+    assert_eq!(measure(&without_tests), clean_evidence);
     let mut with_clean_tests = sloppy.clone();
     with_clean_tests
         .files
         .extend(clean.files.into_iter().filter(|file| file.is_test));
-    assert_eq!(
-        score_project(&with_clean_tests, &config.thresholds),
-        sloppy_score
-    );
-
-    eprintln!(
-        "Corpus scores: clean {}, sloppy {}",
-        clean_score.index, sloppy_score.index
-    );
+    assert_eq!(measure(&with_clean_tests), sloppy_evidence);
 }
 
 #[test]
@@ -264,16 +253,8 @@ fn php_corpus_separates_clean_and_sloppy_code() {
     }
     assert_rule(sloppy_file, "swallowed-error", 25);
     assert_hotspot(sloppy_file, "importOrders", "<anonymous:11>", (12, 3));
-    let clean_score = score_project(&clean, &config.thresholds);
-    let sloppy_score = score_project(&sloppy, &config.thresholds);
-    assert!(
-        sloppy_score.index >= clean_score.index + 30,
-        "{} vs {}",
-        sloppy_score.index,
-        clean_score.index
-    );
-    eprintln!(
-        "PHP corpus scores: clean {}, sloppy {}",
-        clean_score.index, sloppy_score.index
-    );
+    let measure = |project: &ProjectSlop| {
+        EvidenceVector::from_project(project, &Default::default(), &config, None).summary()
+    };
+    assert!(measure(&sloppy).structural_excess > measure(&clean).structural_excess);
 }

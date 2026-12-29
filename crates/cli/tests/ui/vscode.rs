@@ -54,7 +54,7 @@ fn reports_an_unchecked_snapshot_without_an_audit() {
         server.json("GET", "/api/snapshot", "", "", "200 OK"),
         json!({
             "status": {"overall": null, "problems": 0, "at_ms": null},
-            "slop_index": null,
+            "slop": null,
             "check": {"running": false, "last_error": null}
         })
     );

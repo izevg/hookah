@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::finding::Finding;
@@ -12,6 +11,17 @@ pub enum AnalysisState {
     NotApplicable,
 }
 
+impl AnalysisState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Incomplete(_) => "incomplete",
+            Self::Unsupported => "unsupported",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FunctionMetrics {
     pub name: String,
@@ -21,12 +31,6 @@ pub struct FunctionMetrics {
     pub cc: u32,
     pub max_nesting: u32,
     pub param_count: u32,
-}
-
-impl FunctionMetrics {
-    pub fn mass(&self) -> f64 {
-        function_mass(self.cc, self.sloc)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,41 +93,6 @@ pub struct FunctionSnapshot {
     pub param_count: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SlopSnapshot {
-    pub index: u8,
-    /// Keyed by project-relative path and function name. Repeated names receive a source-order suffix.
-    pub functions: BTreeMap<(PathBuf, String), FunctionSnapshot>,
-    /// Source lines keyed by the project-relative file path.
-    pub file_sloc: BTreeMap<PathBuf, u32>,
-}
-
-pub fn function_mass(cc: u32, sloc: u32) -> f64 {
-    f64::from(cc) * f64::from(sloc).sqrt()
-}
-
-pub fn is_eroded(cc: u32, max_cc: u32) -> bool {
-    cc > max_cc
-}
-
-pub fn eroded_share(functions: &[FunctionMetrics], max_cc: u32) -> Option<f64> {
-    let (total, eroded) = functions
-        .iter()
-        .fold((0.0, 0.0), |(total, eroded), function| {
-            let mass = function.mass();
-            (
-                total + mass,
-                eroded
-                    + if is_eroded(function.cc, max_cc) {
-                        mass
-                    } else {
-                        0.0
-                    },
-            )
-        });
-    (total > 0.0).then_some(eroded / total)
-}
-
 pub fn cc_distribution(values: &[u32]) -> Option<CcDistribution> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
@@ -138,28 +107,6 @@ pub fn cc_distribution(values: &[u32]) -> Option<CcDistribution> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn function_mass_and_erosion() {
-        assert_eq!(function_mass(5, 9), 15.0);
-        assert!(!is_eroded(10, 10));
-        assert!(is_eroded(11, 10));
-        assert_eq!(eroded_share(&[], 10), None);
-        let functions = [
-            FunctionMetrics {
-                cc: 12,
-                sloc: 4,
-                ..Default::default()
-            },
-            FunctionMetrics {
-                cc: 8,
-                sloc: 16,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(functions[0].mass(), 24.0);
-        assert_eq!(eroded_share(&functions, 10), Some(24.0 / 56.0));
-    }
 
     #[test]
     fn percentiles_use_nearest_rank() {

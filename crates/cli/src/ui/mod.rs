@@ -153,7 +153,7 @@ fn project(row: &ProjectStatus, ports: Ports<'_>) -> Value {
         "status": row.recorded.as_ref().map(|r| json!({
             "phase": r.status.phase.name(), "standing": r.status.standing.name(),
             "problems": r.status.problems, "detail": r.status.detail, "at_ms": r.at_ms,
-            "lines": r.status.lines, "slop_index": r.status.slop_index,
+            "lines": r.status.lines, "slop": crate::slop::render::summary_json(r.status.slop),
             "check_kinds": r.status.phase.check_kinds().iter().map(|kind| kind.name()).collect::<Vec<_>>(),
         })),
     });

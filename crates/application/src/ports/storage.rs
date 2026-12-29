@@ -6,9 +6,12 @@
 //! - `StatusStore`: the latest check status of a project.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use hookah_domain::finding::baseline::Baseline;
+use hookah_domain::slop::ComparisonReason;
 use hookah_domain::status::{RecordedStatus, Status};
+use hookah_domain::verdict::ReportingFilter;
 
 use crate::error::PortError;
 
@@ -22,8 +25,29 @@ pub enum BaselineState {
     /// The job failed or never finished; the reason is for display. Reporting falls back to the
     /// changed-lines filter.
     Failed(String),
+    /// An incompatible baseline was recorded for this session.
+    Schema,
     /// The baseline is ready.
     Ready(Baseline),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineClaim {
+    pub generation: String,
+    pub pre_edit_at: Option<SystemTime>,
+}
+
+impl BaselineState {
+    pub fn reporting_filter(self) -> ReportingFilter {
+        let filter = ReportingFilter::new();
+        match self {
+            Self::Ready(baseline) => filter.with_baseline(baseline),
+            Self::Absent => filter,
+            Self::InProgress => filter.with_slop_unavailable(ComparisonReason::InProgress),
+            Self::Failed(_) => filter.with_slop_unavailable(ComparisonReason::Failed),
+            Self::Schema => filter.with_slop_unavailable(ComparisonReason::Schema),
+        }
+    }
 }
 
 /// Remembers baselines per project root and session id.
@@ -34,6 +58,28 @@ pub trait BaselineStore {
     /// Marks the baseline as in progress. Returns `false` when a record already exists, so only
     /// one job runs per pair. An unreadable record does not count as existing.
     fn begin(&self, root: &Path, session: &str) -> Result<bool, PortError>;
+
+    /// A claim first encountered after a file edit cannot certify pre-edit source evidence.
+    fn begin_after_edit(&self, root: &Path, session: &str) -> Result<bool, PortError> {
+        self.begin(root, session)
+    }
+
+    fn claim(&self, _root: &Path, _session: &str) -> Result<Option<BaselineClaim>, PortError> {
+        Ok(None)
+    }
+
+    fn publish(
+        &self,
+        root: &Path,
+        session: &str,
+        _claim: Option<&BaselineClaim>,
+        result: &Result<Baseline, String>,
+    ) -> Result<(), PortError> {
+        match result {
+            Ok(baseline) => self.save(root, session, baseline),
+            Err(reason) => self.fail(root, session, reason),
+        }
+    }
 
     /// Stores the finished baseline.
     fn save(&self, root: &Path, session: &str, baseline: &Baseline) -> Result<(), PortError>;
@@ -47,6 +93,15 @@ pub trait BaselineStore {
 pub trait BaselineSpawner {
     /// Starts the job. An error means it could not be started.
     fn spawn(&self, root: &Path, session: &str) -> Result<(), PortError>;
+
+    fn spawn_claimed(
+        &self,
+        root: &Path,
+        session: &str,
+        _generation: Option<&str>,
+    ) -> Result<(), PortError> {
+        self.spawn(root, session)
+    }
 }
 
 /// Remembers the latest check status of each project, for tools that want to show it.

@@ -1,0 +1,451 @@
+use super::*;
+use crate::slop::{CloneGroup, CloneMember, FunctionMetrics, warning};
+use std::path::Path;
+
+fn source(path: &str, sloc: u32, cc: u32) -> FileSlop {
+    FileSlop {
+        path: path.into(),
+        sloc,
+        state: AnalysisState::Complete,
+        duplicated_lines: 4,
+        functions: vec![FunctionMetrics {
+            name: "dispatch".into(),
+            cc,
+            sloc: 84,
+            max_nesting: 5,
+            param_count: 7,
+            ..Default::default()
+        }],
+        findings: vec![warning(Path::new(path), 1, "slop/complexity", "complexity")],
+        ..FileSlop::default()
+    }
+}
+
+#[test]
+fn projects_add_extensive_observations_and_sum_exposure_before_rates() {
+    let source_file = source("src/dispatch.rs", 410, 12);
+    let test_file = FileSlop {
+        is_test: true,
+        ..source("tests/dispatch.rs", 900, 30)
+    };
+    let group = |path: PathBuf| CloneGroup {
+        id: "group".into(),
+        token_count: 110,
+        members: vec![CloneMember {
+            path,
+            start_line: 1,
+            end_line: 4,
+            token_count: 110,
+            line_count: 4,
+        }],
+    };
+    let report = ProjectSlop {
+        production_clones: vec![group(source_file.path.clone()), group("other.rs".into())],
+        files: vec![source_file.clone(), test_file],
+        ..Default::default()
+    };
+    let observation = NativeFileEvidence {
+        language: Some("rust"),
+        structure_state: AnalysisState::Complete,
+        duplication: CloneMeasurement {
+            state: AnalysisState::Complete,
+            eligible_lines: 100,
+            eligible_tokens: 200,
+            duplicated_lines: 9,
+            duplicated_tokens: 70,
+            exact_lines: 2,
+            parameterized_lines: 8,
+            ..Default::default()
+        },
+        observations: SourceObservations {
+            decisions: vec![DecisionProfile {
+                function_index: 0,
+                histogram: BTreeMap::new(),
+                event_count: 13,
+                load: Some(27),
+                complete: true,
+            }],
+            handlers: vec![
+                HandlerSite {
+                    line: 1,
+                    breadth: HandlerBreadth::Broad,
+                    body: BodyShape::Empty
+                };
+                2
+            ],
+            placeholders: vec![
+                PlaceholderSite {
+                    line: 1,
+                    start_byte: 0,
+                    kind: PlaceholderKind::RustTodo
+                };
+                3
+            ],
+            suppressions: SuppressionReport {
+                sites: vec![
+                    SuppressionSite {
+                        line: 1,
+                        directive: "allow",
+                        breadth: SuppressionBreadth::Blanket,
+                        scope: SuppressionScope::File
+                    };
+                    5
+                ],
+                affected_code_lines: vec![1, 2, 3],
+            },
+            comments: CommentEvidence {
+                spans: vec![
+                    CommentSpan {
+                        bytes: 0..1,
+                        line: 1,
+                        tags: vec![CommentTag::Banner],
+                        advisory_only: true
+                    };
+                    6
+                ],
+                regions: vec![CommentRegion {
+                    start_line: 1,
+                    end_line: 5,
+                    tag: CommentTag::Density,
+                    advisory_only: true,
+                }],
+            },
+            ..Default::default()
+        },
+    };
+    let facts = NativeEvidence::from([(source_file.path.clone(), observation.clone())]);
+    let config = SlopConfig::default();
+    let selected = BTreeSet::from([source_file.path.clone()]);
+    let vector = EvidenceVector::from_project(&report, &facts, &config, Some(&selected));
+    let structural = &vector.structural;
+    assert_eq!(
+        structural.excess,
+        StructuralExcess {
+            cc: 2,
+            nesting: 1,
+            arity: 1,
+            function_sloc: 4,
+            file_sloc: 10,
+            over_limit_entities: 2
+        }
+    );
+    assert_eq!(structural.decision_load, 27);
+    assert_eq!(structural.over_limit_fraction(), Some(1.0));
+    assert_eq!(structural.excess_per_ksloc(), Some(18.0 / 410.0 * 1000.0));
+    assert_eq!(structural.distribution.map(|cc| cc.max), Some(12));
+    assert_eq!(vector.duplication.clone_groups, 1);
+    assert_eq!(vector.duplication.duplicated_fraction(), Some(0.09));
+    assert_eq!(
+        vector.duplication.counts,
+        DuplicationCounts {
+            duplicated_lines: 9,
+            duplicated_tokens: 70,
+            exact_lines: 2,
+            parameterized_lines: 8
+        }
+    );
+    assert_eq!(vector.duplication.eligible_tokens, 200);
+    assert!(!vector.duplication.clone_search_truncated);
+    assert_eq!(vector.review.sites_per_ksloc(), Some(10.0 / 410.0 * 1000.0));
+    assert_eq!(vector.review.advisory_comments, 7);
+    assert_eq!(vector.review.counts.comment_spans, 6);
+    assert_eq!(
+        vector.summary(),
+        SlopSummary {
+            structural_excess: 18,
+            over_limit_entities: 2,
+            duplicated_lines: 9,
+            review_sites: 10,
+            findings_count: 1,
+            partial: false,
+        }
+    );
+    let full = EvidenceVector::from_project(&report, &facts, &config, None);
+    assert_eq!(full.duplication.clone_groups, 2);
+    assert_eq!(full.summary(), vector.summary());
+    let row = FileEvidenceRow::measure(&source_file, Some(&observation), &config);
+    assert_eq!(row.language, Some("rust"));
+    assert_eq!(row.max_cc, Some(12));
+    assert_eq!(row.status, "complete");
+    assert_eq!(row.decision_load, 27);
+    assert_eq!(row.findings, 1);
+    assert_eq!(row.debt(), 37);
+    let fallback = FileEvidenceRow::measure(&source_file, None, &config);
+    assert_eq!(fallback.duplicated_lines, 4);
+    assert_eq!(fallback.review_sites, 0);
+    assert_eq!(fallback.decision_load, 0);
+    assert_eq!(fallback.language, None);
+}
+
+#[test]
+fn unavailable_source_contributes_no_review_exposure() {
+    let path = PathBuf::from("missing.rs");
+    let state = AnalysisState::Incomplete("Source unavailable".into());
+    let file = FileSlop {
+        path,
+        sloc: 12,
+        state: state.clone(),
+        ..Default::default()
+    };
+    let native = NativeFileEvidence {
+        structure_state: state,
+        observations: SourceObservations {
+            source_unavailable: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut review = ReviewEvidence::default();
+
+    review.measure(&file, Some(&native));
+
+    assert_eq!(review.sloc, 0);
+    assert_eq!(review.sites_per_ksloc(), None);
+}
+
+#[test]
+fn unavailable_source_contributes_no_clone_observations() {
+    let file = FileSlop {
+        path: "missing.rs".into(),
+        ..Default::default()
+    };
+    let native = NativeFileEvidence {
+        observations: SourceObservations {
+            source_unavailable: true,
+            ..Default::default()
+        },
+        duplication: CloneMeasurement {
+            state: AnalysisState::Incomplete("Source unavailable".into()),
+            eligible_lines: 12,
+            eligible_tokens: 24,
+            duplicated_lines: 6,
+            duplicated_tokens: 12,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut duplication = DuplicationEvidence::default();
+
+    duplication.measure(&file, Some(&native), &file.state);
+
+    assert_eq!(
+        (duplication.eligible_lines, duplication.eligible_tokens),
+        (0, 0)
+    );
+    assert_eq!(duplication.counts, DuplicationCounts::default());
+}
+
+#[test]
+fn distinguishes_missing_empty_disabled_and_unavailable_evidence() {
+    let config = SlopConfig::default();
+    let path = "src/missing.rs";
+    let issue = AnalysisState::Incomplete("No source available".into());
+    let file = FileSlop {
+        path: path.into(),
+        state: issue.clone(),
+        ..FileSlop::default()
+    };
+    let mut report = ProjectSlop {
+        files: vec![file],
+        ..Default::default()
+    };
+    let native = NativeEvidence::from([(
+        path.into(),
+        NativeFileEvidence {
+            structure_state: issue.clone(),
+            observations: SourceObservations {
+                source_unavailable: true,
+                ..Default::default()
+            },
+            duplication: CloneMeasurement {
+                state: issue,
+                truncated: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )]);
+    let vector = EvidenceVector::from_project(&report, &native, &config, None);
+    assert_eq!(
+        vector.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Unavailable; 3]
+    );
+    assert!(vector.summary().partial);
+    assert!(vector.duplication.clone_search_truncated);
+    assert_eq!(vector.reasons(), ["No source available"]);
+    assert_eq!(
+        (
+            vector.structural.over_limit_fraction(),
+            vector.structural.excess_per_ksloc()
+        ),
+        (None, None)
+    );
+    assert_eq!(vector.review.sites_per_ksloc(), None);
+    assert_eq!(vector.duplication.duplicated_fraction(), None);
+    assert_eq!(vector.structural.distribution, None);
+
+    report.files.push(source("src/measured.rs", 500, 20));
+    let partial = EvidenceVector::from_project(&report, &native, &config, None);
+    assert_eq!(
+        partial.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Incomplete; 3]
+    );
+    assert!(partial.summary().structural_excess > 0);
+    assert_eq!(partial.summary().duplicated_lines, 4);
+
+    let empty = EvidenceVector::from_project(&report, &native, &config, Some(&BTreeSet::new()));
+    assert_eq!(
+        empty.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Empty; 3]
+    );
+    assert_eq!(empty.summary(), SlopSummary::default());
+    assert!(empty.reasons().is_empty());
+
+    report.files.truncate(1);
+    report.files[0].state = AnalysisState::Unsupported;
+    let unsupported = EvidenceVector::from_project(&report, &native, &config, None);
+    assert_eq!(
+        unsupported.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Unsupported; 3]
+    );
+    assert!(!unsupported.partial());
+    report.files[0].state = AnalysisState::NotApplicable;
+    let ignored = EvidenceVector::from_project(&report, &native, &config, None);
+    assert_eq!(ignored.summary(), SlopSummary::default());
+
+    let disabled = SlopConfig {
+        mode: SlopMode::Off,
+        ..config
+    };
+    let vector = EvidenceVector::from_project(
+        &ProjectSlop::default(),
+        &NativeEvidence::new(),
+        &disabled,
+        None,
+    );
+    assert_eq!(
+        vector.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Disabled; 3]
+    );
+}
+
+#[test]
+fn summary_narrows_wide_counts_without_wraparound() {
+    let wide = u64::from(u32::MAX) + 23;
+    let mut vector = EvidenceVector::default();
+    vector.structural.excess.cc = wide;
+    vector.structural.excess.over_limit_entities = wide;
+    vector.review.counts.placeholders = wide;
+    vector.duplication.counts.duplicated_lines = wide;
+    let max = u32::MAX;
+    assert_eq!(
+        vector.summary(),
+        SlopSummary {
+            structural_excess: max,
+            over_limit_entities: max,
+            duplicated_lines: max,
+            review_sites: max,
+            findings_count: 0,
+            partial: false,
+        }
+    );
+}
+
+#[test]
+fn applies_family_switches_to_real_observations_and_displays_test_partiality() {
+    let mut test_file = source("tests/broken.rs", 40, 15);
+    test_file.is_test = true;
+    test_file.state = AnalysisState::Incomplete("Unterminated test source".into());
+    let source = source("src/measured.rs", 401, 11);
+    let report = ProjectSlop {
+        files: vec![source.clone(), test_file.clone()],
+        production_clones: vec![CloneGroup {
+            id: "clone".into(),
+            token_count: 110,
+            members: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let config = SlopConfig {
+        rules: super::super::SlopRules {
+            complexity: false,
+            duplication: false,
+            comments: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let observed = NativeEvidence::from([(
+        source.path.clone(),
+        NativeFileEvidence {
+            structure_state: AnalysisState::Complete,
+            observations: SourceObservations {
+                placeholders: vec![PlaceholderSite {
+                    line: 1,
+                    start_byte: 0,
+                    kind: PlaceholderKind::RustTodo,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )]);
+    let vector = EvidenceVector::from_project(&report, &observed, &config, None);
+    assert_eq!(vector.structural.coverage.status, EvidenceStatus::Disabled);
+    assert_eq!(vector.duplication.coverage.status, EvidenceStatus::Disabled);
+    assert_eq!(vector.duplication.clone_groups, 0);
+    assert_eq!(vector.review.coverage.status, EvidenceStatus::Complete);
+    assert_eq!(vector.reasons(), ["Unterminated test source"]);
+    assert!(vector.summary().partial);
+    assert_eq!(vector.summary().structural_excess, 0);
+    assert_eq!(vector.summary().duplicated_lines, 0);
+    assert_eq!(vector.summary().review_sites, 1);
+    assert_eq!(
+        FileEvidenceRow::measure(&source, None, &config).structural_excess,
+        0
+    );
+
+    let off = SlopConfig {
+        mode: SlopMode::Off,
+        ..SlopConfig::default()
+    };
+    let off = EvidenceVector::from_project(&report, &NativeEvidence::new(), &off, None);
+    assert_eq!(
+        off.coverages().map(|coverage| coverage.status),
+        [EvidenceStatus::Disabled; 3]
+    );
+    assert_eq!(off.summary(), SlopSummary::default());
+    let decision = DecisionProfile {
+        function_index: 0,
+        histogram: BTreeMap::new(),
+        event_count: 1,
+        load: Some(9),
+        complete: false,
+    };
+    let facts = NativeFileEvidence {
+        structure_state: AnalysisState::Complete,
+        observations: SourceObservations {
+            decisions: vec![decision],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let row = FileEvidenceRow::measure(&source, Some(&facts), &SlopConfig::default());
+    assert_eq!(row.status, "incomplete");
+    assert_eq!(row.decision_load, 0);
+    let source_only = BTreeSet::from([source.path.clone()]);
+    let measured = EvidenceVector::from_project(
+        &report,
+        &NativeEvidence::from([(source.path, facts)]),
+        &SlopConfig::default(),
+        Some(&source_only),
+    );
+    assert_eq!(
+        measured.reasons(),
+        ["Decision load has incomplete observations"]
+    );
+    assert_eq!(
+        measured.structural.coverage.status,
+        EvidenceStatus::Incomplete
+    );
+}

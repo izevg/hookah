@@ -117,6 +117,7 @@ fn unreadable(entry: &SourceFile, error: PortError) -> FileMeasurement {
             ..FileSlop::default()
         },
         FileEvidence {
+            source_unavailable: true,
             structure_incomplete: true,
             ..FileEvidence::default()
         },

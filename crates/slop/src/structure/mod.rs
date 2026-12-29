@@ -6,7 +6,7 @@ pub(super) mod rust;
 use hookah_domain::slop::FunctionMetrics;
 
 use super::lexer::{Language, Lexed, Token};
-use crate::evidence::{DecisionProfile, HandlerSite, PlaceholderSite, placeholders};
+use crate::evidence::{DecisionProfile, HandlerSite, PlaceholderSite, TrackDecision, placeholders};
 
 #[derive(Debug)]
 pub(super) struct SwallowedError {

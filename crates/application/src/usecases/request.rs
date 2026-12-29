@@ -10,6 +10,8 @@
 //! harness `cwd`). Finding paths are rendered relative to it, or absolute when they lie outside
 //! it. Filtering works on project-relative paths; only the final rendering uses the display root.
 
+mod slop_error;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 

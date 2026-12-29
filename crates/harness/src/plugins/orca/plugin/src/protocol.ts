@@ -202,9 +202,20 @@ export type BranchReport = {
 
 export type BranchRequest = {
   workspaceId: string
+  hostId?: string | null
   includeUncommitted: boolean
   baseOverride?: string | null
   refresh?: boolean
+}
+
+export type RefsRequest = {
+  workspaceId: string
+  hostId?: string | null
+}
+
+export type OpenFileRequest = FindingLocation & {
+  workspaceId: string
+  hostId?: string | null
 }
 
 export type BranchResponse = {
@@ -273,9 +284,9 @@ declare module 'orca' {
     'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
     'hookah.slop.branch': { input: BranchRequest; output: BranchResponse }
-    'hookah.slop.refs': { input: { workspaceId: string }; output: { refs: string[]; error: string | null } }
+    'hookah.slop.refs': { input: RefsRequest; output: { refs: string[]; error: string | null } }
     'hookah.openFile': {
-      input: FindingLocation & { workspaceId: string }
+      input: OpenFileRequest
       output: { error: string | null }
     }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */

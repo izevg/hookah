@@ -116,8 +116,8 @@ function BranchFindings({ report, target, canOpen }: { report: BranchReport; tar
 }
 
 function ComparisonResult({ state }: { state: Comparison }) {
-  const { key, workspaceId, response, busy, openError } = state
-  const target = { key, workspaceId }
+  const { key, workspaceId, hostId, response, busy, openError } = state
+  const target = { key, workspaceId, hostId }
   if (busy) return <Spinner label="Comparing branch" />
   if (response === null) return null
   if (response.error !== null) {

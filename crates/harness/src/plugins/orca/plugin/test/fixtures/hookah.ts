@@ -1,5 +1,6 @@
 // Shared deterministic test fixtures for worker, WSL, and remote SSH test suites.
 import { mockHost, mountWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
 import type { Exec, ExecResult } from '../../src/hookah'
 import type { SlopEvidence, SlopSummary } from '../../src/protocol'
 import { buildRemoteCommand, defaultControlPath, processPlatform } from '../../src/remote/ssh'
@@ -266,6 +267,7 @@ export async function mountHookahWorker(options: {
   listing: { workspaces: unknown[]; truncated: boolean }
   readContext: TestContext | null | (() => TestContext | null)
   settings?: Record<string, string | number>
+  wrapHostCall?: (call: OrcaWorkerApi['host']['call']) => OrcaWorkerApi['host']['call']
 }) {
   main.runner.exec = options.exec
   const host = mockHost({
@@ -281,11 +283,23 @@ export async function mountHookahWorker(options: {
   const worker = await mountWorker({
     default(orca) {
       writeSetting = (key, value) => orca.settings.set(key, value)
-      main.default(orca)
+      const wrapped = options.wrapHostCall
+        ? { ...orca, host: { ...orca.host, call: options.wrapHostCall(orca.host.call.bind(orca.host)) } }
+        : orca
+      main.default(wrapped)
     }
   }, { host })
   await tick()
   return { worker, host, writeSetting }
+}
+
+export function captureThrow(action: () => unknown): unknown {
+  try {
+    action()
+    return null
+  } catch (error) {
+    return error
+  }
 }
 
 export async function rejectionMessage(promise: Promise<unknown>): Promise<string | null> {

@@ -4,6 +4,7 @@ import { compareBranch, comparison, updateDraft, type Comparison, type Compariso
 type RefPicker = {
   key: string
   workspaceId: string
+  hostId: string | null
   session: number
   open: boolean
   loading: boolean
@@ -31,9 +32,10 @@ async function loadRefs(target: ComparisonTarget, session: number, query = '') {
   const previous = read(picker)
   const existing = previous?.key === target.key && previous.session === session ? previous.refs : []
   set(picker, {
-    key: target.key, workspaceId: target.workspaceId, session, open: true, loading: true, query, refs: existing, error: null
+    key: target.key, workspaceId: target.workspaceId, hostId: target.hostId, session,
+    open: true, loading: true, query, refs: existing, error: null
   })
-  const result = await plugin.request('hookah.slop.refs', { workspaceId: target.workspaceId })
+  const result = await plugin.request('hookah.slop.refs', { workspaceId: target.workspaceId, hostId: target.hostId })
     .catch((error: unknown) => ({ refs: [], error: compactError(error) }))
   const current = read(picker)
   if (request === latestRequest && current?.key === target.key && current.session === session) {
@@ -59,8 +61,9 @@ export function invalidateRefs(key: string | null): void {
     return
   }
   if (key !== null && current.key !== key) return
-  if (current.open) void loadRefs({ key: current.key, workspaceId: current.workspaceId }, current.session, current.query)
-  else set(picker, null)
+  if (current.open) {
+    void loadRefs({ key: current.key, workspaceId: current.workspaceId, hostId: current.hostId }, current.session, current.query)
+  } else set(picker, null)
 }
 
 function togglePicker(target: ComparisonTarget, session: number, current: RefPicker | null) {
@@ -73,7 +76,7 @@ function RefOptions({ current }: { current: RefPicker }) {
   if (current.error !== null) return <>
     <Callout tone="warning" title="Could not list branches">{`${current.error} Retry or enter a Git ref directly.`}</Callout>
     <Button size="sm" variant="outline"
-      onPress={() => loadRefs({ key: current.key, workspaceId: current.workspaceId }, current.session, current.query)}>
+      onPress={() => loadRefs({ key: current.key, workspaceId: current.workspaceId, hostId: current.hostId }, current.session, current.query)}>
       Retry branches
     </Button>
   </>
@@ -101,7 +104,7 @@ function PickerActions({ state, current, apply, reset }: {
   apply: () => void | Promise<void>
   reset: () => void | Promise<void>
 }) {
-  const target = { key: state.key, workspaceId: state.workspaceId }
+  const target = { key: state.key, workspaceId: state.workspaceId, hostId: state.hostId }
   return (
     <Row gap="xs" wrap>
       <Button size="sm" disabled={state.busy || state.draft.trim() === ''} onPress={apply}>Apply</Button>
@@ -115,8 +118,8 @@ function PickerActions({ state, current, apply, reset }: {
 }
 
 export function BaseControls({ state }: { state: Comparison }) {
-  const { key, workspaceId, response, busy, draft } = state
-  const target = { key, workspaceId }
+  const { key, workspaceId, hostId, response, busy, draft } = state
+  const target = { key, workspaceId, hostId }
   const detected = response?.detectedBase ?? null
   const entry = read(picker)
   const current = matchesComparison(entry, state) ? entry : null

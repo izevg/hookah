@@ -22,6 +22,7 @@ import {
 import type { PluginSettings, ProjectRow, UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
 import { baseRef } from './branch/worktree'
 import { errorMessage, isLocalHost, OUTSIDE_PROJECT, REMOTE_NAVIGATION, registerBranchRequests } from './worker/branch'
+import { createFocusTracker } from './worker/focus'
 import { createLaunchSetup, userSetupCommand } from './worker/launch'
 import {
   listWslWorktrees,
@@ -381,7 +382,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const applyLaunchHook = createLaunchSetup(orca)
   let statusRefresh = 0
   let settingsWrites = 0
-  let previousFocus: string | null | undefined
+  const trackFocus = createFocusTracker(orca, () => changed(null, true))
 
   async function settings(): Promise<PluginSettings> {
     const all = await orca.settings.get()
@@ -784,12 +785,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       settle(e.workspaceListId ?? e.workspaceId)
     }
   })
-  orca.events.on('workspace.changed', ({ context }) => {
-    const focus = context === null ? null : JSON.stringify([context.workspaceId, context.branch, context.displayName])
-    if (focus === previousFocus) return
-    previousFocus = focus
-    changed(null, true)
-  })
+  orca.events.on('workspace.changed', ({ context }) => trackFocus(context))
   orca.events.on('workspace.created', (e) => changed(e.workspaceListId ?? e.workspaceId))
   orca.events.on('workspace.removed', (e) => {
     const id = e.workspaceListId ?? e.workspaceId

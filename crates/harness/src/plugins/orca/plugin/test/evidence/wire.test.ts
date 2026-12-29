@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { parseSlop } from '../../src/hookah'
 import { compareFiles, formatChangedEvidence, formatEvidence, isCleanEvidence } from '../../src/slop/evidence'
-import { nativeEvidence, slopDocument, slopFile, type BucketStub } from '../fixtures/hookah'
+import { captureThrow, nativeEvidence, slopDocument, slopFile, type BucketStub } from '../fixtures/hookah'
 
 const TEST_TRUNCATED_BUCKET: BucketStub = {
   role: 'test',
@@ -50,7 +50,10 @@ const invalidExternalCases: readonly [string, unknown][] = [
 
 for (const [name, external] of invalidExternalCases) {
   test(`rejects external report with ${name}`, () => {
-    assert.throws(() => parseSlop(JSON.stringify({ ...externalBase, external }), '/w'))
+    const error = captureThrow(() => parseSlop(JSON.stringify({ ...externalBase, external }), '/w'))
+
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /unexpected/)
   })
 }
 

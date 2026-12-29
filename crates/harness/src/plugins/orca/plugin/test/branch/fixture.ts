@@ -7,7 +7,7 @@ import { slopDocument } from '../fixtures/hookah'
 export const workspaceId = 'branch-workspace'
 export const root = '/branch-workspace'
 export const focused: WorktreeRow = {
-  workspaceId, path: root, name: 'feature', branch: 'feature', overall: null, problems: 0, atMs: null,
+  workspaceId, hostId: 'local', path: root, name: 'feature', branch: 'feature', overall: null, problems: 0, atMs: null,
   running: false, statusError: null, checkError: null, projects: [], agentHooks: [],
   slop: { overall: null, changed: null }
 }
@@ -18,7 +18,7 @@ export const listing: WorktreeList = {
 }
 export const tabs = { type: 'Tabs', label: 'Sections' }
 export const branchLink = { type: 'Link', text: 'Branch diff' }
-export const request = { workspaceId, includeUncommitted: false }
+export const request = { workspaceId, hostId: 'local', includeUncommitted: false }
 export const empty: BranchResponse = { detectedBase: null, baseOverride: null, canOpen: true, report: null, error: null }
 
 export function branchFlags(rootDir: string, base: string, working = false): string[] {
@@ -51,7 +51,7 @@ export function response(base: string, path = root, working = false): BranchResp
 }
 
 function requestKey(input: BranchRequest): string {
-  return JSON.stringify([input.workspaceId, input.includeUncommitted, input.baseOverride ?? null,
+  return JSON.stringify([input.workspaceId, input.hostId ?? null, input.includeUncommitted, input.baseOverride ?? null,
     input.baseOverride === null, input.refresh === true])
 }
 
@@ -91,7 +91,7 @@ export async function mountBranch(
       refRequests.push({ workspaceId: id })
       return required(refs, id)
     },
-    'hookah.openFile': ({ workspaceId: id, ...location }) => {
+    'hookah.openFile': ({ workspaceId: id, hostId: _hostId, ...location }) => {
       opened.push({ workspaceId: id, location })
       return { error: null }
     },

@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { hookahClient, parseSlopBranch, type Exec } from '../../src/hookah'
 import { onChangedLine, parseFinding, safeLocation } from '../../src/branch/report'
 import { createBaseLookup, findWorktreeBase, openLocalFinding } from '../../src/branch/worktree'
-import { keyedExec, okResult } from '../fixtures/hookah'
+import { captureThrow, keyedExec, okResult } from '../fixtures/hookah'
 import { branchDocument, branchFlags } from './fixture'
 
 test('the branch client runs a single command and checks both remote root and comparison sides', async () => {
@@ -82,7 +82,10 @@ for (const [name, malformed] of [
   ...malformedSides
 ] as const) {
   test(`branch wire rejects ${name}`, () => {
-    assert.throws(() => parseSlopBranch(JSON.stringify(malformed), doc.root), /unexpected/)
+    const error = captureThrow(() => parseSlopBranch(JSON.stringify(malformed), doc.root))
+
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /unexpected/)
   })
 }
 

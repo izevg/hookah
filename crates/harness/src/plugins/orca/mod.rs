@@ -50,6 +50,7 @@ pub const PLUGIN_FILES: &[PluginFile] = &[
     plugin_file!("src/slop/parse.ts"),
     plugin_file!("src/worker.ts"),
     plugin_file!("src/worker/branch.ts"),
+    plugin_file!("src/worker/focus.ts"),
     plugin_file!("src/worker/launch.ts"),
     plugin_file!("src/remote/cache.ts"),
     plugin_file!("src/remote/router.ts"),

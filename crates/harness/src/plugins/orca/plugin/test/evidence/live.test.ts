@@ -45,7 +45,7 @@ const vscodeExt = mod.createRequire(import.meta.url)(
 
 async function runSlop(cwd: string, args: string[]): Promise<string> {
   const res = await exec(hookahBin!, ['slop', ...args], { cwd, timeoutMs: 30_000 })
-  assert.equal(res.code, 0, res.stderr || res.failed || 'hookah slop failed')
+  if (res.code !== 0) throw new Error(res.stderr || res.failed || `hookah slop exited with code ${res.code}`)
   return res.stdout
 }
 

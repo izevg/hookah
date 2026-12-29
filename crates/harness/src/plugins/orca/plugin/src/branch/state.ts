@@ -10,16 +10,18 @@ export const visibleFindings = atom(25)
 export type ComparisonTarget = {
   key: string
   workspaceId: string
+  hostId: string | null
 }
 
 export function comparisonTarget(worktree: Pick<WorktreeRow, 'workspaceId' | 'hostId' | 'hostLabel'>): ComparisonTarget {
   return {
     key: JSON.stringify([worktree.hostId ?? worktree.hostLabel ?? 'local', worktree.workspaceId]),
-    workspaceId: worktree.workspaceId
+    workspaceId: worktree.workspaceId,
+    hostId: worktree.hostId ?? null
   }
 }
 
-type Options = Partial<Omit<BranchRequest, 'workspaceId'>>
+type Options = Partial<Omit<BranchRequest, 'workspaceId' | 'hostId'>>
 type RefreshBucket = {
   globalStale: boolean
   globalConsumed: ReadonlySet<string>
@@ -33,6 +35,7 @@ type PendingRefresh = {
 export type Comparison = {
   key: string
   workspaceId: string
+  hostId: string | null
   session: number
   includeUncommitted: boolean
   busy: boolean
@@ -143,7 +146,7 @@ function startComparison(target: ComparisonTarget, previous: Comparison | null, 
     session: ++nextSession, includeUncommitted: false, draft: '', draftDirty: false, response: null
   }
   return {
-    ...state, key: target.key, workspaceId: target.workspaceId,
+    ...state, key: target.key, workspaceId: target.workspaceId, hostId: target.hostId,
     includeUncommitted: options?.includeUncommitted ?? state.includeUncommitted,
     busy: true, retryOptions: null, openError: null
   }
@@ -220,7 +223,7 @@ async function runComparison(
   set(comparison, pending)
   set(visibleFindings, 25)
   const response = await requestComparison({
-    ...resolved, workspaceId: target.workspaceId, includeUncommitted: pending.includeUncommitted
+    ...resolved, workspaceId: target.workspaceId, hostId: target.hostId, includeUncommitted: pending.includeUncommitted
   })
   if (id === latest && finishComparison(pending, response, resolved) && branchVisible()) {
     await runComparison(target, undefined, true)
@@ -243,7 +246,9 @@ export function retryBranch(target: ComparisonTarget): Promise<void> {
 
 export async function openFinding(target: ComparisonTarget, location: FindingLocation): Promise<void> {
   const id = latest
-  const result = await plugin.request('hookah.openFile', { ...location, workspaceId: target.workspaceId }).catch((error: unknown) => ({
+  const result = await plugin.request('hookah.openFile', {
+    ...location, workspaceId: target.workspaceId, hostId: target.hostId
+  }).catch((error: unknown) => ({
     error: error instanceof Error ? error.message : String(error)
   }))
   const state = read(comparison)

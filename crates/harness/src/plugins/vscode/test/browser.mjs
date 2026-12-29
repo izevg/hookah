@@ -60,11 +60,45 @@ function sendStatic(res, kind, body, status = 200) {
   res.end(body);
 }
 
-export async function closeServer(server) {
-  const closed = new Promise((resolve, reject) => {
-    server.close(error => (error ? reject(error) : resolve()));
+const serverSockets = new WeakMap();
+
+function trackServerSockets(server) {
+  let sockets = serverSockets.get(server);
+  if (sockets) return sockets;
+  sockets = new Set();
+  serverSockets.set(server, sockets);
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
   });
-  const dropConnections = Promise.resolve().then(() => server.closeAllConnections?.());
+  return sockets;
+}
+
+function destroyTrackedSockets(server) {
+  const sockets = serverSockets.get(server);
+  if (!sockets) return;
+  for (const socket of sockets) socket.destroy();
+}
+
+export async function closeServer(server, timeoutMs = 2000) {
+  let timer = null;
+  const closed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      destroyTrackedSockets(server);
+      reject(new Error('Timed out waiting for HTTP server close.'));
+    }, timeoutMs);
+    server.close(error => {
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+  const dropConnections = Promise.resolve()
+    .then(() => server.closeAllConnections?.())
+    .catch(error => {
+      destroyTrackedSockets(server);
+      throw error;
+    });
   const results = await Promise.allSettled([closed, dropConnections]);
   const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
   const failure = combineErrors(failures, 'HTTP server close failed');
@@ -83,11 +117,14 @@ function createLoadWaiter(browser, timeoutMs) {
     if (settled) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let done = false;
+      let offDisconnect = () => {};
       const finish = (callback, value) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
-        offDisconnect();
+        const unsubscribe = offDisconnect;
+        offDisconnect = () => {};
+        unsubscribe();
         callback(value);
       };
       resolveWait = () => finish(resolve);
@@ -96,7 +133,9 @@ function createLoadWaiter(browser, timeoutMs) {
         () => rejectWait(new Error('Timed out waiting for Page.loadEventFired.')),
         timeoutMs,
       );
-      const offDisconnect = browser.onDisconnect(reason => rejectWait(new Error(reason)));
+      const unsubscribe = browser.onDisconnect(reason => rejectWait(new Error(reason)));
+      if (done) unsubscribe();
+      else offDisconnect = unsubscribe;
     });
   };
   return { markLoaded, wait };
@@ -133,6 +172,7 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
     const handler = handlers.get(`${req.method} ${req.url ?? '/'}`) ?? apiHandler;
     await handler(req, res);
   });
+  trackServerSockets(server);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address();
@@ -254,8 +294,8 @@ export async function mountDashboard(t, {
         }
       },
     });
-    onServer?.(server);
     rollbacks.push(() => closeServer(server));
+    onServer?.(server);
 
     const { browserContextId } = await send('Target.createBrowserContext', { disposeOnDetach: true });
     rollbacks.push(() => send('Target.disposeBrowserContext', { browserContextId }));

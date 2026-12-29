@@ -1,0 +1,164 @@
+use std::path::Path;
+
+use hookah_application::error::PortError;
+use hookah_domain::session::FileRole;
+use hookah_domain::slop::{AnalysisState, CloneGroup, FileSlop, SlopConfig};
+
+use super::{SourceFile, measure};
+use crate::clones::{self, Budget, Input, Interner, Source};
+use crate::evidence::{
+    CloneBucketReport, CloneBucketStatus, CloneTruncation, FileEvidence, SlopEvidence,
+};
+use crate::lexer::Language;
+
+pub(super) struct Bucket {
+    pub report: CloneBucketReport,
+    pub groups: Vec<CloneGroup>,
+    pub covered_lines: u32,
+}
+
+pub(super) fn measure_bucket<T: AsRef<str>>(
+    entries: &[SourceFile],
+    config: &SlopConfig,
+    read: &mut impl FnMut(&Path) -> Result<T, PortError>,
+    budget: &mut Budget<'_>,
+    files: &mut Vec<FileSlop>,
+    evidence: &mut SlopEvidence,
+) -> Option<Bucket> {
+    let head = entries.first()?;
+    let enabled = config.rules.duplication && head.language != Language::Ui;
+    let first_file = files.len();
+    let mut interner = Interner::default();
+    let mut sources = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut failure = if enabled {
+        budget
+            .reserve_peers(entries.iter().map(|entry| entry.path.as_os_str().len()))
+            .err()
+    } else {
+        None
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        let collect = enabled && failure.is_none();
+        let (file, local, source) = match read(&entry.path) {
+            Ok(text) => measure(
+                entry,
+                text.as_ref(),
+                config,
+                collect.then_some((&mut interner, &mut *budget)),
+            ),
+            Err(error) => unreadable(entry, error),
+        };
+        match source {
+            Some(Ok(source)) => sources.push((index, source)),
+            Some(Err(reason)) => failure = Some(reason),
+            None if collect => unavailable.push(index),
+            None => {}
+        }
+        evidence.files.insert(entry.path.clone(), local);
+        files.push(file);
+    }
+    if head.language == Language::Ui {
+        return None;
+    }
+    let report = CloneBucketReport {
+        role: if head.is_test {
+            FileRole::Test
+        } else {
+            FileRole::Source
+        },
+        language: head.language,
+        peers: entries.iter().map(|entry| entry.path.clone()).collect(),
+        unavailable_peers: unavailable,
+        status: CloneBucketStatus::Disabled,
+        clone_search_truncated: false,
+        coverage: None,
+        pairs: Vec::new(),
+    };
+    let mut bucket = Bucket {
+        report,
+        groups: Vec::new(),
+        covered_lines: 0,
+    };
+    if enabled {
+        let result = failure.map_or_else(
+            || {
+                let inputs: Vec<_> = sources
+                    .iter()
+                    .map(|(peer, source)| Input {
+                        path: &entries[*peer].path,
+                        source,
+                    })
+                    .collect();
+                clones::find(&inputs, &config.thresholds, budget)
+            },
+            Err,
+        );
+        match result {
+            Ok(result) => bucket.publish(result, &sources, &mut files[first_file..]),
+            Err(reason) => bucket.truncate(reason),
+        }
+    }
+    Some(bucket)
+}
+
+type FileMeasurement = (
+    FileSlop,
+    FileEvidence,
+    Option<Result<Source, CloneTruncation>>,
+);
+
+fn unreadable(entry: &SourceFile, error: PortError) -> FileMeasurement {
+    (
+        FileSlop {
+            path: entry.path.clone(),
+            is_test: entry.is_test,
+            state: AnalysisState::Incomplete(error.to_string()),
+            ..FileSlop::default()
+        },
+        FileEvidence {
+            structure_incomplete: true,
+            ..FileEvidence::default()
+        },
+        None,
+    )
+}
+
+impl Bucket {
+    fn truncate(&mut self, reason: CloneTruncation) {
+        self.report.status = CloneBucketStatus::Truncated(reason);
+        self.report.clone_search_truncated = true;
+    }
+
+    fn publish(
+        &mut self,
+        result: clones::Clones,
+        sources: &[(usize, Source)],
+        files: &mut [FileSlop],
+    ) {
+        self.report.status = if self.report.unavailable_peers.is_empty() {
+            CloneBucketStatus::Complete
+        } else {
+            CloneBucketStatus::IncompletePeer
+        };
+        if let Some(reason) = result.display_truncation {
+            self.truncate(reason);
+        }
+        let mut coverage = vec![None; files.len()];
+        for ((peer, _), counts) in sources.iter().zip(result.coverage) {
+            let lines = u32::try_from(counts.union.code_lines).unwrap_or(u32::MAX);
+            files[*peer].duplicated_lines = lines;
+            self.covered_lines = self.covered_lines.saturating_add(lines);
+            coverage[*peer] = Some(counts);
+        }
+        self.report.coverage = Some(coverage);
+        self.report.pairs = result.pairs;
+        for pair in &mut self.report.pairs {
+            pair.left.peer = sources[pair.left.peer].0;
+            pair.right.peer = sources[pair.right.peer].0;
+        }
+        if self.report.status == CloneBucketStatus::Complete {
+            self.groups = result.groups;
+        }
+    }
+}

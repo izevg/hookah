@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use crate::evidence::{BodyShape, HandlerSite, body_shape, placeholders, python_handler};
 use hookah_domain::slop::FunctionMetrics;
 
 use super::{
@@ -19,23 +22,43 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
     let lambda_ends = lambda_ends(tokens, pairs);
     let mut active: Vec<Frame> = Vec::new();
     let mut controls: Vec<usize> = Vec::new();
+    let mut depth_controls: Vec<usize> = Vec::new();
+    let mut protected_suites = BTreeSet::new();
+    let mut abstract_indent = None;
     let mut result = Structure::default();
 
     for (index, statement) in statements.iter().enumerate() {
         while active.last().is_some_and(|frame| frame.until <= index) {
             if let Some(frame) = active.pop() {
                 controls.truncate(frame.control_base);
+                depth_controls.truncate(frame.depth_base);
             }
         }
         let base = active.last().map_or(0, |frame| frame.control_base);
         while controls[base..].last().is_some_and(|&end| end <= index) {
             controls.pop();
         }
+        let depth_base = active.last().map_or(0, |frame| frame.depth_base);
+        while depth_controls[depth_base..]
+            .last()
+            .is_some_and(|&end| end <= index)
+        {
+            depth_controls.pop();
+        }
         let head = statement.start + usize::from(is(tokens, statement.start, "async"));
         let label = tokens[head..statement.end]
             .first()
             .map_or("", |token| token.text);
         let mut start = statement.start;
+        let decorator = is(tokens, head, "@");
+        let abstract_method = abstract_indent == Some(statement.indent);
+        if !decorator || !abstract_method {
+            abstract_indent = None;
+        }
+        if decorator && abstract_decorator(&tokens[head + 1..statement.end]) {
+            abstract_indent = Some(statement.indent);
+        }
+        let protected = protected_suites.remove(&(index, statement.indent));
         if label == "def"
             && let Some(colon) = statement.colon
         {
@@ -49,35 +72,58 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
                     function: result.functions.len(),
                     until: statement.suite_end,
                     control_base: controls.len(),
+                    depth_base: depth_controls.len(),
                 });
                 result.functions.push(function);
+                result.add_profile();
                 start = body_start;
+                if !abstract_method {
+                    let end = statements[statement.suite_end - 1].end;
+                    if let Some(site) =
+                        placeholders::sole_body(&tokens[body_start..end], Language::Python)
+                    {
+                        result.placeholders.push(site);
+                    }
+                }
             }
         } else if label == "except"
+            && protected
             && let Some(colon) = statement.colon
         {
             let end = statements[statement.suite_end - 1].end;
-            let mut body = &tokens[colon + 1..end];
-            if body.last().is_some_and(|t| t.is(";")) {
-                body = &body[..body.len() - 1];
-            }
-            if body.len() == 1 && matches!(body[0].text, "pass" | "...") {
+            let (breadth, binding) = python_handler(&tokens[head + 1..colon]);
+            let shape = body_shape(&tokens[colon + 1..end], Language::Python, binding);
+            result.handlers.push(HandlerSite {
+                line: tokens[head].line,
+                breadth,
+                body: shape,
+            });
+            if shape == BodyShape::ExplicitNoop {
                 result.swallowed.push(SwallowedError {
                     line: tokens[head].line,
                     message: "Exception handler ignores the error",
                 });
             }
         }
+        if statement.colon.is_some() && (label == "try" || (label == "except" && protected)) {
+            protected_suites.insert((statement.suite_end, statement.indent));
+        }
 
+        let depth_body = statement.colon.filter(|_| profile_control(label));
         measure_statement(
             lexed,
             pairs,
             &lambda_ends,
             statement,
             start,
-            active.last(),
+            active
+                .last()
+                .map(|frame| (frame, depth_controls.len() - frame.depth_base, depth_body)),
             &mut result,
         );
+        if depth_body.is_some() && statement.suite_end > index + 1 {
+            depth_controls.push(statement.suite_end);
+        }
         if let Some(frame) = active.last()
             && statement.colon.is_some()
             && matches!(
@@ -94,13 +140,39 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
     result
 }
 
+fn profile_control(label: &str) -> bool {
+    matches!(
+        label,
+        "if" | "elif"
+            | "else"
+            | "for"
+            | "while"
+            | "match"
+            | "case"
+            | "try"
+            | "except"
+            | "finally"
+            | "with"
+    )
+}
+
+fn abstract_decorator(tokens: &[Token<'_>]) -> bool {
+    tokens.last().is_some_and(|name| {
+        matches!(
+            name.text,
+            "abstractmethod" | "abstractclassmethod" | "abstractstaticmethod" | "abstractproperty"
+        )
+    }) && (tokens.len() == 1
+        || matches!(tokens, [module, dot, _] if module.is("abc") && dot.is(".")))
+}
+
 fn measure_statement(
     lexed: &Lexed<'_>,
     pairs: &Delimiters,
     lambda_ends: &[usize],
     statement: &Statement,
     start: usize,
-    outer: Option<&Frame>,
+    outer: Option<(&Frame, usize, Option<usize>)>,
     result: &mut Structure,
 ) {
     let tokens = &lexed.tokens;
@@ -119,15 +191,17 @@ fn measure_statement(
             });
             lambdas.push((result.functions.len(), body, end));
             result.functions.push(function);
+            result.add_profile();
         }
         if let Some(&(function, body, _)) = lambdas.last() {
             if at >= body && decision(tokens, at, start, None) {
-                result.functions[function].cc += 1;
+                result.record_decision(function, 0, tokens[at].text);
             }
-        } else if let Some(frame) = outer
+        } else if let Some((frame, depth, body)) = outer
             && decision(tokens, at, statement.start, statement.colon)
         {
-            result.functions[frame.function].cc += 1;
+            let depth = depth + usize::from(body.is_some_and(|colon| at > colon));
+            result.record_decision(frame.function, depth, tokens[at].text);
         }
     }
 }
@@ -148,6 +222,7 @@ struct Frame {
     function: usize,
     until: usize,
     control_base: usize,
+    depth_base: usize,
 }
 
 fn statements(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Statement> {

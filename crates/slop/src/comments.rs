@@ -1,18 +1,16 @@
-use std::path::Path;
+use hookah_domain::slop::SlopThresholds;
 
-use hookah_domain::finding::Finding;
-use hookah_domain::slop::{SlopThresholds, warning};
+use crate::evidence::{CommentEvidence, CommentRegion, CommentSpan, CommentTag};
 
 use super::lexer::{Comment, Lexed};
 use super::structure::{FunctionBody, Structure};
 
-pub(super) fn findings(
-    path: &Path,
+pub(super) fn scan(
     lexed: &Lexed<'_>,
     structure: &Structure,
     thresholds: &SlopThresholds,
-) -> Vec<Finding> {
-    let mut findings = Vec::new();
+) -> CommentEvidence {
+    let mut evidence = CommentEvidence::default();
     let license_end = license_header(lexed);
     let mut scopes = Vec::new();
     let mut bodies = structure.bodies.iter().enumerate().peekable();
@@ -54,49 +52,40 @@ pub(super) fn findings(
         let next = lexed.comments.get(index + 1);
 
         let checks = [
-            (
-                banner(text),
-                "slop/comment-banner",
-                "Decorative comment banner",
-            ),
-            (
-                emoji(text),
-                "slop/comment-emoji",
-                "Decorative emoji in comment",
-            ),
+            (banner(text), CommentTag::Banner),
+            (emoji(text), CommentTag::Emoji),
             (
                 narration(text, comment, previous, next),
-                "slop/comment-narration",
-                "Comment narrates a sequence of code steps",
+                CommentTag::Narration,
             ),
-            (
-                end_marker(text),
-                "slop/comment-end-marker",
-                "Comment repeats a block boundary",
-            ),
-            (
-                empty_label(text),
-                "slop/comment-empty-label",
-                "Comment labels code without adding information",
-            ),
-            (
-                vague_todo(text),
-                "slop/comment-vague-todo",
-                "Vague comment placeholder",
-            ),
+            (end_marker(text), CommentTag::EndMarker),
+            (empty_label(text), CommentTag::EmptyLabel),
+            (vague_todo(text), CommentTag::VagueTodo),
             (
                 obvious(text, comment, lexed, next_token),
-                "slop/comment-obvious",
-                "Comment repeats the following statement",
+                CommentTag::Obvious,
             ),
         ];
-        for (matched, rule, message) in checks {
-            if matched {
-                findings.push(warning(path, comment.line, rule, message));
-            }
+        let tags: Vec<_> = checks
+            .into_iter()
+            .filter_map(|(matched, tag)| matched.then_some(tag))
+            .collect();
+        if !tags.is_empty() {
+            evidence.spans.push(CommentSpan {
+                bytes: comment.start_byte..comment.start_byte + comment.text.len(),
+                line: comment.line,
+                tags,
+                advisory_only: true,
+            });
         }
         if let Some(&scope) = scopes.last() {
-            statistics[scope].record(comment, lexed, next_token, thresholds, path, &mut findings);
+            statistics[scope].record(
+                comment,
+                lexed,
+                next_token,
+                thresholds,
+                &mut evidence.regions,
+            );
         }
     }
     for (index, stats) in statistics.into_iter().enumerate() {
@@ -111,15 +100,34 @@ pub(super) fn findings(
                 && u64::from(stats.lines) * 100
                     > u64::from(thresholds.max_comment_ratio_pct) * u64::from(sloc))
         {
-            findings.push(warning(
-                path,
-                first.min(end_line),
-                "slop/comment-density",
-                "Function has excessive inline commentary",
-            ));
+            evidence.regions.push(CommentRegion {
+                start_line: first.min(end_line),
+                end_line,
+                tag: CommentTag::Density,
+                advisory_only: true,
+            });
         }
     }
-    findings
+    evidence.spans = unique_spans(evidence.spans);
+    evidence
+}
+
+pub(super) fn unique_spans(mut spans: Vec<CommentSpan>) -> Vec<CommentSpan> {
+    spans.sort_unstable_by_key(|span| (span.bytes.start, span.bytes.end));
+    let mut unique: Vec<CommentSpan> = Vec::new();
+    for span in spans {
+        if let Some(last) = unique.last_mut()
+            && span.bytes.start < last.bytes.end
+        {
+            last.bytes.end = last.bytes.end.max(span.bytes.end);
+            last.tags.extend(span.tags);
+            last.tags.sort_unstable();
+            last.tags.dedup();
+        } else {
+            unique.push(span);
+        }
+    }
+    unique
 }
 
 #[derive(Default)]
@@ -129,6 +137,7 @@ struct CommentStats {
     first: Option<u32>,
     block: u32,
     block_start: u32,
+    block_alert: Option<usize>,
     alternating: u32,
     alternating_max: u32,
     alternating_line: u32,
@@ -141,8 +150,7 @@ impl CommentStats {
         lexed: &Lexed<'_>,
         next_token: usize,
         thresholds: &SlopThresholds,
-        path: &Path,
-        findings: &mut Vec<Finding>,
+        regions: &mut Vec<CommentRegion>,
     ) {
         self.first.get_or_insert(comment.line);
         self.lines += (comment.end_line + 1).saturating_sub(comment.line.max(self.last + 1));
@@ -150,21 +158,26 @@ impl CommentStats {
         let before = self.block;
         if comment.trailing {
             self.block = 0;
+            self.block_alert = None;
         } else if self.block > 0 && comment.line == self.last + 1 {
             self.block += block_size;
         } else {
             self.block = block_size;
             self.block_start = comment.line;
+            self.block_alert = None;
         }
         let crossed_limit = self.block > thresholds.max_inline_comment_block
             && (before <= thresholds.max_inline_comment_block || comment.line == self.block_start);
         if crossed_limit {
-            findings.push(warning(
-                path,
-                self.block_start,
-                "slop/comment-over-explained",
-                "Function has a long inline comment block",
-            ));
+            self.block_alert = Some(regions.len());
+            regions.push(CommentRegion {
+                start_line: self.block_start,
+                end_line: comment.end_line,
+                tag: CommentTag::LongBlock,
+                advisory_only: true,
+            });
+        } else if let Some(region) = self.block_alert {
+            regions[region].end_line = comment.end_line;
         }
         self.last = self.last.max(comment.end_line);
 
@@ -516,18 +529,53 @@ mod tests {
         structure::extract,
     };
 
+    #[test]
+    fn overlapping_spans_merge_transitively_without_joining_touching_comments() {
+        let span = |bytes, tag| CommentSpan {
+            bytes,
+            line: 1,
+            tags: vec![tag],
+            advisory_only: true,
+        };
+        let observations = vec![
+            span(8..13, CommentTag::Emoji),
+            span(13..19, CommentTag::VagueTodo),
+            span(6..9, CommentTag::Emoji),
+            span(4..7, CommentTag::Banner),
+        ];
+
+        let report = unique_spans(observations);
+
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].bytes, 4..13);
+        assert_eq!(report[0].tags, [CommentTag::Banner, CommentTag::Emoji]);
+        assert_eq!(report[1], span(13..19, CommentTag::VagueTodo));
+    }
+
     fn rules(source: &str, language: Language) -> Vec<String> {
         let lexed = lex(source, language);
         let structure = extract(&lexed, language);
-        findings(
-            Path::new("sample"),
-            &lexed,
-            &structure,
-            &SlopThresholds::default(),
-        )
-        .into_iter()
-        .filter_map(|finding| finding.rule)
-        .collect()
+        let evidence = scan(&lexed, &structure, &SlopThresholds::default());
+        evidence
+            .spans
+            .into_iter()
+            .flat_map(|span| span.tags)
+            .chain(evidence.regions.into_iter().map(|region| region.tag))
+            .map(|tag| {
+                match tag {
+                    CommentTag::Banner => "slop/comment-banner",
+                    CommentTag::Emoji => "slop/comment-emoji",
+                    CommentTag::Narration => "slop/comment-narration",
+                    CommentTag::EndMarker => "slop/comment-end-marker",
+                    CommentTag::EmptyLabel => "slop/comment-empty-label",
+                    CommentTag::VagueTodo => "slop/comment-vague-todo",
+                    CommentTag::Obvious => "slop/comment-obvious",
+                    CommentTag::Density => "slop/comment-density",
+                    CommentTag::LongBlock => "slop/comment-over-explained",
+                }
+                .to_owned()
+            })
+            .collect()
     }
 
     #[test]
@@ -561,6 +609,7 @@ mod tests {
 
         let comment = |text, line, doc| Comment {
             text,
+            start_byte: 0,
             line,
             end_line: line,
             doc,
@@ -736,19 +785,15 @@ mod tests {
         );
         let lexed = lex(source, Language::Rust);
         let structure = extract(&lexed, Language::Rust);
-        let report = findings(
-            Path::new("sample.rs"),
-            &lexed,
-            &structure,
-            &SlopThresholds::default(),
-        );
+        let report = scan(&lexed, &structure, &SlopThresholds::default());
         assert_eq!(
             report
+                .regions
                 .iter()
-                .filter(|finding| finding.rule.as_deref() == Some("slop/comment-density"))
-                .map(|finding| finding.location.line)
+                .filter(|region| region.tag == CommentTag::Density)
+                .map(|region| region.start_line)
                 .collect::<Vec<_>>(),
-            [Some(3)]
+            [3]
         );
     }
 
@@ -786,6 +831,7 @@ mod tests {
             stats.record(
                 &Comment {
                     text: "",
+                    start_byte: 0,
                     line: start,
                     end_line: end,
                     trailing,
@@ -794,7 +840,6 @@ mod tests {
                 &Lexed::default(),
                 0,
                 &thresholds,
-                Path::new("sample.rs"),
                 &mut report,
             );
             assert_eq!((stats.lines, stats.block), (total, block), "line {start}");
@@ -803,14 +848,16 @@ mod tests {
             }
         }
         assert_eq!(
-            report.iter().map(|f| f.location.line).collect::<Vec<_>>(),
-            [Some(3), Some(10), Some(15)]
+            report
+                .iter()
+                .map(|region| region.start_line)
+                .collect::<Vec<_>>(),
+            [3, 10, 15]
         );
     }
 
     #[test]
     fn alternating_count_excludes_trailing_comments_multiline_comments_and_gaps() {
-        let path = Path::new("sample.ts");
         for (source, expected) in [
             ("// a\nrun();\n// b\nrun();\n// c\nrun();\n// d\nrun();", 4),
             ("// a\nrun();\n// b\nrun();\n// c\nrun();", 3),
@@ -842,7 +889,6 @@ mod tests {
                     &lexed,
                     offset,
                     &SlopThresholds::default(),
-                    path,
                     &mut Vec::new(),
                 );
             }

@@ -1,0 +1,365 @@
+use std::collections::BTreeMap;
+
+use crate::lexer::{Language, Token};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DecisionKind {
+    Conditional,
+    Loop,
+    Arm,
+    Handler,
+    Logical,
+    ConditionalExpression,
+    Nullish,
+    OptionalAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionProfile {
+    /// Index into the accompanying legacy function measurements.
+    pub function_index: usize,
+    pub histogram: BTreeMap<(u32, DecisionKind), u64>,
+    pub event_count: u64,
+    pub load: Option<u64>,
+    pub complete: bool,
+}
+
+impl DecisionProfile {
+    pub(crate) fn new(function_index: usize) -> Self {
+        Self {
+            function_index,
+            histogram: BTreeMap::new(),
+            event_count: 0,
+            load: Some(0),
+            complete: true,
+        }
+    }
+
+    pub(crate) fn record(&mut self, depth: usize, text: &str) {
+        let Ok(depth) = u32::try_from(depth) else {
+            self.complete = false;
+            self.load = None;
+            return;
+        };
+        let kind = match text {
+            "if" | "elif" | "elseif" => DecisionKind::Conditional,
+            "for" | "foreach" | "while" | "loop" | "do" => DecisionKind::Loop,
+            "case" | "=>" => DecisionKind::Arm,
+            "catch" | "except" => DecisionKind::Handler,
+            "&&" | "||" | "&&=" | "||=" | "and" | "or" => DecisionKind::Logical,
+            "??" | "??=" => DecisionKind::Nullish,
+            "?." => DecisionKind::OptionalAccess,
+            "?" => DecisionKind::ConditionalExpression,
+            _ => {
+                self.complete = false;
+                return;
+            }
+        };
+        let count = self.histogram.entry((depth, kind)).or_default();
+        if let Some((events, bin)) = self.event_count.checked_add(1).zip(count.checked_add(1)) {
+            self.event_count = events;
+            *count = bin;
+            self.load = self
+                .load
+                .and_then(|load| load.checked_add(u64::from(depth) + 1));
+        } else {
+            self.load = None;
+        }
+        self.complete &= self.load.is_some();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerBreadth {
+    Bare,
+    Broad,
+    Specific,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyShape {
+    Empty,
+    ExplicitNoop,
+    SoleLiteralFallback,
+    Rethrow,
+    LogOnly,
+    Other,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandlerSite {
+    pub line: u32,
+    pub breadth: HandlerBreadth,
+    pub body: BodyShape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceholderKind {
+    RustTodo,
+    RustUnimplemented,
+    PythonNotImplemented,
+    UnsupportedOperation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaceholderSite {
+    pub line: u32,
+    pub start_byte: usize,
+    pub kind: PlaceholderKind,
+}
+
+pub(crate) fn brace_handler<'a>(
+    head: &[Token<'a>],
+    language: Language,
+) -> (HandlerBreadth, Option<&'a str>) {
+    let [open, inner @ .., close] = head else {
+        return (
+            if head.is_empty() && language == Language::Node {
+                HandlerBreadth::Bare
+            } else {
+                HandlerBreadth::Unknown
+            },
+            None,
+        );
+    };
+    if !open.is("(") || !close.is(")") {
+        return (HandlerBreadth::Unknown, None);
+    }
+    match (language, inner) {
+        (Language::Node, [binding]) if binding.ident() => {
+            (HandlerBreadth::Broad, Some(binding.text))
+        }
+        (Language::Node, [binding, colon, annotation]) if binding.ident() && colon.is(":") => (
+            if annotation.is("any") || annotation.is("unknown") {
+                HandlerBreadth::Broad
+            } else {
+                HandlerBreadth::Unknown
+            },
+            Some(binding.text),
+        ),
+        (Language::Java | Language::Php, [.., binding])
+            if binding.ident() && (language != Language::Php || binding.text.starts_with('$')) =>
+        {
+            let types = &inner[..inner.len() - 1];
+            (typed_breadth(types, language), Some(binding.text))
+        }
+        (Language::Php, _) => (typed_breadth(inner, language), None),
+        _ => (HandlerBreadth::Unknown, None),
+    }
+}
+
+fn typed_breadth(types: &[Token<'_>], language: Language) -> HandlerBreadth {
+    let separator = if language == Language::Java {
+        "."
+    } else {
+        "\\"
+    };
+    let broad = |part: &[Token<'_>]| match (language, part) {
+        (Language::Java, [kind]) => matches!(kind.text, "Throwable" | "Exception"),
+        (Language::Java, [java, a, lang, b, kind]) => {
+            java.is("java")
+                && a.is(".")
+                && lang.is("lang")
+                && b.is(".")
+                && matches!(kind.text, "Throwable" | "Exception")
+        }
+        (Language::Php, [kind]) => matches!(
+            kind.text.to_ascii_lowercase().as_str(),
+            "throwable" | "exception"
+        ),
+        (Language::Php, [slash, kind]) if slash.is("\\") => {
+            matches!(
+                kind.text.to_ascii_lowercase().as_str(),
+                "throwable" | "exception"
+            )
+        }
+        _ => false,
+    };
+    name_list_breadth(types.split(|token| token.is("|")), separator, broad)
+}
+
+fn name_list_breadth<'a>(
+    parts: impl Iterator<Item = &'a [Token<'a>]>,
+    separator: &str,
+    broad: impl Fn(&[Token<'_>]) -> bool,
+) -> HandlerBreadth {
+    let mut breadth = HandlerBreadth::Specific;
+    for part in parts {
+        let path = if separator == "\\" && part.first().is_some_and(|token| token.is(separator)) {
+            &part[1..]
+        } else {
+            part
+        };
+        if path.len() % 2 == 0
+            || !path.iter().enumerate().all(|(index, token)| {
+                if index % 2 == 0 {
+                    token.ident()
+                } else {
+                    token.is(separator)
+                }
+            })
+        {
+            return HandlerBreadth::Unknown;
+        }
+        if broad(part) {
+            breadth = HandlerBreadth::Broad;
+        }
+    }
+    breadth
+}
+
+pub(crate) fn python_handler<'a>(mut head: &[Token<'a>]) -> (HandlerBreadth, Option<&'a str>) {
+    if head.is_empty() {
+        return (HandlerBreadth::Bare, None);
+    }
+    if head.first().is_some_and(|token| token.is("*")) {
+        head = &head[1..];
+    }
+    let mut binding = None;
+    if let [types @ .., keyword, name] = head
+        && keyword.is("as")
+        && name.ident()
+    {
+        head = types;
+        binding = Some(name.text);
+    }
+    if let [open, types @ .., close] = head
+        && open.is("(")
+        && close.is(")")
+    {
+        head = types;
+    }
+    let mut parts = head.split(|token| token.is(",")).peekable();
+    // Python permits a trailing comma in an exception tuple.
+    let non_trailing = std::iter::from_fn(|| {
+        let part = parts.next()?;
+        (!part.is_empty() || parts.peek().is_some()).then_some(part)
+    });
+    let breadth = if head.is_empty() {
+        HandlerBreadth::Unknown
+    } else {
+        name_list_breadth(
+            non_trailing,
+            ".",
+            |part| matches!(part, [kind] if matches!(kind.text, "Exception" | "BaseException")),
+        )
+    };
+    (breadth, binding)
+}
+
+pub(crate) fn body_shape(
+    body: &[Token<'_>],
+    language: Language,
+    binding: Option<&str>,
+) -> BodyShape {
+    if body.is_empty() {
+        return if language == Language::Python {
+            BodyShape::Unknown
+        } else {
+            BodyShape::Empty
+        };
+    }
+    let statement = trim_semicolons(body);
+    if statement.is_empty()
+        || matches!(statement, [token] if language == Language::Python && (token.is("pass") || token.is("...")))
+    {
+        return BodyShape::ExplicitNoop;
+    }
+    if let Some((keyword, value)) = statement.split_first()
+        && word(keyword, "return", language)
+        && literal_fallback(value)
+    {
+        return BodyShape::SoleLiteralFallback;
+    }
+    if matches!(statement, [keyword] if language == Language::Python && keyword.is("raise"))
+        || matches!(statement, [keyword, name] if word(keyword, if language == Language::Python { "raise" } else { "throw" }, language)
+            && name.ident() && Some(name.text) == binding)
+    {
+        return BodyShape::Rethrow;
+    }
+    if let Some((callee, _)) = call(statement)
+        && supported_log(callee, language)
+    {
+        return BodyShape::LogOnly;
+    }
+    BodyShape::Other
+}
+
+fn literal_fallback(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [value] => value.literal(),
+        [sign, number] if sign.is("-") || sign.is("+") => {
+            number.literal()
+                && number
+                    .text
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+fn supported_log(callee: &[Token<'_>], language: Language) -> bool {
+    match (language, callee) {
+        (Language::Php, [name]) => word(name, "error_log", language),
+        (Language::Node | Language::Python | Language::Java, [receiver, dot, method])
+            if dot.is(".") =>
+        {
+            let names: &[&str] = match language {
+                Language::Node => &["console"],
+                Language::Python => &["logging", "logger"],
+                _ => &["logger", "LOG"],
+            };
+            names.contains(&receiver.text)
+                && matches!(
+                    method.text,
+                    "log"
+                        | "warn"
+                        | "warning"
+                        | "error"
+                        | "info"
+                        | "debug"
+                        | "exception"
+                        | "severe"
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn trim_semicolons<'a, 's>(tokens: &'a [Token<'s>]) -> &'a [Token<'s>] {
+    let end = tokens
+        .iter()
+        .rposition(|token| !token.is(";"))
+        .map_or(0, |last| last + 1);
+    &tokens[..end]
+}
+
+pub(crate) fn call<'a>(tokens: &'a [Token<'a>]) -> Option<(&'a [Token<'a>], &'a [Token<'a>])> {
+    let open = tokens.iter().position(|token| token.is("("))?;
+    if !tokens.last()?.is(")") || open >= tokens.len() - 1 {
+        return None;
+    }
+    let args = &tokens[open + 1..tokens.len() - 1];
+    let mut depth = 0usize;
+    for token in args {
+        if token.is("(") {
+            depth += 1;
+        } else if token.is(")") {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    (depth == 0).then_some((&tokens[..open], args))
+}
+
+pub(crate) fn word(token: &Token<'_>, text: &str, language: Language) -> bool {
+    !token.literal()
+        && if language == Language::Php {
+            token.text.eq_ignore_ascii_case(text)
+        } else {
+            token.is(text)
+        }
+}

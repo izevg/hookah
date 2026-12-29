@@ -21,6 +21,9 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
                 0
             };
             php = width != 0;
+            if php && !scanner.lexed.tokens.is_empty() {
+                scanner.lexed.clone_cuts.push(scanner.lexed.tokens.len());
+            }
             scanner.advance(open + width.max(2));
         } else if text.starts_with("?>") {
             scanner.advance(2);
@@ -217,6 +220,15 @@ fn label_byte(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_cuts_mark_only_transitions_between_actual_php_token_runs() {
+        let source = "<?php run(); ?> <?opaque ?> <?php finish(); ?>";
+
+        let result = lex(source);
+
+        assert_eq!(result.clone_cuts, [4]);
+    }
 
     #[test]
     fn php_tags_attributes_and_literals_are_lexed_independently() {

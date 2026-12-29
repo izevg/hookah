@@ -99,11 +99,14 @@ mod tests {
         fn analyze_file(
             &self,
             _: &Project,
-            _: &Path,
+            path: &Path,
             _: bool,
             _: &SlopConfig,
         ) -> Result<FileSlop, PortError> {
-            Ok(FileSlop::default())
+            Ok(FileSlop {
+                path: path.to_path_buf(),
+                ..Default::default()
+            })
         }
 
         fn analyze_project(&self, _: &Project, _: &SlopConfig) -> Result<ProjectSlop, PortError> {
@@ -115,6 +118,24 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    #[test]
+    fn default_file_evidence_analysis_delegates_to_analyze_file() {
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: hookah_domain::project::Ecosystem::Rust,
+            manifests: vec![],
+        };
+
+        let analyzed = Plain.analyze_file_evidence(
+            &project,
+            Path::new("src/file.rs"),
+            false,
+            &SlopConfig::default(),
+        );
+
+        assert!(matches!(analyzed, Ok((file, _)) if file.path == Path::new("src/file.rs")));
     }
 
     #[test]

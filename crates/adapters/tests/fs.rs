@@ -149,3 +149,109 @@ fn hash_of_missing_file_is_an_error() {
     let dir = temp_dir("hash-missing");
     assert!(FileHasher.content_hash(&dir.join("nope")).is_err());
 }
+
+fn assert_nested_fragment_does_not_shadow_root(
+    label: &str,
+    manifest: &str,
+    root_content: &str,
+    nested_content: &str,
+    source_rel: &str,
+) {
+    let root = temp_dir(label);
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(manifest), root_content).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src").join(manifest), nested_content).unwrap();
+    fs::write(root.join(source_rel), "int main() { return 0; }\n").unwrap();
+
+    let loc = FsLocator::with_home(None);
+    let found = paths(loc.manifests_above(&root.join(source_rel)).unwrap());
+
+    assert_eq!(found, vec![root.join(manifest)]);
+}
+
+#[test]
+fn cmake_fragment_without_project_does_not_shadow_root_project() {
+    assert_nested_fragment_does_not_shadow_root(
+        "cmake-fragment",
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.20)\nproject(demo)\nadd_subdirectory(src)\n",
+        "add_library(demo_lib foo.cpp)\n",
+        "src/foo.cpp",
+    );
+}
+
+#[test]
+fn meson_fragment_without_project_is_ignored_while_root_is_recognized() {
+    assert_nested_fragment_does_not_shadow_root(
+        "meson-fragment",
+        "meson.build",
+        "project('demo', 'cpp')\n",
+        "executable('app', 'main.cpp')\n",
+        "src/main.cpp",
+    );
+}
+
+#[test]
+fn hookah_toml_with_cpp_section_acts_as_standalone_manifest_only_without_stronger_cpp_manifest() {
+    let standalone = temp_dir("cpp-hookah-standalone");
+    fs::create_dir_all(standalone.join(".git")).unwrap();
+    fs::write(
+        standalone.join(".hookah.toml"),
+        "[cpp]\nbuild_dir = \"build\"\n",
+    )
+    .unwrap();
+    fs::write(standalone.join("foo.hpp"), "struct Foo {};\n").unwrap();
+
+    let with_cmake = temp_dir("cpp-hookah-with-cmake");
+    fs::create_dir_all(with_cmake.join(".git")).unwrap();
+    fs::write(with_cmake.join("CMakeLists.txt"), "project(demo)\n").unwrap();
+    fs::write(
+        with_cmake.join(".hookah.toml"),
+        "[cpp]\nbuild_dir = \"build\"\n",
+    )
+    .unwrap();
+    fs::write(with_cmake.join("foo.cpp"), "int x = 1;\n").unwrap();
+
+    let without_cpp = temp_dir("cpp-hookah-generic");
+    fs::create_dir_all(without_cpp.join(".git")).unwrap();
+    fs::write(
+        without_cpp.join(".hookah.toml"),
+        "[slop]\nmode = \"warn\"\n",
+    )
+    .unwrap();
+    fs::write(without_cpp.join("foo.cpp"), "int x = 1;\n").unwrap();
+
+    let loc = FsLocator::with_home(None);
+    let standalone_found = loc.manifests_above(&standalone.join("foo.hpp")).unwrap();
+    let with_cmake_found = loc.manifests_above(&with_cmake.join("foo.cpp")).unwrap();
+    let without_cpp_found = loc.manifests_above(&without_cpp.join("foo.cpp")).unwrap();
+
+    assert_eq!(
+        paths(standalone_found),
+        vec![standalone.join(".hookah.toml")]
+    );
+    assert_eq!(
+        paths(with_cmake_found),
+        vec![with_cmake.join("CMakeLists.txt")]
+    );
+    assert!(without_cpp_found.is_empty());
+}
+
+#[test]
+fn nested_roots_skips_generated_cpp_build_directories() {
+    let root = temp_dir("cpp-build-skip");
+    fs::create_dir_all(root.join("cmake-build-debug")).unwrap();
+    fs::write(root.join("cmake-build-debug/compile_commands.json"), "[]\n").unwrap();
+    fs::create_dir_all(root.join("CMakeFiles")).unwrap();
+    fs::write(root.join("CMakeFiles/compile_commands.json"), "[]\n").unwrap();
+    fs::create_dir_all(root.join("_deps/gtest")).unwrap();
+    fs::write(root.join("_deps/gtest/CMakeLists.txt"), "project(gtest)\n").unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/CMakeLists.txt"), "project(sub)\n").unwrap();
+
+    let loc = FsLocator::with_home(None);
+    let found = loc.nested_roots(&root, 3).unwrap();
+
+    assert_eq!(found, vec![root.join("sub")]);
+}

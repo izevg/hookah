@@ -20,14 +20,6 @@ pub(super) enum GroupedTarget {
     Dir(String),
 }
 
-const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
-    Ecosystem::Java,
-    Ecosystem::Node,
-    Ecosystem::Php,
-    Ecosystem::Python,
-    Ecosystem::Rust,
-];
-
 struct DirContext<'a> {
     ports: &'a Ports<'a>,
     root_project: &'a Project,
@@ -236,7 +228,10 @@ fn dir_target_for(project_root: &Path, abs_dir: &Path, fallback: &str) -> String
 }
 
 fn file_ecosystem(path: &Path) -> Option<Ecosystem> {
-    ALL_ECOSYSTEMS.into_iter().find(|eco| eco.can_check(path))
+    Ecosystem::ALL
+        .iter()
+        .copied()
+        .find(|eco| eco.can_check(path))
 }
 
 fn normalize_rel(rel: &Path) -> String {

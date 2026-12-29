@@ -2,13 +2,14 @@
 //!
 //! [`Ecosystems`] is the registry: it sends each [`ToolchainDetector`] call to the module of the
 //! project's ecosystem. Each module implements toolchain detection, tool-output parsing into
-//! findings, and related-test selection. Rust, Node, Python, Java, and PHP are implemented.
+//! findings, and related-test selection. Rust, Node, Python, Java, PHP, and C/C++ are registered.
 //!
 //! Rust toolchain detection goes through the detection [`cache`]: the result is kept between hook
 //! calls until one of the inputs that the Rust module declares changes.
 
 mod baseline;
 pub mod cache;
+pub mod cpp;
 pub mod external_slop;
 pub mod java;
 pub mod node;
@@ -27,10 +28,13 @@ use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{
+    CheckKind, MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+};
 
 use crate::config::env::{self, Host};
 use cache::{CacheConfig, Origin, detect_cached};
+use cpp::CppEcosystem;
 use java::JavaEcosystem;
 use node::NodeEcosystem;
 use php::PhpEcosystem;
@@ -39,6 +43,7 @@ use rust::RustEcosystem;
 
 /// Registry of all ecosystem detectors.
 pub struct Ecosystems {
+    cpp: CppEcosystem,
     java: JavaEcosystem,
     node: NodeEcosystem,
     python: PythonEcosystem,
@@ -70,6 +75,7 @@ impl Ecosystems {
     /// Creates the registry with explicit cache and host environment lookup.
     pub fn with_cache_and_host(cache: CacheConfig, host: Host) -> Self {
         Self {
+            cpp: CppEcosystem::new(),
             java: JavaEcosystem::new(),
             node: NodeEcosystem::new(),
             python: PythonEcosystem::new(),
@@ -128,14 +134,19 @@ impl Ecosystems {
         external_slop::detect(project, &external_config, &path_dirs, uv_env.as_deref())
     }
 
-    fn detect_uncached(&self, project: &Project) -> Result<Toolchain, PortError> {
-        match project.ecosystem {
-            Ecosystem::Java => self.java.detect(project),
-            Ecosystem::Rust => self.rust.detect(project),
-            Ecosystem::Node => self.node.detect(project),
-            Ecosystem::Python => self.python.detect(project),
-            Ecosystem::Php => self.php.detect(project),
+    fn detector(&self, ecosystem: Ecosystem) -> &dyn ToolchainDetector {
+        match ecosystem {
+            Ecosystem::Cpp => &self.cpp,
+            Ecosystem::Java => &self.java,
+            Ecosystem::Rust => &self.rust,
+            Ecosystem::Node => &self.node,
+            Ecosystem::Python => &self.python,
+            Ecosystem::Php => &self.php,
         }
+    }
+
+    fn detect_uncached(&self, project: &Project) -> Result<Toolchain, PortError> {
+        self.detector(project.ecosystem).detect(project)
     }
 }
 
@@ -150,13 +161,8 @@ impl ToolchainDetector for Ecosystems {
     }
 
     fn classify(&self, project: &Project, file: &Path, changed: &ChangedLines) -> FileRole {
-        match project.ecosystem {
-            Ecosystem::Java => self.java.classify(project, file, changed),
-            Ecosystem::Rust => self.rust.classify(project, file, changed),
-            Ecosystem::Node => self.node.classify(project, file, changed),
-            Ecosystem::Python => self.python.classify(project, file, changed),
-            Ecosystem::Php => self.php.classify(project, file, changed),
-        }
+        self.detector(project.ecosystem)
+            .classify(project, file, changed)
     }
 
     fn select_mutants(
@@ -165,24 +171,8 @@ impl ToolchainDetector for Ecosystems {
         changed_tests: &[PathBuf],
         changed_sources: &[PathBuf],
     ) -> MutationSelection {
-        match project.ecosystem {
-            Ecosystem::Java => self
-                .java
-                .select_mutants(project, changed_tests, changed_sources),
-            Ecosystem::Rust => self
-                .rust
-                .select_mutants(project, changed_tests, changed_sources),
-            Ecosystem::Node => self
-                .node
-                .select_mutants(project, changed_tests, changed_sources),
-            Ecosystem::Php => self
-                .php
-                .select_mutants(project, changed_tests, changed_sources),
-            Ecosystem::Python => {
-                self.python
-                    .select_mutants(project, changed_tests, changed_sources)
-            }
-        }
+        self.detector(project.ecosystem)
+            .select_mutants(project, changed_tests, changed_sources)
     }
 
     fn select_tests(
@@ -190,13 +180,8 @@ impl ToolchainDetector for Ecosystems {
         project: &Project,
         changed: &[PathBuf],
     ) -> Result<TestSelection, PortError> {
-        match project.ecosystem {
-            Ecosystem::Java => self.java.select_tests(project, changed),
-            Ecosystem::Rust => self.rust.select_tests(project, changed),
-            Ecosystem::Node => self.node.select_tests(project, changed),
-            Ecosystem::Python => self.python.select_tests(project, changed),
-            Ecosystem::Php => self.php.select_tests(project, changed),
-        }
+        self.detector(project.ecosystem)
+            .select_tests(project, changed)
     }
 
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
@@ -204,11 +189,29 @@ impl ToolchainDetector for Ecosystems {
     }
 
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
-        match project.ecosystem {
-            Ecosystem::Node => self.node.specialize(project, tool, targets),
-            Ecosystem::Php => self.php.specialize(project, tool, targets),
-            Ecosystem::Java | Ecosystem::Rust | Ecosystem::Python => vec![tool.clone()],
-        }
+        self.detector(project.ecosystem)
+            .specialize(project, tool, targets)
+    }
+
+    fn prepare_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<TestPreparation, PortError> {
+        self.detector(project.ecosystem)
+            .prepare_tests(project, tool, targets)
+    }
+
+    fn finalize_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        inspect_outputs: &[ProcessOutput],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.detector(project.ecosystem)
+            .finalize_tests(project, tool, targets, inspect_outputs)
     }
 
     fn parse(
@@ -220,13 +223,8 @@ impl ToolchainDetector for Ecosystems {
         if tool.kind == CheckKind::Slop && external_slop::is_external_tool(&tool.name) {
             return external_slop::parse(project, tool, output);
         }
-        match project.ecosystem {
-            Ecosystem::Java => self.java.parse(project, tool, output),
-            Ecosystem::Rust => self.rust.parse(project, tool, output),
-            Ecosystem::Node => self.node.parse(project, tool, output),
-            Ecosystem::Python => self.python.parse(project, tool, output),
-            Ecosystem::Php => self.php.parse(project, tool, output),
-        }
+        self.detector(project.ecosystem)
+            .parse(project, tool, output)
     }
 }
 
@@ -254,14 +252,8 @@ mod tests {
             command: CommandSpec::new("x", vec![], "/r", Duration::from_secs(1)),
         };
         let reg = Ecosystems::from_env();
-        for ecosystem in [
-            Ecosystem::Java,
-            Ecosystem::Rust,
-            Ecosystem::Node,
-            Ecosystem::Python,
-            Ecosystem::Php,
-        ] {
-            let out = reg.specialize(&project(ecosystem), &tool, &["a".into()]);
+        for ecosystem in Ecosystem::ALL {
+            let out = reg.specialize(&project(*ecosystem), &tool, &["a".into()]);
             assert_eq!(out, std::slice::from_ref(&tool), "{ecosystem:?}");
         }
     }
@@ -408,5 +400,29 @@ mod tests {
         let result = reg.parse(&proj, &tool, &out);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cpp_prepare_tests_and_finalize_tests_delegate_through_registry() {
+        use hookah_domain::toolchain::{CheckKind, CommandSpec};
+        use std::time::Duration;
+
+        let reg = Ecosystems::from_env();
+        let proj = project(Ecosystem::Cpp);
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+        };
+
+        let prep = reg
+            .prepare_tests(&proj, &tool, &["Foo.Case".into()])
+            .unwrap();
+        let finalized = reg
+            .finalize_tests(&proj, &tool, &["Foo.Case".into()], &[])
+            .unwrap();
+
+        assert_eq!(prep, TestPreparation::Direct);
+        assert_eq!(finalized, vec![tool]);
     }
 }

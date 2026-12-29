@@ -11,14 +11,6 @@ use hookah_domain::toolchain::CheckKind;
 
 use super::super::request::{RunLog, StopRequest};
 
-const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
-    Ecosystem::Java,
-    Ecosystem::Node,
-    Ecosystem::Php,
-    Ecosystem::Python,
-    Ecosystem::Rust,
-];
-
 pub(crate) struct ManifestlessEval {
     pub evaluated: bool,
     pub policy: CheckPolicy,
@@ -27,7 +19,7 @@ pub(crate) struct ManifestlessEval {
 }
 
 pub(crate) fn is_supported_source(file: &Path) -> bool {
-    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
+    Ecosystem::ALL.iter().any(|eco| eco.can_check(file))
 }
 
 pub(crate) fn evaluate_manifestless(
@@ -91,5 +83,23 @@ pub(crate) fn merge_policy(target: &mut CheckPolicy, next: CheckPolicy) {
         if !target.finding_waivers.contains(&waiver) {
             target.finding_waivers.push(waiver);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_supported_source_recognizes_cpp_files() {
+        let supported = (
+            is_supported_source(Path::new("src/main.cpp")),
+            is_supported_source(Path::new("include/api.hpp")),
+            is_supported_source(Path::new("src/util.c")),
+            is_supported_source(Path::new("include/util.h")),
+            is_supported_source(Path::new("README.md")),
+        );
+
+        assert_eq!(supported, (true, true, true, true, false));
     }
 }

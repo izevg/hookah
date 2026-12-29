@@ -279,6 +279,7 @@ impl RunLog {
 
     /// Runs `tool` on `targets` for `phase`, then parses its output. The detector may turn the
     /// tool into several commands, or none. Every error becomes a failure entry and check record.
+    /// Returns whether at least one specialized command executed.
     pub fn run_tool(
         &mut self,
         ports: &Ports<'_>,
@@ -286,14 +287,45 @@ impl RunLog {
         phase: Phase,
         tool: &Tool,
         targets: &[String],
-    ) {
+    ) -> bool {
         let scoped = tool.for_phase(phase);
-        for tool in &ports.detector.specialize(project, &scoped, targets) {
-            let started = Instant::now();
-            let result = ports.runner.run(&tool.command, targets);
-            let duration_ms = elapsed_ms(started);
-            self.record_tool_result(ports, project, tool, targets, duration_ms, result);
+        let specialized = ports.detector.specialize(project, &scoped, targets);
+        for tool in &specialized {
+            self.run_tool_direct(ports, project, tool, targets);
         }
+        !specialized.is_empty()
+    }
+
+    /// Runs one already-specialized `tool` on `targets` without calling `specialize` again.
+    pub fn run_tool_direct(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) {
+        let started = Instant::now();
+        let result = ports.runner.run(&tool.command, targets);
+        let duration_ms = elapsed_ms(started);
+        self.record_tool_result(ports, project, tool, targets, duration_ms, result);
+    }
+
+    /// Records a timed-out or errored check with its duration, scope, and failure reason.
+    pub fn record_problem(
+        &mut self,
+        kind: CheckKind,
+        tool: impl Into<String>,
+        status: CheckStatus,
+        duration_ms: u64,
+        scope: Vec<String>,
+        reason: String,
+    ) {
+        self.fail(reason.clone());
+        let rec = CheckRecord::new(&self.project_display, kind, tool, status)
+            .with_duration_ms(duration_ms)
+            .with_scope(scope)
+            .with_reason(reason);
+        self.push_check(rec);
     }
 
     /// Runs external sloppiness tools for `ctx.phase` when enabled by `config`.
@@ -457,12 +489,7 @@ impl RunLog {
         scope: Vec<String>,
         reason: String,
     ) {
-        self.fail(reason.clone());
-        let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
-            .with_duration_ms(duration_ms)
-            .with_scope(scope)
-            .with_reason(reason);
-        self.push_check(rec);
+        self.record_problem(tool.kind, &tool.name, status, duration_ms, scope, reason);
     }
 
     /// Records the execution outcome of the native slop analyzer.
@@ -648,7 +675,7 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn prefixed_error(tool_name: &str, message: &str) -> String {
+pub(crate) fn prefixed_error(tool_name: &str, message: &str) -> String {
     if message.starts_with(&format!("{tool_name} "))
         || message.starts_with(&format!("{tool_name}:"))
     {

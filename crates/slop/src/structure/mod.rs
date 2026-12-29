@@ -31,7 +31,9 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language) -> Structure {
     let pairs = Delimiters::new(&lexed.tokens);
     let mut structure = match language {
         Language::Python => python::extract(lexed, &pairs),
-        Language::Ui => return Structure::default(),
+        // C/C++ uses lexical metrics only in 0.9.0 (no tree-sitter parser yet), so skip heuristic
+        // brace-function extraction to avoid mis-parsing templates, constructors, or #ifdef blocks.
+        Language::Ui | Language::Cpp => return Structure::default(),
         _ => brace::extract(lexed, language, &pairs),
     };
     structure.incomplete |= pairs.incomplete;

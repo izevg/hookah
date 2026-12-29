@@ -307,16 +307,8 @@ impl<'a> CheckEdit<'a> {
     }
 }
 
-const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
-    Ecosystem::Java,
-    Ecosystem::Node,
-    Ecosystem::Php,
-    Ecosystem::Python,
-    Ecosystem::Rust,
-];
-
 fn is_supported_source(file: &Path) -> bool {
-    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
+    Ecosystem::ALL.iter().any(|eco| eco.can_check(file))
 }
 
 fn collect_edit_slop_findings(

@@ -34,6 +34,7 @@ use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
 use super::stop::policy::{evaluate_manifestless, is_supported_source, merge_policy};
+use super::stop::preparation::run_prepared_test_tool;
 use super::stop::slop::{StopSlopInput, run_slop};
 use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
@@ -397,13 +398,17 @@ impl<'a> CheckSession<'a> {
         let (found_before, failed_before) = (log.findings.len(), log.failure_count());
         let mut ran = false;
         for tool in toolchain.of_kind(kind) {
-            ran = true;
-            log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+            if kind == CheckKind::Test {
+                ran |= run_prepared_test_tool(&self.ports, project, tool, targets, log);
+            } else {
+                ran |= log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+            }
         }
+        let degraded = log.failure_count() > failed_before;
         let errors = log.findings[found_before..]
             .iter()
             .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
-        TestRun::observe(ran, errors, log.failure_count() > failed_before)
+        TestRun::observe(ran || degraded, errors, degraded)
     }
 
     /// Records a clean stop pass for the root project when nothing changed, and clears stale

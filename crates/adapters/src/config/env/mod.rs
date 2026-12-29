@@ -30,6 +30,7 @@ use std::time::Instant;
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
 
+use crate::config::cpp::{CppSection, CppSetting};
 pub use policy::{POLICY_MODE_VAR, PolicySetting};
 pub use runner::ProjectEnvRunner;
 
@@ -184,6 +185,8 @@ pub struct ProjectEnv {
     pub slop: SlopSetting,
     /// The effective verification policy settings.
     pub policy: PolicySetting,
+    /// The effective C/C++ settings.
+    pub cpp: CppSetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
 }
@@ -247,6 +250,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                 parsed.models,
                 parsed.slop,
                 parsed.policy,
+                parsed.cpp,
                 parsed.env,
             );
         }
@@ -264,6 +268,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         out.slop.apply(parsed.slop, &user_text, &mut out.warnings);
         out.policy
             .apply(parsed.policy, &user_text, &mut out.warnings);
+        out.cpp.apply(parsed.cpp, &user_text, &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
@@ -273,6 +278,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                     section.models,
                     section.slop,
                     section.policy,
+                    section.cpp,
                     section.env,
                 );
             }
@@ -280,6 +286,9 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
     }
     for (source, section) in acc.slop_layers {
         out.slop.apply(section, &source, &mut out.warnings);
+    }
+    for (source, section) in acc.cpp_layers {
+        out.cpp.apply(section, &source, &mut out.warnings);
     }
     policy::finalize(
         &mut out.policy,
@@ -297,6 +306,7 @@ struct LayerAccum {
     env_layers: Vec<(String, BTreeMap<String, String>)>,
     slop_layers: Vec<(String, file::SlopSection)>,
     policy_layers: Vec<(String, file::PolicySection)>,
+    cpp_layers: Vec<(String, CppSection)>,
     user_models: Option<ModelSetting>,
     models: Option<ModelSetting>,
 }
@@ -308,6 +318,7 @@ impl LayerAccum {
         models: Option<Vec<String>>,
         slop: file::SlopSection,
         policy: file::PolicySection,
+        cpp: CppSection,
         env: BTreeMap<String, String>,
     ) {
         if let Some(list) = models {
@@ -318,6 +329,7 @@ impl LayerAccum {
         }
         self.slop_layers.push((source.clone(), slop));
         self.policy_layers.push((source.clone(), policy));
+        self.cpp_layers.push((source.clone(), cpp));
         self.env_layers.push((source, env));
     }
 }

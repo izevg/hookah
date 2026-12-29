@@ -180,6 +180,7 @@ fn project_clones(
     let mut total = 0_u32;
     let token_budget_exhausted = clones::token_budget_exhausted();
     for language in [
+        Language::Cpp,
         Language::Rust,
         Language::Node,
         Language::Python,

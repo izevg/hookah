@@ -171,6 +171,7 @@ fn discover(root: &Path, config: &SlopConfig) -> Result<Vec<SourceFile>, PortErr
 
 fn walkable(name: &str) -> bool {
     !name.starts_with('.')
+        && !name.starts_with("cmake-build-")
         && !matches!(
             name,
             "node_modules"
@@ -182,6 +183,8 @@ fn walkable(name: &str) -> bool {
                 | "venv"
                 | "__pycache__"
                 | "vendor"
+                | "CMakeFiles"
+                | "_deps"
         )
 }
 
@@ -217,6 +220,7 @@ fn is_test(path: &Path, language: Language) -> bool {
         return true;
     }
     match language {
+        Language::Cpp => is_cpp_test(name, stem, dirs),
         Language::Node => stem.ends_with(".test") || stem.ends_with(".spec"),
         Language::Python => name.starts_with("test_") || stem.ends_with("_test"),
         Language::Rust => stem.ends_with("_test"),
@@ -234,6 +238,15 @@ fn is_test(path: &Path, language: Language) -> bool {
         }
         Language::Ui => false,
     }
+}
+
+fn is_cpp_test(name: &str, stem: &str, dirs: &Path) -> bool {
+    stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || name.starts_with("test_")
+        || stem.ends_with("Test")
+        || stem.ends_with("Tests")
+        || dirs.iter().any(|part| part == "test")
 }
 
 #[cfg(test)]
@@ -399,6 +412,55 @@ mod tests {
             assert!(is_test(Path::new(name), language), "{name}");
         }
         assert!(!is_test(Path::new("style.css"), Language::Ui));
+    }
+
+    #[test]
+    fn cpp_test_filenames_and_directories_are_classified_consistently() {
+        let recognized = (
+            is_test(Path::new("src/foo_test.cpp"), Language::Cpp),
+            is_test(Path::new("src/foo_tests.cc"), Language::Cpp),
+            is_test(Path::new("src/test_foo.c"), Language::Cpp),
+            is_test(Path::new("src/FooTest.cxx"), Language::Cpp),
+            is_test(Path::new("src/FooTests.hpp"), Language::Cpp),
+            is_test(Path::new("tests/helper.cpp"), Language::Cpp),
+            is_test(Path::new("pkg/test/helper.c"), Language::Cpp),
+        );
+        let production = (
+            is_test(Path::new("src/foo.cpp"), Language::Cpp),
+            is_test(Path::new("include/foo.hpp"), Language::Cpp),
+            is_test(Path::new("src/contest.cpp"), Language::Cpp),
+        );
+
+        assert_eq!(recognized, (true, true, true, true, true, true, true));
+        assert_eq!(production, (false, false, false));
+    }
+
+    #[test]
+    fn cpp_file_analysis_measures_sloc_and_comments_without_bogus_functions() {
+        let source = concat!(
+            "template <typename T>\n",
+            "struct Box {\n",
+            "    Box() : value{0} {}\n",
+            "    ~Box() = default;\n",
+            "    auto get() const noexcept -> T { return value; }\n",
+            "    T value;\n",
+            "};\n",
+            "// trailing comment\n",
+        );
+
+        let report = analyze::file(
+            Path::new("include/box.hpp"),
+            false,
+            Language::Cpp,
+            source,
+            &SlopConfig::default(),
+        );
+
+        assert_eq!(report.state, AnalysisState::Complete);
+        assert_eq!(report.sloc, 7);
+        assert_eq!(report.comment_lines, 1);
+        assert!(report.functions.is_empty());
+        assert!(report.findings.is_empty());
     }
 
     #[test]

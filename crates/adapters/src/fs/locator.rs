@@ -90,7 +90,7 @@ impl ProjectLocator for FsLocator {
 }
 
 /// Directory names never searched for nested projects: dependencies, build output, caches.
-const SKIPPED: [&str; 7] = [
+const SKIPPED: [&str; 9] = [
     "node_modules",
     "target",
     "venv",
@@ -98,10 +98,12 @@ const SKIPPED: [&str; 7] = [
     "build",
     "__pycache__",
     "vendor",
+    "CMakeFiles",
+    "_deps",
 ];
 
-/// The subdirectories of `dir` worth searching, sorted by name; hidden ones and `SKIPPED` are
-/// left out, and so are symlinks (they could loop).
+/// The subdirectories of `dir` worth searching, sorted by name; hidden ones, `SKIPPED`, and
+/// generated C++ build directories (`cmake-build-*`) are left out, and so are symlinks.
 fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -112,7 +114,9 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            !name.starts_with('.') && !SKIPPED.contains(&name.as_ref())
+            !name.starts_with('.')
+                && !name.starts_with("cmake-build-")
+                && !SKIPPED.contains(&name.as_ref())
         })
         .map(|e| e.path())
         .collect();

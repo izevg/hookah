@@ -85,6 +85,7 @@ impl Lexed<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Language {
+    Cpp,
     Node,
     Python,
     Rust,
@@ -96,6 +97,9 @@ pub(crate) enum Language {
 impl Language {
     pub fn from_extension(extension: &str) -> Option<Self> {
         match extension {
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "ipp" | "tpp" | "inl" => {
+                Some(Self::Cpp)
+            }
             "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(Self::Node),
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
@@ -112,82 +116,105 @@ const NODE: u8 = 1;
 const PYTHON: u8 = 2;
 const RUST: u8 = 4;
 const JAVA: u8 = 8;
+const CPP: u8 = 16;
 const NODE_RUST_JAVA: u8 = NODE + RUST + JAVA;
+const NODE_RUST_JAVA_CPP: u8 = NODE_RUST_JAVA + CPP;
 const NODE_PYTHON_RUST: u8 = NODE + PYTHON + RUST;
 const NODE_PYTHON_JAVA: u8 = NODE + PYTHON + JAVA;
+const NODE_PYTHON_JAVA_CPP: u8 = NODE_PYTHON_JAVA + CPP;
 const NODE_JAVA: u8 = NODE + JAVA;
+const NODE_JAVA_CPP: u8 = NODE_JAVA + CPP;
 const ALL_CODE_LANGUAGES: u8 = NODE + PYTHON + RUST + JAVA;
+const ALL_WITH_CPP: u8 = ALL_CODE_LANGUAGES + CPP;
 const RUST_JAVA: u8 = RUST + JAVA;
 const NODE_PYTHON: u8 = NODE + PYTHON;
 const NODE_RUST: u8 = NODE + RUST;
+const NODE_CPP: u8 = NODE + CPP;
+const RUST_CPP: u8 = RUST + CPP;
+const JAVA_CPP: u8 = JAVA + CPP;
 const PYTHON_RUST: u8 = PYTHON + RUST;
 
 const KEYWORDS: &[(&str, u8)] = &[
     ("Self", RUST),
     ("abstract", NODE_RUST_JAVA),
+    ("alignas", CPP),
+    ("alignof", CPP),
     ("and", PYTHON),
     ("any", NODE),
     ("as", NODE_PYTHON_RUST),
     ("assert", NODE_PYTHON_JAVA),
     ("asserts", NODE),
     ("async", NODE_PYTHON_RUST),
+    ("auto", CPP),
     ("await", NODE_PYTHON_RUST),
     ("become", RUST),
     ("bigint", NODE),
+    ("bool", CPP),
     ("boolean", NODE_JAVA),
     ("box", RUST),
-    ("break", ALL_CODE_LANGUAGES),
+    ("break", ALL_WITH_CPP),
     ("byte", JAVA),
-    ("case", NODE_PYTHON_JAVA),
-    ("catch", NODE_JAVA),
-    ("char", JAVA),
-    ("class", NODE_PYTHON_JAVA),
-    ("const", NODE_RUST_JAVA),
+    ("case", NODE_PYTHON_JAVA_CPP),
+    ("catch", NODE_JAVA_CPP),
+    ("char", JAVA_CPP),
+    ("class", NODE_PYTHON_JAVA_CPP),
+    ("co_await", CPP),
+    ("co_return", CPP),
+    ("co_yield", CPP),
+    ("concept", CPP),
+    ("const", NODE_RUST_JAVA_CPP),
+    ("consteval", CPP),
+    ("constexpr", CPP),
+    ("constinit", CPP),
     ("constructor", NODE),
-    ("continue", ALL_CODE_LANGUAGES),
+    ("continue", ALL_WITH_CPP),
     ("crate", RUST),
     ("debugger", NODE),
     ("declare", NODE),
+    ("decltype", CPP),
     ("def", PYTHON),
-    ("default", NODE_JAVA),
+    ("default", NODE_JAVA_CPP),
     ("del", PYTHON),
-    ("delete", NODE),
-    ("do", NODE_RUST_JAVA),
-    ("double", JAVA),
+    ("delete", NODE_CPP),
+    ("do", NODE_RUST_JAVA_CPP),
+    ("double", JAVA_CPP),
     ("dyn", RUST),
     ("elif", PYTHON),
-    ("else", ALL_CODE_LANGUAGES),
-    ("enum", NODE_RUST_JAVA),
+    ("else", ALL_WITH_CPP),
+    ("enum", NODE_RUST_JAVA_CPP),
     ("except", PYTHON),
-    ("export", NODE),
+    ("explicit", CPP),
+    ("export", NODE_CPP),
     ("exports", JAVA),
     ("extends", NODE_JAVA),
-    ("extern", RUST),
+    ("extern", RUST_CPP),
     ("final", RUST_JAVA),
     ("finally", NODE_PYTHON_JAVA),
-    ("float", JAVA),
+    ("float", JAVA_CPP),
     ("fn", RUST),
-    ("for", ALL_CODE_LANGUAGES),
+    ("for", ALL_WITH_CPP),
+    ("friend", CPP),
     ("from", NODE_PYTHON),
     ("function", NODE),
     ("gen", RUST),
     ("get", NODE),
     ("global", NODE_PYTHON),
-    ("goto", JAVA),
-    ("if", ALL_CODE_LANGUAGES),
+    ("goto", JAVA_CPP),
+    ("if", ALL_WITH_CPP),
     ("impl", RUST),
     ("implements", NODE_JAVA),
     ("import", NODE_PYTHON_JAVA),
     ("in", NODE_PYTHON_RUST),
     ("infer", NODE),
+    ("inline", CPP),
     ("instanceof", NODE_JAVA),
-    ("int", JAVA),
+    ("int", JAVA_CPP),
     ("interface", NODE_JAVA),
     ("is", NODE_PYTHON),
     ("keyof", NODE),
     ("lambda", PYTHON),
     ("let", NODE_RUST),
-    ("long", JAVA),
+    ("long", JAVA_CPP),
     ("loop", RUST),
     ("macro", RUST),
     ("match", PYTHON_RUST),
@@ -195,10 +222,12 @@ const KEYWORDS: &[(&str, u8)] = &[
     ("module", NODE_JAVA),
     ("move", RUST),
     ("mut", RUST),
-    ("namespace", NODE),
+    ("mutable", CPP),
+    ("namespace", NODE_CPP),
     ("native", JAVA),
     ("never", NODE),
-    ("new", NODE_JAVA),
+    ("new", NODE_JAVA_CPP),
+    ("noexcept", CPP),
     ("non", JAVA),
     ("nonlocal", PYTHON),
     ("not", PYTHON),
@@ -207,6 +236,7 @@ const KEYWORDS: &[(&str, u8)] = &[
     ("of", NODE),
     ("open", JAVA),
     ("opens", JAVA),
+    ("operator", CPP),
     ("or", PYTHON),
     ("out", NODE),
     ("override", NODE_RUST),
@@ -214,63 +244,73 @@ const KEYWORDS: &[(&str, u8)] = &[
     ("pass", PYTHON),
     ("permits", JAVA),
     ("priv", RUST),
-    ("private", NODE_JAVA),
-    ("protected", NODE_JAVA),
+    ("private", NODE_JAVA_CPP),
+    ("protected", NODE_JAVA_CPP),
     ("provides", JAVA),
     ("pub", RUST),
-    ("public", NODE_JAVA),
+    ("public", NODE_JAVA_CPP),
     ("raise", PYTHON),
     ("readonly", NODE),
     ("record", JAVA),
     ("ref", RUST),
+    ("register", CPP),
     ("require", NODE),
-    ("requires", JAVA),
-    ("return", ALL_CODE_LANGUAGES),
+    ("requires", JAVA_CPP),
+    ("return", ALL_WITH_CPP),
     ("satisfies", NODE),
     ("sealed", JAVA),
     ("self", RUST),
     ("set", NODE),
-    ("short", JAVA),
-    ("static", NODE_RUST_JAVA),
+    ("short", JAVA_CPP),
+    ("signed", CPP),
+    ("sizeof", CPP),
+    ("static", NODE_RUST_JAVA_CPP),
     ("strictfp", JAVA),
     ("string", NODE),
-    ("struct", RUST),
+    ("struct", RUST_CPP),
     ("super", NODE_RUST_JAVA),
-    ("switch", NODE_JAVA),
+    ("switch", NODE_JAVA_CPP),
     ("symbol", NODE),
     ("synchronized", JAVA),
-    ("this", NODE_JAVA),
-    ("throw", NODE_JAVA),
+    ("template", CPP),
+    ("this", NODE_JAVA_CPP),
+    ("thread_local", CPP),
+    ("throw", NODE_JAVA_CPP),
     ("throws", JAVA),
     ("to", JAVA),
     ("trait", RUST),
     ("transient", JAVA),
     ("transitive", JAVA),
-    ("try", ALL_CODE_LANGUAGES),
+    ("try", ALL_WITH_CPP),
     ("type", NODE_PYTHON_RUST),
+    ("typedef", CPP),
+    ("typeid", CPP),
+    ("typename", CPP),
     ("typeof", NODE_RUST),
     ("undefined", NODE),
-    ("union", RUST),
+    ("union", RUST_CPP),
     ("unique", NODE),
     ("unknown", NODE),
     ("unsafe", RUST),
+    ("unsigned", CPP),
     ("unsized", RUST),
     ("use", RUST),
     ("uses", JAVA),
-    ("using", NODE),
+    ("using", NODE_CPP),
     ("var", NODE_JAVA),
-    ("virtual", RUST),
-    ("void", NODE_JAVA),
-    ("volatile", JAVA),
+    ("virtual", RUST_CPP),
+    ("void", NODE_JAVA_CPP),
+    ("volatile", JAVA_CPP),
     ("when", JAVA),
     ("where", RUST),
-    ("while", ALL_CODE_LANGUAGES),
+    ("while", ALL_WITH_CPP),
     ("with", NODE_PYTHON_JAVA),
     ("yield", ALL_CODE_LANGUAGES),
 ];
 
 pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
     let language_mask = match language {
+        Language::Cpp => CPP,
         Language::Node => NODE,
         Language::Python => PYTHON,
         Language::Rust => RUST,
@@ -278,7 +318,8 @@ pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
         Language::Php | Language::Ui => 0,
     };
     match (language, word) {
-        (Language::Node | Language::Java, "true" | "false" | "null")
+        (Language::Cpp, "true" | "false" | "nullptr" | "NULL")
+        | (Language::Node | Language::Java, "true" | "false" | "null")
         | (Language::Rust, "true" | "false")
         | (Language::Python, "True" | "False" | "None") => return TokenClass::LITERAL,
         _ => {}
@@ -386,6 +427,7 @@ mod tests {
     #[test]
     fn extensions_select_the_language() {
         for (extensions, language) in [
+            ("c h cc cpp cxx hh hpp hxx ipp tpp inl", Language::Cpp),
             ("ts tsx js jsx mts cts mjs cjs", Language::Node),
             ("py", Language::Python),
             ("rs", Language::Rust),
@@ -450,6 +492,18 @@ mod tests {
                     "transitive try uses var void volatile when while with yield"
                 ),
             ),
+            (
+                Language::Cpp,
+                concat!(
+                    "alignas alignof auto bool break case catch char class co_await co_return ",
+                    "co_yield concept const consteval constexpr constinit continue decltype ",
+                    "default delete do double else enum explicit export extern float for friend ",
+                    "goto if inline int long mutable namespace new noexcept operator private ",
+                    "protected public register requires return short signed sizeof static struct ",
+                    "switch template this thread_local throw try typedef typeid typename union ",
+                    "unsigned using virtual void volatile while"
+                ),
+            ),
             (Language::Ui, ""),
         ];
         for (language, expected) in keywords {
@@ -494,8 +548,11 @@ mod tests {
         }
         assert_ne!(tokens[0].clone_code(), tokens[2].clone_code());
         assert_ne!(tokens[6].clone_code(), tokens[7].clone_code());
-        assert_eq!(word_class(Language::Rust, "Self"), TokenClass(16));
-        assert_eq!(word_class(Language::Java, "yield"), TokenClass(159));
+        assert_eq!(word_class(Language::Rust, "Self"), TokenClass::keyword(0));
+        assert_eq!(
+            word_class(Language::Java, "yield"),
+            TokenClass::keyword(KEYWORDS.len() - 1)
+        );
         assert!(!tokens[6].ident());
         assert!(tokens[6].is("if"));
         let codes = tokens[8..]
@@ -517,6 +574,11 @@ mod tests {
         assert_eq!(word_class(Language::Rust, "true"), TokenClass::LITERAL);
         assert_eq!(word_class(Language::Rust, "null"), TokenClass::IDENT);
         assert_eq!(word_class(Language::Java, "false"), TokenClass::LITERAL);
+        assert_eq!(word_class(Language::Cpp, "true"), TokenClass::LITERAL);
+        assert_eq!(word_class(Language::Cpp, "false"), TokenClass::LITERAL);
+        assert_eq!(word_class(Language::Cpp, "nullptr"), TokenClass::LITERAL);
+        assert_eq!(word_class(Language::Cpp, "NULL"), TokenClass::LITERAL);
+        assert_eq!(word_class(Language::Cpp, "null"), TokenClass::IDENT);
     }
 
     #[test]

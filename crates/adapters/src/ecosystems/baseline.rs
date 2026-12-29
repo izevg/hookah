@@ -17,6 +17,9 @@
 //!   project when invoked without file targets; import-linter reads its contracts from the config
 //!   file. All three get no targets.
 
+//! - C/C++: single-file TU tools (`clang-tidy`, `clang`) must never receive `.`; returns empty
+//!   until bounded TU baseline support is implemented.
+
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::Tool;
 
@@ -27,15 +30,18 @@ use super::python::detect::{IMPORT_LINTER, MYPY, TY};
 pub fn targets(project: &Project, tool: &Tool) -> Vec<String> {
     let whole = vec![".".to_string()];
     match project.ecosystem {
-        Ecosystem::Python if tool.name == MYPY || tool.name == TY || tool.name == IMPORT_LINTER => {
-            vec![]
-        }
+        Ecosystem::Python if is_python_whole_project_tool(&tool.name) => vec![],
         Ecosystem::Node if tool.name == DEPCRUISE && project.root.join("src").is_dir() => {
             vec!["src".to_string()]
         }
+        Ecosystem::Cpp => vec![],
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
         Ecosystem::Java | Ecosystem::Rust | Ecosystem::Node | Ecosystem::Python => whole,
     }
+}
+
+fn is_python_whole_project_tool(name: &str) -> bool {
+    name == MYPY || name == TY || name == IMPORT_LINTER
 }
 
 #[cfg(test)]
@@ -101,5 +107,16 @@ mod tests {
         let p = project(&dir, Ecosystem::Python);
         assert_eq!(targets(&p, &depcruise), ["."]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpp_tools_never_receive_project_root_dot_as_baseline_target() {
+        let p = project("/r".as_ref(), Ecosystem::Cpp);
+
+        let tidy_targets = targets(&p, &tool("clang-tidy", CheckKind::Lint));
+        let clang_targets = targets(&p, &tool("clang", CheckKind::Typecheck));
+
+        assert!(tidy_targets.is_empty());
+        assert!(clang_targets.is_empty());
     }
 }

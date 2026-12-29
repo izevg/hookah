@@ -12,7 +12,7 @@ use crate::verdict::CheckStatus;
 pub enum ExternalSlopEngine {
     /// `pyscn` for Python projects.
     Pyscn,
-    /// `polyscan` for TypeScript/JavaScript, Rust, and Java projects.
+    /// `polyscan` for C++, TypeScript/JavaScript, Rust, and Java projects.
     Polyscan,
 }
 
@@ -40,7 +40,7 @@ impl ExternalSlopEngine {
             Self::Pyscn => ecosystem == Ecosystem::Python,
             Self::Polyscan => matches!(
                 ecosystem,
-                Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java
+                Ecosystem::Cpp | Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java
             ),
         }
     }
@@ -49,7 +49,9 @@ impl ExternalSlopEngine {
     pub fn for_ecosystem(ecosystem: Ecosystem) -> Option<Self> {
         match ecosystem {
             Ecosystem::Python => Some(Self::Pyscn),
-            Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java => Some(Self::Polyscan),
+            Ecosystem::Cpp | Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java => {
+                Some(Self::Polyscan)
+            }
             Ecosystem::Php => None,
         }
     }
@@ -63,8 +65,8 @@ impl ExternalSlopEngine {
         let exts: &[&str] = match self {
             Self::Pyscn => &["py", "pyi"],
             Self::Polyscan => &[
-                "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "java", "go", "c", "cc", "cpp",
-                "cxx", "h", "hpp",
+                "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "java", "go", "cc", "cpp", "cxx",
+                "h", "hh", "hpp", "hxx", "ipp", "inl",
             ],
         };
         exts.contains(&ext.as_str())
@@ -201,6 +203,7 @@ mod tests {
     #[test]
     fn engine_ecosystem_mapping_matches_supported_languages() {
         let mapped = (
+            ExternalSlopEngine::for_ecosystem(Ecosystem::Cpp),
             ExternalSlopEngine::for_ecosystem(Ecosystem::Python),
             ExternalSlopEngine::for_ecosystem(Ecosystem::Node),
             ExternalSlopEngine::for_ecosystem(Ecosystem::Rust),
@@ -211,6 +214,7 @@ mod tests {
         assert_eq!(
             mapped,
             (
+                Some(ExternalSlopEngine::Polyscan),
                 Some(ExternalSlopEngine::Pyscn),
                 Some(ExternalSlopEngine::Polyscan),
                 Some(ExternalSlopEngine::Polyscan),
@@ -224,12 +228,14 @@ mod tests {
     fn engine_supports_reflects_target_ecosystems() {
         let support = (
             ExternalSlopEngine::Pyscn.supports(Ecosystem::Python),
+            ExternalSlopEngine::Pyscn.supports(Ecosystem::Cpp),
             ExternalSlopEngine::Pyscn.supports(Ecosystem::Rust),
+            ExternalSlopEngine::Polyscan.supports(Ecosystem::Cpp),
             ExternalSlopEngine::Polyscan.supports(Ecosystem::Node),
             ExternalSlopEngine::Polyscan.supports(Ecosystem::Python),
         );
 
-        assert_eq!(support, (true, false, true, false));
+        assert_eq!(support, (true, false, false, true, true, false));
     }
 
     #[test]
@@ -246,6 +252,31 @@ mod tests {
         );
 
         assert_eq!(support, (true, true, false, true, true, true, false, false));
+    }
+
+    #[test]
+    fn polyscan_supports_upstream_cpp_extensions_and_excludes_c_and_tpp() {
+        let supported = (
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.cpp")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.cc")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.cxx")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.hpp")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.hh")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.hxx")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.h")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.ipp")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.inl")),
+        );
+        let excluded = (
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("src/a.c")),
+            ExternalSlopEngine::Polyscan.supports_file(Path::new("include/a.tpp")),
+        );
+
+        assert_eq!(
+            supported,
+            (true, true, true, true, true, true, true, true, true)
+        );
+        assert_eq!(excluded, (false, false));
     }
 
     #[test]

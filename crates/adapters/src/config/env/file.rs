@@ -36,6 +36,9 @@ pub struct ConfigFile {
     /// Source writes through the shell are reported by default.
     #[serde(default)]
     pub shell_guard: ShellGuardSection,
+    /// Typed C/C++ toolchain and test mapping settings (`[cpp]`).
+    #[serde(default)]
+    pub cpp: crate::config::cpp::CppSection,
 }
 
 /// Per-layer setting for the shell advisory.
@@ -69,6 +72,9 @@ pub struct ProjectSection {
     /// Verification policy overrides for matching projects (`[project.policy]`).
     #[serde(default)]
     pub policy: PolicySection,
+    /// Typed C/C++ overrides for matching projects (`[project.cpp]`).
+    #[serde(default)]
+    pub cpp: crate::config::cpp::CppSection,
 }
 
 /// Verification policy settings provided by one config layer.

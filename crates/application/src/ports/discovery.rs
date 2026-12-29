@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Manifest, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{
+    MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+};
 
 use super::execution::ProcessOutput;
 use crate::error::PortError;
@@ -109,6 +111,33 @@ pub trait ToolchainDetector {
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
         let _ = (project, targets);
         vec![tool.clone()]
+    }
+
+    /// Prepares how a test `tool` runs for selected `targets`. Default: [`TestPreparation::Direct`],
+    /// which executes through [`ToolchainDetector::specialize`]. Ecosystems that must build and
+    /// inspect fresh test registrations before running return [`TestPreparation::Ordered`].
+    fn prepare_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<TestPreparation, PortError> {
+        let _ = (project, tool, targets);
+        Ok(TestPreparation::Direct)
+    }
+
+    /// Produces the final test commands after an [`TestPreparation::Ordered`] barrier succeeds.
+    /// `inspect_outputs` contains the captured outputs of the inspection commands in order.
+    /// Default delegates to [`ToolchainDetector::specialize`].
+    fn finalize_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        inspect_outputs: &[ProcessOutput],
+    ) -> Result<Vec<Tool>, PortError> {
+        let _ = inspect_outputs;
+        Ok(self.specialize(project, tool, targets))
     }
 
     /// Turns the output of `tool` into findings whose paths are relative to the project root.
@@ -226,5 +255,45 @@ mod tests {
         assert_eq!(result.tools(), &[slop_tool]);
         assert_eq!(result.missing(), &[slop_missing]);
         assert_eq!(result.notes(), &[slop_note]);
+    }
+
+    #[test]
+    fn prepare_tests_defaults_to_direct() {
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+        };
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+
+        let prep = Plain::default()
+            .prepare_tests(&project, &tool, &["Foo.Case".into()])
+            .unwrap();
+
+        assert_eq!(prep, TestPreparation::Direct);
+    }
+
+    #[test]
+    fn finalize_tests_defaults_to_specialize() {
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+        };
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+
+        let finalized = Plain::default()
+            .finalize_tests(&project, &tool, &["Foo.Case".into()], &[])
+            .unwrap();
+
+        assert_eq!(finalized, vec![tool]);
     }
 }

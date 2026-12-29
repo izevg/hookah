@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { flush, mountDashboard } from './dom.mjs';
+import { mountDashboard } from './browser.mjs';
 
 const emptyRole = (files = 0, measured = files) => ({
   files, measured_files: measured, structural_excess: 0, over_limit_entities: 0,
@@ -82,8 +82,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-test('shared dashboard keeps the previous saved override when Git rejects a submitted ref', async () => {
-  const storage = new Map();
+test('shared dashboard keeps the previous saved override when Git rejects a submitted ref', async t => {
   const special = 'release/a+b&c#d';
   const encodedSpecial = encodeURIComponent(special);
   const routes = new Map([
@@ -93,30 +92,26 @@ test('shared dashboard keeps the previous saved override when Git rejects a subm
     ['GET /api/slop/branch?base=main..HEAD&include_uncommitted=false', { ok: false, status: 400, body: { error: 'Cannot resolve base ref main..HEAD' } }],
   ]);
 
-  const first = mountDashboard({ routes, storage });
-  await flush();
-  first.buttonByText('Branch diff').click();
-  await flush();
-  const baseInput = first.doc.getElementById('base-ref');
-  baseInput.value = special;
-  baseInput.dispatchEvent({ type: 'input' });
-  first.doc.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
-  await flush();
-  const savedAfterSuccess = storage.get('hookah.branchBase:/repo');
-  const nextInput = first.doc.getElementById('base-ref');
-  nextInput.value = 'main..HEAD';
-  nextInput.dispatchEvent({ type: 'input' });
-  first.doc.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
-  await flush();
-  const draftAfterReject = first.doc.getElementById('base-ref').value;
-  const savedAfterReject = storage.get('hookah.branchBase:/repo');
-  const resetVisible = Boolean(first.doc.getElementById('reset-branch'));
+  const first = await mountDashboard(t, { routes });
+  await first.clickButton('Branch diff');
+  await first.waitFor("Boolean(document.querySelector('.branch-ref'))");
+  await first.setInput('#base-ref', special);
+  await first.submit();
+  await first.waitFor(`document.querySelector('.branch-ref')?.textContent.includes(${JSON.stringify(special)})`);
+  const savedAfterSuccess = await first.storageGet('hookah.branchBase:/repo');
 
-  const reloaded = mountDashboard({ routes, storage });
-  await flush();
-  reloaded.buttonByText('Branch').click();
-  await flush();
-  const reloadedInput = reloaded.doc.getElementById('base-ref').value;
+  await first.setInput('#base-ref', 'main..HEAD');
+  await first.submit();
+  await first.waitFor("Boolean(document.getElementById('retry-branch'))");
+  const draftAfterReject = await first.value('#base-ref');
+  const savedAfterReject = await first.storageGet('hookah.branchBase:/repo');
+  const resetVisible = await first.exists('#reset-branch');
+  const persisted = await first.storageSnapshot();
+
+  const reloaded = await mountDashboard(t, { routes, storage: persisted });
+  await reloaded.clickButton('Branch');
+  await reloaded.waitFor(`document.querySelector('.branch-ref')?.textContent.includes(${JSON.stringify(special)})`);
+  const reloadedInput = await reloaded.value('#base-ref');
   const reloadedRequests = reloaded.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
   assert.equal(savedAfterSuccess, special);
@@ -129,7 +124,7 @@ test('shared dashboard keeps the previous saved override when Git rejects a subm
   ]);
 });
 
-test('shared dashboard Reset explicitly clears the saved override and restores detected base', async () => {
+test('shared dashboard Reset explicitly clears the saved override and restores detected base', async t => {
   const storage = new Map([['hookah.branchBase:/repo', 'stack']]);
   const routes = new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
@@ -137,14 +132,13 @@ test('shared dashboard Reset explicitly clears the saved override and restores d
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main' }) }],
   ]);
 
-  const app = mountDashboard({ routes, storage });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  app.doc.getElementById('reset-branch').click();
-  await flush();
-  const savedValue = storage.get('hookah.branchBase:/repo');
-  const inputValue = app.doc.getElementById('base-ref').value;
+  const app = await mountDashboard(t, { routes, storage });
+  await app.clickButton('Branch diff');
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('stack')");
+  await app.click('#reset-branch');
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('main')");
+  const savedValue = await app.storageGet('hookah.branchBase:/repo');
+  const inputValue = await app.value('#base-ref');
   const branchCalls = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
   assert.equal(savedValue, '');
@@ -155,7 +149,7 @@ test('shared dashboard Reset explicitly clears the saved override and restores d
   ]);
 });
 
-test('hidden Refresh invalidates Branch and drains once on return, and hookah:refresh refreshes visible Branch', async () => {
+test('hidden Refresh invalidates Branch and drains once on return, and hookah:refresh refreshes visible Branch', async t => {
   const workingRoute = 'GET /api/slop/branch?base=main&include_uncommitted=true';
   const routes = new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
@@ -163,31 +157,28 @@ test('hidden Refresh invalidates Branch and drains once on return, and hookah:re
     [workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 2 }) }],
   ]);
 
-  const app = mountDashboard({ routes, editor: true });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  const checkbox = app.doc.getElementById('include-uncommitted');
-  checkbox.checked = true;
-  checkbox.dispatchEvent({ type: 'change' });
-  app.doc.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
-  await flush();
-  const initialCounts = app.doc.querySelector('.branch-counts').textContent;
+  const app = await mountDashboard(t, { routes, editor: true });
+  await app.clickButton('Branch diff');
+  await app.waitFor("Boolean(document.getElementById('include-uncommitted'))");
+  await app.setChecked('#include-uncommitted', true);
+  await app.submit();
+  await app.waitFor("document.querySelector('.branch-counts')?.textContent.includes('2 after') && document.getElementById('include-uncommitted')?.checked");
+  const initialCounts = await app.text('.branch-counts');
 
-  app.tab('setup');
+  await app.tab('setup');
   routes.set(workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 3 }) });
-  app.doc.getElementById('refresh').click();
-  await flush();
+  await app.click('#refresh');
+  await app.settle();
   const requestsWhileHidden = app.requests.filter(({ path }) => path.includes('include_uncommitted=true')).length;
 
-  app.tab('slop');
-  await flush();
-  const countsAfterReturn = app.doc.querySelector('.branch-counts').textContent;
+  await app.tab('slop');
+  await app.waitFor("document.querySelector('.branch-counts')?.textContent.includes('3 after')");
+  const countsAfterReturn = await app.text('.branch-counts');
 
   routes.set(workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 4 }) });
-  app.deliver({ type: 'hookah:refresh' });
-  await flush();
-  const countsAfterEditorRefresh = app.doc.querySelector('.branch-counts').textContent;
+  await app.deliver({ type: 'hookah:refresh' });
+  await app.waitFor("document.querySelector('.branch-counts')?.textContent.includes('4 after')");
+  const countsAfterEditorRefresh = await app.text('.branch-counts');
   const workingCalls = app.requests.filter(({ path }) => path.includes('include_uncommitted=true'));
 
   assert.match(initialCounts, /2 after/);
@@ -201,24 +192,21 @@ test('hidden Refresh invalidates Branch and drains once on return, and hookah:re
   ]);
 });
 
-test('Refresh updates automatic base ref while preserving a dirty draft', async () => {
+test('Refresh updates automatic base ref while preserving a dirty draft', async t => {
   const routes = new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main' }) }],
     ['GET /api/slop/branch?base=origin%2Fmain&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'origin/main' }) }],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  const baseInput = app.doc.getElementById('base-ref');
-  baseInput.value = 'typed-draft';
-  baseInput.dispatchEvent({ type: 'input' });
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('main')");
+  await app.setInput('#base-ref', 'typed-draft');
   routes.set('GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'origin/main' }) });
-  app.doc.getElementById('refresh').click();
-  await flush();
-  const preservedDraft = app.doc.getElementById('base-ref').value;
+  await app.click('#refresh');
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('origin/main')");
+  const preservedDraft = await app.value('#base-ref');
   const branchCalls = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
   assert.equal(preservedDraft, 'typed-draft');
@@ -228,7 +216,7 @@ test('Refresh updates automatic base ref while preserving a dirty draft', async 
   ]);
 });
 
-test('returning to Branch before delayed overview resolves still compares against the new automatic base', async () => {
+test('returning to Branch before delayed overview resolves still compares against the new automatic base', async t => {
   const pendingOverview = deferred();
   const routes = new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
@@ -236,21 +224,20 @@ test('returning to Branch before delayed overview resolves still compares agains
     ['GET /api/slop/branch?base=prior&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'prior', afterCount: 2 }) }],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  app.tab('setup');
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('main')");
+  await app.tab('setup');
   routes.set('GET /api/overview', pendingOverview.promise);
-  app.doc.getElementById('refresh').click();
-  app.tab('slop');
-  await flush();
+  await app.click('#refresh');
+  await app.tab('slop');
+  await app.waitFor("document.querySelector('.branch-counts')?.textContent.includes('1 after')");
   pendingOverview.resolve({ ok: true, status: 200, body: makeOverview({ branchBase: 'prior' }) });
-  await flush();
+  await app.waitFor("document.querySelector('.branch-ref')?.textContent.includes('prior')");
 
-  const inputValue = app.doc.getElementById('base-ref').value;
-  const refText = app.doc.querySelector('.branch-ref').textContent;
-  const countsText = app.doc.querySelector('.branch-counts').textContent;
+  const inputValue = await app.value('#base-ref');
+  const refText = await app.text('.branch-ref');
+  const countsText = await app.text('.branch-counts');
   const branchCalls = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
   assert.equal(inputValue, 'prior');
@@ -263,7 +250,7 @@ test('returning to Branch before delayed overview resolves still compares agains
   ]);
 });
 
-test('Refresh invalidated during an in-flight comparison drains once when the old comparison finishes', async () => {
+test('Refresh invalidated during an in-flight comparison drains once when the old comparison finishes', async t => {
   const pendingComparison = deferred();
   const branchRoute = 'GET /api/slop/branch?base=main&include_uncommitted=false';
   const routes = new Map([
@@ -271,19 +258,18 @@ test('Refresh invalidated during an in-flight comparison drains once when the ol
     [branchRoute, pendingComparison.promise],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("document.querySelector('[role=\"status\"]')?.textContent.includes('Comparing branch')");
   routes.set(branchRoute, { ok: true, status: 200, body: makeBranchDoc({ base: 'main', afterCount: 2 }) });
-  app.doc.getElementById('refresh').click();
-  await flush();
+  await app.click('#refresh');
+  await app.settle();
   const callsWhilePending = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
   pendingComparison.resolve({ ok: true, status: 200, body: makeBranchDoc({ base: 'main', afterCount: 1 }) });
-  await flush();
+  await app.waitFor("document.querySelector('.branch-counts')?.textContent.includes('2 after')");
   const callsAfterRelease = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
-  const countsText = app.doc.querySelector('.branch-counts').textContent;
+  const countsText = await app.text('.branch-counts');
 
   assert.deepEqual(callsWhilePending, [
     { method: 'GET', path: '/api/slop/branch?base=main&include_uncommitted=false' },
@@ -295,7 +281,7 @@ test('Refresh invalidated during an in-flight comparison drains once when the ol
   assert.match(countsText, /2 after/);
 });
 
-test('shipped branch.js filters findings on changed lines inclusively and reveals all on toggle', async () => {
+test('shipped branch.js filters findings on changed lines inclusively and reveals all on toggle', async t => {
   const findings = [
     { path: 'src/app.ts', line: 9, rule: 'slop/complexity', message: 'before start' },
     { path: 'src/app.ts', line: 10, rule: 'slop/complexity', message: 'at start' },
@@ -310,18 +296,15 @@ test('shipped branch.js filters findings on changed lines inclusively and reveal
     }],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  const changedChipBefore = app.buttonByText('On changed lines (2)');
-  const allChipBefore = app.buttonByText('All findings (5)');
-  const changedPressedBefore = changedChipBefore?.getAttribute('aria-pressed');
-  const pathsBefore = app.doc.querySelectorAll('.finding-path').map(node => node.textContent);
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("Boolean(document.querySelector('.finding-path'))");
+  const changedPressedBefore = await app.buttonAttr('On changed lines (2)', 'aria-pressed');
+  const pathsBefore = await app.texts('.finding-path');
 
-  allChipBefore.click();
-  const allPressedAfter = app.buttonByText('All findings (5)')?.getAttribute('aria-pressed');
-  const pathsAfter = app.doc.querySelectorAll('.finding-path').map(node => node.textContent);
+  await app.clickButton('All findings (5)');
+  const allPressedAfter = await app.buttonAttr('All findings (5)', 'aria-pressed');
+  const pathsAfter = await app.texts('.finding-path');
 
   assert.equal(changedPressedBefore, 'true');
   assert.deepEqual(pathsBefore, ['src/app.ts:10', 'src/app.ts:12']);
@@ -329,7 +312,7 @@ test('shipped branch.js filters findings on changed lines inclusively and reveal
   assert.deepEqual(pathsAfter, ['src/app.ts:9', 'src/app.ts:10', 'src/app.ts:12', 'src/app.ts:13', 'src/other.ts:10']);
 });
 
-test('Web branch metrics report Regressed for a measured test-only regression with unchanged finding count', async () => {
+test('Web branch metrics report Regressed for a measured test-only regression with unchanged finding count', async t => {
   const beforeSummary = makeSummary({ prod: emptyRole(0), testRole: { ...emptyRole(1), structural_excess: 1, findings_count: 1 } });
   const afterSummary = makeSummary({ prod: emptyRole(0), testRole: { ...emptyRole(1), structural_excess: 3, findings_count: 1 } });
   const routes = new Map([
@@ -337,11 +320,10 @@ test('Web branch metrics report Regressed for a measured test-only regression wi
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary, afterSummary }) }],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  const impactText = app.doc.querySelector('.branch-impact').textContent;
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("Boolean(document.querySelector('.branch-impact'))");
+  const impactText = await app.text('.branch-impact');
 
   assert.match(impactText, /Regressed/);
   assert.doesNotMatch(impactText, /No change/);
@@ -350,24 +332,24 @@ test('Web branch metrics report Regressed for a measured test-only regression wi
   assert.match(impactText, /1 → 3/);
 });
 
-test('Web branch metrics report Regressed and show test deltas in mixed scopes and Unmeasured when empty', async () => {
+test('Web branch metrics report Regressed and show test deltas in mixed scopes and Unmeasured when empty', async t => {
   const mixedBefore = makeSummary({ prod: emptyRole(1), testRole: { ...emptyRole(1), structural_excess: 1, findings_count: 1 } });
   const mixedAfter = makeSummary({ prod: emptyRole(1), testRole: { ...emptyRole(1), structural_excess: 3, findings_count: 1 } });
   const unmeasured = makeSummary({ prod: emptyRole(0), testRole: emptyRole(0) });
-  const mixedApp = mountDashboard({ routes: new Map([
+  const mixedApp = await mountDashboard(t, { routes: new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary: mixedBefore, afterSummary: mixedAfter }) }],
   ]) });
-  const emptyApp = mountDashboard({ routes: new Map([
+  const emptyApp = await mountDashboard(t, { routes: new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary: unmeasured, afterSummary: unmeasured }) }],
   ]) });
-  await flush();
-  mixedApp.buttonByText('Branch diff').click();
-  emptyApp.buttonByText('Branch diff').click();
-  await flush();
-  const mixedText = mixedApp.doc.querySelector('.branch-impact').textContent;
-  const emptyText = emptyApp.doc.querySelector('.branch-impact').textContent;
+  await mixedApp.clickButton('Branch diff');
+  await emptyApp.clickButton('Branch diff');
+  await mixedApp.waitFor("Boolean(document.querySelector('.branch-impact'))");
+  await emptyApp.waitFor("Boolean(document.querySelector('.branch-impact'))");
+  const mixedText = await mixedApp.text('.branch-impact');
+  const emptyText = await emptyApp.text('.branch-impact');
 
   assert.match(mixedText, /Regressed/);
   assert.match(mixedText, /Production and test files/);
@@ -377,39 +359,36 @@ test('Web branch metrics report Regressed and show test deltas in mixed scopes a
   assert.match(emptyText, /No measured files/);
 });
 
-test('Web branch picker refreshes refs on reopen and while open preserving the search query, and shows failure reasons', async () => {
+test('Web branch picker refreshes refs on reopen and while open preserving the search query, and shows failure reasons', async t => {
   const routes = new Map([
     ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
     ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc() }],
     ['GET /api/slop/refs', { ok: false, status: 400, body: { error: 'fatal: not a git repository' } }],
   ]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.buttonByText('Branch diff').click();
-  await flush();
-  app.doc.getElementById('browse-branches').click();
-  await flush();
-  const errorText = app.doc.getElementById('branch-ref-results').textContent;
+  const app = await mountDashboard(t, { routes });
+  await app.clickButton('Branch diff');
+  await app.waitFor("Boolean(document.getElementById('browse-branches'))");
+  await app.click('#browse-branches');
+  await app.waitFor("document.getElementById('branch-ref-results')?.textContent.includes('fatal: not a git repository')");
+  const errorText = await app.text('#branch-ref-results');
 
   routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main'] } });
-  app.buttonByText('Retry branches').click();
-  await flush();
-  const baseInput = app.doc.getElementById('base-ref');
-  baseInput.value = 'newly';
-  baseInput.dispatchEvent({ type: 'input' });
-  const beforeNewRef = app.doc.getElementById('branch-ref-results').textContent;
+  await app.clickButton('Retry branches');
+  await app.waitFor("document.getElementById('branch-ref-results')?.textContent.includes('main')");
+  await app.setInput('#base-ref', 'newly');
+  const beforeNewRef = await app.text('#branch-ref-results');
 
   routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main', 'newly-created'] } });
-  app.doc.getElementById('refresh').click();
-  await flush();
-  const afterOpenRefresh = app.doc.getElementById('branch-ref-results').textContent;
+  await app.click('#refresh');
+  await app.waitFor("document.getElementById('branch-ref-results')?.textContent.includes('newly-created')");
+  const afterOpenRefresh = await app.text('#branch-ref-results');
 
-  app.doc.getElementById('browse-branches').click();
+  await app.click('#browse-branches');
   routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main', 'newly-created', 'after-reopen'] } });
-  app.doc.getElementById('browse-branches').click();
-  await flush();
-  const afterReopen = app.doc.getElementById('branch-ref-results').textContent;
+  await app.click('#browse-branches');
+  await app.waitFor("document.getElementById('branch-ref-results')?.textContent.includes('after-reopen')");
+  const afterReopen = await app.text('#branch-ref-results');
 
   assert.match(errorText, /fatal: not a git repository/);
   assert.match(beforeNewRef, /No matching branches/);
@@ -418,7 +397,7 @@ test('Web branch picker refreshes refs on reopen and while open preserving the s
   assert.match(afterReopen, /after-reopen/);
 });
 
-test('Web external analyzers isolate malformed health scores, non-string status values, and null findings while preserving native evidence', async () => {
+test('Web external analyzers isolate malformed health scores, non-string status values, and null findings while preserving native evidence', async t => {
   const external = [
     { engine: 'bad-str', status: 'fail', health_score: 'bad', findings_count: 1, findings: [], detail: null },
     { engine: 'bad-high', status: 'fail', health_score: 120, findings_count: 1, findings: [], detail: null },
@@ -429,11 +408,11 @@ test('Web external analyzers isolate malformed health scores, non-string status 
   ];
   const routes = new Map([['GET /api/overview', { ok: true, status: 200, body: makeOverview({ external }) }]]);
 
-  const app = mountDashboard({ routes });
-  await flush();
-  app.tab('slop');
-  const meters = app.doc.querySelectorAll('[role="progressbar"]').map(node => [node.getAttribute('aria-label'), node.getAttribute('aria-valuenow')]);
-  const viewText = app.doc.getElementById('view').textContent;
+  const app = await mountDashboard(t, { routes });
+  await app.tab('slop');
+  await app.waitFor("document.getElementById('view')?.textContent.includes('polyscan')");
+  const meters = await app.attrsAll('[role="progressbar"]', ['aria-label', 'aria-valuenow']);
+  const viewText = await app.text('#view');
 
   assert.match(viewText, /Structural/);
   assert.match(viewText, /polyscan/);

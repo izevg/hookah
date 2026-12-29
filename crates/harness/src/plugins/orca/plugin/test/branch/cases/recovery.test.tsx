@@ -366,3 +366,58 @@ test('visiting a sibling and returning to focused clears a stale picker query so
   assert.ok(view.find({ type: 'ListItem', label: 'main' }))
   await verifyRender(view)
 })
+
+test('passive hookah.changed while Branch is visible recovers an ordinary load error', async () => {
+  const refresh = { ...request, refresh: true }
+  const { view, requests } = await mountBranch([
+    [request, { ...empty, error: 'Hookah unavailable' }],
+    [refresh, response('recovered')]
+  ])
+  await view.press(branchLink)
+  const initialError = view.find({ text: /Hookah unavailable/ })
+  const initialRetry = view.find({ type: 'Button', text: 'Retry' })
+
+  await view.post('hookah.changed', { workspaceId })
+
+  assert.ok(initialError)
+  assert.ok(initialRetry)
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(view.find({ text: 'Resolved base recovered (abcdef123456)' }))
+  assert.equal(view.find({ type: 'Button', text: 'Retry' }), null)
+  await verifyRender(view)
+})
+
+test('Reset clears and closes an open branch picker with an unmatched search query', async () => {
+  const applyStack = { ...request, baseOverride: 'stack' }
+  const resetBase = { ...request, baseOverride: null }
+  const { view } = await mountBranch(
+    [
+      [request, response('main')],
+      [applyStack, { ...empty, baseOverride: 'main', error: 'Comparison timed out' }],
+      [resetBase, empty]
+    ],
+    { worktree: sibling, error: null },
+    new Map([[workspaceId, { refs: ['main', 'topic/fix'], error: null }]])
+  )
+  await view.press(branchLink)
+  await view.type(field, 'stack', { replace: true })
+  await view.press({ type: 'Button', text: 'Apply' })
+  await view.post('hookah.changed', { workspaceId })
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  await view.type(field, 'absent-query', { replace: true })
+  const noMatchesBeforeReset = view.find({ text: /No matching branches/ })
+
+  await view.press({ type: 'Button', text: 'Reset' })
+  const draftAfterReset = view.valueOf(field)
+  const browseAfterReset = view.find({ type: 'Button', text: 'Browse branches' })
+  const noMatchesAfterReset = view.find({ text: /No matching branches/ })
+
+  await view.press({ type: 'Button', text: 'Browse branches' })
+
+  assert.ok(noMatchesBeforeReset)
+  assert.equal(draftAfterReset, '')
+  assert.ok(browseAfterReset)
+  assert.equal(noMatchesAfterReset, null)
+  assert.ok(view.find({ type: 'ListItem', label: 'main' }))
+  await verifyRender(view)
+})

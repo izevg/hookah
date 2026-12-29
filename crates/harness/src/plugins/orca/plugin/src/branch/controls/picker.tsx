@@ -84,8 +84,11 @@ function RefOptions({ current }: { current: RefPicker }) {
   </>
 }
 
-function PickerActions({ state, current, apply }: {
-  state: Comparison; current: RefPicker | null; apply: () => void | Promise<void>
+function PickerActions({ state, current, apply, reset }: {
+  state: Comparison
+  current: RefPicker | null
+  apply: () => void | Promise<void>
+  reset: () => void | Promise<void>
 }) {
   return (
     <Row gap="xs" wrap>
@@ -94,7 +97,7 @@ function PickerActions({ state, current, apply }: {
         {current?.open ? 'Hide branches' : 'Browse branches'}
       </Button>
       {state.response?.baseOverride != null && <Button size="sm" variant="ghost" disabled={state.busy}
-        onPress={() => compareBranch(state.workspaceId, { baseOverride: null })}>Reset</Button>}
+        onPress={reset}>Reset</Button>}
     </Row>
   )
 }
@@ -106,8 +109,12 @@ export function BaseControls({ state }: { state: Comparison }) {
   const current = matchesComparison(entry, state) ? entry : null
   const apply = (value = draft) => {
     if (value.trim() === '') return
-    if (current !== null) set(picker, { ...current, open: false })
+    if (current !== null) set(picker, { ...current, open: false, query: '' })
     return compareBranch(workspaceId, { baseOverride: value })
+  }
+  const reset = () => {
+    if (current !== null) set(picker, { ...current, open: false, query: '' })
+    return compareBranch(workspaceId, { baseOverride: null })
   }
   const update = (value: string) => {
     updateDraft(workspaceId, value)
@@ -117,7 +124,7 @@ export function BaseControls({ state }: { state: Comparison }) {
     <>
       <Input label="Base ref override" value={draft} placeholder={detected ?? 'origin/main'}
         disabled={busy} onChange={update} onSubmit={apply} />
-      <PickerActions state={state} current={current} apply={() => apply()} />
+      <PickerActions state={state} current={current} apply={() => apply()} reset={reset} />
       {current?.open && <RefOptions current={current} />}
     </>
   )

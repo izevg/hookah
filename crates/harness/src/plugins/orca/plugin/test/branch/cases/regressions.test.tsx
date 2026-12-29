@@ -4,12 +4,12 @@ import type { BranchRequest, BranchResponse, WorktreeList } from '../../../src/p
 import { slopDocument, slopFile, tick } from '../../fixtures/hookah'
 import {
   branchLink, deferred, empty, listing, mountBranch, request, response, root, sibling, tabs, verifyRender, workspaceId,
-  type RefAnswer
+  type RefAnswer, type RefEntry
 } from '../fixture'
 
 function mountCase(
   entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
-  refsByWorkspace: Map<string, RefAnswer> = new Map([[workspaceId, { refs: ['main', 'old'], error: null }]])
+  refsByWorkspace: Map<string, RefEntry> = new Map([[workspaceId, { refs: ['main', 'old'], error: null }]])
 ) {
   return mountBranch(entries, { worktree: sibling, error: null }, refsByWorkspace)
 }
@@ -152,6 +152,33 @@ test('refreshing while the branch picker is open reloads refs and preserves the 
   assert.equal(missingBeforeRefresh, null)
   assert.ok(matchAfterRefresh)
   assert.equal(otherRefFilteredOut, null)
+  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  await verifyRender(view)
+})
+
+test('a delayed first branch refs reply does not replace fresher refs in the same session', async () => {
+  const pendingFirst = deferred<RefAnswer>()
+  const refresh = { ...request, refresh: true }
+  const { view, refs, refRequests } = await mountCase(
+    [[request, response('old')], [refresh, response('old')]],
+    new Map([[workspaceId, pendingFirst.promise]])
+  )
+  await view.press(branchLink)
+  const opening = view.press({ type: 'Button', text: 'Browse branches' })
+  await tick()
+
+  refs.set(workspaceId, { refs: ['fresh-ref'], error: null })
+  const refreshing = view.press({ type: 'IconButton', label: 'Refresh' })
+  await tick()
+  const freshBeforeStale = view.find({ type: 'ListItem', label: 'fresh-ref' })
+
+  pendingFirst.resolve({ refs: ['stale-ref'], error: null })
+  await Promise.all([opening, refreshing])
+  await tick()
+
+  assert.ok(freshBeforeStale)
+  assert.ok(view.find({ type: 'ListItem', label: 'fresh-ref' }))
+  assert.equal(view.find({ type: 'ListItem', label: 'stale-ref' }), null)
   assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
   await verifyRender(view)
 })

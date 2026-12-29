@@ -62,13 +62,14 @@ function required<T>(table: Map<string, T>, key: string): T {
 }
 
 export type RefAnswer = { refs: string[]; error: string | null }
+export type RefEntry = RefAnswer | Promise<RefAnswer>
 export type View = Awaited<ReturnType<typeof mount>>
 
 export async function mountBranch(
   entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
   inspection: { worktree: WorktreeRow; error: null } | Promise<{ worktree: WorktreeRow; error: null }> =
     { worktree: sibling, error: null },
-  refsByWorkspace: Map<string, RefAnswer> = new Map([
+  refsByWorkspace: Map<string, RefEntry> = new Map([
     [workspaceId, { refs: ['main', 'origin/release/0.9.0', 'topic/fix'], error: null }]
   ])
 ) {

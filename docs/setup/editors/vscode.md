@@ -28,6 +28,12 @@ In a multi-root workspace, the view follows the folder of the active editor.
 Click the Hookah status item to open the sidebar. It shows the latest recorded check
 standing and the most recent recorded sloppiness score, where available.
 
+Choose **Branch diff** in Overview to compare the selected worktree with a Git base.
+The Slop tab shows before and after evidence, touched files, coverage, and an
+**On changed lines** filter. The base override is saved for the selected worktree.
+See [Branch comparison](../../slop/index.md#branch-comparison) for base detection and
+working-tree options.
+
 ### Command Palette
 
 - **Hookah: Open Dashboard** reveals the sidebar.

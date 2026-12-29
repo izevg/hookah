@@ -47,6 +47,7 @@ async function mountBranch(
       requests.push(input)
       return required(table, requestKey(input))
     },
+    'hookah.slop.refs': () => ({ refs: ['main', 'origin/release/0.9.0', 'topic/fix'], error: null }),
     'hookah.openFile': ({ workspaceId, ...location }) => {
       opened.push({ workspaceId, location })
       return { error: null }
@@ -97,6 +98,22 @@ test('applying an override displays its comparison and coverage', async () => {
 
   assert.ok(view.find({ text: 'Resolved base stack (abcdef123456)' }))
   assert.ok(view.find({ text: 'Partial report' }))
+  await verifyRender(view)
+})
+
+test('branch picker filters a substring and fills the chosen ref', async () => {
+  const { view, requests } = await mountBranch([[request, empty]])
+  const input = { type: 'Input', label: 'Base ref override' }
+  await view.press(branchLink)
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  assert.ok(view.find({ type: 'ListItem', label: 'main' }))
+
+  await view.type(input, 'lease/0')
+  assert.equal(view.find({ type: 'ListItem', label: 'main' }), null)
+  await view.press({ type: 'ListItem', label: 'origin/release/0.9.0' })
+
+  assert.equal(view.valueOf(input), 'origin/release/0.9.0')
+  assert.deepEqual(requests, [request])
   await verifyRender(view)
 })
 

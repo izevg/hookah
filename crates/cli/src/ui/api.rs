@@ -1,12 +1,15 @@
 //! Dashboard views over the existing check, status, slop and setup use cases.
 
+mod branch;
+mod worktrees;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use hookah_adapters::config::env::{Host, resolve};
 use hookah_application::{AuditSlop, CheckSession, ReadStatus, SlopRequest, StopRequest};
+use hookah_domain::finding::Finding;
 use hookah_domain::path::slashed;
 use hookah_domain::verdict::Verdict;
 use hookah_setup::{Detection, Env, Program, Scope, Target};
@@ -14,6 +17,8 @@ use serde_json::{Value, json};
 
 use super::{project, server::Error, standings, t3};
 use crate::{render, wiring};
+use branch::detect_default_base;
+use worktrees::changed_files;
 
 pub(super) struct Dashboard {
     root: PathBuf,
@@ -28,12 +33,6 @@ struct Check {
     running: bool,
     last_error: Option<String>,
     last_output: Option<String>,
-}
-
-#[derive(Debug)]
-struct Worktree {
-    path: PathBuf,
-    branch: Option<String>,
 }
 
 impl Dashboard {
@@ -91,6 +90,7 @@ impl Dashboard {
         Ok(json!({
             "root": slashed(&tree.path), "name": tree.name(), "branch": tree.branch,
             "current": tree.path == self.root,
+            "branch_base": detect_default_base(&tree.path),
             "status": status,
             "changed_files": changed_files(&tree.path),
             "slop": {
@@ -233,117 +233,6 @@ impl Dashboard {
         }
         Ok(json!({"ok": ok, "messages": messages}))
     }
-
-    fn select(&self, input: Option<&str>) -> Result<Worktree, Error> {
-        let requested = match input {
-            Some("") => return Err(Error::Forbidden),
-            Some(path) => canonical(&self.root.join(path)).ok_or(Error::Forbidden)?,
-            None => self.root.clone(),
-        };
-        if requested == self.root {
-            return Ok(self.current());
-        }
-        self.trees()
-            .into_iter()
-            .find(|tree| tree.path == requested)
-            .ok_or(Error::Forbidden)
-    }
-
-    fn trees(&self) -> Vec<Worktree> {
-        let mut trees = git(&self.root, &["worktree", "list", "--porcelain", "-z"])
-            .map_or_else(Vec::new, |bytes| {
-                parse_trees(&String::from_utf8_lossy(&bytes))
-            });
-        let common_dir = |path: &Path| {
-            git(
-                path,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-        };
-        let repository = common_dir(&self.root);
-        trees.retain(|tree| {
-            tree.path == self.root
-                || repository
-                    .as_ref()
-                    .is_some_and(|repo| common_dir(&tree.path).as_ref() == Some(repo))
-        });
-        if !trees.iter().any(|tree| tree.path == self.root) {
-            trees.insert(0, self.current());
-        }
-        trees
-    }
-    fn current(&self) -> Worktree {
-        let branch = git(&self.root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim_end().to_owned());
-        Worktree {
-            path: self.root.clone(),
-            branch,
-        }
-    }
-}
-
-impl Worktree {
-    fn name(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or(self.path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .args(["-c", "core.fsmonitor=false"])
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
-fn parse_trees(text: &str) -> Vec<Worktree> {
-    text.split("\0\0")
-        .filter_map(|record| {
-            let mut fields = record.split('\0');
-            let path = fields.next()?.strip_prefix("worktree ")?;
-            let mut branch = None;
-            for field in fields {
-                if field == "bare" || field.starts_with("prunable ") {
-                    return None;
-                }
-                if let Some(name) = field.strip_prefix("branch refs/heads/") {
-                    branch = Some(name.to_owned());
-                }
-            }
-            let path = canonical(Path::new(path))?;
-            Some(Worktree { path, branch })
-        })
-        .collect()
-}
-
-fn canonical(path: &Path) -> Option<PathBuf> {
-    let path = std::fs::canonicalize(path).ok()?;
-    path.is_dir()
-        .then(|| hookah_harness::protocol::canonical_dir(&path))
-}
-
-fn changed_files(root: &Path) -> usize {
-    git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-        ],
-    )
-    .map_or(0, |bytes| bytes.iter().filter(|byte| **byte == 0).count())
 }
 
 fn audit(use_case: &AuditSlop<'_>, root: &Path, changed: bool, limit: usize) -> (Value, Value) {
@@ -355,19 +244,23 @@ fn audit(use_case: &AuditSlop<'_>, root: &Path, changed: bool, limit: usize) -> 
         Ok(report) => report,
         Err(error) => return (json!({"error": error.to_string()}), json!([])),
     };
-    let details = json!(
-        report
-            .findings
-            .iter()
-            .map(|f| json!({
-                "path": slashed(&f.location.path), "line": f.location.line,
-                "message": f.message, "rule": f.rule,
-            }))
-            .collect::<Vec<_>>()
-    );
     (
         crate::slop::render::document(&report, &report.files, limit),
-        details,
+        finding_details(&report.findings),
+    )
+}
+
+fn finding_details(findings: &[Finding]) -> Value {
+    Value::Array(
+        findings
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": slashed(&f.location.path), "line": f.location.line,
+                    "message": f.message, "rule": f.rule,
+                })
+            })
+            .collect(),
     )
 }
 

@@ -149,6 +149,15 @@ export type SlopFileRow = {
   isTest: boolean
 }
 
+export type ExternalAnalyzer = {
+  engine: string
+  status: 'pass' | 'ok' | 'fail' | 'skipped' | 'timeout' | 'error' | 'unavailable'
+  healthScore: number | null
+  findingsCount: number
+  findings: string[]
+  detail: string | null
+}
+
 export type SlopEvidence = {
   version: 2
   schemaVersion: '2.0.0-evidence'
@@ -164,6 +173,7 @@ export type SlopEvidence = {
   totalFindings: number
   findingsTruncated: boolean
   findings: string[]
+  external: ExternalAnalyzer[]
 }
 
 export type LegacySlop = {
@@ -262,6 +272,7 @@ declare module 'orca' {
     'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
     'hookah.slop.branch': { input: BranchRequest; output: BranchResponse }
+    'hookah.slop.refs': { input: { workspaceId: string }; output: { refs: string[]; error: string | null } }
     'hookah.openFile': {
       input: FindingLocation & { workspaceId: string }
       output: { error: string | null }

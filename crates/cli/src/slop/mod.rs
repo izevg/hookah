@@ -1,6 +1,6 @@
 //! Wiring and presentation for `hookah slop`.
 
-mod branch;
+pub(crate) mod branch;
 pub(crate) mod render;
 mod wire;
 

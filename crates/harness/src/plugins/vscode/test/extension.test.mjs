@@ -10,7 +10,9 @@ const { bridgeApi, isApiRequest, parsePort, renderDashboard, statusText } = exte
 const asset = name => readFileSync(
   new URL('../../../../../cli/src/ui/assets/' + name, import.meta.url), 'utf8'
 );
+const appSource = ['branch/picker.js', 'branch/metrics.js', 'slop/evidence.js', 'branch.js', 'app.js'].map(asset).join('\n');
 const extensionSource = readFileSync(new URL('../extension/extension.js', import.meta.url), 'utf8');
+const branchPath = '/api/slop/branch?worktree=C%3A%5Cproject+name&base=release%2F0.9.0&include_uncommitted=true';
 
 test('accepts only a complete loopback startup announcement with a valid port', () => {
   assert.equal(parsePort('hookah ui: http://127.0.0.1:43117'), 43117);
@@ -26,6 +28,8 @@ test('accepts only a complete loopback startup announcement with a valid port', 
 
 test('restricts the bridge to GET and POST under /api/', () => {
   assert.equal(isApiRequest('GET', '/api/overview?worktree=C%3A%5Cproject+name'), true);
+  assert.equal(isApiRequest('GET', branchPath), true);
+  assert.equal(isApiRequest('GET', '/api/slop/refs?worktree=../sibling'), true);
   assert.equal(isApiRequest('POST', '/api/check'), true);
   for (const path of [
     '/', '/api/', '/api', '/apiish/x', '//127.0.0.1/api/check',
@@ -40,7 +44,7 @@ test('restricts the bridge to GET and POST under /api/', () => {
 test('inlines the real assets with a nonce and leaves the dashboard markup intact', () => {
   const html = asset('index.html');
   const css = asset('style.css');
-  const js = asset('app.js');
+  const js = appSource;
   const page = renderDashboard(html, css, js, 'test-nonce');
   assert.ok(page.includes("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-test-nonce'"));
   assert.ok(page.includes('<style>' + css + '</style>'));
@@ -56,6 +60,10 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
     for await (const chunk of request) body += chunk;
     seen.push([request.method, request.url, request.headers.host, request.headers['x-hookah-ui'], body]);
     response.setHeader('Content-Type', 'application/json');
+    if (request.url === branchPath) {
+      response.end(JSON.stringify({ v: 2, branch: { target: 'working_tree' }, after_finding_details: [] }));
+      return;
+    }
     response.statusCode = request.method === 'POST' ? 202 : 403;
     response.end(request.method === 'POST' ? '{"started":true}' : '{"error":"Forbidden"}');
   });
@@ -74,9 +82,13 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   const rejected = await bridgeApi(port, { id: 3, method: 'POST', path: '/style.css' });
   assert.equal(rejected.status, 400);
   assert.equal(rejected.ok, false);
+  const branch = await bridgeApi(port, { id: 4, method: 'GET', path: branchPath });
+  assert.equal(branch.ok, true);
+  assert.deepEqual(branch.data, { v: 2, branch: { target: 'working_tree' }, after_finding_details: [] });
   assert.deepEqual(seen, [
     ['POST', '/api/check', '127.0.0.1:' + port, '1', body],
     ['GET', '/api/overview', '127.0.0.1:' + port, undefined, ''],
+    ['GET', branchPath, '127.0.0.1:' + port, undefined, ''],
   ]);
 });
 
@@ -375,6 +387,6 @@ function runDashboard(environment) {
     ...environment,
   };
   const run = script => runInNewContext(script, context);
-  run(asset('app.js'));
+  run(appSource);
   return { run, buttons, classes, element, theme: () => run('theme()'), deliver: data => message({ data }) };
 }

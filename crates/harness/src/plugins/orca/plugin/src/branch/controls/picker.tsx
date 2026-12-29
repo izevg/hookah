@@ -1,0 +1,95 @@
+import { atom, Box, Button, Callout, Input, List, ListItem, plugin, read, Row, set, Spinner, Text } from 'orca'
+import { compareBranch, updateDraft, type Comparison } from '../state'
+
+type RefPicker = {
+  workspaceId: string
+  open: boolean
+  loading: boolean
+  query: string
+  refs: string[]
+  error: string | null
+}
+
+const picker = atom<RefPicker | null>(null)
+const maxRefs = 8
+let latestRequest = 0
+
+async function loadRefs(workspaceId: string) {
+  const request = ++latestRequest
+  const pending = { workspaceId, open: true, loading: true, query: '', refs: [], error: null }
+  set(picker, pending)
+  const result = await plugin.request('hookah.slop.refs', { workspaceId })
+    .catch(() => ({ refs: [], error: 'Could not list Git branches.' }))
+  const current = read(picker)
+  if (request === latestRequest && current?.workspaceId === workspaceId) {
+    set(picker, { ...current, ...result, loading: false })
+  }
+}
+
+function togglePicker(workspaceId: string, current: RefPicker | null) {
+  if (current === null) return loadRefs(workspaceId)
+  set(picker, { ...current, open: !current.open, query: '' })
+}
+
+function RefOptions({ current }: { current: RefPicker }) {
+  if (current.loading) return <Spinner label="Loading Git branches" />
+  if (current.error !== null) return <>
+    <Callout tone="warning" title="Could not list branches">Retry or enter a Git ref directly.</Callout>
+    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId)}>Retry branches</Button>
+  </>
+  const query = current.query.toLowerCase()
+  const matches = current.refs.filter((ref) => ref.toLowerCase().includes(query))
+  if (matches.length === 0) return <Text muted size="xs">No matching branches. Enter another name or a Git ref.</Text>
+  return <>
+    <Box scroll="y" maxHeight={160}>
+      <List label="Matching Git branches">
+        {matches.slice(0, maxRefs).map((ref) => (
+          <ListItem key={ref} title={ref} onPress={() => {
+            updateDraft(current.workspaceId, ref)
+            set(picker, { ...current, open: false })
+          }} />
+        ))}
+      </List>
+    </Box>
+    {matches.length > maxRefs && <Text muted size="xs">{`Showing ${maxRefs} of ${matches.length} matches. Type to narrow.`}</Text>}
+  </>
+}
+
+function PickerActions({ state, current, apply }: {
+  state: Comparison; current: RefPicker | null; apply: () => void | Promise<void>
+}) {
+  return (
+    <Row gap="xs" wrap>
+      <Button size="sm" disabled={state.busy || state.draft.trim() === ''} onPress={apply}>Apply</Button>
+      <Button size="sm" variant="outline" disabled={state.busy} onPress={() => togglePicker(state.workspaceId, current)}>
+        {current?.open ? 'Hide branches' : 'Browse branches'}
+      </Button>
+      {state.response?.baseOverride != null && <Button size="sm" variant="ghost" disabled={state.busy}
+        onPress={() => compareBranch(state.workspaceId, { baseOverride: null })}>Reset</Button>}
+    </Row>
+  )
+}
+
+export function BaseControls({ state }: { state: Comparison }) {
+  const { workspaceId, response, busy, draft } = state
+  const detected = response?.detectedBase ?? null
+  const entry = read(picker)
+  const current = entry?.workspaceId === workspaceId ? entry : null
+  const apply = (value = draft) => {
+    if (value.trim() === '') return
+    if (current !== null) set(picker, { ...current, open: false })
+    return compareBranch(workspaceId, { baseOverride: value })
+  }
+  const update = (value: string) => {
+    updateDraft(workspaceId, value)
+    if (current?.open) set(picker, { ...current, query: value })
+  }
+  return (
+    <>
+      <Input label="Base ref override" value={draft} placeholder={detected ?? 'origin/main'}
+        disabled={busy} onChange={update} onSubmit={apply} />
+      <PickerActions state={state} current={current} apply={() => apply()} />
+      {current?.open && <RefOptions current={current} />}
+    </>
+  )
+}

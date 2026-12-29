@@ -244,6 +244,22 @@ The `touched_files` counts are before, after, shared (modified plus renamed), ad
 modified, renamed, and deleted. `changed_lines` maps target-relative paths to pairs of 1-based
 inclusive line numbers. Whole-file findings can occur outside those ranges.
 
+In `hookah ui`, open **Branch diff** from Overview or choose **Slop** then **Branch**.
+The dashboard tries the worktree's upstream, the remote default branch, and then local
+`main` or `master`. It skips refs at the same commit as HEAD. You can compare against any
+available base ref, including HEAD, and save an override per worktree. **Browse branches**
+searches local and remote-tracking branches by any part of their names. **Reset** returns
+to the detected base. Select **Include uncommitted changes** and **Compare** to inspect
+the working tree. **On changed lines** and **All findings** filter the target findings
+alongside the file, search, and category filters. The comparison highlights the direction
+of the measured changes, with signed count changes and before/after rate charts.
+
+The dashboard uses `GET /api/slop/branch?base=REF&include_uncommitted=false` for this
+comparison. It accepts an optional `worktree` selector for a linked worktree and adds
+`after_finding_details` to the CLI document, with the path, line, message, and rule for
+each target finding. The branch picker reads `GET /api/slop/refs` for local and
+remote-tracking branch names in the selected worktree.
+
 ### Migration from v1
 
 `--max-score` exits 2 with the diagnostic

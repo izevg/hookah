@@ -100,7 +100,7 @@ function SlopCard({ slop: { overall, changed }, onDetails, onBranch }: {
         {overall === null ? 'Unavailable' : formatEvidence(overall)}
       </Text>
       {changed !== null && <Text muted size="xs">{`Changed: ${changedLabel(changed)}`}</Text>}
-      <Row gap="xs" wrap>
+      <Row gap="sm" wrap>
         {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
         <Link onPress={onBranch}>Branch diff</Link>
       </Row>

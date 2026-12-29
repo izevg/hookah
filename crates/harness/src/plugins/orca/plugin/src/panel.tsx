@@ -267,22 +267,22 @@ export default function Panel() {
       {unavailable !== null && <Callout tone="warning" title="Hookah status unavailable">{unavailable}</Callout>}
       {pick?.error && <Callout tone="warning" title="Could not inspect worktree">{pick.error}</Callout>}
       <Tabs label="Sections" value={tab} onChange={openTab}>
-        <Tab label="Overview" value="overview" icon="gauge">
+        <Tab label="Overview" value="overview">
           {tab === 'overview' && (
             <OverviewTab current={current} pick={pick} unavailable={unavailable}
               checkError={checkError} unsupported={unsupported} />
           )}
         </Tab>
-        <Tab label="Slop" value="slop" icon="bar-chart-3">
+        <Tab label="Slop" value="slop">
           {tab === 'slop' && <SlopTab current={current} unsupported={unsupported} />}
         </Tab>
-        <Tab label="Worktrees" value="worktrees" icon="branch">
+        <Tab label="Worktrees" value="worktrees">
           {tab === 'worktrees' && (
             <WorktreesTab worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
               unavailable={unavailable !== null} unsupported={unsupported} onSelect={selectWorktree} />
           )}
         </Tab>
-        <Tab label="Settings" value="settings" icon="settings">
+        <Tab label="Settings" value="settings">
           {tab === 'settings' && <Settings worktree={current} unavailable={unavailable !== null} refresh={refresh} />}
         </Tab>
       </Tabs>

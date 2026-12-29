@@ -11,8 +11,14 @@ use serde_json::{Value, json};
 use super::render;
 use crate::{args::SlopArgs, print_out, wiring};
 
+pub(crate) const BASE_REF_ERROR: &str = "Enter a nonempty base ref that does not start with '-'";
+
+pub(crate) fn valid_base(base: &str) -> bool {
+    !base.trim().is_empty() && !base.starts_with('-')
+}
+
 pub(super) fn run(root: &Path, base: &str, args: &SlopArgs, limit: usize) -> i32 {
-    if base.trim().is_empty() || base.starts_with('-') {
+    if !valid_base(base) {
         let _ = writeln!(
             std::io::stderr(),
             "hookah slop: --base requires a nonempty ref that does not start with '-'"
@@ -60,7 +66,7 @@ pub(super) fn run(root: &Path, base: &str, args: &SlopArgs, limit: usize) -> i32
     0
 }
 
-fn document(audit: &BranchAudit, top: Option<usize>, limit: usize) -> Value {
+pub(crate) fn document(audit: &BranchAudit, top: Option<usize>, limit: usize) -> Value {
     let changed_lines: BTreeMap<_, Vec<_>> = audit
         .changed_lines
         .iter()

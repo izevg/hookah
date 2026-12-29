@@ -292,6 +292,14 @@ export function hookahClient(run: Exec, bin: string, options: { verifyRoot?: boo
       if (result.code !== 0) throw new Error(reason(result))
       return parseSlopBranch(result.stdout, expected(dir), { base, includeUncommitted })
     },
+    async branchRefs(dir: string): Promise<string[]> {
+      const args = ['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)%09%(symref)',
+        'refs/heads', 'refs/remotes']
+      const result = await run('git', args, { cwd: dir, timeoutMs: QUICK_MS })
+      if (result.code !== 0) throw new Error(reason(result))
+      return result.stdout.split(/\r?\n/).map((line) => line.split('\t'))
+        .filter(([ref, target]) => ref !== '' && target === '').map(([ref]) => ref)
+    },
     /** Which harnesses are installed and configured, seen from `dir`. */
     async detect(dir: string): Promise<Detection[]> {
       const r = await run(bin, ['setup', '--detect'], { cwd: dir, timeoutMs: QUICK_MS })

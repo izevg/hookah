@@ -1,14 +1,19 @@
 import {
-  Badge, Button, Callout, Card, Checkbox, Code, Collapsible, Heading, Input, Link, read, Row, set, Spinner, Stack, Table, Text
+  Badge, Box, Button, Callout, Checkbox, Code, Collapsible, Heading, Link, read, Row, set, Spinner, Stack, Table, Text
 } from 'orca'
 import type { BranchReport, EvidenceSummary, SlopEvidence } from '../protocol'
+import { EvidenceFamilies } from '../slop/cards'
+import { dot } from '../slop/metrics'
 import { onChangedLine, parseFinding, safeLocation } from './report'
-import { changedOnly, compareBranch, comparison, openFinding, updateDraft, visibleFindings, type Comparison } from './state'
+import { changedOnly, compareBranch, comparison, openFinding, visibleFindings, type Comparison } from './state'
+import { BaseControls } from './controls/picker'
+import { BranchSummary } from './evidence/summary'
+import { BranchRates } from './evidence/rates'
 
 const metrics = [
-  ['Structural excess', 'structuralExcess'],
-  ['Over-limit entities', 'overLimitEntities'],
-  ['Duplicated lines', 'duplicatedLines'],
+  ['Excess', 'structuralExcess'],
+  ['Over limit', 'overLimitEntities'],
+  ['Dup lines', 'duplicatedLines'],
   ['Review sites', 'reviewSites'],
   ['Findings', 'totalFindings']
 ] as const satisfies ReadonlyArray<readonly [string, keyof EvidenceSummary]>
@@ -38,32 +43,38 @@ function Coverage({ name, report, touched }: { name: string; report: SlopEvidenc
 }
 
 function EvidenceComparison({ report }: { report: BranchReport }) {
-  const target = report.target === 'head' ? 'HEAD' : 'Working tree'
+  const target = report.target === 'head' ? 'HEAD' : 'Tree'
   const { before, after, shared, added, modified, renamed, deleted } = report.touchedFiles
   return (
-    <Card>
+    <Box border background="card" radius="md" padding="sm">
       <Stack gap="sm">
         <Heading level={3}>Before and after evidence</Heading>
         <Text size="sm">{`Resolved base ${report.resolvedBase} (${report.mergeBase.slice(0, 12)})`}</Text>
-        <Text muted size="xs">{`${before} before / ${after} after / ${shared} matched files`}</Text>
-        <Text muted size="xs">{`${added} added, ${modified} modified, ${renamed} renamed, ${deleted} deleted`}</Text>
-        <Table label="Branch evidence comparison"
+        <Text muted size="xs">{`${before} before${dot}${after} after${dot}${shared} shared`}</Text>
+        <Text muted size="xs">{`${added} added${dot}${modified} modified${dot}${renamed} renamed${dot}${deleted} deleted`}</Text>
+        <BranchSummary report={report} />
+        <BranchRates report={report} target={target} />
+        <Collapsible title="Metric comparison">
+          <Table label="Branch evidence comparison"
           columns={[
-            { key: 'metric', label: 'Evidence' },
-            { key: 'before', label: 'Merge base', align: 'end' },
-            { key: 'after', label: target, align: 'end' },
-            { key: 'delta', label: 'Delta', align: 'end' }
+            { key: 'metric', label: 'Metric' },
+            { key: 'before', label: 'Base', width: 'xs', align: 'end' },
+            { key: 'after', label: target, width: 'xs', align: 'end' },
+            { key: 'delta', label: 'Delta', width: 'xs', align: 'end' }
           ]}
           rows={metrics.map(([label, metric]) => {
             const prior = report.before.summary[metric]
             const next = report.after.summary[metric]
             const delta = next - prior
             return { key: metric, cells: { metric: label, before: prior, after: next, delta: delta > 0 ? `+${delta}` : String(delta) } }
-          })} />
-        <Coverage name="Merge base" report={report.before} touched={before} />
-        <Coverage name={target} report={report.after} touched={after} />
+            })} />
+        </Collapsible>
+        <Collapsible title="Measurement coverage" defaultOpen={report.before.partial || report.after.partial}>
+          <Coverage name="Merge base" report={report.before} touched={before} />
+          <Coverage name={target === 'HEAD' ? target : 'Working tree'} report={report.after} touched={after} />
+        </Collapsible>
       </Stack>
-    </Card>
+    </Box>
   )
 }
 
@@ -93,7 +104,9 @@ function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport
         </Button>
       </Row>
       {report.after.findingsTruncated && <Text size="xs" tone="warning">The report capped the findings shown.</Text>}
-      {shown.length === 0 && <Text muted size="sm">{filter ? 'No findings on changed lines.' : 'No findings.'}</Text>}
+      {shown.length === 0 && <Text muted size="sm">{filter
+        ? 'No findings on changed lines. Choose All findings to inspect the touched files.'
+        : 'No findings in the touched files. Choose Project or Changed for another scope.'}</Text>}
       {shown.slice(0, max).map(({ text, parsed }, index) => {
         if (parsed === null) return <Code key={index}>{text}</Code>
         const { location, message } = parsed
@@ -112,30 +125,15 @@ function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport
   )
 }
 
-function BaseControls({ state }: { state: Comparison }) {
-  const { workspaceId, response, busy, draft } = state
-  const detected = response?.detectedBase ?? null
-  const apply = () => compareBranch(workspaceId, { baseOverride: draft })
-  return (
-    <>
-      {detected !== null && <Text muted size="sm">{`Orca base ${detected}`}</Text>}
-      <Input label="Base ref override" value={draft} placeholder={detected ?? 'origin/main'}
-        disabled={busy} onChange={(value) => updateDraft(workspaceId, value)} onSubmit={apply} />
-      <Row gap="xs">
-        <Button size="sm" disabled={busy || draft.trim() === ''} onPress={apply}>Apply</Button>
-        <Button size="sm" variant="ghost" disabled={busy || response?.baseOverride == null}
-          onPress={() => compareBranch(workspaceId, { baseOverride: null })}>Reset</Button>
-      </Row>
-    </>
-  )
-}
-
 function ComparisonResult({ state }: { state: Comparison }) {
   const { response, busy, workspaceId, openError } = state
   if (busy) return <Spinner label="Comparing branch" />
   if (response === null) return null
   if (response.error !== null) {
-    return <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>
+    return <>
+      <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>
+      <Button size="sm" variant="outline" onPress={() => compareBranch(workspaceId, { refresh: true })}>Retry</Button>
+    </>
   }
   if (response.report === null) {
     return (
@@ -149,6 +147,8 @@ function ComparisonResult({ state }: { state: Comparison }) {
       <EvidenceComparison report={response.report} />
       <BranchFindings report={response.report} workspaceId={workspaceId} canOpen={response.canOpen} />
       {openError && <Callout tone="warning" title="Could not open finding">{openError}</Callout>}
+      <Heading level={3}>After evidence</Heading>
+      <EvidenceFamilies report={response.report.after} />
     </>
   )
 }

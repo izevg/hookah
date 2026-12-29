@@ -21,6 +21,28 @@ const TEST_TRUNCATED_BUCKET: BucketStub = {
   union_lines: 0
 }
 
+test('accepts optional external reports and rejects invalid health evidence', () => {
+  const base = slopDocument('/w', 0)
+  const value = {
+    engine: 'polyscan', status: 'timeout', health_score: 85, findings_count: 1,
+    findings: ['a.rs:1: [slop] check [polyscan/check]'], detail: 'Timed out'
+  }
+  const parse = (doc: unknown) => nativeEvidence(parseSlop(JSON.stringify(doc), '/w'))
+
+  assert.deepEqual(parse(base).external, [])
+  assert.deepEqual(parse({ ...base, external: [value] }).external, [{
+    engine: value.engine, status: value.status, healthScore: 85,
+    findingsCount: 1, findings: value.findings, detail: value.detail
+  }])
+  for (const fields of [
+    { health_score: 101 }, { health_score: '85' }, { findings_count: -1 },
+    { findings: [4] }, { status: 'unknown' }, { detail: 1 }
+  ]) {
+    assert.throws(() => parse({ ...base, external: [{ ...value, ...fields }] }))
+  }
+  assert.throws(() => parse({ ...base, external: null }))
+})
+
 test('accepts nullable max_cc and nullable language on file rows (B08)', () => {
   const doc = slopDocument('/w', 0, {
     files: [

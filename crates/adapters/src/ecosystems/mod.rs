@@ -239,6 +239,16 @@ impl ToolchainDetector for Ecosystems {
             .prepare_tests(project, tool, targets)
     }
 
+    fn post_build_repairs(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.detector(project.ecosystem)
+            .post_build_repairs(project, tool, targets)
+    }
+
     fn finalize_tests(
         &self,
         project: &Project,

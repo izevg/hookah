@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::CheckRunner;
 use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, Tool};
 
 use crate::config::cpp::{CppConfig, is_safe_build_target, is_safe_relative_path};
@@ -20,18 +19,18 @@ use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key
 use crate::ecosystems::cpp::compilation::headers::escape_regex;
 use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
 use crate::ecosystems::output::normalize;
-use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::mapping::mapping_for_test_name;
 
 use make::{
-    Makefile2, parse_makefile2, verify_unix_makefiles_freshness, verify_unix_makefiles_target,
+    Makefile2, expand_make_consumers_across_targets, parse_makefile2,
+    verify_unix_makefiles_freshness, verify_unix_makefiles_target,
     verify_unix_makefiles_target_with_mf2,
 };
 use ninja::{
-    NinjaSnapshot, ninja_multi_config_manifest_path, verify_ninja_freshness, verify_ninja_target,
-    verify_ninja_target_in_edges,
+    NinjaSnapshot, ninja_multi_config_manifest_path, target_consumes_any_object,
+    verify_ninja_freshness, verify_ninja_target, verify_ninja_target_in_edges,
 };
 use probe::ObjectDepProbeCache;
 
@@ -272,6 +271,23 @@ pub(crate) fn build_command(
     configuration: Option<&str>,
     target: &str,
 ) -> Tool {
+    build_command_for_targets(
+        cmake_program,
+        project_root,
+        build_dir,
+        configuration,
+        &[target.to_owned()],
+    )
+}
+
+/// Builds a coordinated `cmake --build <build_dir> [--config <cfg>] --target <targets...>` command.
+pub(crate) fn build_command_for_targets(
+    cmake_program: &str,
+    project_root: &Path,
+    build_dir: &Path,
+    configuration: Option<&str>,
+    targets: &[String],
+) -> Tool {
     let mut args = vec![
         Arg::Literal("--build".into()),
         Arg::Literal(build_dir.to_string_lossy().into_owned()),
@@ -281,12 +297,32 @@ pub(crate) fn build_command(
         args.push(Arg::Literal(cfg.into()));
     }
     args.push(Arg::Literal("--target".into()));
-    args.push(Arg::Literal(target.into()));
+    for target in targets {
+        args.push(Arg::Literal(target.clone()));
+    }
     Tool {
         name: "cmake-build".into(),
         kind: CheckKind::Test,
         command: CommandSpec::new(cmake_program, args, project_root, BUILD_TIMEOUT),
     }
+}
+
+fn ctest_base_args(
+    build_dir: &Path,
+    configuration: Option<&str>,
+    anchored_regex: &str,
+) -> Vec<Arg> {
+    let mut args = vec![
+        Arg::Literal("--test-dir".into()),
+        Arg::Literal(build_dir.to_string_lossy().into_owned()),
+    ];
+    if let Some(cfg) = configuration {
+        args.push(Arg::Literal("-C".into()));
+        args.push(Arg::Literal(cfg.into()));
+    }
+    args.push(Arg::Literal("-R".into()));
+    args.push(Arg::Literal(anchored_regex.into()));
+    args
 }
 
 /// Builds a filtered `ctest --test-dir <build_dir> [-C <cfg>] -R <regex> --show-only=json-v1`
@@ -298,19 +334,8 @@ pub(crate) fn inspect_command(
     configuration: Option<&str>,
     anchored_regex: &str,
 ) -> Tool {
-    let mut args = vec![
-        Arg::Literal("--test-dir".into()),
-        Arg::Literal(build_dir.to_string_lossy().into_owned()),
-    ];
-    if let Some(cfg) = configuration {
-        args.push(Arg::Literal("-C".into()));
-        args.push(Arg::Literal(cfg.into()));
-    }
-    args.extend([
-        Arg::Literal("-R".into()),
-        Arg::Literal(anchored_regex.into()),
-        Arg::Literal("--show-only=json-v1".into()),
-    ]);
+    let mut args = ctest_base_args(build_dir, configuration, anchored_regex);
+    args.push(Arg::Literal("--show-only=json-v1".into()));
     Tool {
         name: "ctest-inspect".into(),
         kind: CheckKind::Test,
@@ -327,17 +352,8 @@ pub(crate) fn run_command(
     anchored_regex: &str,
     junit_path: &Path,
 ) -> Tool {
-    let mut args = vec![
-        Arg::Literal("--test-dir".into()),
-        Arg::Literal(build_dir.to_string_lossy().into_owned()),
-    ];
-    if let Some(cfg) = configuration {
-        args.push(Arg::Literal("-C".into()));
-        args.push(Arg::Literal(cfg.into()));
-    }
+    let mut args = ctest_base_args(build_dir, configuration, anchored_regex);
     args.extend([
-        Arg::Literal("-R".into()),
-        Arg::Literal(anchored_regex.into()),
         Arg::Literal("--output-on-failure".into()),
         Arg::Literal("--no-tests=error".into()),
         Arg::Literal(JUNIT_FLAG.into()),
@@ -388,7 +404,7 @@ pub(crate) fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, Por
 }
 
 #[derive(Default)]
-struct PostBuildVerificationCache {
+pub(crate) struct PostBuildVerificationCache {
     generator: Option<ActiveGenerator>,
     makefile2: Option<Makefile2>,
     ninja_snapshots: HashMap<(PathBuf, Option<String>), NinjaSnapshot>,
@@ -396,6 +412,13 @@ struct PostBuildVerificationCache {
 }
 
 impl PostBuildVerificationCache {
+    fn with_env(project_env: Vec<(String, String)>) -> Self {
+        Self {
+            probe_cache: ObjectDepProbeCache::with_env(project_env),
+            ..Self::default()
+        }
+    }
+
     fn generator(&mut self, abs_build: &Path) -> Result<ActiveGenerator, PortError> {
         if let Some(active) = self.generator {
             return Ok(active);
@@ -489,41 +512,230 @@ fn verify_configured_build_target_abs_cached(
     }
 }
 
+pub(crate) struct RepairScan<'a> {
+    pub(crate) project_root: &'a Path,
+    pub(crate) abs_build: &'a Path,
+    pub(crate) build_dir: &'a Path,
+    pub(crate) cmake_program: &'a str,
+    pub(crate) cfg: &'a CppConfig,
+    pub(crate) configuration: Option<&'a str>,
+    pub(crate) targets: &'a [String],
+    pub(crate) matched_inputs: &'a BTreeMap<String, Vec<PathBuf>>,
+    pub(crate) project_env: &'a [(String, String)],
+}
+
 pub(crate) struct RegistrationCheck<'a> {
     pub(crate) project_root: &'a Path,
     pub(crate) abs_build: &'a Path,
-    pub(crate) build_dir: Option<&'a Path>,
-    pub(crate) cmake_program: Option<&'a str>,
     pub(crate) cfg: &'a CppConfig,
     pub(crate) configuration: Option<&'a str>,
     pub(crate) targets: &'a [String],
     pub(crate) planned: &'a [RegisteredTest],
     pub(crate) matched_inputs: &'a BTreeMap<String, Vec<PathBuf>>,
+    pub(crate) project_env: &'a [(String, String)],
 }
 
-#[derive(Clone, Copy)]
-struct TargetedRebuildCtx<'a> {
-    build_dir: &'a Path,
-    cmake_program: &'a str,
+struct RepairGroup {
+    target: String,
+    explicit_exe: Option<PathBuf>,
+    rep_name: String,
+    matched_inputs: Vec<PathBuf>,
+}
+
+/// Scans all selected targets together after the initial build pass to find ambiguous ancestor
+/// directory mutations, traces affected data-flow link consumers across the entire selection,
+/// invalidates only those safe artifacts strictly inside `abs_build`, and returns a single
+/// coordinated `cmake --build` command to execute through the application runner BEFORE
+/// `ctest --show-only=json-v1` runs. When no repair build is scheduled, also returns the
+/// populated verification cache so `finalize_tests` avoids repeating unchanged graph/deps queries.
+pub(crate) fn plan_post_build_repairs(
+    req: &RepairScan<'_>,
+) -> Result<(Vec<Tool>, Option<PostBuildVerificationCache>), PortError> {
+    let unique = deduplicate_targets(req.targets)?;
+    let groups = collect_repair_groups(req, &unique)?;
+    let mut cache = PostBuildVerificationCache::with_env(req.project_env.to_vec());
+    let mut ambiguous_objects = BTreeSet::new();
+    let mut make_consumers = BTreeSet::new();
+    let mut affected_targets = BTreeSet::new();
+    let mut sample_name = String::new();
+    for group in &groups {
+        if group.matched_inputs.is_empty() {
+            continue;
+        }
+        let fresh_req = FreshnessCheck {
+            project_root: req.project_root,
+            abs_build: req.abs_build,
+            target: &group.target,
+            configuration: req.configuration,
+            name: &group.rep_name,
+            exe_path: group.explicit_exe.as_deref(),
+            matched_inputs: &group.matched_inputs,
+        };
+        let Ok(outcome) = verify_post_build_freshness_cached(&fresh_req, &mut cache) else {
+            return Ok((Vec::new(), Some(cache)));
+        };
+        if !outcome.ambiguous_objects.is_empty() {
+            if sample_name.is_empty() {
+                sample_name = group.rep_name.clone();
+            }
+            affected_targets.insert(group.target.clone());
+            ambiguous_objects.extend(outcome.ambiguous_objects);
+            make_consumers.extend(outcome.ambiguous_make_consumers);
+        }
+    }
+    if ambiguous_objects.is_empty() {
+        return Ok((Vec::new(), Some(cache)));
+    }
+    expand_cross_target_consumers(
+        req,
+        &groups,
+        &ambiguous_objects,
+        &mut affected_targets,
+        &mut make_consumers,
+        &mut cache,
+    )?;
+    invalidate_ambiguous_artifacts(
+        req.abs_build,
+        &ambiguous_objects,
+        &make_consumers,
+        &sample_name,
+    )?;
+    let ordered_targets: Vec<String> = groups
+        .iter()
+        .filter(|g| affected_targets.contains(&g.target))
+        .map(|g| g.target.clone())
+        .collect();
+    if ordered_targets.is_empty() {
+        return Ok((Vec::new(), Some(cache)));
+    }
+    Ok((
+        vec![build_command_for_targets(
+            req.cmake_program,
+            req.project_root,
+            req.build_dir,
+            req.configuration,
+            &ordered_targets,
+        )],
+        None,
+    ))
+}
+
+fn collect_repair_groups(
+    req: &RepairScan<'_>,
+    unique: &[String],
+) -> Result<Vec<RepairGroup>, PortError> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_target: BTreeMap<String, (Option<PathBuf>, String, BTreeSet<PathBuf>)> =
+        BTreeMap::new();
+    for name in unique {
+        let mapping = mapping_for_test_name(req.cfg, name)?;
+        let explicit_exe = mapping
+            .executable
+            .as_deref()
+            .map(|rel| normalize(&req.project_root.join(rel)));
+        if !by_target.contains_key(&mapping.target) {
+            order.push(mapping.target.clone());
+        }
+        let entry = by_target
+            .entry(mapping.target.clone())
+            .or_insert_with(|| (explicit_exe.clone(), name.clone(), BTreeSet::new()));
+        if entry.0.is_none() && explicit_exe.is_some() {
+            entry.0 = explicit_exe;
+        }
+        if let Some(inputs) = req.matched_inputs.get(name) {
+            entry.2.extend(inputs.iter().cloned());
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|target| {
+            let (explicit_exe, rep_name, inputs) = by_target.remove(&target)?;
+            Some(RepairGroup {
+                target,
+                explicit_exe,
+                rep_name,
+                matched_inputs: inputs.into_iter().collect(),
+            })
+        })
+        .collect())
+}
+
+fn expand_cross_target_consumers(
+    req: &RepairScan<'_>,
+    groups: &[RepairGroup],
+    ambiguous_objects: &BTreeSet<PathBuf>,
+    affected_targets: &mut BTreeSet<String>,
+    make_consumers: &mut BTreeSet<PathBuf>,
+    cache: &mut PostBuildVerificationCache,
+) -> Result<(), PortError> {
+    match cache.generator(req.abs_build)? {
+        ActiveGenerator::UnixMakefiles => {
+            cache.ensure_makefile2(req.abs_build)?;
+            let mf2 = cache
+                .makefile2
+                .as_ref()
+                .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))?;
+            let target_pairs: Vec<(&str, Option<&Path>)> = groups
+                .iter()
+                .map(|g| (g.target.as_str(), g.explicit_exe.as_deref()))
+                .collect();
+            expand_make_consumers_across_targets(
+                req.abs_build,
+                mf2,
+                &target_pairs,
+                ambiguous_objects,
+                affected_targets,
+                make_consumers,
+            )
+        }
+        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => {
+            let active_cfg = match cache.generator(req.abs_build)? {
+                ActiveGenerator::NinjaMultiConfig => req.configuration,
+                _ => None,
+            };
+            let key = cache.ensure_ninja_snapshot(req.abs_build, active_cfg)?;
+            let snap = cache
+                .ninja_snapshots
+                .get(&key)
+                .ok_or_else(|| PortError::new("failed to cache Ninja build snapshot"))?;
+            for group in groups {
+                if affected_targets.contains(&group.target) {
+                    continue;
+                }
+                if target_consumes_any_object(
+                    req.abs_build,
+                    snap,
+                    &group.target,
+                    active_cfg,
+                    group.explicit_exe.as_deref(),
+                    ambiguous_objects,
+                    &group.rep_name,
+                )? {
+                    affected_targets.insert(group.target.clone());
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Verifies every selected test is present in the filtered CTest plan with a non-empty command,
 /// proves the mapped build target produces the registered executable (both when `executable` is
 /// explicitly configured and when omitted), verifies the built executable and active compilation
 /// graph are not stale relative to any matched changed input file at full filesystem timestamp
-/// precision (resolving ambiguous ancestor directory mutations via bounded single-object
-/// invalidation and targeted rebuild), and ensures CTest's filtered plan adds no unmapped extra
-/// tests.
+/// precision (failing closed on any remaining ambiguity after the final build), and ensures
+/// CTest's filtered plan adds no unmapped extra tests.
+#[cfg(test)]
 pub(crate) fn verify_registrations_checked(
     req: &RegistrationCheck<'_>,
 ) -> Result<Vec<String>, PortError> {
-    let retry_ctx = match (req.build_dir, req.cmake_program) {
-        (Some(build_dir), Some(cmake_program)) => Some(TargetedRebuildCtx {
-            build_dir,
-            cmake_program,
-        }),
-        _ => None,
-    };
+    verify_registrations_checked_with_cache(req, None)
+}
+
+pub(crate) fn verify_registrations_checked_with_cache(
+    req: &RegistrationCheck<'_>,
+    cached: Option<PostBuildVerificationCache>,
+) -> Result<Vec<String>, PortError> {
     let unique = deduplicate_targets(req.targets)?;
     reject_unmapped_planned_tests(&unique, req.planned)?;
     let mut verifier = RegistrationVerifier {
@@ -531,7 +743,8 @@ pub(crate) fn verify_registrations_checked(
         abs_build: req.abs_build,
         configuration: req.configuration,
         verified_omitted_targets: BTreeSet::new(),
-        cache: PostBuildVerificationCache::default(),
+        cache: cached
+            .unwrap_or_else(|| PostBuildVerificationCache::with_env(req.project_env.to_vec())),
     };
     let mut freshness_groups: BTreeMap<(String, PathBuf), (PathBuf, String, BTreeSet<PathBuf>)> =
         BTreeMap::new();
@@ -566,34 +779,15 @@ pub(crate) fn verify_registrations_checked(
             target: &target,
             configuration: req.configuration,
             name: &rep_name,
-            exe_path: &verified_exe,
+            exe_path: Some(&verified_exe),
             matched_inputs: &inputs,
         };
-        verify_group_freshness_with_retry(&fresh_req, retry_ctx, &mut verifier.cache)?;
+        let outcome = verify_post_build_freshness_cached(&fresh_req, &mut verifier.cache)?;
+        if !outcome.ambiguous_objects.is_empty() {
+            return Err(ambiguous_unresolved_err(&outcome, &rep_name));
+        }
     }
     Ok(unique)
-}
-
-fn verify_group_freshness_with_retry(
-    req: &FreshnessCheck<'_>,
-    retry_ctx: Option<TargetedRebuildCtx<'_>>,
-    cache: &mut PostBuildVerificationCache,
-) -> Result<(), PortError> {
-    let outcome = verify_post_build_freshness_cached(req, cache)?;
-    if outcome.ambiguous_objects.is_empty() {
-        return Ok(());
-    }
-    let Some(retry) = retry_ctx else {
-        return Err(ambiguous_unresolved_err(&outcome, req.name));
-    };
-    invalidate_ambiguous_artifacts(req.abs_build, &outcome, req.name)?;
-    run_targeted_cmake_rebuild(req, retry)?;
-    *cache = PostBuildVerificationCache::default();
-    let rechecked = verify_post_build_freshness_cached(req, cache)?;
-    if !rechecked.ambiguous_objects.is_empty() {
-        return Err(ambiguous_unresolved_err(&rechecked, req.name));
-    }
-    Ok(())
 }
 
 fn ambiguous_unresolved_err(outcome: &FreshnessOutcome, name: &str) -> PortError {
@@ -609,10 +803,11 @@ fn ambiguous_unresolved_err(outcome: &FreshnessOutcome, name: &str) -> PortError
 
 fn invalidate_ambiguous_artifacts(
     abs_build: &Path,
-    outcome: &FreshnessOutcome,
+    ambiguous_objects: &BTreeSet<PathBuf>,
+    make_consumers: &BTreeSet<PathBuf>,
     name: &str,
 ) -> Result<(), PortError> {
-    for obj in &outcome.ambiguous_objects {
+    for obj in ambiguous_objects {
         if !is_safe_removable_object(abs_build, obj) {
             return Err(PortError::new(format!(
                 "refusing to invalidate unsafe object path {} for ctest {name:?}",
@@ -626,7 +821,7 @@ fn invalidate_ambiguous_artifacts(
             ))
         })?;
     }
-    for artifact in &outcome.ambiguous_make_consumers {
+    for artifact in make_consumers {
         if is_safe_removable_build_artifact(abs_build, artifact) {
             fs::remove_file(artifact).map_err(|err| {
                 PortError::new(format!(
@@ -635,38 +830,6 @@ fn invalidate_ambiguous_artifacts(
                 ))
             })?;
         }
-    }
-    Ok(())
-}
-
-fn run_targeted_cmake_rebuild(
-    req: &FreshnessCheck<'_>,
-    retry: TargetedRebuildCtx<'_>,
-) -> Result<(), PortError> {
-    let cmd = build_command(
-        retry.cmake_program,
-        req.project_root,
-        retry.build_dir,
-        req.configuration,
-        req.target,
-    );
-    let out = ProcessRunner.run(&cmd.command, &[]).map_err(|err| {
-        PortError::new(format!(
-            "targeted rebuild of CMake target {:?} for ctest {:?} failed to start: {err}",
-            req.target, req.name
-        ))
-    })?;
-    if out.timed_out || out.output_incomplete {
-        return Err(PortError::new(format!(
-            "targeted rebuild of CMake target {:?} for ctest {:?} timed out or returned incomplete output",
-            req.target, req.name
-        )));
-    }
-    if out.exit_code != Some(0) {
-        return Err(PortError::new(format!(
-            "targeted rebuild of CMake target {:?} for ctest {:?} failed with exit code {:?}",
-            req.target, req.name, out.exit_code
-        )));
     }
     Ok(())
 }
@@ -743,7 +906,7 @@ pub(super) struct FreshnessCheck<'a> {
     pub(super) target: &'a str,
     pub(super) configuration: Option<&'a str>,
     pub(super) name: &'a str,
-    pub(super) exe_path: &'a Path,
+    pub(super) exe_path: Option<&'a Path>,
     pub(super) matched_inputs: &'a [PathBuf],
 }
 
@@ -944,11 +1107,26 @@ pub(super) fn effective_recorded_dep_time(
         if let Some(rt) = ancestor_change_time(&norm_raw, &canon_root, &norm_root) {
             ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
         }
+        let prefix = raw_prefix_before_parent(raw);
+        if let Some(rt) = ancestor_change_time(&prefix, &canon_root, &norm_root) {
+            ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
+        }
     }
     Ok(RecordedDepTime {
         definite_time,
         ancestor_ctime,
     })
+}
+
+fn raw_prefix_before_parent(raw: &Path) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    for comp in raw.components() {
+        if matches!(comp, Component::ParentDir) {
+            break;
+        }
+        prefix.push(comp);
+    }
+    prefix
 }
 
 fn apply_symlink_check(
@@ -976,13 +1154,16 @@ fn verify_post_build_freshness_cached(
     if req.matched_inputs.is_empty() {
         return Ok(FreshnessOutcome::default());
     }
-    let resolved_exe = resolve_existing_executable(req.exe_path).ok_or_else(|| {
-        PortError::new(format!(
-            "built executable {} for ctest {:?} does not exist after build",
-            req.exe_path.display(),
-            req.name
-        ))
-    })?;
+    let resolved_exe = match req.exe_path {
+        Some(exe) => Some(resolve_existing_executable(exe).ok_or_else(|| {
+            PortError::new(format!(
+                "built executable {} for ctest {:?} does not exist after build",
+                exe.display(),
+                req.name
+            ))
+        })?),
+        None => None,
+    };
     match cache.generator(req.abs_build)? {
         ActiveGenerator::UnixMakefiles => {
             cache.ensure_makefile2(req.abs_build)?;
@@ -990,7 +1171,12 @@ fn verify_post_build_freshness_cached(
                 .makefile2
                 .as_ref()
                 .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))?;
-            verify_unix_makefiles_freshness(req, mf2, &resolved_exe, &mut cache.probe_cache)
+            verify_unix_makefiles_freshness(
+                req,
+                mf2,
+                resolved_exe.as_deref(),
+                &mut cache.probe_cache,
+            )
         }
         ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => {
             let active_cfg = match cache.generator(req.abs_build)? {
@@ -1002,7 +1188,13 @@ fn verify_post_build_freshness_cached(
                 .ninja_snapshots
                 .get_mut(&key)
                 .ok_or_else(|| PortError::new("failed to cache Ninja build snapshot"))?;
-            verify_ninja_freshness(req, active_cfg, &resolved_exe, snap, &mut cache.probe_cache)
+            verify_ninja_freshness(
+                req,
+                active_cfg,
+                resolved_exe.as_deref(),
+                snap,
+                &mut cache.probe_cache,
+            )
         }
     }
 }
@@ -1310,13 +1502,12 @@ mod tests {
         let err = verify_registrations_checked(&RegistrationCheck {
             project_root: &proj,
             abs_build: &build,
-            build_dir: None,
-            cmake_program: None,
             cfg: &cfg,
             configuration: None,
             targets: &targets,
             planned: &planned,
             matched_inputs: &empty,
+            project_env: &[],
         })
         .unwrap_err();
         let _ = fs::remove_dir_all(&proj);

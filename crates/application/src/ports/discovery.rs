@@ -216,6 +216,19 @@ pub trait ToolchainDetector {
         Ok(TestPreparation::Direct)
     }
 
+    /// Scans built artifacts across all selected `targets` after the initial
+    /// [`TestPreparation::Ordered::builds`] pass and returns any bounded targeted rebuild
+    /// commands needed before post-build inspection runs. Default returns an empty list.
+    fn post_build_repairs(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        let _ = (project, tool, targets);
+        Ok(Vec::new())
+    }
+
     /// Produces the final test commands after an [`TestPreparation::Ordered`] barrier succeeds.
     /// `inspect_outputs` contains the captured outputs of the inspection commands in order.
     /// Default delegates to [`ToolchainDetector::specialize`].

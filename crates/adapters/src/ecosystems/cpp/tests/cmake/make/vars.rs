@@ -55,13 +55,45 @@ pub(super) enum AssignmentDisposition {
     NotAssignment,
 }
 
+/// Strips an unescaped trailing `#...` comment from a non-recipe Make logical line while
+/// preserving escaped `\#` (and `\\#` as a literal backslash followed by a comment).
+pub(super) fn strip_make_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if matches!(bytes.get(i + 1), Some(b'#' | b'\\')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Strips repeated leading `./` (and extra `/` after `.`) from a slash-normalized Make target
+/// token, matching GNU Make's target-name normalization (e.g. `./.IGNORE` -> `.IGNORE`).
+pub(super) fn strip_leading_dot_slashes(mut token: &str) -> &str {
+    while let Some(rest) = token.strip_prefix("./") {
+        token = rest.trim_start_matches('/');
+    }
+    token
+}
+
 pub(super) fn make_target_lookup_key(token: &str) -> String {
-    let norm = token.replace('\\', "/");
+    let slash = token.replace('\\', "/");
+    let norm = strip_leading_dot_slashes(&slash);
     if cfg!(windows) {
         let lower = norm.to_ascii_lowercase();
         lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
     } else {
-        norm
+        norm.to_owned()
     }
 }
 
@@ -524,8 +556,8 @@ pub(super) fn parse_make_vars_into(text: &str, table: &mut MakeFlagsTable) {
         if line.starts_with('\t') {
             continue;
         }
-        let trimmed = line.trim_matches(is_make_ascii_whitespace);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = strip_make_comment(&line).trim_matches(is_make_ascii_whitespace);
+        if trimmed.is_empty() {
             continue;
         }
         let Some(eq_pos) = find_assignment_equals(trimmed) else {

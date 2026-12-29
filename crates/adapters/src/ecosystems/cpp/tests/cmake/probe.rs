@@ -19,13 +19,25 @@ use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
 use super::{
-    SymlinkCheck, has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
-    latest_symlink_change_along, split_make_dep_words,
+    effective_recorded_dep_time, has_drive_prefix, is_make_ascii_whitespace,
+    join_make_continuations, split_make_dep_words,
 };
 
 const MAX_SUSPECT_PROBES: usize = 32;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(15);
+
+/// Outcome of evaluating a compiler `-M` dependency probe for an unmatched compiled object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProbeMatch {
+    /// Object does not depend on the changed input.
+    NoMatch,
+    /// Object depends on the changed input via a lexically collapsed symlink alias and is fresh.
+    FreshAlias,
+    /// Object depends on the changed input via a collapsed symlink alias and predates an
+    /// ambiguous ancestor directory mutation requiring targeted rebuild.
+    AmbiguousAlias,
+}
 
 /// Command specification supplied to [`ObjectDepProbeCache`] for running a real `-M` probe.
 pub(super) enum ProbeCommand {
@@ -35,11 +47,12 @@ pub(super) enum ProbeCommand {
 
 struct ProbeDepEntry {
     lexical_key: PathBuf,
-    symlink_mtime: Option<SystemTime>,
+    raw_path: PathBuf,
 }
 
 /// Request context for verifying an unmatched compiled object against a changed input.
 pub(super) struct ObjectProbeRequest<'a> {
+    pub(super) project_root: &'a Path,
     pub(super) obj_path: &'a Path,
     pub(super) obj_mtime: SystemTime,
     pub(super) input: &'a Path,
@@ -56,20 +69,25 @@ pub(super) struct ObjectDepProbeCache {
     results: HashMap<PathBuf, Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String>>,
     probes_run: usize,
     deadline: Option<Instant>,
+    project_env: Vec<(String, String)>,
 }
 
 impl ObjectDepProbeCache {
+    pub(super) fn with_env(project_env: Vec<(String, String)>) -> Self {
+        Self {
+            project_env,
+            ..Self::default()
+        }
+    }
+
     /// Verifies that `req.obj_path` does NOT depend on `req.input_key` under its current real
     /// compile command, or (when a symlink traversal was lexically collapsed into
-    /// `req.historical_deps`) proves that `req.obj_mtime` is fresh relative to both `req.input_mtime`
-    /// and any traversed symlink. Returns `Ok(true)` when a symlink-alias match was proven fresh
-    /// (so the caller can verify downstream link artifacts), `Ok(false)` when `obj_path` does not
-    /// depend on `input_key`, and `Err` otherwise.
+    /// `req.historical_deps`) evaluates the shared leaf, symlink, and ancestor freshness metadata.
     pub(super) fn verify_object_excludes_input(
         &mut self,
         req: &ObjectProbeRequest<'_>,
         command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
-    ) -> Result<bool, PortError> {
+    ) -> Result<ProbeMatch, PortError> {
         let obj_key = canonical_key(req.obj_path);
         if !self.results.contains_key(&obj_key) {
             let outcome = self.run_probe_for_object(req.obj_path, req.test_name, command_lookup);
@@ -124,6 +142,11 @@ impl ObjectDepProbeCache {
                 let spec = build_dep_probe_spec_from_argv(&cwd, &argv, timeout)?;
                 (cwd, spec)
             }
+        };
+        let spec = if self.project_env.is_empty() {
+            spec
+        } else {
+            spec.with_env(self.project_env.clone())
         };
         self.probes_run += 1;
         let output = ProcessRunner
@@ -237,28 +260,37 @@ fn has_joined_output_prefix(arg: &str) -> bool {
 fn evaluate_probe_match(
     req: &ObjectProbeRequest<'_>,
     deps: &BTreeMap<PathBuf, Vec<ProbeDepEntry>>,
-) -> Result<bool, PortError> {
+) -> Result<ProbeMatch, PortError> {
     let Some(entries) = deps.get(req.input_key) else {
-        return Ok(false);
+        return Ok(ProbeMatch::NoMatch);
     };
     let collapsed_alias = req.historical_deps.is_some_and(|hist| {
         entries
             .iter()
             .any(|entry| hist.contains_key(&entry.lexical_key))
     });
-    let effective_time = entries
-        .iter()
-        .filter_map(|entry| entry.symlink_mtime)
-        .fold(req.input_mtime, SystemTime::max);
-    if !collapsed_alias || effective_time > req.obj_mtime {
-        return Err(PortError::new(format!(
-            "built artifact {} for ctest {:?} predates changed input {}; compiler dependency verification proved the older object depends on it",
-            req.obj_path.display(),
-            req.test_name,
-            req.input.display()
-        )));
+    if !collapsed_alias {
+        return Err(stale_probe_err(req));
     }
-    Ok(true)
+    let raw_paths: Vec<PathBuf> = entries.iter().map(|entry| entry.raw_path.clone()).collect();
+    let dep_time =
+        effective_recorded_dep_time(req.project_root, req.input, req.input_mtime, &raw_paths)?;
+    if dep_time.definite_time > req.obj_mtime {
+        return Err(stale_probe_err(req));
+    }
+    if dep_time.ancestor_ctime.is_some_and(|ct| ct > req.obj_mtime) {
+        return Ok(ProbeMatch::AmbiguousAlias);
+    }
+    Ok(ProbeMatch::FreshAlias)
+}
+
+fn stale_probe_err(req: &ObjectProbeRequest<'_>) -> PortError {
+    PortError::new(format!(
+        "built artifact {} for ctest {:?} predates changed input {}; compiler dependency verification proved the older object depends on it",
+        req.obj_path.display(),
+        req.test_name,
+        req.input.display()
+    ))
 }
 
 fn parse_dep_probe_output(
@@ -272,47 +304,50 @@ fn parse_dep_probe_output(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Some((lhs, rhs)) = split_probe_colon(trimmed) else {
-            return Err("compiler -M output did not contain a valid dependency rule".into());
-        };
-        if split_make_dep_words(lhs).as_slice() != ["probe"] {
-            return Err("compiler -M output target did not match expected probe rule".into());
-        }
+        parse_probe_rule_line(cwd, trimmed, &mut deps)?;
         saw_probe = true;
-        for raw_dep in split_make_dep_words(rhs) {
-            let candidate = if Path::new(&raw_dep).is_absolute() || has_drive_prefix(&raw_dep) {
-                PathBuf::from(&raw_dep)
-            } else {
-                cwd.join(&raw_dep)
-            };
-            let canon = dunce::canonicalize(&candidate).map_err(|err| {
-                format!(
-                    "cannot resolve compiler dependency {raw_dep:?} against {}: {err}",
-                    cwd.display()
-                )
-            })?;
-            let symlink_mtime = match latest_symlink_change_along(&candidate) {
-                SymlinkCheck::Fresh => None,
-                SymlinkCheck::Changed(t) => Some(t),
-                SymlinkCheck::DepthLimitExceeded => {
-                    return Err(format!(
-                        "symlink chain depth limit exceeded for compiler dependency {raw_dep:?}"
-                    ));
-                }
-            };
-            let entry = ProbeDepEntry {
-                lexical_key: canonical_key(&normalize(&candidate)),
-                symlink_mtime,
-            };
-            deps.entry(canonical_key_from_canonical(canon))
-                .or_default()
-                .push(entry);
-        }
     }
     if !saw_probe || deps.is_empty() {
         return Err("compiler -M output produced no resolved dependencies".into());
     }
     Ok(deps)
+}
+
+fn parse_probe_rule_line(
+    cwd: &Path,
+    trimmed: &str,
+    deps: &mut BTreeMap<PathBuf, Vec<ProbeDepEntry>>,
+) -> Result<(), String> {
+    let Some((lhs, rhs)) = split_probe_colon(trimmed) else {
+        return Err("compiler -M output did not contain a valid dependency rule".into());
+    };
+    if split_make_dep_words(lhs).as_slice() != ["probe"] {
+        return Err("compiler -M output target did not match expected probe rule".into());
+    }
+    for raw_dep in split_make_dep_words(rhs) {
+        let (key, entry) = resolve_probe_dep_entry(cwd, &raw_dep)?;
+        deps.entry(key).or_default().push(entry);
+    }
+    Ok(())
+}
+
+fn resolve_probe_dep_entry(cwd: &Path, raw_dep: &str) -> Result<(PathBuf, ProbeDepEntry), String> {
+    let candidate = if Path::new(raw_dep).is_absolute() || has_drive_prefix(raw_dep) {
+        PathBuf::from(raw_dep)
+    } else {
+        cwd.join(raw_dep)
+    };
+    let canon = dunce::canonicalize(&candidate).map_err(|err| {
+        format!(
+            "cannot resolve compiler dependency {raw_dep:?} against {}: {err}",
+            cwd.display()
+        )
+    })?;
+    let entry = ProbeDepEntry {
+        lexical_key: canonical_key(&normalize(&candidate)),
+        raw_path: candidate,
+    };
+    Ok((canonical_key_from_canonical(canon), entry))
 }
 
 fn split_probe_colon(line: &str) -> Option<(&str, &str)> {

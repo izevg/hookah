@@ -18,7 +18,7 @@ use super::super::{
 };
 use super::vars::{
     MakeFlagsTable, extract_make_compile_command, load_make_flags, parse_make_vars_into,
-    split_make_rule_header, split_make_words,
+    split_make_rule_header, split_make_words, strip_make_comment,
 };
 
 pub(super) struct MakeObjectNode {
@@ -174,7 +174,7 @@ pub(super) fn parse_make_target_graph(
     abs_build: &Path,
     dir_token: &str,
     is_root: bool,
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
 ) -> Result<MakeTargetGraph, PortError> {
     let target_dir = resolve_build_artifact(abs_build, dir_token);
     let build_make = target_dir.join("build.make");
@@ -276,8 +276,9 @@ fn process_build_make_line(
         }
         return;
     }
-    let trimmed = line.trim_matches(is_make_ascii_whitespace);
-    if trimmed.is_empty() || trimmed.starts_with('#') {
+    let uncommented = strip_make_comment(line);
+    let trimmed = uncommented.trim_matches(is_make_ascii_whitespace);
+    if trimmed.is_empty() {
         return;
     }
     if let Some(after_phony) = trimmed.strip_prefix(".PHONY")
@@ -289,7 +290,7 @@ fn process_build_make_line(
         current_rule_targets.clear();
         return;
     }
-    let Some((lhs, rhs)) = split_make_rule_header(line) else {
+    let Some((lhs, rhs)) = split_make_rule_header(uncommented) else {
         current_rule_targets.clear();
         return;
     };
@@ -368,14 +369,14 @@ fn collect_make_link_deps(
     abs_build: &Path,
     subdir_base: &Path,
     is_root: bool,
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
     concrete_outputs: &[PathBuf],
     rule_deps: &BTreeMap<String, Vec<String>>,
 ) -> Result<BTreeSet<PathBuf>, PortError> {
     let mut link_deps = BTreeSet::new();
     for (rule_target, prereqs) in rule_deps {
         let matches_consumer = (is_root
-            && artifact_matches_abs(abs_build, rule_target, resolved_exe))
+            && resolved_exe.is_some_and(|exe| artifact_matches_abs(abs_build, rule_target, exe)))
             || concrete_outputs
                 .iter()
                 .any(|out| artifact_matches_abs(abs_build, rule_target, out));

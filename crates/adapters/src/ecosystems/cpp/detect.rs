@@ -452,7 +452,7 @@ names = ["A.Works"]
     }
 
     #[test]
-    fn typecheck_resolves_missing_abs_path_versioned_driver_and_mixed_c_cpp_semantics() {
+    fn typecheck_resolves_missing_abs_path_driver_from_path() {
         let dir = Dir::new("clang-driver");
         dir.write(
             "build/compile_commands.json",
@@ -464,11 +464,15 @@ names = ["A.Works"]
 
         let resolved =
             detect_with_host_and_path(&dir.project(), &empty_host(), &[dir.0.join("bin")]);
+
         assert_eq!(
             Path::new(&resolved.tools()[0].command.program).file_stem(),
             Some(OsStr::new("clang++"))
         );
+    }
 
+    #[test]
+    fn typecheck_resolves_versioned_driver_from_path() {
         let dir_ver = Dir::new("clang-versioned");
         dir_ver.write(
             "build/compile_commands.json",
@@ -479,11 +483,15 @@ names = ["A.Works"]
 
         let versioned =
             detect_with_host_and_path(&dir_ver.project(), &empty_host(), &[dir_ver.0.join("bin")]);
+
         assert_eq!(
             Path::new(&versioned.tools()[0].command.program).file_stem(),
             Some(OsStr::new("clang-18"))
         );
+    }
 
+    #[test]
+    fn typecheck_requires_cxx_driver_for_cpp_translation_unit() {
         let dir_only_c = Dir::new("clang-cxx-needs-cxx");
         dir_only_c.write(
             "build/compile_commands.json",
@@ -497,6 +505,7 @@ names = ["A.Works"]
             &empty_host(),
             &[dir_only_c.0.join("bin")],
         );
+
         assert!(missing_cxx.tools().is_empty());
         assert_eq!(missing_cxx.missing().len(), 1);
         assert_eq!(missing_cxx.missing()[0].name, "clang");

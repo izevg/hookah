@@ -46,6 +46,8 @@ pub struct World {
     pub specialized: HashMap<String, Vec<Tool>>,
     /// What `prepare_tests` returns, keyed by tool name; other tools default to `Direct`.
     pub test_preparations: HashMap<String, Result<TestPreparation, PortError>>,
+    /// What `post_build_repairs` returns, keyed by tool name; other tools default to empty.
+    pub post_build_repairs: HashMap<String, Result<Vec<Tool>, PortError>>,
     /// What `finalize_tests` returns, keyed by tool name; other tools delegate to `specialize`.
     pub finalized_tests: HashMap<String, Result<Vec<Tool>, PortError>>,
     /// Captured `inspect_outputs` passed into each `finalize_tests` invocation.
@@ -107,6 +109,7 @@ impl World {
             external_slop_by_project: HashMap::new(),
             specialized: HashMap::new(),
             test_preparations: HashMap::new(),
+            post_build_repairs: HashMap::new(),
             finalized_tests: HashMap::new(),
             finalized_inspect_outputs: RefCell::new(vec![]),
             run_outputs: HashMap::new(),
@@ -262,6 +265,18 @@ impl ToolchainDetector for World {
             .get(&tool.name)
             .cloned()
             .unwrap_or(Ok(TestPreparation::Direct))
+    }
+
+    fn post_build_repairs(
+        &self,
+        _: &Project,
+        tool: &Tool,
+        _: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.post_build_repairs
+            .get(&tool.name)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
     }
 
     fn finalize_tests(

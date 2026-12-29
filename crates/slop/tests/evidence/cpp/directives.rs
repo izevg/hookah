@@ -671,6 +671,33 @@ fn cpp_if_mixed_ordinary_and_wide_char_signedness_marks_evidence_incomplete() {
     assert!(matches!(file.state, AnalysisState::Incomplete(_)));
 }
 
+fn analyze_guarded_cpp_state_and_partial(cond: &str) -> (AnalysisState, bool) {
+    let config = SlopConfig::default();
+    let d16 = cpp_decisions("x", 16);
+    let src = format!("int score(int x) {{\n#if {cond}\n{d16}#endif\n  return x;\n}}\n");
+    let files = [input("src/cond.cpp", Language::Cpp, &src)];
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+    let partial =
+        EvidenceVector::from_project(&project, &Default::default(), &config, None).partial();
+    (project.files[0].state.clone(), partial)
+}
+
+#[test]
+fn cpp_if_both_unsigned_mixed_char_and_guard_marks_evidence_incomplete() {
+    let (state, partial) = analyze_guarded_cpp_state_and_partial("(-1 > '0') && (-1 > L'\\xff')");
+
+    assert!(matches!(state, AnalysisState::Incomplete(_)));
+    assert!(partial);
+}
+
+#[test]
+fn cpp_if_both_unsigned_mixed_char_or_guard_marks_evidence_incomplete() {
+    let (state, partial) = analyze_guarded_cpp_state_and_partial("(-1 < '0') || (-1 < L'\\xff')");
+
+    assert!(matches!(state, AnalysisState::Incomplete(_)));
+    assert!(partial);
+}
+
 #[test]
 fn cpp_if_ordinary_char_ascii_equality_stays_complete() {
     let (file, load) = analyze_guarded_cpp("'0' == 48");

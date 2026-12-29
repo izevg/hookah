@@ -236,6 +236,15 @@ impl ToolchainDetector for CtestInjectedDetector {
         self.inner.prepare_tests(p, tool, targets)
     }
 
+    fn post_build_repairs(
+        &self,
+        p: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.inner.post_build_repairs(p, tool, targets)
+    }
+
     fn finalize_tests(
         &self,
         p: &Project,
@@ -358,12 +367,13 @@ fn unconfigured_cpp_project_selects_no_tests() {
     assert_eq!(selected, TestSelection::None);
 }
 
-#[test]
-fn strict_policy_fails_closed_for_partial_empty_malformed_and_missing_compile_commands() {
+fn run_fake_clang_session(
+    tree: &Tree,
+    changed: Vec<PathBuf>,
+    policy: &hookah_domain::light::CheckPolicy,
+) -> hookah_application::usecases::request::CheckRun {
     use hookah_adapters::config::env::Host;
     use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::CheckStatus;
 
     struct FakeOkRunner;
     impl CheckRunner for FakeOkRunner {
@@ -379,46 +389,43 @@ fn strict_policy_fails_closed_for_partial_empty_malformed_and_missing_compile_co
         }
     }
 
-    let make_bin = |tree: &Tree, name: &str| {
-        let _ = tree.bin(name);
+    let bin = tree.0.join("bin").to_string_lossy().into_owned();
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        Host {
+            var: Box::new(move |k| (k == "PATH").then(|| bin.clone())),
+            windows: cfg!(windows),
+        },
+    );
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges { files: changed };
+    let noop = NoopPorts;
+    let runner = FakeOkRunner;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &noop,
     };
+    CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), policy)
+}
 
-    let run_case = |tree: &Tree, changed: Vec<PathBuf>, policy: &CheckPolicy| {
-        let bin = tree.0.join("bin").to_string_lossy().into_owned();
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            Host {
-                var: Box::new(move |k| (k == "PATH").then(|| bin.clone())),
-                windows: cfg!(windows),
-            },
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges { files: changed };
-        let noop = NoopPorts;
-        let runner = FakeOkRunner;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), policy)
-    };
+#[test]
+fn strict_policy_fails_closed_for_partial_compile_commands() {
+    use hookah_domain::light::CheckPolicy;
+    use hookah_domain::verdict::CheckStatus;
 
     let mut strict_req = CheckPolicy::strict();
     strict_req.required_checks = vec![CheckKind::Typecheck];
-    let strict_default = CheckPolicy::strict();
-
-    // 1. Partial compile_commands.json (a.cpp covered, b.cpp uncovered)
     let partial = Tree::new("strict-partial");
     partial.write("CMakeLists.txt", "project(p)\n");
     partial.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
-    make_bin(&partial, "clang++");
+    partial.bin("clang++");
     let a = partial.write("src/a.cpp", "int a() { return 0; }\n");
     let b = partial.write("src/b.cpp", "int b() { return missing; }\n");
     partial.write(
@@ -430,8 +437,10 @@ fn strict_policy_fails_closed_for_partial_empty_malformed_and_missing_compile_co
         }])
         .to_string(),
     );
-    let partial_strict = run_case(&partial, vec![a.clone(), b.clone()], &strict_req);
-    let partial_assist = run_case(&partial, vec![a, b], &CheckPolicy::assist());
+
+    let partial_strict = run_fake_clang_session(&partial, vec![a.clone(), b.clone()], &strict_req);
+    let partial_assist = run_fake_clang_session(&partial, vec![a, b], &CheckPolicy::assist());
+
     assert!(matches!(partial_strict.outcome.verdict, Verdict::Fail(_)));
     assert_eq!(partial_assist.outcome.verdict, Verdict::Pass);
     assert!(
@@ -446,36 +455,57 @@ fn strict_policy_fails_closed_for_partial_empty_malformed_and_missing_compile_co
             .iter()
             .any(|c| c.status == CheckStatus::Skipped && c.scope == vec!["src/b.cpp"])
     );
+}
 
-    // 2. Empty compile_commands.json
+#[test]
+fn strict_policy_fails_closed_for_empty_compile_commands() {
+    use hookah_domain::light::CheckPolicy;
+
+    let mut strict_req = CheckPolicy::strict();
+    strict_req.required_checks = vec![CheckKind::Typecheck];
     let empty = Tree::new("strict-empty");
     empty.write("CMakeLists.txt", "project(p)\n");
     empty.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
-    make_bin(&empty, "clang++");
+    empty.bin("clang++");
     let e_src = empty.write("src/a.cpp", "int a() { return 0; }\n");
     empty.write("build/compile_commands.json", "[]");
-    let empty_strict = run_case(&empty, vec![e_src], &strict_req);
-    assert!(matches!(empty_strict.outcome.verdict, Verdict::Fail(_)));
 
-    // 3. Malformed compile_commands.json (fails even under default strict requirements)
+    let empty_strict = run_fake_clang_session(&empty, vec![e_src], &strict_req);
+
+    assert!(matches!(empty_strict.outcome.verdict, Verdict::Fail(_)));
+}
+
+#[test]
+fn strict_policy_fails_closed_for_malformed_compile_commands() {
+    use hookah_domain::light::CheckPolicy;
+
     let malformed = Tree::new("strict-malformed");
     malformed.write("CMakeLists.txt", "project(p)\n");
     malformed.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
-    make_bin(&malformed, "clang++");
+    malformed.bin("clang++");
     let m_src = malformed.write("src/a.cpp", "int a() { return 0; }\n");
     malformed.write("build/compile_commands.json", "{ not json");
-    let mal_strict = run_case(&malformed, vec![m_src.clone()], &strict_default);
-    let mal_assist = run_case(&malformed, vec![m_src], &CheckPolicy::assist());
+
+    let mal_strict =
+        run_fake_clang_session(&malformed, vec![m_src.clone()], &CheckPolicy::strict());
+    let mal_assist = run_fake_clang_session(&malformed, vec![m_src], &CheckPolicy::assist());
+
     assert!(matches!(mal_strict.outcome.verdict, Verdict::Fail(_)));
     assert_eq!(mal_assist.outcome.verdict, Verdict::Pass);
+}
 
-    // 4. Missing compile_commands.json
+#[test]
+fn strict_policy_fails_closed_for_missing_compile_commands() {
+    use hookah_domain::light::CheckPolicy;
+
     let missing = Tree::new("strict-missing");
     missing.write("CMakeLists.txt", "project(p)\n");
     missing.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
-    make_bin(&missing, "clang++");
+    missing.bin("clang++");
     let miss_src = missing.write("src/a.cpp", "int a() { return 0; }\n");
-    let miss_strict = run_case(&missing, vec![miss_src], &strict_default);
+
+    let miss_strict = run_fake_clang_session(&missing, vec![miss_src], &CheckPolicy::strict());
+
     assert!(matches!(miss_strict.outcome.verdict, Verdict::Fail(_)));
 }
 

@@ -1931,7 +1931,7 @@ mod tests {
     }
 
     struct StubDepRunner {
-        outputs: BTreeMap<PathBuf, (ProcessOutput, Vec<PathBuf>)>,
+        outputs: BTreeMap<PathBuf, (ProcessOutput, String)>,
         calls: AtomicUsize,
     }
 
@@ -1941,6 +1941,7 @@ mod tests {
             for (tu, deps) in pairs {
                 let mut trace = String::new();
                 let mut di_stdout = String::new();
+                let mut dep_line = format!("probe: {}", tu.display());
                 for dep in &deps {
                     let dep_str = dep.to_string_lossy();
                     trace.push_str(". ");
@@ -1951,7 +1952,10 @@ mod tests {
                         tu.to_string_lossy(),
                         tu.to_string_lossy()
                     ));
+                    dep_line.push(' ');
+                    dep_line.push_str(&dep_str);
                 }
+                dep_line.push('\n');
                 outputs.insert(
                     canonical_key(&tu),
                     (
@@ -1962,7 +1966,7 @@ mod tests {
                             timed_out: false,
                             output_incomplete: false,
                         },
-                        deps,
+                        dep_line,
                     ),
                 );
             }
@@ -1974,6 +1978,7 @@ mod tests {
 
         fn with_timeout(tu: PathBuf) -> Self {
             let mut outputs = BTreeMap::new();
+            let dep_line = format!("probe: {}\n", tu.display());
             outputs.insert(
                 canonical_key(&tu),
                 (
@@ -1984,7 +1989,7 @@ mod tests {
                         timed_out: true,
                         output_incomplete: false,
                     },
-                    Vec::new(),
+                    dep_line,
                 ),
             );
             Self {
@@ -1999,29 +2004,25 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let args = spec.expand_args(targets);
             let input = args.last().cloned().unwrap_or_default();
-            let resolved = join_entry_path(&spec.cwd, &input);
-            let key = canonical_key(&resolved);
-            if let Some((out, deps)) = self.outputs.get(&key) {
-                if let Some(mf_idx) = args.iter().position(|a| a == "-MF")
-                    && let Some(mf_path) = args.get(mf_idx + 1)
-                {
-                    let mut dep_line = format!("probe: {}", resolved.display());
-                    for dep in deps {
-                        dep_line.push(' ');
-                        dep_line.push_str(&dep.to_string_lossy());
-                    }
-                    dep_line.push('\n');
-                    let _ = fs::write(mf_path, dep_line);
-                }
-                return Ok(out.clone());
-            }
-            Ok(ProcessOutput {
-                exit_code: Some(1),
-                stdout: String::new(),
-                stderr: "unmatched stub TU".into(),
-                timed_out: false,
-                output_incomplete: false,
-            })
+            let key = canonical_key(&join_entry_path(&spec.cwd, &input));
+            let mf_path = args
+                .iter()
+                .position(|a| a == "-MF")
+                .and_then(|idx| args.get(idx + 1));
+            Ok(self
+                .outputs
+                .get(&key)
+                .map(|(out, dep_payload)| {
+                    let _ = mf_path.map(|path| fs::write(path, dep_payload));
+                    out.clone()
+                })
+                .unwrap_or_else(|| ProcessOutput {
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "unmatched stub TU".into(),
+                    timed_out: false,
+                    output_incomplete: false,
+                }))
         }
     }
 
@@ -2235,24 +2236,28 @@ mod tests {
         assert!(resolved.header_filter.is_some());
     }
 
-    #[test]
-    fn resolve_target_reports_ambiguity_and_short_circuits_on_conflicting_or_timed_out_candidates()
-    {
-        let dir = Dir::new("ambig-and-shortcircuit");
+    fn setup_three_same_stem_candidates(
+        label: &str,
+    ) -> (Dir, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let dir = Dir::new(label);
         let hdr = dir.write("include/math.hpp", "int add(int a, int b);\n");
         let a = dir.write("src/a/math.cpp", "#include \"math.hpp\"\nint x = 1;\n");
         let b = dir.write("src/b/math.cpp", "#include \"math.hpp\"\nint y = 2;\n");
         let c = dir.write("src/c/math.cpp", "#include \"math.hpp\"\nint z = 3;\n");
         let inc = dir.0.join("include");
+        (dir, hdr, a, b, c, inc)
+    }
 
-        // 1. Conflicting database rows for a/math.cpp must mark math.hpp Uncovered without
-        //    silently picking b/math.cpp.
+    #[test]
+    fn resolve_target_short_circuits_on_conflicting_database_rows() {
+        let (dir, hdr, a, b, _, inc) = setup_three_same_stem_candidates("conflict-shortcircuit");
         let conflict_db = dir.db(serde_json::json!([
             {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-DBAD=1", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), b.to_string_lossy()]}
         ]));
-        let conflict_runner = StubDepRunner::from_pairs(vec![(b.clone(), vec![hdr.clone()])]);
+        let conflict_runner = StubDepRunner::from_pairs(vec![(b, vec![hdr])]);
+
         let conflict_res = resolve_with_stub(
             &dir,
             "include/math.hpp",
@@ -2260,16 +2265,21 @@ mod tests {
             &conflict_db,
             &conflict_runner,
         );
+
         assert!(matches!(conflict_res, TargetResolution::Inconclusive(_)));
         assert_eq!(conflict_runner.calls.load(Ordering::Relaxed), 0);
+    }
 
-        // 2. Three same-stem candidates where the first times out must short-circuit after 1 probe.
+    #[test]
+    fn resolve_target_short_circuits_on_timed_out_candidate() {
+        let (dir, _, a, b, c, inc) = setup_three_same_stem_candidates("timeout-shortcircuit");
         let triple_db = dir.db(serde_json::json!([
             {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": c.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), c.to_string_lossy()]}
         ]));
-        let timeout_runner = StubDepRunner::with_timeout(a.clone());
+        let timeout_runner = StubDepRunner::with_timeout(a);
+
         let timeout_res = resolve_with_stub(
             &dir,
             "include/math.hpp",
@@ -2277,15 +2287,25 @@ mod tests {
             &triple_db,
             &timeout_runner,
         );
+
         assert!(matches!(timeout_res, TargetResolution::Inconclusive(_)));
         assert_eq!(timeout_runner.calls.load(Ordering::Relaxed), 1);
+    }
 
-        // 3. Three same-stem candidates all including math.hpp must short-circuit after 2 probes.
+    #[test]
+    fn resolve_target_reports_ambiguity_and_short_circuits_after_two_matches() {
+        let (dir, hdr, a, b, c, inc) = setup_three_same_stem_candidates("ambig-shortcircuit");
+        let triple_db = dir.db(serde_json::json!([
+            {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]},
+            {"directory": dir.0.join("build").to_string_lossy(), "file": c.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), c.to_string_lossy()]}
+        ]));
         let ambig_runner = StubDepRunner::from_pairs(vec![
             (a, vec![hdr.clone()]),
             (b, vec![hdr.clone()]),
             (c, vec![hdr]),
         ]);
+
         let ambig_res = resolve_with_stub(
             &dir,
             "include/math.hpp",
@@ -2293,6 +2313,7 @@ mod tests {
             &triple_db,
             &ambig_runner,
         );
+
         assert!(matches!(ambig_res, TargetResolution::Uncovered(msg) if msg.contains("multiple")));
         assert_eq!(ambig_runner.calls.load(Ordering::Relaxed), 2);
     }

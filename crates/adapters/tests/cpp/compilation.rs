@@ -315,30 +315,39 @@ fn llvm_host_path(bin: &std::path::Path) -> hookah_adapters::config::env::Host {
     }
 }
 
-fn run_strict_tidy_session(
-    tidy_bin: &std::path::Path,
+fn run_strict_llvm_session_inner(
+    llvm_bin: &std::path::Path,
     tree: &Tree,
     changed: Vec<std::path::PathBuf>,
+    kind: CheckKind,
+    with_project_env: bool,
 ) -> hookah_application::usecases::request::CheckRun {
+    use hookah_adapters::config::env::ProjectEnvRunner;
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
+    use hookah_application::ports::{CheckRunner, Ports};
     use hookah_application::usecases::check_session::CheckSession;
     use hookah_application::usecases::request::StopRequest;
     use hookah_domain::light::CheckPolicy;
 
     let detector = Ecosystems::with_cache_and_host(
         CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(tidy_bin),
+        llvm_host_path(llvm_bin),
     );
+    let env_runner = ProjectEnvRunner::new(ProcessRunner, llvm_host_path(llvm_bin));
+    let runner: &dyn CheckRunner = if with_project_env {
+        &env_runner
+    } else {
+        &ProcessRunner
+    };
     let locator = FsLocator::with_home(None);
     let changes = super::StaticChanges { files: changed };
     let noop = super::NoopPorts;
     let ports = Ports {
         locator: &locator,
         detector: &detector,
-        runner: &ProcessRunner,
+        runner,
         changes: &changes,
         hasher: &noop,
         baselines: &noop,
@@ -347,8 +356,34 @@ fn run_strict_tidy_session(
         slop: &noop,
     };
     let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Lint];
+    strict.required_checks = vec![kind];
     CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+}
+
+fn run_strict_llvm_session_for_kind(
+    llvm_bin: &std::path::Path,
+    tree: &Tree,
+    changed: Vec<std::path::PathBuf>,
+    kind: CheckKind,
+) -> hookah_application::usecases::request::CheckRun {
+    run_strict_llvm_session_inner(llvm_bin, tree, changed, kind, false)
+}
+
+fn run_strict_llvm_session_with_env(
+    llvm_bin: &std::path::Path,
+    tree: &Tree,
+    changed: Vec<std::path::PathBuf>,
+    kind: CheckKind,
+) -> hookah_application::usecases::request::CheckRun {
+    run_strict_llvm_session_inner(llvm_bin, tree, changed, kind, true)
+}
+
+fn run_strict_tidy_session(
+    tidy_bin: &std::path::Path,
+    tree: &Tree,
+    changed: Vec<std::path::PathBuf>,
+) -> hookah_application::usecases::request::CheckRun {
+    run_strict_llvm_session_for_kind(tidy_bin, tree, changed, CheckKind::Lint)
 }
 
 #[test]
@@ -885,37 +920,7 @@ fn run_strict_clang_typecheck_for_file(
     tree: &Tree,
     changed: std::path::PathBuf,
 ) -> hookah_application::usecases::request::CheckRun {
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
-
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(clangxx_bin),
-    );
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges {
-        files: vec![changed],
-    };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Typecheck];
-    CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+    run_strict_llvm_session_for_kind(clangxx_bin, tree, vec![changed], CheckKind::Typecheck)
 }
 
 #[test]
@@ -1054,13 +1059,6 @@ fn real_clang_live_header_include_exposes_broken_header_directly() {
 #[ignore = "requires live C/C++ host tools"]
 fn real_tidy_rejects_working_directory_flag_two_file_control() {
     let tidy_bin = require_llvm_bin("clang-tidy");
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
     use hookah_domain::verdict::Verdict;
 
     let run_case = |label: &str, args: serde_json::Value| {
@@ -1078,29 +1076,7 @@ fn real_tidy_rejects_working_directory_flag_two_file_control() {
             }])
             .to_string(),
         );
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![root_a],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint];
-        CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+        run_strict_llvm_session_for_kind(&tidy_bin, &tree, vec![root_a], CheckKind::Lint)
     };
 
     let joined = run_case(
@@ -1126,19 +1102,10 @@ fn real_tidy_rejects_working_directory_flag_two_file_control() {
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_clang_dep_probe_honors_project_env_and_bounded_timeout() {
+fn real_clang_dep_probe_honors_project_env() {
     let clangxx_bin = require_llvm_bin("clang++");
-    use hookah_adapters::config::env::ProjectEnvRunner;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
     use hookah_domain::verdict::{CheckStatus, Verdict};
 
-    // 1. [env] CPLUS_INCLUDE_PATH="{root}/selected" must affect -M identically to syntax check.
     let tree = Tree::new("r3-m2-env");
     tree.write("CMakeLists.txt", "project(env_probe)\n");
     tree.write(
@@ -1160,28 +1127,9 @@ fn real_clang_dep_probe_honors_project_env_and_bounded_timeout() {
         }])
         .to_string(),
     );
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&clangxx_bin),
-    );
-    let runner = ProjectEnvRunner::new(ProcessRunner, llvm_host_path(&clangxx_bin));
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges { files: vec![hdr] };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Typecheck];
-    let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+    let run =
+        run_strict_llvm_session_with_env(&clangxx_bin, &tree, vec![hdr], CheckKind::Typecheck);
 
     assert!(
         matches!(run.outcome.verdict, Verdict::Fail(_)),
@@ -1194,63 +1142,58 @@ fn real_clang_dep_probe_honors_project_env_and_bounded_timeout() {
         "expected skipped coverage for a.hpp, got: {:?}",
         run.checks
     );
+}
 
-    // 2. Bounded timeout: a slow clang++ wrapper must be killed within timeout and mark header uncovered.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_dep_probe_enforces_bounded_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
-        let slow_tree = Tree::new("r3-m2-timeout");
-        slow_tree.write("CMakeLists.txt", "project(timeout_probe)\n");
-        let wrapper = slow_tree.write("tools/clang++", "#!/bin/sh\nsleep 10\n");
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        slow_tree.write("a.hpp", "int a();\n");
-        let tu_slow = slow_tree.write("a.cpp", "#include \"a.hpp\"\nint ok() { return 0; }\n");
-        slow_tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": slow_tree.0.to_string_lossy(),
-                "file": tu_slow.to_string_lossy(),
-                "arguments": ["tools/clang++", "-c", tu_slow.to_string_lossy()]
-            }])
-            .to_string(),
-        );
-        let det = Ecosystems::from_env();
-        let short_tool = Tool {
-            name: "clang".into(),
-            kind: CheckKind::Typecheck,
-            command: CommandSpec::new(
-                "clang++",
-                vec![Arg::Targets],
-                &slow_tree.0,
-                Duration::from_millis(250),
-            ),
-        };
-        let started = Instant::now();
-        let spec =
-            det.specialize_with_coverage(&slow_tree.project(), &short_tool, &["a.hpp".into()]);
-        let elapsed = started.elapsed();
+    let _clangxx_bin = require_llvm_bin("clang++");
+    let slow_tree = Tree::new("r3-m2-timeout");
+    slow_tree.write("CMakeLists.txt", "project(timeout_probe)\n");
+    let wrapper = slow_tree.write("tools/clang++", "#!/bin/sh\nsleep 10\n");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    slow_tree.write("a.hpp", "int a();\n");
+    let tu_slow = slow_tree.write("a.cpp", "#include \"a.hpp\"\nint ok() { return 0; }\n");
+    slow_tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": slow_tree.0.to_string_lossy(),
+            "file": tu_slow.to_string_lossy(),
+            "arguments": ["tools/clang++", "-c", tu_slow.to_string_lossy()]
+        }])
+        .to_string(),
+    );
+    let det = Ecosystems::from_env();
+    let short_tool = Tool {
+        name: "clang".into(),
+        kind: CheckKind::Typecheck,
+        command: CommandSpec::new(
+            "clang++",
+            vec![Arg::Targets],
+            &slow_tree.0,
+            Duration::from_millis(250),
+        ),
+    };
+    let started = Instant::now();
 
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "slow -M probe was not bounded by timeout: took {elapsed:?}"
-        );
-        assert!(spec.commands.is_empty());
-        assert_eq!(spec.skipped.len(), 1);
-    }
+    let spec = det.specialize_with_coverage(&slow_tree.project(), &short_tool, &["a.hpp".into()]);
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "slow -M probe was not bounded by timeout: took {elapsed:?}"
+    );
+    assert!(spec.commands.is_empty());
+    assert_eq!(spec.skipped.len(), 1);
 }
 
 fn run_tidy_flag_ifndef_clang_uncovered(label: &str, flag: &str) {
     let tidy_bin = require_llvm_bin("clang-tidy");
     let clangxx_bin = require_llvm_bin("clang++");
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
 
     let tree = Tree::new(label);
     tree.write("CMakeLists.txt", "project(m3)\n");
@@ -1269,27 +1212,8 @@ fn run_tidy_flag_ifndef_clang_uncovered(label: &str, flag: &str) {
         }])
         .to_string(),
     );
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&tidy_bin),
-    );
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges { files: vec![hdr] };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Lint];
-    let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+    let run = run_strict_tidy_session(&tidy_bin, &tree, vec![hdr]);
 
     assert_strict_skipped(&run, CheckKind::Lint, label);
 }
@@ -1311,13 +1235,6 @@ fn real_clang_tidy_unknown_vendor_flag_ifndef_clang_uncovered() {
 fn real_tidy_absolute_tu_reports_relative_include_header_warning() {
     let tidy_bin = require_llvm_bin("clang-tidy");
     let clangxx_bin = require_llvm_bin("clang++");
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
     use hookah_domain::verdict::Verdict;
 
     let tree = Tree::new("r3-m4-abs-tu");
@@ -1337,27 +1254,8 @@ fn real_tidy_absolute_tu_reports_relative_include_header_warning() {
         }])
         .to_string(),
     );
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&tidy_bin),
-    );
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges { files: vec![hdr] };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Lint];
-    let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+    let run = run_strict_tidy_session(&tidy_bin, &tree, vec![hdr]);
 
     assert!(
         matches!(
@@ -1775,14 +1673,6 @@ fn write_external_depfile_without_env(
 #[ignore = "requires live C/C++ host tools"]
 fn real_clang_external_depfile_from_different_env_never_overrides_project_env_probe() {
     let clangxx_bin = require_llvm_bin("clang++");
-    use hookah_adapters::config::env::ProjectEnvRunner;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
     use hookah_domain::verdict::{CheckStatus, Verdict};
 
     let tree = Tree::new("r4-m2-depfile-env");
@@ -1814,29 +1704,9 @@ fn real_clang_external_depfile_from_different_env_never_overrides_project_env_pr
     std::thread::sleep(std::time::Duration::from_millis(25));
     write_external_depfile_without_env(&clangxx_bin, &tree, &[], &tu, &dep, &tree.0.join("a.o"));
     std::fs::write(&hdr, "#error BROKEN_HEADER\n").unwrap();
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&clangxx_bin),
-    );
-    let runner = ProjectEnvRunner::new(ProcessRunner, llvm_host_path(&clangxx_bin));
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges { files: vec![hdr] };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Typecheck];
 
-    let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+    let run =
+        run_strict_llvm_session_with_env(&clangxx_bin, &tree, vec![hdr], CheckKind::Typecheck);
 
     assert!(
         matches!(run.outcome.verdict, Verdict::Fail(_)),
@@ -3809,22 +3679,13 @@ fn real_clang_conflicting_alias_rows_real_first() {
 }
 
 #[cfg(unix)]
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn real_clang_header_probe_resolves_parent_segments_through_symlinks_first() {
-    let clangxx_bin = require_llvm_bin("clang++");
+fn setup_symlink_parent_header_fixture(
+    label: &str,
+    clangxx_bin: &std::path::Path,
+) -> (Tree, std::path::PathBuf, std::path::PathBuf) {
     use std::os::unix::fs::symlink;
 
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::StopRequest;
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::{CheckStatus, Verdict};
-
-    let tree = Tree::new("r6-m7-link-parent");
+    let tree = Tree::new(label);
     tree.write("CMakeLists.txt", "project(r6m7)\n");
     tree.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
     std::fs::create_dir_all(tree.0.join("nested/sub")).unwrap();
@@ -3844,46 +3705,34 @@ fn real_clang_header_probe_resolves_parent_segments_through_symlinks_first() {
         }])
         .to_string(),
     );
+    (tree, invalid_top_hdr, nested_hdr)
+}
 
-    let run_tc = |target: std::path::PathBuf| {
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&clangxx_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![target],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Typecheck];
-        CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
-    };
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_header_probe_leaves_lexically_shadowed_top_header_uncovered() {
+    let clangxx_bin = require_llvm_bin("clang++");
+    let (tree, invalid_top_hdr, _) =
+        setup_symlink_parent_header_fixture("r6-m7-link-parent-top", &clangxx_bin);
 
-    // Invalid top-level include/a.hpp is NOT the file Clang opened -> MUST stay uncovered.
-    let r_top = run_tc(invalid_top_hdr);
-    assert!(
-        matches!(r_top.outcome.verdict, Verdict::Fail(_))
-            && r_top
-                .checks
-                .iter()
-                .any(|c| c.status == CheckStatus::Skipped),
-        "R6-M7: top-level include/a.hpp must stay uncovered: {r_top:?}"
-    );
+    let r_top = run_strict_clang_typecheck_for_file(&clangxx_bin, &tree, invalid_top_hdr);
 
-    // Real nested/include/a.hpp IS the file Clang opened -> MUST be covered and pass.
-    let r_nested = run_tc(nested_hdr);
+    assert_strict_skipped(&r_top, CheckKind::Typecheck, "r6-m7-top");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_header_probe_resolves_parent_segments_through_symlinks_first() {
+    use hookah_domain::verdict::Verdict;
+
+    let clangxx_bin = require_llvm_bin("clang++");
+    let (tree, _, nested_hdr) =
+        setup_symlink_parent_header_fixture("r6-m7-link-parent-nested", &clangxx_bin);
+
+    let r_nested = run_strict_clang_typecheck_for_file(&clangxx_bin, &tree, nested_hdr);
+
     assert_eq!(
         r_nested.outcome.verdict,
         Verdict::Pass,

@@ -9,10 +9,10 @@ use std::path::PathBuf;
 
 use super::super::Tree;
 use super::super::cmake_barrier::real_cmake::{
-    ExeMapping, GeneratorSpec, assert_ctest_one_failure, assert_stale_freshness_error,
-    configure_and_build, ensure_cmake_prereqs, run_makefile2_tamper_case, run_strict_test_session,
-    write_unit_hookah_toml,
+    ExeMapping, GeneratorSpec, assert_ctest_one_failure, configure_and_build, ensure_cmake_prereqs,
+    run_makefile2_tamper_case, run_strict_test_session, write_unit_hookah_toml,
 };
+use super::{run_clean_rebuild_ctest_case, run_stale_case};
 
 enum HeaderSwapMode {
     LeafReplace,
@@ -54,9 +54,8 @@ fn setup_recorded_dep_swap_fixture(
             "cmake_minimum_required(VERSION 3.20)\n{scanner_line}project(r14_fresh CXX)\nenable_testing()\nadd_executable(unit a.cpp b.cpp)\nadd_test(NAME One COMMAND unit)\n"
         ),
     );
-    std::thread::sleep(std::time::Duration::from_millis(50));
     configure_and_build(&tree.0, generator, false);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
     let selected_rel = match mode {
         HeaderSwapMode::LeafReplace => {
@@ -87,10 +86,7 @@ fn run_swap_stale_case(
 ) {
     let (tree, selected_abs) =
         setup_recorded_dep_swap_fixture(label, generator, scanner_only, mode);
-
-    let stale_run = run_strict_test_session(&tree, vec![selected_abs], true);
-
-    assert_stale_freshness_error(&stale_run, label);
+    run_stale_case(label, tree, selected_abs);
 }
 
 fn run_swap_clean_rebuild_case(
@@ -101,11 +97,7 @@ fn run_swap_clean_rebuild_case(
 ) {
     let (tree, selected_abs) =
         setup_recorded_dep_swap_fixture(label, generator, scanner_only, mode);
-    configure_and_build(&tree.0, generator, true);
-
-    let clean_run = run_strict_test_session(&tree, vec![selected_abs], true);
-
-    assert_ctest_one_failure(&clean_run, label);
+    run_clean_rebuild_ctest_case(label, generator, tree, selected_abs);
 }
 
 fn run_dir_swap_targeted_rebuild_case(label: &str, generator: GeneratorSpec, scanner_only: bool) {
@@ -258,23 +250,17 @@ fn real_r14_b2_symlink_retarget_scanner_make_rejects_stale() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b3_makefile2_rejects_shell_override_explicit() {
-    run_makefile2_tamper_case(
-        "r14-b3-shell-explicit",
-        ExeMapping::Explicit,
-        |_, mf2| format!("{mf2}\nSHELL := /usr/bin/true\n"),
-        true,
-    );
+    run_makefile2_tamper_case("r14-b3-shell-explicit", ExeMapping::Explicit, |_, mf2| {
+        format!("{mf2}\nSHELL := /usr/bin/true\n")
+    });
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b3_makefile2_rejects_shell_override_omitted() {
-    run_makefile2_tamper_case(
-        "r14-b3-shell-omitted",
-        ExeMapping::Omitted,
-        |_, mf2| format!("{mf2}\nSHELL := /usr/bin/true\n"),
-        false,
-    );
+    run_makefile2_tamper_case("r14-b3-shell-omitted", ExeMapping::Omitted, |_, mf2| {
+        format!("{mf2}\nSHELL := /usr/bin/true\n")
+    });
 }
 
 fn wrap_unit_all_in_false_ifeq(mf2: &str) -> String {
@@ -291,21 +277,15 @@ fn wrap_unit_all_in_false_ifeq(mf2: &str) -> String {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b4_makefile2_rejects_inactive_ifeq_rule_explicit() {
-    run_makefile2_tamper_case(
-        "r14-b4-ifeq-explicit",
-        ExeMapping::Explicit,
-        |_, mf2| wrap_unit_all_in_false_ifeq(mf2),
-        true,
-    );
+    run_makefile2_tamper_case("r14-b4-ifeq-explicit", ExeMapping::Explicit, |_, mf2| {
+        wrap_unit_all_in_false_ifeq(mf2)
+    });
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b4_makefile2_rejects_inactive_ifeq_rule_omitted() {
-    run_makefile2_tamper_case(
-        "r14-b4-ifeq-omitted",
-        ExeMapping::Omitted,
-        |_, mf2| wrap_unit_all_in_false_ifeq(mf2),
-        false,
-    );
+    run_makefile2_tamper_case("r14-b4-ifeq-omitted", ExeMapping::Omitted, |_, mf2| {
+        wrap_unit_all_in_false_ifeq(mf2)
+    });
 }

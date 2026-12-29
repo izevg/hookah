@@ -5,8 +5,10 @@
 
 mod r14;
 mod r15;
+mod r16;
 
 use std::fs;
+use std::path::PathBuf;
 
 use hookah_domain::verdict::Verdict;
 
@@ -61,6 +63,25 @@ fn setup_deep_moved_dir_fixture(
     (tree, moved_hdr)
 }
 
+pub(super) fn run_stale_case(label: &str, tree: Tree, selected: PathBuf) {
+    let stale_run = run_strict_test_session(&tree, vec![selected], true);
+
+    assert_stale_freshness_error(&stale_run, label);
+}
+
+pub(super) fn run_clean_rebuild_ctest_case(
+    label: &str,
+    generator: GeneratorSpec,
+    tree: Tree,
+    selected: PathBuf,
+) {
+    configure_and_build(&tree.0, generator, true);
+
+    let clean_run = run_strict_test_session(&tree, vec![selected], true);
+
+    assert_ctest_one_failure(&clean_run, label);
+}
+
 fn run_deep_moved_dir_stale_case(
     label: &str,
     generator: GeneratorSpec,
@@ -68,10 +89,7 @@ fn run_deep_moved_dir_stale_case(
     depth: usize,
 ) {
     let (tree, moved_hdr) = setup_deep_moved_dir_fixture(label, generator, mapping, depth);
-
-    let stale_run = run_strict_test_session(&tree, vec![moved_hdr], true);
-
-    assert_stale_freshness_error(&stale_run, label);
+    run_stale_case(label, tree, moved_hdr);
 }
 
 fn run_deep_moved_dir_clean_rebuild_case(
@@ -81,11 +99,7 @@ fn run_deep_moved_dir_clean_rebuild_case(
     depth: usize,
 ) {
     let (tree, moved_hdr) = setup_deep_moved_dir_fixture(label, generator, mapping, depth);
-    configure_and_build(&tree.0, generator, true);
-
-    let clean_run = run_strict_test_session(&tree, vec![moved_hdr], true);
-
-    assert_ctest_one_failure(&clean_run, label);
+    run_clean_rebuild_ctest_case(label, generator, tree, moved_hdr);
 }
 
 fn run_ignored_sibling_clean_control(label: &str, generator: GeneratorSpec, scanner_only: bool) {
@@ -216,19 +230,15 @@ fn real_r13_b2_makefile2_rejects_call_eval_explicit() {
         "r13-b2-call-eval-explicit",
         ExeMapping::Explicit,
         |_, mf2| format!("{mf2}\n$(call eval,MAKESILENT := -n)\n"),
-        true,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r13_b2_makefile2_rejects_call_eval_omitted() {
-    run_makefile2_tamper_case(
-        "r13-b2-call-eval-omitted",
-        ExeMapping::Omitted,
-        |_, mf2| format!("{mf2}\n$(call eval,MAKESILENT := -n)\n"),
-        false,
-    );
+    run_makefile2_tamper_case("r13-b2-call-eval-omitted", ExeMapping::Omitted, |_, mf2| {
+        format!("{mf2}\n$(call eval,MAKESILENT := -n)\n")
+    });
 }
 
 #[test]
@@ -241,7 +251,6 @@ fn real_r13_b3_makefile2_rejects_export_makefiles_explicit() {
             fs::write(root.join("build/flags.mk"), "MAKEFLAGS += -n\n").unwrap();
             format!("{mf2}\nexport MAKEFILES := flags.mk\n")
         },
-        true,
     );
 }
 
@@ -255,7 +264,6 @@ fn real_r13_b3_makefile2_rejects_export_makefiles_omitted() {
             fs::write(root.join("build/flags.mk"), "MAKEFLAGS += -n\n").unwrap();
             format!("{mf2}\nexport MAKEFILES := flags.mk\n")
         },
-        false,
     );
 }
 
@@ -269,7 +277,6 @@ fn real_r13_b4_makefile2_rejects_tab_led_include_before_rule_explicit() {
             fs::write(root.join("build/dry.mk"), "override MAKESILENT := -n\n").unwrap();
             format!("\tinclude dry.mk\n{mf2}")
         },
-        true,
     );
 }
 
@@ -283,7 +290,6 @@ fn real_r13_b4_makefile2_rejects_tab_led_include_before_rule_omitted() {
             fs::write(root.join("build/dry.mk"), "override MAKESILENT := -n\n").unwrap();
             format!("\tinclude dry.mk\n{mf2}")
         },
-        false,
     );
 }
 
@@ -294,7 +300,6 @@ fn real_r13_b4_makefile2_rejects_tab_led_override_before_rule_explicit() {
         "r13-b4-tab-override-explicit",
         ExeMapping::Explicit,
         |_, mf2| format!("\toverride MAKESILENT := -n\n{mf2}"),
-        true,
     );
 }
 
@@ -305,6 +310,5 @@ fn real_r13_b4_makefile2_rejects_tab_led_override_before_rule_omitted() {
         "r13-b4-tab-override-omitted",
         ExeMapping::Omitted,
         |_, mf2| format!("\toverride MAKESILENT := -n\n{mf2}"),
-        false,
     );
 }

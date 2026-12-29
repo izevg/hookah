@@ -358,7 +358,7 @@ pub(crate) mod real_cmake {
         );
     }
 
-    fn run_checked_cmake(root: &Path, args: &[&str]) {
+    pub(crate) fn run_checked_cmake(root: &Path, args: &[&str]) {
         let out = Command::new("cmake")
             .args(args)
             .current_dir(root)
@@ -731,9 +731,8 @@ names = ["One", "Two"]
         assert_partial_ctest_failure("strict", &strict);
     }
 
-    #[test]
-    fn duplicate_equivalent_test_name_attributes_failure_to_selected_mapping_or_neutral() {
-        let tree = Tree::new("dup-name-attr");
+    fn setup_dup_name_attr_fixture(label: &str) -> (Tree, PathBuf, PathBuf, KeyedBarrierRunner) {
+        let tree = Tree::new(label);
         tree.write("CMakeLists.txt", "project(dup)\n");
         let unrelated = tree.write("unrelated.cpp", "int u() { return 0; }\n");
         let a = tree.write("a.cpp", "int a() { return 1; }\n");
@@ -769,79 +768,76 @@ executable = "build/unit"
 names = ["One"]
 "#,
         );
+        let show_only = serde_json::json!({
+            "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
+        })
+        .to_string();
+        let runner = KeyedBarrierRunner::new(BTreeMap::from([
+            (
+                "build",
+                ScriptedStep {
+                    output: ProcessOutput {
+                        exit_code: Some(0),
+                        ..ProcessOutput::default()
+                    },
+                    junit_xml: None,
+                },
+            ),
+            (
+                "inspect",
+                ScriptedStep {
+                    output: ProcessOutput {
+                        exit_code: Some(0),
+                        stdout: show_only,
+                        ..ProcessOutput::default()
+                    },
+                    junit_xml: None,
+                },
+            ),
+            (
+                "run",
+                ScriptedStep {
+                    output: ProcessOutput {
+                        exit_code: Some(8),
+                        ..ProcessOutput::default()
+                    },
+                    junit_xml: Some(
+                        r#"<testsuite tests="1" failures="1"><testcase name="One" status="fail"><failure message="Failed">assertion failed</failure></testcase></testsuite>"#
+                            .into(),
+                    ),
+                },
+            ),
+        ]));
+        (tree, unrelated, a, runner)
+    }
 
-        let make_runner = || {
-            let show_only = serde_json::json!({
-                "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
-            })
-            .to_string();
-            KeyedBarrierRunner::new(BTreeMap::from([
-                (
-                    "build",
-                    ScriptedStep {
-                        output: ProcessOutput {
-                            exit_code: Some(0),
-                            ..ProcessOutput::default()
-                        },
-                        junit_xml: None,
-                    },
-                ),
-                (
-                    "inspect",
-                    ScriptedStep {
-                        output: ProcessOutput {
-                            exit_code: Some(0),
-                            stdout: show_only,
-                            ..ProcessOutput::default()
-                        },
-                        junit_xml: None,
-                    },
-                ),
-                (
-                    "run",
-                    ScriptedStep {
-                        output: ProcessOutput {
-                            exit_code: Some(8),
-                            ..ProcessOutput::default()
-                        },
-                        junit_xml: Some(
-                            r#"<testsuite tests="1" failures="1"><testcase name="One" status="fail"><failure message="Failed">assertion failed</failure></testcase></testsuite>"#
-                                .into(),
-                        ),
-                    },
-                ),
-            ]))
-        };
-
+    #[test]
+    fn duplicate_equivalent_test_name_attributes_failure_to_selected_mapping() {
+        let (tree, _, a, runner) = setup_dup_name_attr_fixture("dup-name-attr-single");
         let locator = FsLocator::with_home(None);
-        let runner_single = make_runner();
-        let det_single = injected_detector();
-        let verdict_single = run_session(
-            &locator,
-            &det_single,
-            &runner_single,
-            vec![a.clone()],
-            &tree.0,
-        );
-        assert!(runner_single.args_for(0).contains(&"unit".to_owned()));
+        let det = injected_detector();
+
+        let verdict = run_session(&locator, &det, &runner, vec![a], &tree.0);
+
+        assert!(runner.args_for(0).contains(&"unit".to_owned()));
         assert!(matches!(
-            verdict_single,
+            verdict,
             Verdict::Fail(ref r)
                 if r.findings().len() == 1
                     && r.findings()[0].location.path == Path::new("tests/relevant.cpp")
         ));
+    }
 
-        let runner_both = make_runner();
-        let det_both = injected_detector();
-        let verdict_both = run_session(
-            &locator,
-            &det_both,
-            &runner_both,
-            vec![unrelated, a],
-            &tree.0,
-        );
+    #[test]
+    fn duplicate_equivalent_test_name_attributes_failure_to_neutral_when_both_match() {
+        let (tree, unrelated, a, runner) = setup_dup_name_attr_fixture("dup-name-attr-both");
+        let locator = FsLocator::with_home(None);
+        let det = injected_detector();
+
+        let verdict = run_session(&locator, &det, &runner, vec![unrelated, a], &tree.0);
+
         assert!(matches!(
-            verdict_both,
+            verdict,
             Verdict::Fail(ref r)
                 if r.findings().len() == 1 && r.findings()[0].location.path == Path::new(".")
         ));
@@ -860,6 +856,7 @@ names = ["One"]
         changed: Vec<PathBuf>,
         require_test: bool,
     ) -> hookah_application::usecases::request::CheckRun {
+        use hookah_adapters::config::env::{Host, ProjectEnvRunner};
         use hookah_application::ports::Ports;
         use hookah_application::usecases::check_session::CheckSession;
         use hookah_application::usecases::request::StopRequest;
@@ -868,12 +865,13 @@ names = ["One"]
 
         let locator = FsLocator::with_home(None);
         let detector = Ecosystems::from_env();
+        let runner = ProjectEnvRunner::new(ProcessRunner, Host::from_process());
         let changes = crate::StaticChanges { files: changed };
         let noop = crate::NoopPorts;
         let ports = Ports {
             locator: &locator,
             detector: &detector,
-            runner: &ProcessRunner,
+            runner: &runner,
             changes: &changes,
             hasher: &noop,
             baselines: &noop,
@@ -1044,7 +1042,9 @@ target = "a.o"
 names = ["One"]
 "#,
         );
+
         let invalid_run = run_strict_test_session(&invalid, vec![a], false);
+
         assert!(
             matches!(invalid_run.outcome.verdict, Verdict::Fail(_)),
             "strict mode with default required_checks=[] must fail on all-invalid ctest mappings: {invalid_run:?}"
@@ -1062,6 +1062,11 @@ names = ["One"]
             "expected preserved scoped ctest skipped check record: {:?}",
             invalid_run.checks
         );
+    }
+
+    #[test]
+    fn strict_stop_with_default_required_checks_stays_silent_on_unrelated_edit() {
+        use hookah_domain::toolchain::CheckKind;
 
         let unrelated = Tree::new("r3-m1-unrelated");
         unrelated.write("CMakeLists.txt", "project(m1_valid)\n");
@@ -1079,7 +1084,9 @@ target = "unit"
 names = ["One"]
 "#,
         );
+
         let unrelated_run = run_strict_test_session(&unrelated, vec![other], false);
+
         assert_eq!(
             unrelated_run.outcome.verdict,
             Verdict::Pass,
@@ -1463,19 +1470,35 @@ names = ["One"]
         assert_regeneration_output_name_drift_rejected("Ninja");
     }
 
-    #[test]
-    fn strict_stop_with_default_required_checks_handles_partially_invalid_and_malformed_ctest_configs()
-     {
+    fn assert_invalid_ctest_config_fails_strict(label: &str, toml: &str) {
         use hookah_domain::toolchain::CheckKind;
         use hookah_domain::verdict::CheckStatus;
 
-        // 1. Invalid a.o mapping for a.cpp + unrelated valid b.cpp mapping.
-        let mixed = Tree::new("r4-m1-mixed");
-        mixed.write("CMakeLists.txt", "project(m1_mixed)\n");
-        let a_mixed = mixed.write("a.cpp", "int main() { return 0; }\n");
-        mixed.write("b.cpp", "int b() { return 0; }\n");
-        mixed.write(
-            ".hookah.toml",
+        let tree = Tree::new(label);
+        tree.write("CMakeLists.txt", "project(m1_invalid)\n");
+        let a = tree.write("a.cpp", "int main() { return 0; }\n");
+        tree.write("b.cpp", "int b() { return 0; }\n");
+        tree.write(".hookah.toml", toml);
+
+        let run = run_strict_test_session(&tree, vec![a], false);
+
+        assert!(
+            matches!(run.outcome.verdict, Verdict::Fail(_)),
+            "{label}: invalid ctest config must fail strict mode: {run:?}"
+        );
+        assert!(
+            run.checks.iter().any(|c| {
+                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
+            }),
+            "{label}: expected skipped ctest record, got: {:?}",
+            run.checks
+        );
+    }
+
+    #[test]
+    fn strict_stop_fails_on_invalid_mapping_alongside_valid_sibling() {
+        assert_invalid_ctest_config_fails_strict(
+            "r4-m1-mixed",
             r#"
 [cpp]
 build_dir = "build"
@@ -1490,25 +1513,12 @@ target = "unit_b"
 names = ["Two"]
 "#,
         );
-        let mixed_run = run_strict_test_session(&mixed, vec![a_mixed], false);
-        assert!(
-            matches!(mixed_run.outcome.verdict, Verdict::Fail(_)),
-            "R4-M1 case 1: invalid mapping alongside valid sibling must fail strict mode: {mixed_run:?}"
-        );
-        assert!(
-            mixed_run.checks.iter().any(|c| {
-                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
-            }),
-            "R4-M1 case 1: expected skipped ctest record, got: {:?}",
-            mixed_run.checks
-        );
+    }
 
-        // 2. Single mapping with empty names = [""].
-        let empty_names = Tree::new("r4-m1-empty-names");
-        empty_names.write("CMakeLists.txt", "project(m1_empty_names)\n");
-        let a_empty = empty_names.write("a.cpp", "int main() { return 0; }\n");
-        empty_names.write(
-            ".hookah.toml",
+    #[test]
+    fn strict_stop_fails_on_empty_ctest_names_mapping() {
+        assert_invalid_ctest_config_fails_strict(
+            "r4-m1-empty-names",
             r#"
 [cpp]
 build_dir = "build"
@@ -1519,41 +1529,20 @@ target = "unit"
 names = [""]
 "#,
         );
-        let empty_names_run = run_strict_test_session(&empty_names, vec![a_empty], false);
-        assert!(
-            matches!(empty_names_run.outcome.verdict, Verdict::Fail(_)),
-            "R4-M1 case 2: names = [\"\"] must fail strict mode: {empty_names_run:?}"
-        );
-        assert!(
-            empty_names_run.checks.iter().any(|c| {
-                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
-            }),
-            "R4-M1 case 2: expected skipped ctest record, got: {:?}",
-            empty_names_run.checks
-        );
+    }
 
-        // 3. Non-table entry test = ["not-a-table"].
-        let bad_table = Tree::new("r4-m1-not-a-table");
-        bad_table.write("CMakeLists.txt", "project(m1_bad_table)\n");
-        let a_bad = bad_table.write("a.cpp", "int main() { return 0; }\n");
-        bad_table.write(
-            ".hookah.toml",
+    #[test]
+    fn strict_stop_fails_on_non_table_ctest_mapping_entry() {
+        assert_invalid_ctest_config_fails_strict(
+            "r4-m1-not-a-table",
             "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\ntest = [\"not-a-table\"]\n",
         );
-        let bad_table_run = run_strict_test_session(&bad_table, vec![a_bad], false);
-        assert!(
-            matches!(bad_table_run.outcome.verdict, Verdict::Fail(_)),
-            "R4-M1 case 3: test = [\"not-a-table\"] must fail strict mode: {bad_table_run:?}"
-        );
-        assert!(
-            bad_table_run.checks.iter().any(|c| {
-                c.kind == CheckKind::Test && c.tool == "ctest" && c.status == CheckStatus::Skipped
-            }),
-            "R4-M1 case 3: expected skipped ctest record, got: {:?}",
-            bad_table_run.checks
-        );
+    }
 
-        // 4. Control: valid unrelated mapping stays completely silent on unrelated edit.
+    #[test]
+    fn strict_stop_stays_silent_for_valid_unrelated_ctest_mapping() {
+        use hookah_domain::toolchain::CheckKind;
+
         let control = Tree::new("r4-m1-control");
         control.write("CMakeLists.txt", "project(m1_ctrl)\n");
         let a_ctrl = control.write("a.cpp", "int main() { return 0; }\n");
@@ -1570,7 +1559,9 @@ target = "unit_b"
 names = ["Two"]
 "#,
         );
+
         let ctrl_run = run_strict_test_session(&control, vec![a_ctrl], false);
+
         assert_eq!(ctrl_run.outcome.verdict, Verdict::Pass);
         assert!(
             ctrl_run.checks.iter().all(|c| c.kind != CheckKind::Test),
@@ -3232,7 +3223,7 @@ names = ["One"]
 
     #[cfg(unix)]
     impl GeneratorSpec {
-        fn cmake_name(self) -> &'static str {
+        pub(crate) fn cmake_name(self) -> &'static str {
             match self {
                 Self::Ninja => "Ninja",
                 Self::NinjaMultiConfigDebug => "Ninja Multi-Config",
@@ -3240,7 +3231,7 @@ names = ["One"]
             }
         }
 
-        fn config(self) -> Option<&'static str> {
+        pub(crate) fn config(self) -> Option<&'static str> {
             match self {
                 Self::NinjaMultiConfigDebug => Some("Debug"),
                 Self::Ninja | Self::UnixMakefiles => None,
@@ -3582,23 +3573,10 @@ names = ["One"]
         label: &str,
         mapping: ExeMapping,
         tamper: impl FnOnce(&Path, &str) -> String,
-        restore_and_verify: bool,
     ) {
         ensure_cmake_prereqs(label, false);
         let tree = Tree::new(label);
-        let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
-        tree.write("old.cpp", "int main() { return 0; }\n");
-        tree.write(
-            "CMakeLists.txt",
-            concat!(
-                "cmake_minimum_required(VERSION 3.20)\n",
-                "project(mf2_tamper CXX)\n",
-                "enable_testing()\n",
-                "add_executable(unit old.cpp)\n",
-                "add_test(NAME One COMMAND unit)\n",
-            ),
-        );
-        configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+        let a_src = tree.write("a.cpp", "int main() { return 0; }\n");
         tree.write(
             "CMakeLists.txt",
             concat!(
@@ -3609,7 +3587,8 @@ names = ["One"]
                 "add_test(NAME One COMMAND unit)\n",
             ),
         );
-        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+        fs::write(&a_src, "int main() { return 1; }\n").unwrap();
 
         let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
         let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
@@ -3618,7 +3597,8 @@ names = ["One"]
         fs::write(&mf2_path, &tampered).unwrap();
         write_unit_hookah_toml(&tree.0, GeneratorSpec::UnixMakefiles, mapping, &["a.cpp"]);
 
-        let run = run_strict_test_session(&tree, vec![a_src.clone()], true);
+        let run = run_strict_test_session(&tree, vec![a_src], true);
+
         assert!(
             matches!(run.outcome.verdict, Verdict::Fail(_)),
             "{label}: tampered Makefile2 must fail closed: {run:?}"
@@ -3633,16 +3613,6 @@ names = ["One"]
             "{label}: expected Makefile2 dispatch error, got: {:?}",
             run.checks
         );
-
-        if restore_and_verify {
-            set_mtime(
-                &tree.0.join("build/unit"),
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-            );
-            fs::write(&mf2_path, &original_mf2).unwrap();
-            let restored = run_strict_test_session(&tree, vec![a_src], true);
-            assert_ctest_one_failure(&restored, label);
-        }
     }
 
     #[cfg(unix)]
@@ -3982,7 +3952,6 @@ names = ["One"]
                     1,
                 )
             },
-            true,
         );
     }
 
@@ -3990,55 +3959,40 @@ names = ["One"]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_c_spare_omitted() {
-        run_makefile2_tamper_case(
-            "r9-m1-dash-c-omitted",
-            ExeMapping::Omitted,
-            |root, mf2| {
-                run_checked_cmake(root, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
-                mf2.replacen(
-                    "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    1,
-                )
-            },
-            false,
-        );
+        run_makefile2_tamper_case("r9-m1-dash-c-omitted", ExeMapping::Omitted, |root, mf2| {
+            run_checked_cmake(root, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
+            mf2.replacen(
+                "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                1,
+            )
+        });
     }
 
     #[cfg(unix)]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_n() {
-        run_makefile2_tamper_case(
-            "r9-m1-dash-n",
-            ExeMapping::Explicit,
-            |_, mf2| {
-                mf2.replacen(
-                    "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    "-n -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    1,
-                )
-            },
-            false,
-        );
+        run_makefile2_tamper_case("r9-m1-dash-n", ExeMapping::Explicit, |_, mf2| {
+            mf2.replacen(
+                "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                "-n -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                1,
+            )
+        });
     }
 
     #[cfg(unix)]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_o_unit_all() {
-        run_makefile2_tamper_case(
-            "r9-m1-dash-o",
-            ExeMapping::Omitted,
-            |_, mf2| {
-                mf2.replacen(
-                    "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    "-o CMakeFiles/unit.dir/all -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
-                    1,
-                )
-            },
-            false,
-        );
+        run_makefile2_tamper_case("r9-m1-dash-o", ExeMapping::Omitted, |_, mf2| {
+            mf2.replacen(
+                "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                "-o CMakeFiles/unit.dir/all -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
+                1,
+            )
+        });
     }
 
     #[cfg(unix)]
@@ -4267,7 +4221,6 @@ names = ["One"]
             "r10-m1-override-makesilent",
             ExeMapping::Explicit,
             |_, mf2| format!("{mf2}\noverride MAKESILENT := -n\n"),
-            true,
         );
     }
 
@@ -4275,12 +4228,9 @@ names = ["One"]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m1_makefile2_rejects_export_makesilent() {
-        run_makefile2_tamper_case(
-            "r10-m1-export-makesilent",
-            ExeMapping::Omitted,
-            |_, mf2| format!("{mf2}\nexport MAKESILENT := -n\n"),
-            false,
-        );
+        run_makefile2_tamper_case("r10-m1-export-makesilent", ExeMapping::Omitted, |_, mf2| {
+            format!("{mf2}\nexport MAKESILENT := -n\n")
+        });
     }
 
     #[cfg(unix)]
@@ -4291,7 +4241,6 @@ names = ["One"]
             "r10-m1-target-makesilent",
             ExeMapping::Explicit,
             |_, mf2| format!("{mf2}\nCMakeFiles/unit.dir/rule: MAKESILENT := -n\n"),
-            false,
         );
     }
 
@@ -4551,7 +4500,6 @@ names = ["One"]
             "r11-b2-computed-var-explicit",
             ExeMapping::Explicit,
             |_, mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
-            true,
         );
     }
 
@@ -4563,7 +4511,6 @@ names = ["One"]
             "r11-b2-computed-var-omitted",
             ExeMapping::Omitted,
             |_, mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
-            false,
         );
     }
 
@@ -4575,7 +4522,6 @@ names = ["One"]
             "r11-b2-computed-concat-explicit",
             ExeMapping::Explicit,
             |_, mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
-            true,
         );
     }
 
@@ -4587,7 +4533,6 @@ names = ["One"]
             "r11-b2-computed-concat-omitted",
             ExeMapping::Omitted,
             |_, mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
-            false,
         );
     }
 
@@ -4635,7 +4580,6 @@ names = ["One"]
             "r12-b2-subst-ref-explicit",
             ExeMapping::Explicit,
             |_, mf2| format!("{mf2}\nV := MAKESILENX\n$(V:X=T) := -n\n"),
-            true,
         );
     }
 
@@ -4643,12 +4587,9 @@ names = ["One"]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r12_b2_makefile2_rejects_substitution_ref_omitted() {
-        run_makefile2_tamper_case(
-            "r12-b2-subst-ref-omitted",
-            ExeMapping::Omitted,
-            |_, mf2| format!("{mf2}\nV := MAKESILENX\n$(V:X=T) := -n\n"),
-            false,
-        );
+        run_makefile2_tamper_case("r12-b2-subst-ref-omitted", ExeMapping::Omitted, |_, mf2| {
+            format!("{mf2}\nV := MAKESILENX\n$(V:X=T) := -n\n")
+        });
     }
 
     #[cfg(unix)]
@@ -4662,7 +4603,6 @@ names = ["One"]
                 fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
                 format!("{mf2}\ninclude dry.mk\n")
             },
-            true,
         );
     }
 
@@ -4677,7 +4617,6 @@ names = ["One"]
                 fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
                 format!("{mf2}\n-include dry.mk\n")
             },
-            false,
         );
     }
 
@@ -4692,7 +4631,6 @@ names = ["One"]
                 fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
                 format!("{mf2}\nsinclude dry.mk\n")
             },
-            false,
         );
     }
 

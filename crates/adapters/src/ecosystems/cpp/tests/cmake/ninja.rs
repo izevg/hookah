@@ -15,7 +15,7 @@ use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key
 use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
-use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
+use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand, ProbeMatch};
 use super::{
     FreshnessCheck, FreshnessOutcome, INSPECT_TIMEOUT, RecordedDepTime, artifact_matches_abs,
     effective_recorded_dep_time, has_drive_prefix, input_modified_time, is_make_ascii_whitespace,
@@ -478,19 +478,23 @@ fn is_config_qualified_node(norm: &str) -> bool {
 pub(super) fn verify_ninja_freshness(
     req: &FreshnessCheck<'_>,
     configuration: Option<&str>,
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
     snap: &mut NinjaSnapshot,
     probe_cache: &mut ObjectDepProbeCache,
 ) -> Result<FreshnessOutcome, PortError> {
-    let exe_mtime = fs::metadata(resolved_exe)
-        .and_then(|meta| meta.modified())
-        .map_err(|err| {
-            PortError::new(format!(
-                "cannot read timestamp of built executable {} for ctest {:?}: {err}",
-                resolved_exe.display(),
-                req.name
-            ))
-        })?;
+    let exe_mtime =
+        match resolved_exe {
+            Some(exe) => Some(fs::metadata(exe).and_then(|meta| meta.modified()).map_err(
+                |err| {
+                    PortError::new(format!(
+                        "cannot read timestamp of built executable {} for ctest {:?}: {err}",
+                        exe.display(),
+                        req.name
+                    ))
+                },
+            )?),
+            None => None,
+        };
     let active_edges = collect_active_ninja_edges(
         req.abs_build,
         snap,
@@ -530,12 +534,141 @@ pub(super) fn verify_ninja_freshness(
     Ok(outcome)
 }
 
+/// Returns `true` when `target` has a data-flow path (excluding order-only edges) from any object
+/// in `ambiguous_objects` to a concrete root output of `target`.
+pub(super) fn target_consumes_any_object(
+    abs_build: &Path,
+    snap: &NinjaSnapshot,
+    target: &str,
+    configuration: Option<&str>,
+    explicit_exe: Option<&Path>,
+    ambiguous_objects: &BTreeSet<PathBuf>,
+    name: &str,
+) -> Result<bool, PortError> {
+    let active_edges =
+        collect_active_ninja_edges(abs_build, snap, target, configuration, explicit_exe, name)?;
+    let root_outputs = collect_ninja_root_outputs(snap, target, configuration);
+    let (data_flow_consumers, mut queue, mut seen) =
+        seed_ninja_object_consumers(abs_build, snap, &active_edges, ambiguous_objects);
+    while let Some(ei) = queue.pop_front() {
+        let producer = &snap.edges[ei];
+        for out in producer.outputs.iter().chain(&producer.implicit_outputs) {
+            let Some(consumers) = data_flow_consumers.get(&ninja_node_key(out)) else {
+                continue;
+            };
+            for &ci in consumers {
+                if seen.insert(ci) {
+                    if edge_produces_root_output(
+                        abs_build,
+                        &snap.edges[ci],
+                        &root_outputs,
+                        explicit_exe,
+                    ) {
+                        return Ok(true);
+                    }
+                    queue.push_back(ci);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn collect_ninja_root_outputs(
+    snap: &NinjaSnapshot,
+    target: &str,
+    configuration: Option<&str>,
+) -> BTreeSet<String> {
+    const MAX_ALIAS_DEPTH: usize = 8;
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut outputs = BTreeSet::new();
+    let root_key = ninja_node_key(target);
+    visited.insert(root_key.clone());
+    queue.push_back((root_key, 0usize));
+    if let Some(cfg) = configuration {
+        let qkey = ninja_node_key(&format!("{target}:{cfg}"));
+        if visited.insert(qkey.clone()) {
+            queue.push_back((qkey, 0));
+        }
+    }
+    while let Some((node, depth)) = queue.pop_front() {
+        let Some(indices) = snap.producers.get(&node) else {
+            continue;
+        };
+        for &ei in indices {
+            let edge = &snap.edges[ei];
+            if edge.rule == "phony" {
+                for dep in &edge.inputs {
+                    let dep_key = ninja_node_key(dep);
+                    if depth < MAX_ALIAS_DEPTH && visited.insert(dep_key.clone()) {
+                        queue.push_back((dep_key, depth + 1));
+                    }
+                }
+            } else {
+                for out in &edge.outputs {
+                    outputs.insert(ninja_node_key(out));
+                }
+            }
+        }
+    }
+    outputs
+}
+
+fn seed_ninja_object_consumers(
+    abs_build: &Path,
+    snap: &NinjaSnapshot,
+    active_edges: &[usize],
+    ambiguous_objects: &BTreeSet<PathBuf>,
+) -> (
+    HashMap<String, Vec<usize>>,
+    VecDeque<usize>,
+    BTreeSet<usize>,
+) {
+    let mut data_flow_consumers: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let ambiguous_keys: BTreeSet<PathBuf> =
+        ambiguous_objects.iter().map(|p| canonical_key(p)).collect();
+    for &ei in active_edges {
+        let edge = &snap.edges[ei];
+        for inp in edge.inputs.iter().chain(&edge.implicit_inputs) {
+            data_flow_consumers
+                .entry(ninja_node_key(inp))
+                .or_default()
+                .push(ei);
+        }
+        if edge.rule != "phony"
+            && edge.outputs.iter().any(|out| {
+                ambiguous_keys.contains(&canonical_key(&resolve_build_artifact(abs_build, out)))
+            })
+            && seen.insert(ei)
+        {
+            queue.push_back(ei);
+        }
+    }
+    (data_flow_consumers, queue, seen)
+}
+
+fn edge_produces_root_output(
+    abs_build: &Path,
+    edge: &NinjaBuildEdge,
+    root_outputs: &BTreeSet<String>,
+    explicit_exe: Option<&Path>,
+) -> bool {
+    edge.rule != "phony"
+        && edge.outputs.iter().any(|out| {
+            root_outputs.contains(&ninja_node_key(out))
+                || explicit_exe.is_some_and(|exe| artifact_matches_abs(abs_build, out, exe))
+        })
+}
+
 fn collect_active_ninja_edges(
     abs_build: &Path,
     snap: &NinjaSnapshot,
     target: &str,
     configuration: Option<&str>,
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
     name: &str,
 ) -> Result<Vec<usize>, PortError> {
     const MAX_ACTIVE_EDGES: usize = 16_384;
@@ -550,13 +683,15 @@ fn collect_active_ninja_edges(
     if let Some(cfg) = configuration {
         enqueue(ninja_node_key(&format!("{target}:{cfg}")));
     }
-    for edge in &snap.edges {
-        if edge.rule == "phony" {
-            continue;
-        }
-        for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
-            if artifact_matches_abs(abs_build, out, resolved_exe) {
-                enqueue(ninja_node_key(out));
+    if let Some(exe) = resolved_exe {
+        for edge in &snap.edges {
+            if edge.rule == "phony" {
+                continue;
+            }
+            for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
+                if artifact_matches_abs(abs_build, out, exe) {
+                    enqueue(ninja_node_key(out));
+                }
             }
         }
     }
@@ -648,7 +783,7 @@ fn collect_required_ninja_artifacts(
     abs_build: &Path,
     edges: &[NinjaBuildEdge],
     active_edges: &[usize],
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
     name: &str,
 ) -> Result<Vec<(usize, PathBuf, SystemTime)>, PortError> {
     let mut required = Vec::new();
@@ -684,8 +819,8 @@ struct NinjaFreshnessGraph<'a> {
     edge_dep_keys: &'a HashMap<usize, BTreeMap<PathBuf, Vec<PathBuf>>>,
     data_flow_consumers: &'a HashMap<String, Vec<usize>>,
     required_artifacts: &'a [(usize, PathBuf, SystemTime)],
-    resolved_exe: &'a Path,
-    exe_mtime: SystemTime,
+    resolved_exe: Option<&'a Path>,
+    exe_mtime: Option<SystemTime>,
 }
 
 fn verify_ninja_input_freshness(
@@ -730,6 +865,7 @@ fn verify_ninja_input_freshness(
         graph,
         (input, &input_key, input_mtime),
         probe_cache,
+        outcome,
     )?;
     if !matched_any_edge {
         verify_unmatched_ninja_artifacts(req, &snap.edges, graph, input, input_mtime)?;
@@ -743,6 +879,7 @@ fn verify_unmatched_ninja_objects(
     graph: &NinjaFreshnessGraph<'_>,
     changed: (&Path, &Path, SystemTime),
     probe_cache: &mut ObjectDepProbeCache,
+    outcome: &mut FreshnessOutcome,
 ) -> Result<bool, PortError> {
     let (input, input_key, input_mtime) = changed;
     let name = req.name;
@@ -770,6 +907,7 @@ fn verify_unmatched_ninja_objects(
             )));
         }
         let probe_req = ObjectProbeRequest {
+            project_root: req.project_root,
             obj_path: artifact_path,
             obj_mtime: artifact_mtime,
             input,
@@ -778,7 +916,7 @@ fn verify_unmatched_ninja_objects(
             historical_deps,
             test_name: name,
         };
-        if probe_cache.verify_object_excludes_input(&probe_req, || {
+        let probe_match = probe_cache.verify_object_excludes_input(&probe_req, || {
             let compdb = snap.ensure_compdb(req.abs_build)?;
             let (cwd, command) = compdb.get(&primary_key).cloned().ok_or_else(|| {
                 PortError::new(format!(
@@ -786,18 +924,31 @@ fn verify_unmatched_ninja_objects(
                 ))
             })?;
             Ok(ProbeCommand::Raw { cwd, command })
-        })? {
-            matched_alias = true;
-            let ctx = NinjaFreshnessCtx {
-                abs_build: req.abs_build,
-                edges: &snap.edges,
-                data_flow_consumers: graph.data_flow_consumers,
-                resolved_exe: graph.resolved_exe,
-                exe_mtime: graph.exe_mtime,
-                name,
-            };
-            verify_ninja_downstream_fresh(&ctx, ei, artifact_mtime, input)?;
+        })?;
+        match probe_match {
+            ProbeMatch::NoMatch => continue,
+            ProbeMatch::AmbiguousAlias => {
+                if !is_safe_removable_object(req.abs_build, artifact_path) {
+                    return Err(PortError::new(format!(
+                        "built artifact {} for ctest {name:?} has ambiguous ancestor change for {} and cannot be safely refreshed",
+                        artifact_path.display(),
+                        input.display()
+                    )));
+                }
+                outcome.ambiguous_objects.insert(artifact_path.clone());
+            }
+            ProbeMatch::FreshAlias => {}
         }
+        matched_alias = true;
+        let ctx = NinjaFreshnessCtx {
+            abs_build: req.abs_build,
+            edges: &snap.edges,
+            data_flow_consumers: graph.data_flow_consumers,
+            resolved_exe: graph.resolved_exe,
+            exe_mtime: graph.exe_mtime,
+            name,
+        };
+        verify_ninja_downstream_fresh(&ctx, ei, artifact_mtime, input)?;
     }
     Ok(matched_alias)
 }
@@ -810,10 +961,12 @@ fn verify_unmatched_ninja_artifacts(
     input_mtime: SystemTime,
 ) -> Result<(), PortError> {
     let name = req.name;
-    if input_mtime > graph.exe_mtime {
+    if let (Some(resolved_exe), Some(exe_mtime)) = (graph.resolved_exe, graph.exe_mtime)
+        && input_mtime > exe_mtime
+    {
         return Err(PortError::new(format!(
             "built executable {} for ctest {name:?} predates changed input {}; cannot prove freshness",
-            graph.resolved_exe.display(),
+            resolved_exe.display(),
             input.display()
         )));
     }
@@ -863,24 +1016,25 @@ struct NinjaFreshnessCtx<'a> {
     abs_build: &'a Path,
     edges: &'a [NinjaBuildEdge],
     data_flow_consumers: &'a HashMap<String, Vec<usize>>,
-    resolved_exe: &'a Path,
-    exe_mtime: SystemTime,
+    resolved_exe: Option<&'a Path>,
+    exe_mtime: Option<SystemTime>,
     name: &'a str,
 }
 
 fn is_required_ninja_artifact_edge(
     abs_build: &Path,
     edge: &NinjaBuildEdge,
-    resolved_exe: &Path,
+    resolved_exe: Option<&Path>,
 ) -> bool {
     edge.has_depfile
         || edge.rule.contains("_COMPILER__")
         || edge.rule.contains("_LINKER__")
         || edge.rule.contains("_ARCHIVE")
-        || edge
-            .outputs
-            .iter()
-            .any(|out| artifact_matches_abs(abs_build, out, resolved_exe))
+        || resolved_exe.is_some_and(|exe| {
+            edge.outputs
+                .iter()
+                .any(|out| artifact_matches_abs(abs_build, out, exe))
+        })
 }
 
 fn verify_ninja_edge_and_consumers_fresh(
@@ -1039,16 +1193,18 @@ fn verify_ninja_consumer_output(
     producer_mtime: SystemTime,
     input: &Path,
 ) -> Result<SystemTime, PortError> {
-    if artifact_matches_abs(ctx.abs_build, c_out, ctx.resolved_exe) {
-        if producer_mtime > ctx.exe_mtime {
+    if let (Some(resolved_exe), Some(exe_mtime)) = (ctx.resolved_exe, ctx.exe_mtime)
+        && artifact_matches_abs(ctx.abs_build, c_out, resolved_exe)
+    {
+        if producer_mtime > exe_mtime {
             return Err(PortError::new(format!(
                 "built executable {} for ctest {:?} predates changed input {}; rebuild did not relink the binary",
-                ctx.resolved_exe.display(),
+                resolved_exe.display(),
                 ctx.name,
                 input.display()
             )));
         }
-        return Ok(ctx.exe_mtime);
+        return Ok(exe_mtime);
     }
     verify_ninja_artifact_mtime(ctx.abs_build, ctx.name, c_out, input, producer_mtime)
 }

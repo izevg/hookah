@@ -93,6 +93,7 @@ impl CppEcosystem {
         self.request_probes.clear();
         self.request_tidy_failures.clear();
         self.request_budget.clear();
+        self.snapshots.clear_verification_caches();
     }
 
     /// Returns bounded baseline targets while sharing this adapter's include-trace probe cache so
@@ -141,6 +142,10 @@ impl CppEcosystem {
         host: &Host,
         caches: specialize::CppCaches<'_>,
     ) -> BaselineTargets {
+        let empty = BaselineTargets {
+            targets: Vec::new(),
+            incomplete: false,
+        };
         if tool.name == ExternalSlopEngine::Polyscan.name() {
             let (cfg, _) = env::resolve_cpp(&project.root, host);
             return BaselineTargets {
@@ -149,31 +154,19 @@ impl CppEcosystem {
             };
         }
         if !matches!(tool.name.as_str(), CLANG_TIDY | CLANG) {
-            return BaselineTargets {
-                targets: Vec::new(),
-                incomplete: false,
-            };
+            return empty;
         }
         let (cfg, _) = env::resolve_cpp(&project.root, host);
         let DatabaseDiscovery::Found(loc) = locate_database(&project.root, &cfg) else {
-            return BaselineTargets {
-                targets: Vec::new(),
-                incomplete: false,
-            };
+            return empty;
         };
         let Ok(db) = CompilationDatabase::load(&loc) else {
-            return BaselineTargets {
-                targets: Vec::new(),
-                incomplete: false,
-            };
+            return empty;
         };
         let BaselineTuSelection::Complete(mut tus) =
             db.select_project_tus(&project.root, BASELINE_TU_LIMIT)
         else {
-            return BaselineTargets {
-                targets: Vec::new(),
-                incomplete: false,
-            };
+            return empty;
         };
         let mut incomplete = false;
         if tool.name == CLANG_TIDY && !tus.is_empty() {
@@ -217,33 +210,25 @@ fn append_resolvable_project_headers(
         .map(|rel| canonical_key(&root.join(rel)))
         .collect();
     let excluded = excluded_build_key(root, cfg);
-    let mut incomplete = false;
     for rel in discover_project_files(root, excluded.as_deref(), false) {
         if !is_header(Path::new(&rel)) || targets.contains(&rel) {
             continue;
         }
         if probe.is_budget_exhausted() {
-            incomplete = true;
-            break;
+            return true;
         }
         match resolve_target(root, &rel, cfg, db, probe) {
-            TargetResolution::Resolved(resolved) if resolved.uncertified_probe => {
-                incomplete = true;
-                break;
+            TargetResolution::Inconclusive(_) => return true,
+            TargetResolution::Resolved(resolved) if resolved.uncertified_probe => return true,
+            TargetResolution::Resolved(resolved) => {
+                if tu_keys.contains(&canonical_key(&resolved.tu_path)) {
+                    targets.push(rel);
+                }
             }
-            TargetResolution::Resolved(resolved)
-                if tu_keys.contains(&canonical_key(&resolved.tu_path)) =>
-            {
-                targets.push(rel);
-            }
-            TargetResolution::Inconclusive(_) => {
-                incomplete = true;
-                break;
-            }
-            TargetResolution::Resolved(_) | TargetResolution::Uncovered(_) => {}
+            TargetResolution::Uncovered(_) => {}
         }
     }
-    incomplete
+    false
 }
 
 /// Returns `true` when `path` belongs to the C/C++ ecosystem AND is supported by Polyscan.
@@ -405,6 +390,15 @@ impl ToolchainDetector for CppEcosystem {
         targets: &[String],
     ) -> Result<TestPreparation, PortError> {
         tests::prepare_tests_with_host(project, tool, targets, &self.host, &self.snapshots)
+    }
+
+    fn post_build_repairs(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        tests::post_build_repairs_with_host(project, tool, targets, &self.host, &self.snapshots)
     }
 
     fn finalize_tests(

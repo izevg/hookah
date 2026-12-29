@@ -57,34 +57,32 @@ pub(crate) fn run_prepared_test_tool(
 }
 
 fn run_ordered(ctx: &PrepContext<'_>, builds: &[Tool], inspect: &[Tool], log: &mut RunLog) -> bool {
-    for build in builds {
-        if run_barrier_step(ctx.ports, build, ctx.targets, log).is_none() {
-            return false;
-        }
+    if run_barrier_steps(ctx, builds, log).is_none() {
+        return false;
     }
-    let mut inspect_outputs = Vec::with_capacity(inspect.len());
-    for step in inspect {
-        let Some(output) = run_barrier_step(ctx.ports, step, ctx.targets, log) else {
-            return false;
-        };
-        inspect_outputs.push(output);
+    let Some(repairs) = record_or_err(
+        ctx,
+        ctx.ports
+            .detector
+            .post_build_repairs(ctx.project, ctx.tool, ctx.targets),
+        log,
+    ) else {
+        return false;
+    };
+    if run_barrier_steps(ctx, &repairs, log).is_none() {
+        return false;
     }
-    let finalized = match ctx.ports.detector.finalize_tests(
-        ctx.project,
-        ctx.tool,
-        ctx.targets,
-        &inspect_outputs,
-    ) {
-        Ok(tools) => tools,
-        Err(err) => {
-            log.record_error(
-                CheckKind::Test,
-                &ctx.tool.name,
-                ctx.targets.to_vec(),
-                prefixed_error(&ctx.tool.name, &err.to_string()),
-            );
-            return false;
-        }
+    let Some(inspect_outputs) = run_barrier_steps(ctx, inspect, log) else {
+        return false;
+    };
+    let Some(finalized) = record_or_err(
+        ctx,
+        ctx.ports
+            .detector
+            .finalize_tests(ctx.project, ctx.tool, ctx.targets, &inspect_outputs),
+        log,
+    ) else {
+        return false;
     };
     if finalized.is_empty() {
         return false;
@@ -94,6 +92,37 @@ fn run_ordered(ctx: &PrepContext<'_>, builds: &[Tool], inspect: &[Tool], log: &m
         log.run_tool_direct(ctx.ports, ctx.project, &scoped, ctx.targets);
     }
     true
+}
+
+fn run_barrier_steps(
+    ctx: &PrepContext<'_>,
+    steps: &[Tool],
+    log: &mut RunLog,
+) -> Option<Vec<ProcessOutput>> {
+    let mut outputs = Vec::with_capacity(steps.len());
+    for step in steps {
+        outputs.push(run_barrier_step(ctx.ports, step, ctx.targets, log)?);
+    }
+    Some(outputs)
+}
+
+fn record_or_err<T>(
+    ctx: &PrepContext<'_>,
+    result: Result<T, crate::error::PortError>,
+    log: &mut RunLog,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) => {
+            log.record_error(
+                CheckKind::Test,
+                &ctx.tool.name,
+                ctx.targets.to_vec(),
+                prefixed_error(&ctx.tool.name, &err.to_string()),
+            );
+            None
+        }
+    }
 }
 
 fn run_barrier_step(
@@ -666,5 +695,106 @@ mod tests {
         assert!(reason.starts_with("cmake-build: src/a.cpp:7:3: error: boom "));
         assert!(reason.ends_with("..."));
         assert!(reason.len() <= "cmake-build: ".len() + 200);
+    }
+
+    #[test]
+    fn post_build_repairs_run_through_runner_before_inspect_and_finalize() {
+        let mut w = cpp_world();
+        let build = literal_tool("cmake-build", "cmake-1", "--build");
+        let repair = literal_tool("cmake-build", "cmake-repair", "--build");
+        let inspect = literal_tool("ctest-inspect", "ctest-list", "--show-only=json-v1");
+        let final_test = literal_tool("ctest", "ctest-run", "-R");
+        w.test_preparations.insert(
+            "ctest".into(),
+            Ok(TestPreparation::Ordered {
+                builds: vec![build],
+                inspect: vec![inspect],
+            }),
+        );
+        w.post_build_repairs
+            .insert("ctest".into(), Ok(vec![repair]));
+        w.finalized_tests
+            .insert("ctest".into(), Ok(vec![final_test]));
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
+        assert_eq!(
+            w.calls(),
+            [
+                "cmake-1 ",
+                "cmake-repair ",
+                "ctest-list ",
+                "ctest-run FooTest.DoesX"
+            ]
+        );
+    }
+
+    #[test]
+    fn post_build_repairs_failure_aborts_before_inspect_and_test() {
+        let mut w = cpp_world();
+        let build = literal_tool("cmake-build", "cmake-1", "--build");
+        let repair = literal_tool("cmake-build", "cmake-repair", "--build");
+        let inspect = literal_tool("ctest-inspect", "ctest-list", "--show-only=json-v1");
+        w.test_preparations.insert(
+            "ctest".into(),
+            Ok(TestPreparation::Ordered {
+                builds: vec![build],
+                inspect: vec![inspect],
+            }),
+        );
+        w.post_build_repairs
+            .insert("ctest".into(), Ok(vec![repair]));
+        w.run_outputs.insert(
+            "cmake-repair".into(),
+            ProcessOutput {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "live/a.hpp:1:2: error: #error BROKEN".into(),
+                timed_out: false,
+                output_incomplete: false,
+            },
+        );
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(w.calls(), ["cmake-1 ", "cmake-repair "]);
+        assert!(w.finalized_inspect_outputs.borrow().is_empty());
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].status, CheckStatus::Error);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("cmake-build: live/a.hpp:1:2: error: #error BROKEN")
+        );
+    }
+
+    #[test]
+    fn post_build_repairs_error_records_test_error_before_inspect() {
+        let mut w = cpp_world();
+        let build = literal_tool("cmake-build", "cmake-1", "--build");
+        let inspect = literal_tool("ctest-inspect", "ctest-list", "--show-only=json-v1");
+        w.test_preparations.insert(
+            "ctest".into(),
+            Ok(TestPreparation::Ordered {
+                builds: vec![build],
+                inspect: vec![inspect],
+            }),
+        );
+        w.post_build_repairs
+            .insert("ctest".into(), Err(PortError::new("unsafe object path")));
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(w.calls(), ["cmake-1 "]);
+        assert!(w.finalized_inspect_outputs.borrow().is_empty());
+        assert_eq!(run.checks.len(), 1);
+        assert_eq!(run.checks[0].status, CheckStatus::Error);
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("ctest: unsafe object path")
+        );
     }
 }

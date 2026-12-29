@@ -37,6 +37,7 @@ struct RootSnapshot {
 #[derive(Default)]
 pub(crate) struct TestConfigSnapshots {
     by_root: Mutex<BTreeMap<PathBuf, RootSnapshot>>,
+    verification_cache: Mutex<BTreeMap<PathBuf, (PathBuf, cmake::PostBuildVerificationCache)>>,
 }
 
 impl TestConfigSnapshots {
@@ -47,18 +48,63 @@ impl TestConfigSnapshots {
         selected_sources: BTreeMap<String, Option<PathBuf>>,
         matched_inputs: BTreeMap<String, Vec<PathBuf>>,
     ) {
+        let key = canonical_key(root);
         let mut guard = self
             .by_root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(
-            canonical_key(root),
+            key.clone(),
             RootSnapshot {
                 config: cfg,
                 selected_sources,
                 matched_inputs,
             },
         );
+        self.verification_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+
+    pub(crate) fn store_verification_cache(
+        &self,
+        root: &Path,
+        abs_build: &Path,
+        cache: Option<cmake::PostBuildVerificationCache>,
+    ) {
+        let root_key = canonical_key(root);
+        let mut guard = self
+            .verification_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(c) = cache {
+            guard.insert(root_key, (canonical_key(abs_build), c));
+        } else {
+            guard.remove(&root_key);
+        }
+    }
+
+    pub(crate) fn take_verification_cache(
+        &self,
+        root: &Path,
+        abs_build: &Path,
+    ) -> Option<cmake::PostBuildVerificationCache> {
+        let root_key = canonical_key(root);
+        let build_key = canonical_key(abs_build);
+        let mut guard = self
+            .verification_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (stored_build, cache) = guard.remove(&root_key)?;
+        (stored_build == build_key).then_some(cache)
+    }
+
+    pub(crate) fn clear_verification_caches(&self) {
+        self.verification_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(crate) fn matched_inputs_snapshot(&self, root: &Path) -> BTreeMap<String, Vec<PathBuf>> {
@@ -229,6 +275,41 @@ pub(crate) fn select_tests_with_coverage_and_host(
     Ok(TestSelectionOutcome { selection, skipped })
 }
 
+struct ValidatedCtestContext {
+    cfg: CppConfig,
+    build_dir: PathBuf,
+    abs_build: PathBuf,
+}
+
+fn validate_ctest_context(
+    project: &Project,
+    targets: &[String],
+    host: &Host,
+    snapshots: &TestConfigSnapshots,
+) -> Result<ValidatedCtestContext, PortError> {
+    let (cfg, _) = env::resolve_cpp(&project.root, host);
+    snapshots.verify_unchanged(&project.root, &cfg)?;
+    if cfg.tests != Some(CppTestRunner::Ctest) {
+        return Err(PortError::new(
+            "ctest configuration missing or disabled; refusing unguarded ctest execution",
+        ));
+    }
+    let build_dir = cmake::validated_build_dir(&project.root, &cfg)?;
+    let abs_build = project.root.join(&build_dir);
+    let mappings = mapping::mappings_for_targets(&cfg, targets)?;
+    verify_mapping_targets(
+        &project.root,
+        &abs_build,
+        &mappings,
+        cfg.configuration.as_deref(),
+    )?;
+    Ok(ValidatedCtestContext {
+        cfg,
+        build_dir,
+        abs_build,
+    })
+}
+
 /// Prepares the ordered build and filtered post-build inspection barrier for CTest runs.
 /// Never falls back to `TestPreparation::Direct` for `ctest` if configuration disappears or
 /// changes between selection and preparation.
@@ -242,18 +323,9 @@ pub(crate) fn prepare_tests_with_host(
     if tool.name != "ctest" {
         return Ok(TestPreparation::Direct);
     }
-    let (cfg, _) = env::resolve_cpp(&project.root, host);
-    snapshots.verify_unchanged(&project.root, &cfg)?;
-    if cfg.tests != Some(CppTestRunner::Ctest) {
-        return Err(PortError::new(
-            "ctest configuration missing or disabled; refusing unguarded ctest execution",
-        ));
-    }
-    let build_dir = cmake::validated_build_dir(&project.root, &cfg)?;
-    let abs_build = project.root.join(&build_dir);
-    let mappings = mapping::mappings_for_targets(&cfg, targets)?;
-    let config = cfg.configuration.as_deref();
-    verify_mapping_targets(&project.root, &abs_build, &mappings, config)?;
+    let ctx = validate_ctest_context(project, targets, host, snapshots)?;
+    let mappings = mapping::mappings_for_targets(&ctx.cfg, targets)?;
+    let config = ctx.cfg.configuration.as_deref();
     let build_targets = mapping::unique_build_targets(&mappings)?;
     let unique_names = cmake::deduplicate_targets(targets)?;
     let regex = cmake::anchored_exact_regex(&unique_names);
@@ -261,17 +333,55 @@ pub(crate) fn prepare_tests_with_host(
     let builds = build_targets
         .iter()
         .map(|target| {
-            cmake::build_command(&cmake_program, &project.root, &build_dir, config, target)
+            cmake::build_command(
+                &cmake_program,
+                &project.root,
+                &ctx.build_dir,
+                config,
+                target,
+            )
         })
         .collect();
     let inspect = vec![cmake::inspect_command(
         &tool.command.program,
         &project.root,
-        &build_dir,
+        &ctx.build_dir,
         config,
         &regex,
     )];
     Ok(TestPreparation::Ordered { builds, inspect })
+}
+
+/// Scans built artifacts across all selected targets after the initial CMake build pass and
+/// returns a single coordinated targeted rebuild command (run through the application runner with
+/// full project `[env]`) when ambiguous ancestor directory mutations are detected.
+pub(crate) fn post_build_repairs_with_host(
+    project: &Project,
+    tool: &Tool,
+    targets: &[String],
+    host: &Host,
+    snapshots: &TestConfigSnapshots,
+) -> Result<Vec<Tool>, PortError> {
+    if tool.name != "ctest" {
+        return Ok(Vec::new());
+    }
+    let ctx = validate_ctest_context(project, targets, host, snapshots)?;
+    let matched_inputs = snapshots.matched_inputs_snapshot(&project.root);
+    let cmake_program = resolve_cmake_program(&tool.command.program, host);
+    let project_env = env::resolve(&project.root, host).pairs();
+    let (repairs, cached) = cmake::plan_post_build_repairs(&cmake::RepairScan {
+        project_root: &project.root,
+        abs_build: &ctx.abs_build,
+        build_dir: &ctx.build_dir,
+        cmake_program: &cmake_program,
+        cfg: &ctx.cfg,
+        configuration: ctx.cfg.configuration.as_deref(),
+        targets,
+        matched_inputs: &matched_inputs,
+        project_env: &project_env,
+    })?;
+    snapshots.store_verification_cache(&project.root, &ctx.abs_build, cached);
+    Ok(repairs)
 }
 
 /// Verifies filtered post-build CTest registrations and emits the finalized JUnit-enabled `ctest`
@@ -287,41 +397,34 @@ pub(crate) fn finalize_tests_with_host(
     if tool.name != "ctest" {
         return Ok(vec![tool.clone()]);
     }
-    let (cfg, _) = env::resolve_cpp(&project.root, host);
-    snapshots.verify_unchanged(&project.root, &cfg)?;
-    if cfg.tests != Some(CppTestRunner::Ctest) {
-        return Err(PortError::new(
-            "ctest configuration missing or disabled; refusing unguarded ctest execution",
-        ));
-    }
-    let build_dir = cmake::validated_build_dir(&project.root, &cfg)?;
-    let abs_build = project.root.join(&build_dir);
-    let mappings = mapping::mappings_for_targets(&cfg, targets)?;
-    let config = cfg.configuration.as_deref();
-    verify_mapping_targets(&project.root, &abs_build, &mappings, config)?;
+    let ctx = validate_ctest_context(project, targets, host, snapshots)?;
     let inspect = inspect_outputs
         .first()
         .ok_or_else(|| PortError::new("missing ctest --show-only=json-v1 output"))?;
     let planned = decode_show_only_json(&inspect.stdout)?;
     let matched_inputs = snapshots.matched_inputs_snapshot(&project.root);
-    let cmake_program = resolve_cmake_program(&tool.command.program, host);
-    let verified = cmake::verify_registrations_checked(&cmake::RegistrationCheck {
-        project_root: &project.root,
-        abs_build: &abs_build,
-        build_dir: Some(&build_dir),
-        cmake_program: Some(&cmake_program),
-        cfg: &cfg,
-        configuration: config,
-        targets,
-        planned: &planned,
-        matched_inputs: &matched_inputs,
-    })?;
+    let project_env = env::resolve(&project.root, host).pairs();
+    let config = ctx.cfg.configuration.as_deref();
+    let cached = snapshots.take_verification_cache(&project.root, &ctx.abs_build);
+    let verified = cmake::verify_registrations_checked_with_cache(
+        &cmake::RegistrationCheck {
+            project_root: &project.root,
+            abs_build: &ctx.abs_build,
+            cfg: &ctx.cfg,
+            configuration: config,
+            targets,
+            planned: &planned,
+            matched_inputs: &matched_inputs,
+            project_env: &project_env,
+        },
+        cached,
+    )?;
     let regex = cmake::anchored_exact_regex(&verified);
     let junit_path = cmake::allocate_junit_path(&project.root)?;
     let finalized = cmake::run_command(
         &tool.command.program,
         &project.root,
-        &build_dir,
+        &ctx.build_dir,
         config,
         &regex,
         &junit_path,

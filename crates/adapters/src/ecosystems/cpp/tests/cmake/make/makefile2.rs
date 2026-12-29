@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
 
+use crate::ecosystems::output::normalize;
+
 use super::super::{
     is_make_ascii_whitespace, join_make_continuations, resolve_build_artifact, same_target_token,
 };
@@ -15,7 +17,7 @@ use super::vars::{
     contains_make_expansion, has_make_function_call, inspect_makefile2_assignment,
     is_make_conditional_directive, make_target_lookup_key, recipe_is_recursive_make,
     recipe_mentions_make_anywhere, split_make_rule_header_raw, split_make_words,
-    split_recipe_tokens,
+    split_recipe_tokens, strip_leading_dot_slashes, strip_make_comment,
 };
 
 pub(in crate::ecosystems::cpp::tests::cmake) struct Makefile2 {
@@ -46,8 +48,8 @@ impl Makefile2Builder {
             self.record_recipe_line(line);
             return;
         }
-        let trimmed = line.trim_matches(is_make_ascii_whitespace);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = strip_make_comment(line).trim_matches(is_make_ascii_whitespace);
+        if trimmed.is_empty() {
             return;
         }
         if matches!(trimmed, "$(VERBOSE).SILENT:" | "${VERBOSE}.SILENT:") {
@@ -95,10 +97,7 @@ impl Makefile2Builder {
             self.mark_unsafe();
             return;
         }
-        if lhs_words
-            .iter()
-            .any(|tok| MAKE_SPECIAL_TARGETS.contains(&tok.as_str()))
-        {
+        if lhs_words.iter().any(|tok| is_allowed_special_target(tok)) {
             self.current_targets.clear();
             return;
         }
@@ -130,10 +129,28 @@ impl Makefile2Builder {
     }
 }
 
+fn is_disallowed_special_target_token(tok: &str) -> bool {
+    let slash = tok.replace('\\', "/");
+    let stripped = strip_leading_dot_slashes(&slash);
+    if DISALLOWED_MAKE_SPECIAL_TARGETS.contains(&stripped) {
+        return true;
+    }
+    let lex = normalize(Path::new(&slash))
+        .to_string_lossy()
+        .replace('\\', "/");
+    DISALLOWED_MAKE_SPECIAL_TARGETS.contains(&lex.as_str())
+}
+
+fn is_allowed_special_target(tok: &str) -> bool {
+    let slash = tok.replace('\\', "/");
+    let stripped = strip_leading_dot_slashes(&slash);
+    MAKE_SPECIAL_TARGETS.contains(&stripped)
+}
+
 fn has_disallowed_special_target(lhs_words: &[String]) -> bool {
     lhs_words
         .iter()
-        .any(|tok| DISALLOWED_MAKE_SPECIAL_TARGETS.contains(&tok.as_str()))
+        .any(|tok| is_disallowed_special_target_token(tok))
 }
 
 pub(in crate::ecosystems::cpp::tests::cmake) fn parse_makefile2(

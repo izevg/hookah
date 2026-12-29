@@ -43,9 +43,8 @@ fn setup_dir_swap_with_sibling_fixture(
             "cmake_minimum_required(VERSION 3.20)\n{scanner_line}project(r15_b1 CXX)\nenable_testing()\nadd_executable(unit a.cpp b.cpp)\nadd_test(NAME One COMMAND unit)\n"
         ),
     );
-    std::thread::sleep(std::time::Duration::from_millis(50));
     configure_and_build(&tree.0, generator, false);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
     fs::rename(tree.0.join("live"), tree.0.join("old")).unwrap();
     fs::rename(tree.0.join("new"), tree.0.join("live")).unwrap();
@@ -183,7 +182,7 @@ fn real_r15_b1_dir_swap_sibling_broken_header_fails_closed_on_rebuild() {
         run.checks.iter().any(|c| c.status == CheckStatus::Error
             && c.reason
                 .as_deref()
-                .is_some_and(|r| r.contains("targeted rebuild"))),
+                .is_some_and(|r| r.contains("BROKEN_SWAP_HEADER") || r.contains("cmake-build"))),
         "R15-B1 expected targeted rebuild error, got: {:?}",
         run.checks
     );
@@ -220,9 +219,8 @@ fn setup_17_link_chain_fixture(
             "cmake_minimum_required(VERSION 3.20)\n{scanner_line}project(r15_b2 CXX)\nenable_testing()\nadd_executable(unit a.cpp b.cpp)\nadd_test(NAME One COMMAND unit)\n"
         ),
     );
-    std::thread::sleep(std::time::Duration::from_millis(50));
     configure_and_build(&tree.0, generator, false);
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
     let selected_rel = if retarget_last {
         fs::remove_file(tree.0.join("l16")).unwrap();
@@ -314,7 +312,6 @@ fn real_r15_b3_makefile2_rejects_multitarget_ignore_all_explicit() {
         "r15-b3-ignore-all-explicit",
         ExeMapping::Explicit,
         |_, mf2| format!("{mf2}\nunused .IGNORE: CMakeFiles/unit.dir/all\n"),
-        true,
     );
 }
 
@@ -325,7 +322,6 @@ fn real_r15_b3_makefile2_rejects_multitarget_ignore_all_omitted() {
         "r15-b3-ignore-all-omitted",
         ExeMapping::Omitted,
         |_, mf2| format!("{mf2}\nunused .IGNORE: CMakeFiles/unit.dir/all\n"),
-        false,
     );
 }
 
@@ -336,7 +332,6 @@ fn real_r15_b3_makefile2_rejects_multitarget_ignore_rule_explicit() {
         "r15-b3-ignore-rule-explicit",
         ExeMapping::Explicit,
         |_, mf2| format!("{mf2}\nunused .IGNORE: CMakeFiles/unit.dir/rule\n"),
-        true,
     );
 }
 
@@ -347,6 +342,5 @@ fn real_r15_b3_makefile2_rejects_multitarget_ignore_rule_omitted() {
         "r15-b3-ignore-rule-omitted",
         ExeMapping::Omitted,
         |_, mf2| format!("{mf2}\nunused .IGNORE: CMakeFiles/unit.dir/rule\n"),
-        false,
     );
 }

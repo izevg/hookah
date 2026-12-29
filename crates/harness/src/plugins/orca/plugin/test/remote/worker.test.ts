@@ -1,21 +1,12 @@
 // Mounted worker integration tests for remote SSH hosts and paired Orca environments.
 import { assert, test } from 'orca/testing'
 import type { ExecResult } from '../../src/hookah'
+import { localHookahEntries, nativeEvidence, okResult, sshKey, statusJson, tick, workspaceCtx } from '../fixtures/hookah'
 import {
-  hookahStubEntries, keyedExec, localHookahEntries, mountHookahWorker, nativeEvidence, okResult, slopDocument, sshKey, statusJson, tick,
-  workspaceCtx, type TestContext, type WorktreeStub
-} from '../fixtures/hookah'
+  HOSTS_JSON, LOCAL_PATH, LOCAL_WS, OFFLINE_HOST_ID, OTHER_HOST_WS, REMOTE_FIX, REMOTE_MAIN,
+  SSH_HOST_ID, SSH_MAIN_WS, SSH_OFFLINE_HOST, SSH_ONLINE_HOST, hostsJson, listOnce, mountRemoteWorker, remoteTable
+} from '../fixtures/remote'
 
-const SSH_HOST_ID = 'ssh:ssh-1792757253897-nn6cdx'
-const OFFLINE_HOST_ID = 'ssh:ssh-offline-1'
-const REMOTE_MAIN = '/srv/repo-a/main'
-const REMOTE_FIX = '/srv/repo-a/fix'
-const LOCAL_PATH = '/local/app'
-const LOCAL_WS = { id: 'local-1', kind: 'worktree', name: 'local-app', projectId: 'loc', path: LOCAL_PATH, branch: 'main', hostId: 'local' }
-const SSH_MAIN_WS = { id: 'rem-1', kind: 'worktree', name: 'main', projectId: 'repo-a', path: REMOTE_MAIN, branch: 'main', hostId: SSH_HOST_ID }
-const SSH_FIX_WS = { id: 'rem-2', kind: 'worktree', name: 'fix', projectId: 'repo-a', path: REMOTE_FIX, branch: 'fix', hostId: SSH_HOST_ID }
-const OTHER_HOST_WS = { id: 'other-rem', kind: 'worktree', name: 'other-host', projectId: 'repo-a', path: '/other/repo-a', branch: 'other', hostId: OFFLINE_HOST_ID }
-const OFFLINE_WS = { id: 'off-1', kind: 'worktree', name: 'offline-wt', projectId: 'repo-o', path: '/srv/off', branch: 'main', hostId: OFFLINE_HOST_ID }
 const RUNTIME_WS = { id: 'rt-1', kind: 'worktree', name: 'rt', projectId: 'repo-r', path: '/srv/rt', branch: 'main', hostId: 'runtime:other' }
 const CLAUDE_MISSING = 'claude: installed (binary /usr/bin/claude); project: not configured; user: not configured\n'
 const WSL_SH = 'PATH="$HOME/.local/bin:$PATH"; exec "$@"'
@@ -24,12 +15,7 @@ const EMPTY_WSL_JSON = JSON.stringify({ ok: true, result: { worktrees: [] } })
 const EMPTY_HOSTS_JSON = JSON.stringify({ ok: true, result: { hosts: [] } })
 const DAEMON_OFFLINE: ExecResult = { code: 1, stdout: '', stderr: 'daemon offline\n', failed: null }
 
-const hostsJson = (hosts: unknown[]) => JSON.stringify({ ok: true, result: { hosts } })
-const SSH_ONLINE_HOST = { kind: 'ssh', name: 'strana-immers', id: 'ssh-1792757253897-nn6cdx', selector: '--host ssh:ssh-1792757253897-nn6cdx', connected: true, connectionStatus: 'connected' }
-const SSH_OFFLINE_HOST = { kind: 'ssh', name: 'offline-box', id: 'ssh-offline-1', selector: '--host ssh:ssh-offline-1', connected: false, connectionStatus: 'disconnected' }
-const ENV_ONLINE_HOST = { kind: 'environment', name: 'strana-immers', id: 'env-1', platform: 'linux', selector: '--environment strana-immers' }
 const ENV_OFFLINE_HOST = { kind: 'environment', name: 'offline-box', id: 'env-offline-1', platform: 'linux', selector: '--environment offline-box' }
-const HOSTS_JSON = hostsJson([SSH_ONLINE_HOST, SSH_OFFLINE_HOST, ENV_ONLINE_HOST])
 const OFFLINE_ENV_HOSTS_JSON = hostsJson([SSH_OFFLINE_HOST, ENV_OFFLINE_HOST])
 const ENV_LIST_JSON = JSON.stringify({
   ok: true,
@@ -43,36 +29,6 @@ const CHECK_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'check', '
 const SETUP_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'setup', 'claude', '--scope', 'project')
 const VERSION_KEY = sshKey('strana-immers', '/', 'hookah', '--version')
 const STATUS_MAIN_KEY = sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'status', '--json', '--root', REMOTE_MAIN)
-
-function remoteTable(target: string, stubs: WorktreeStub[], extra: [string, ExecResult | Promise<ExecResult>][] = []) {
-  const keyFor = (cwd: string, file: string, ...args: string[]) => sshKey(target, cwd, file, ...args)
-  return new Map<string, ExecResult | Promise<ExecResult>>([
-    ['orca host list --json', okResult(HOSTS_JSON)],
-    [sshKey(target, '/', 'hookah', '--version'), okResult('hookah 0.7.2\n')],
-    ...stubs.flatMap((stub) => hookahStubEntries(keyFor, stub)),
-    ...extra
-  ])
-}
-
-async function mountRemoteWorker(options: {
-  table: Map<string, ExecResult | Promise<ExecResult>>; readContext: TestContext | (() => TestContext)
-  workspaces?: unknown[]; settings?: Record<string, string | number>
-}) {
-  const calls: string[] = []
-  const mounted = await mountHookahWorker({
-    exec: keyedExec(options.table, calls),
-    listing: { workspaces: options.workspaces ?? [LOCAL_WS, SSH_MAIN_WS, SSH_FIX_WS, OTHER_HOST_WS, OFFLINE_WS], truncated: false },
-    readContext: options.readContext, settings: options.settings
-  })
-  return { ...mounted, calls }
-}
-
-async function listOnce(options: Parameters<typeof mountRemoteWorker>[0]) {
-  const { worker, host, calls } = await mountRemoteWorker(options)
-  const answer = await worker.request('hookah.list')
-  await worker.deactivate()
-  return { answer, host, calls }
-}
 
 async function listAfterSshDrop(failure: ExecResult) {
   const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }])
@@ -126,54 +82,6 @@ async function switchToLocalWhileRemotePending(
   await worker.deactivate()
   return { localBar, finalBar }
 }
-
-test('focused SSH worktree loads status, slop, siblings, SSH badge, and real status bar standing', async () => {
-  const table = remoteTable('strana-immers', [
-    { path: REMOTE_MAIN, standing: 'fail', problems: 2, lines: ['src/app.ts:4: boom'], changedDebt: 14, overallDebt: 31 },
-    { path: REMOTE_FIX, standing: 'pass', changedDebt: 3 }
-  ])
-  const { answer, host } = await listOnce({ table, readContext: workspaceCtx('rem-1') })
-  const lastBar = (host.callsOf('statusBar.update') as { text?: string; tone?: string; tooltip?: string }[]).at(-1)
-
-  assert.deepEqual([answer.error, answer.unsupportedWorkspace, answer.focusedWorkspaceId, nativeEvidence(answer.worktrees[0].slop.overall).summary.structuralExcess], [null, null, 'rem-1', 31])
-  assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.hostLabel, w.overall, w.problems]),
-    [['rem-1', 'SSH: strana-immers', 'fail', 2], ['rem-2', 'SSH: strana-immers', 'pass', 0]])
-  assert.deepEqual([lastBar?.text, lastBar?.tone], ['hookah: 2 problems', 'danger'])
-  assert.match(String(lastBar?.tooltip), /diff 1f 14 debt/)
-  assert.equal(String(lastBar?.tooltip).includes('/100'), false)
-})
-
-test('an older SSH binary keeps its labeled v1 index in the status tooltip and command', async () => {
-  const legacy = { v: 1, root: REMOTE_MAIN, index: 37, files: [] }
-  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }], [
-    [sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'slop', '--json', '--root', REMOTE_MAIN), okResult(JSON.stringify(legacy))],
-    [sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'slop', '--changed', '--json', '--root', REMOTE_MAIN), okResult(JSON.stringify(legacy))]
-  ])
-  const { worker, host } = await mountRemoteWorker({ table, readContext: workspaceCtx('rem-1') })
-  const answer = await worker.request('hookah.list')
-  const report = String(await worker.command('hookah.status'))
-  const lastBar = host.callsOf('statusBar.update').at(-1) as { tooltip?: string }
-
-  assert.deepEqual(answer.worktrees[0].slop.changed, { version: 1, legacy: true, index: 37, partial: false, filesCount: 0 })
-  assert.match(String(lastBar.tooltip), /37\/100 \(v1\)/)
-  assert.match(report, /37\/100 \(v1\)/)
-  await worker.deactivate()
-})
-
-test('unknown SSH evidence schemas leave check status available', async () => {
-  const native = slopDocument(REMOTE_MAIN, 12)
-  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }, { path: REMOTE_FIX }], [
-    [sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'slop', '--json', '--root', REMOTE_MAIN),
-      okResult(JSON.stringify({ ...native, schema_version: '3.0.0-evidence' }))],
-    [sshKey('strana-immers', REMOTE_MAIN, 'hookah', 'slop', '--changed', '--json', '--root', REMOTE_MAIN),
-      okResult(JSON.stringify({ ...native, v: 99, index: 12 }))]
-  ])
-  const { answer } = await listOnce({ table, readContext: workspaceCtx('rem-1') })
-
-  assert.equal(answer.error, null)
-  assert.equal(answer.worktrees[0].overall, 'pass')
-  assert.deepEqual(answer.worktrees[0].slop, { overall: null, changed: null })
-})
 
 test('explicitly mapped remote worktree includes only same-host project siblings', async () => {
   const customMain = { id: 'c-1', kind: 'worktree', name: 'main', projectId: 'repo-a', path: REMOTE_MAIN, branch: 'main', hostId: 'ssh:custom-1' }

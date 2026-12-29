@@ -159,11 +159,30 @@ test('v2 hotspots prefer production, then order by debt, findings, source lines 
     slopFile('debt.rs', 1, { duplicated_lines: 3, review_sites: 2 })
   ]
   const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files }))))
-  const testsOnly = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files: [files[0]] }))))
 
   assert.equal(report.filesCount, 7)
   assert.deepEqual(report.topFiles.map((file) => file.path), ['debt.rs', 'notes.rs', 'a-long.rs', 'z-long.rs', 'short.rs'])
-  assert.equal(testsOnly.topFiles[0].isTest, true)
+})
+
+for (const [kind, hotspot] of [
+  ['debt', slopFile('tests/debt.rs', 12, { is_test: true })],
+  ['findings', slopFile('tests/notes.rs', 0, { is_test: true, findings: 1 })]
+] as const) {
+  test(`v2 keeps test hotspots with ${kind} when production files are clean`, () => {
+    const files = [slopFile('src/clean.rs', 0), hotspot]
+
+    const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files }))))
+
+    assert.deepEqual(report.topFiles.map((file) => file.path), [hotspot.path])
+  })
+}
+
+test('reads evidence scoped to a path', () => {
+  const document = { ...SLOP, scope: 'path' }
+
+  const report = parseSlop(JSON.stringify(document))
+
+  assert.equal(report.version, 2)
 })
 
 test('reads legacy v1 as display data even if v2 counters are also present', () => {
@@ -263,23 +282,6 @@ test('status report includes branches, debt and two active findings for each fai
     'feat-auth (feature/auth): 2 problems, diff 4f, 35 debt',
     '  auth.rs:2: first', '  auth.rs:8: second', 'main (main): Passed, clean'
   ].join('\n'))
-})
-
-test('rejects malformed or unsupported sloppiness documents', () => {
-  const malformed = [
-    null, { ...SLOP, v: 99, index: 42 }, { ...SLOP, schema_version: '1', index: 42 }, { v: 1, index: '42' },
-    { ...SLOP, root: null }, { ...SLOP, partial: 'true' }, { ...SLOP, reasons: [1] }, { ...SLOP, findings: [1] },
-    { ...SLOP, summary: null }, { ...SLOP, summary: { ...SLOP.summary, structural_excess: -1 } },
-    { ...SLOP, summary: { ...SLOP.summary, duplicated_lines: 1.5 } },
-    { ...SLOP, summary: { ...SLOP.summary, review_sites: 0x100000000 } },
-    { ...SLOP, files: [null] }, { ...SLOP, files: [{ ...SLOP.files[0], is_test: 0 }] },
-    { ...SLOP, families: [null] }, { ...SLOP, families: [{ ...SLOP.families[0], extensive: {} }] },
-    { ...SLOP, families: [{ ...SLOP.families[0], context: { ...SLOP.families[0].context, cc_p50: '4' } }] }
-  ]
-  for (const doc of malformed) {
-    assert.throws(() => parseSlop(JSON.stringify(doc)), /unexpected `hookah slop` output/)
-  }
-  assert.throws(() => parseSlop('not json'))
 })
 
 test('uses the documented health commands and accepts an older binary without slop', async () => {

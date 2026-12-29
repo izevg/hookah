@@ -1,6 +1,6 @@
 import { atom, Badge, Box, Button, Card, Code, Collapsible, EmptyState, Heading, read, Row, set, Stack, Table, Text } from 'orca'
 import type { EvidenceFamily, SlopEvidence, WorktreeRow } from '../protocol'
-import { debt, formatEvidence, isCleanEvidence } from '../slop/evidence'
+import { debt, formatEvidence, isCleanEvidence, isHotspot } from '../slop/evidence'
 
 const scope = atom<'project' | 'changed'>('project')
 const familyNames = {
@@ -22,7 +22,7 @@ function Reasons({ reasons }: { reasons: string[] }) {
 }
 
 function EvidenceDetails({ report, choice }: { report: SlopEvidence; choice: string }) {
-  const hotspots = report.topFiles.filter((file) => debt(file) > 0 || file.findings > 0)
+  const hotspots = report.topFiles.filter(isHotspot)
   return (
     <>
       {report.families.map((family) => (

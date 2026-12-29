@@ -4,6 +4,8 @@ export const EVIDENCE_SCHEMA = '2.0.0-evidence'
 
 const familyStatuses = ['complete', 'empty', 'disabled', 'unsupported', 'incomplete', 'unavailable'] as const
 const fileStatuses = ['complete', 'incomplete', 'unsupported', 'not_applicable'] as const
+const scopes = ['project', 'changed', 'path'] as const
+const fileCounters = ['sloc', 'max_cc', 'decision_load', 'structural_excess', 'duplicated_lines', 'review_sites', 'findings'] as const
 const familyFields = {
   structural: {
     extensive: ['cc_excess', 'nesting_excess', 'arity_excess', 'function_sloc_excess', 'file_sloc_excess',
@@ -46,8 +48,26 @@ function isRate(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
 }
 
+function isBoolean(value: unknown): value is boolean {
+  return typeof value === 'boolean'
+}
+
+function isFamily(value: unknown): value is keyof typeof familyFields {
+  return typeof value === 'string' && Object.hasOwn(familyFields, value)
+}
+
 function isOneOf<T>(value: unknown, choices: readonly T[]): value is T {
   return choices.some((choice) => choice === value)
+}
+
+function readFields<T>(
+  record: Record<string, unknown>, fields: readonly string[], accepts: (value: unknown) => value is T, invalid: () => Error
+): Record<string, T> {
+  return Object.fromEntries(fields.map((field) => {
+    const value = record[field]
+    if (!accepts(value)) throw invalid()
+    return [field, value]
+  }))
 }
 
 function readSummary(value: unknown, invalid: () => Error): EvidenceSummary {
@@ -64,28 +84,33 @@ function readSummary(value: unknown, invalid: () => Error): EvidenceSummary {
 function readFamily(value: unknown, invalid: () => Error): EvidenceFamily {
   if (!isRecord(value)) throw invalid()
   const { family, status, reasons, extensive, context, summary } = value
-  if (family !== 'structural' && family !== 'duplication' && family !== 'review') throw invalid()
-  if (!isOneOf(status, familyStatuses) || !isStringList(reasons) || typeof summary !== 'string') throw invalid()
+  if (!isFamily(family) || !isOneOf(status, familyStatuses) || !isStringList(reasons) || typeof summary !== 'string') throw invalid()
+  if (!isRecord(extensive) || !isRecord(context)) throw invalid()
   const fields = familyFields[family]
-  if (!isRecord(extensive) || !fields.extensive.every((name) => isCount(extensive[name]))) throw invalid()
-  if (!isRecord(context) || !fields.context.every((name) => isCount(context[name])) ||
-      !fields.nullable.every((name) => isRate(context[name])) ||
-      !fields.flags.every((name) => typeof context[name] === 'boolean')) throw invalid()
   return {
     family, status, reasons, summary,
-    extensive: Object.fromEntries(fields.extensive.map((name) => [name, extensive[name] as number])),
-    context: Object.fromEntries([...fields.context, ...fields.nullable, ...fields.flags]
-      .map((name) => [name, context[name] as number | boolean | null]))
+    extensive: readFields(extensive, fields.extensive, isCount, invalid),
+    context: {
+      ...readFields(context, fields.context, isCount, invalid),
+      ...readFields(context, fields.nullable, isRate, invalid),
+      ...readFields(context, fields.flags, isBoolean, invalid)
+    }
   }
+}
+
+function readFamilies(values: unknown[], invalid: () => Error): EvidenceFamily[] {
+  const families = values.map((family) => readFamily(family, invalid))
+  if (new Set(families.map(({ family }) => family)).size !== families.length) throw invalid()
+  return families
 }
 
 function readFile(value: unknown, invalid: () => Error): SlopFileRow {
   if (!isRecord(value)) throw invalid()
-  const { path, language, status, is_test, sloc, max_cc, decision_load, structural_excess, duplicated_lines, review_sites, findings } = value
+  const { path, language, status, is_test } = value
   if (typeof path !== 'string' || typeof language !== 'string' || !isOneOf(status, fileStatuses) ||
       typeof is_test !== 'boolean') throw invalid()
-  if (!isCount(sloc) || !isCount(max_cc) || !isCount(decision_load) || !isCount(structural_excess) ||
-      !isCount(duplicated_lines) || !isCount(review_sites) || !isCount(findings)) throw invalid()
+  const { sloc, max_cc, decision_load, structural_excess, duplicated_lines, review_sites, findings } =
+    readFields(value, fileCounters, isCount, invalid)
   return {
     path, language, status, isTest: is_test, sloc, maxCc: max_cc, decisionLoad: decision_load,
     structuralExcess: structural_excess, duplicatedLines: duplicated_lines, reviewSites: review_sites, findings
@@ -100,17 +125,27 @@ function compareFiles(a: SlopFileRow, b: SlopFileRow): number {
   return debt(b) - debt(a) || b.findings - a.findings || b.sloc - a.sloc || (a.path < b.path ? -1 : Number(a.path > b.path))
 }
 
+export function isHotspot(file: SlopFileRow): boolean {
+  return debt(file) > 0 || file.findings > 0
+}
+
+function topFiles(rows: SlopFileRow[]): SlopFileRow[] {
+  const hotspots = rows.filter(isHotspot)
+  const candidates = hotspots.length > 0 ? hotspots : rows
+  const production = candidates.filter((file) => !file.isTest)
+  return (production.length > 0 ? production : candidates).sort(compareFiles).slice(0, 5)
+}
+
 export function readEvidence(doc: Record<string, unknown>, invalid: () => Error): SlopEvidence {
-  const { families, files, findings, reasons, partial, root } = doc
+  const { families, files, findings, reasons, partial, root, scope, changed_only } = doc
+  if (!isOneOf(scope, scopes) || !isBoolean(changed_only)) throw invalid()
   if (typeof root !== 'string' || root.trim() === '' || typeof partial !== 'boolean' ||
       !Array.isArray(families) || !Array.isArray(files) || !isStringList(findings) || !isStringList(reasons)) throw invalid()
   const summary = readSummary(doc.summary, invalid)
   const rows = files.map((file) => readFile(file, invalid))
-  const production = rows.filter((file) => !file.isTest)
   return {
     version: 2, schemaVersion: EVIDENCE_SCHEMA, legacy: false, partial, summary,
-    families: families.map((family) => readFamily(family, invalid)), reasons,
-    topFiles: (production.length > 0 ? production : rows).sort(compareFiles).slice(0, 5),
+    families: readFamilies(families, invalid), reasons, topFiles: topFiles(rows),
     filesCount: rows.length, findings, findingsCount: summary.findingsCount
   }
 }

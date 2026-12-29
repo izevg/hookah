@@ -152,6 +152,9 @@ impl SlopSetting {
             }
         }
         if let Some(thresholds) = section.thresholds {
+            if thresholds.max_index_delta {
+                warnings.push(format!("{source}: slop.thresholds.max_index_delta was retired with the composite score in v2 and is ignored"));
+            }
             applied |= thresholds.apply(&mut self.config.thresholds);
         }
         if let Some(rules) = section.rules {
@@ -578,7 +581,7 @@ fn has_model_filter_in_trees_with(
                 }
             }
             // Without an enclosing config or Git root, unmarked directories can match user project
-            // rules under their own paths—but only when at least one relevant static or dynamic
+            // rules under their own paths when at least one relevant static or dynamic
             // rule can actually match inside `dir`. Once a root is established, only a new root
             // can change the filter.
             check_unmarked = resolved.root == dir

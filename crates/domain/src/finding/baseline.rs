@@ -18,7 +18,7 @@ use crate::toolchain::CheckKind;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Baseline {
     counts: BTreeMap<Fingerprint, u32>,
-    slop: Option<SlopSnapshot>,
+    slop: Option<Box<SlopSnapshot>>,
     uncovered_kinds: BTreeSet<CheckKind>,
 }
 
@@ -81,13 +81,13 @@ impl Baseline {
 
     /// Attaches the numeric sloppiness measurements taken before the change.
     pub fn with_slop(mut self, snapshot: SlopSnapshot) -> Self {
-        self.slop = Some(snapshot);
+        self.slop = Some(Box::new(snapshot));
         self
     }
 
     /// The numeric sloppiness measurements, when the baseline ran native analysis.
     pub fn slop(&self) -> Option<&SlopSnapshot> {
-        self.slop.as_ref()
+        self.slop.as_deref()
     }
 
     /// The stored form: every fingerprint with its count.

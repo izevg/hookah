@@ -17,7 +17,10 @@ pub use discovery::{
 };
 pub use execution::{CheckRunner, ContentHasher, ProcessOutput};
 pub use slop::{SlopAnalyzer, SlopTarget};
-pub use storage::{BaselineSpawner, BaselineState, BaselineStore, StatusStore};
+pub use storage::{
+    BaselineClaim, BaselineSpawner, BaselineState, BaselineStore, FileDigest, PreEditManifest,
+    StatusStore,
+};
 pub use update::{
     Clock, Installer, LockGuard, Package, Release, ReleaseSource, UpdateError, UpdatePorts,
     UpdateSpawner, UpdateStore,

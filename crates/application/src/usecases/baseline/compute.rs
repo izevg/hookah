@@ -3,7 +3,7 @@
 //! Runs every Lint, Typecheck, Architecture, and Unused tool of the project over the whole project (the
 //! detector says which targets make a tool cover it) and stores the fingerprints of what they
 //! find. When enabled, native sloppiness analysis contributes discrete findings and a numeric
-//! snapshot for hotspot and project index comparisons. Format never runs: it rewrites files. Test and Mutation do not run: they are not
+//! snapshot for per-entity regression comparisons. Format never runs: it rewrites files. Test and Mutation do not run: they are not
 //! baseline-filtered. A baseline missing the findings of a tool that failed would make old
 //! problems look new, so any failure marks the whole baseline failed and the phases fall back to
 //! the changed-lines filter. A project without any such tool gets no baseline either.
@@ -14,12 +14,14 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::Phase;
-use hookah_domain::slop::{ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project};
+use hookah_domain::slop::{
+    ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project, unavailable_snapshot,
+};
 use hookah_domain::toolchain::{CheckKind, SpecializedTool};
 
 use super::probe;
 use crate::error::PortError;
-use crate::ports::Ports;
+use crate::ports::{BaselineClaim, Ports};
 use crate::usecases::request::RunLog;
 use crate::usecases::slop::ProjectRoleClassifier;
 
@@ -45,16 +47,35 @@ impl<'a> ComputeBaseline<'a> {
     /// Computes the baseline of the project at `root`. On failure the store records it and the
     /// error is returned too.
     pub fn run(&self, root: &Path, session: &str) -> Result<(), PortError> {
-        match self.compute(root) {
-            Ok(baseline) => self.ports.baselines.save(root, session, &baseline),
-            Err(reason) => {
-                self.ports.baselines.fail(root, session, &reason)?;
-                Err(PortError::new(reason))
-            }
-        }
+        self.run_claimed(root, session, None)
     }
 
-    fn compute(&self, root: &Path) -> Result<Baseline, String> {
+    pub fn run_claimed(
+        &self,
+        root: &Path,
+        session: &str,
+        generation: Option<&str>,
+    ) -> Result<(), PortError> {
+        let claim = match generation {
+            Some(generation) => {
+                let claim = self
+                    .ports
+                    .baselines
+                    .claim(root, session)?
+                    .filter(|claim| claim.generation == generation)
+                    .ok_or_else(|| PortError::new("baseline claim is no longer current"))?;
+                Some(claim)
+            }
+            None => None,
+        };
+        let result = self.compute(root, claim.as_ref());
+        self.ports
+            .baselines
+            .publish(root, session, claim.as_ref(), &result)?;
+        result.map(|_| ()).map_err(PortError::new)
+    }
+
+    fn compute(&self, root: &Path, claim: Option<&BaselineClaim>) -> Result<Baseline, String> {
         self.ports.detector.begin_request();
         let file = probe(root);
         let manifests = self
@@ -76,6 +97,8 @@ impl<'a> ComputeBaseline<'a> {
         let mut ran = false;
         let mut incomplete_discovery = false;
         let mut uncovered_kinds = BTreeSet::new();
+        let slop_snapshot =
+            self.collect_slop(&project, &mut log, &mut ran, &mut uncovered_kinds, claim);
         for missing in toolchain.missing() {
             if KINDS.contains(&missing.kind) {
                 uncovered_kinds.insert(missing.kind);
@@ -117,7 +140,6 @@ impl<'a> ComputeBaseline<'a> {
                 }
             }
         }
-        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran, &mut uncovered_kinds);
         // Nothing to compare against would make every later finding look new.
         if !log.failures().is_empty() {
             return Err(log.failures().join("; "));
@@ -148,6 +170,7 @@ impl<'a> ComputeBaseline<'a> {
         log: &mut RunLog,
         ran: &mut bool,
         uncovered_kinds: &mut BTreeSet<CheckKind>,
+        claim: Option<&BaselineClaim>,
     ) -> Option<hookah_domain::slop::SlopSnapshot> {
         let slop_config = self.ports.slop.config_for(project);
         if slop_config.mode == SlopMode::Off {
@@ -156,22 +179,27 @@ impl<'a> ComputeBaseline<'a> {
         let mut slop_snapshot = None;
         let mut discovered_files = Vec::new();
         let classifier = ProjectRoleClassifier::new(&self.ports, project);
-        match self
-            .ports
-            .slop
-            .analyze_project_with_roles(project, &slop_config, &|rel| classifier.is_test(rel))
-        {
-            Ok(project_slop) => {
+        let has_pre_edit_epoch = claim.is_some_and(|claim| claim.pre_edit_at.is_some());
+        match self.ports.slop.analyze_baseline_evidence_with_roles(
+            project,
+            &slop_config,
+            claim,
+            &|rel| classifier.is_test(rel),
+        ) {
+            Ok((project_slop, evidence, coherent)) => {
                 *ran = true;
                 discovered_files = project_slop
                     .files
                     .iter()
                     .map(|file| file.path.clone())
                     .collect();
-                slop_snapshot = Some(snapshot_from_project(
-                    &project_slop,
-                    &slop_config.thresholds,
-                ));
+                slop_snapshot = has_pre_edit_epoch.then(|| {
+                    if coherent {
+                        snapshot_from_project(&project_slop, &evidence, &slop_config)
+                    } else {
+                        unavailable_snapshot(&slop_config)
+                    }
+                });
                 log.findings
                     .extend(project_slop.files.into_iter().flat_map(|file| {
                         file.findings
@@ -346,6 +374,141 @@ mod tests {
     use crate::ports::BaselineState;
     use crate::ports::fakes::{World, tool};
 
+    fn claimed_world(
+        pre_edit_at: Option<std::time::SystemTime>,
+        manifest: Option<crate::ports::PreEditManifest>,
+        coherent: bool,
+    ) -> World {
+        let mut world = World::new("/r/Cargo.toml", vec![]);
+        world.baseline_claim = Some(crate::ports::BaselineClaim {
+            generation: "current".into(),
+            pre_edit_at,
+            pre_edit_manifest: manifest,
+        });
+        world.baseline_evidence_coherent = coherent;
+        world.slop_config.mode = SlopMode::Warn;
+        world.set_baseline("s", BaselineState::InProgress);
+        world
+    }
+
+    #[test]
+    fn stale_generation_cannot_compute_or_publish() {
+        let world = claimed_world(
+            Some(std::time::UNIX_EPOCH),
+            Some(crate::ports::PreEditManifest::default()),
+            false,
+        );
+        let baseline = ComputeBaseline::new(world.ports());
+
+        let error = baseline
+            .run_claimed(Path::new("/r"), "s", Some("expired"))
+            .unwrap_err();
+
+        assert_eq!(error.message(), "baseline claim is no longer current");
+        assert_eq!(world.slop_project_calls.get(), 0);
+        assert_eq!(world.baseline_state("s"), BaselineState::InProgress);
+    }
+
+    fn prior_reason(world: &World) -> hookah_domain::slop::ComparisonReason {
+        use hookah_domain::slop::{PROJECT_SCOPE, compare};
+
+        let filter = world.baseline_state("s").reporting_filter();
+        let result = compare(
+            filter.slop_prior(),
+            [],
+            &Default::default(),
+            &world.slop_config,
+            PROJECT_SCOPE,
+            SlopMode::Warn,
+        );
+        result.diagnostics[0].0
+    }
+
+    #[test]
+    fn mixed_pre_edit_epoch_publishes_partial_evidence() {
+        let world = claimed_world(
+            Some(std::time::UNIX_EPOCH),
+            Some(crate::ports::PreEditManifest::default()),
+            false,
+        );
+        let baseline = ComputeBaseline::new(world.ports());
+
+        baseline
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
+
+        assert!(
+            matches!(world.baseline_state("s"), BaselineState::Ready(baseline)
+            if baseline.slop().is_some_and(|slop| !slop.population_complete))
+        );
+        assert_eq!(
+            prior_reason(&world),
+            hookah_domain::slop::ComparisonReason::Partial
+        );
+    }
+
+    #[test]
+    fn claim_without_pre_edit_manifest_publishes_partial_evidence() {
+        let world = claimed_world(Some(std::time::UNIX_EPOCH), None, true);
+        let baseline = ComputeBaseline::new(world.ports());
+
+        baseline
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
+
+        assert!(
+            matches!(world.baseline_state("s"), BaselineState::Ready(baseline)
+            if baseline.slop().is_some_and(|slop| !slop.population_complete))
+        );
+        assert_eq!(
+            prior_reason(&world),
+            hookah_domain::slop::ComparisonReason::Partial
+        );
+    }
+
+    #[test]
+    fn claim_without_pre_edit_epoch_leaves_slop_baseline_absent() {
+        let world = claimed_world(None, None, true);
+        let baseline = ComputeBaseline::new(world.ports());
+
+        baseline
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
+
+        assert!(
+            matches!(world.baseline_state("s"), BaselineState::Ready(baseline) if baseline.slop().is_none())
+        );
+        assert_eq!(
+            prior_reason(&world),
+            hookah_domain::slop::ComparisonReason::Absent
+        );
+    }
+
+    #[test]
+    fn unclaimed_run_does_not_publish_numeric_slop_snapshot() {
+        use hookah_domain::slop::{FileSlop, SlopMode};
+
+        let mut w = World::new("/r/Cargo.toml", vec![]);
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "a.rs".into(),
+            sloc: 450,
+            state: hookah_domain::slop::AnalysisState::Complete,
+            ..Default::default()
+        }];
+
+        run(&w).unwrap();
+
+        let BaselineState::Ready(base) = w.baseline_state("s") else {
+            panic!("expected ready baseline");
+        };
+        assert_eq!(base.slop(), None);
+        assert_eq!(
+            prior_reason(&w),
+            hookah_domain::slop::ComparisonReason::Absent
+        );
+    }
+
     fn world() -> World {
         let mut w = World::new(
             "/r/Cargo.toml",
@@ -381,6 +544,7 @@ mod tests {
         w.slop_project.files = vec![FileSlop {
             path: "a.rs".into(),
             sloc: 450,
+            state: hookah_domain::slop::AnalysisState::Complete,
             findings: vec![comment.clone(), hotspot.clone()],
             ..Default::default()
         }];
@@ -389,7 +553,14 @@ mod tests {
         assert_eq!(w.slop_project_calls.get(), 0);
 
         w.slop_config.mode = SlopMode::Warn;
-        run(&w).unwrap();
+        w.baseline_claim = Some(crate::ports::BaselineClaim {
+            generation: "current".into(),
+            pre_edit_at: Some(std::time::UNIX_EPOCH),
+            pre_edit_manifest: Some(crate::ports::PreEditManifest::default()),
+        });
+        ComputeBaseline::new(w.ports())
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
         let BaselineState::Ready(base) = w.baseline_state("s") else {
             panic!("expected a ready baseline");
         };

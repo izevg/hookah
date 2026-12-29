@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::finding::baseline::Baseline;
 use crate::finding::{Finding, Severity};
 use crate::session::ChangedLines;
-use crate::slop::SlopSnapshot;
+use crate::slop::{ComparisonReason, PriorEvidence, SlopSnapshot};
 use crate::toolchain::CheckKind;
 
 /// Decides which findings to report, given the changed files of one project.
@@ -24,6 +24,7 @@ use crate::toolchain::CheckKind;
 pub struct ReportingFilter {
     changed: BTreeMap<PathBuf, ChangedLines>,
     baseline: Option<Baseline>,
+    slop_unavailable: Option<ComparisonReason>,
 }
 
 impl ReportingFilter {
@@ -47,6 +48,22 @@ impl ReportingFilter {
     /// The numeric sloppiness baseline, when available.
     pub fn slop_snapshot(&self) -> Option<&SlopSnapshot> {
         self.baseline.as_ref().and_then(Baseline::slop)
+    }
+
+    pub fn with_slop_unavailable(mut self, reason: ComparisonReason) -> Self {
+        self.slop_unavailable = Some(reason);
+        self
+    }
+
+    pub fn slop_prior(&self) -> PriorEvidence<'_> {
+        self.slop_snapshot().map_or_else(
+            || {
+                PriorEvidence::Unavailable(
+                    self.slop_unavailable.unwrap_or(ComparisonReason::Absent),
+                )
+            },
+            PriorEvidence::Ready,
+        )
     }
 
     /// Records a changed file (path relative to the project root) and its changed lines.
@@ -155,7 +172,7 @@ mod tests {
         assert_eq!(filter.slop_snapshot(), None);
 
         let snapshot = SlopSnapshot {
-            index: 37,
+            scope: "project:production".into(),
             ..SlopSnapshot::default()
         };
         let baseline = Baseline::default().with_slop(snapshot.clone());
@@ -286,5 +303,19 @@ mod tests {
         let kept = f.apply(vec![project_warning]);
 
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn unavailable_slop_prior_preserves_reason_and_changed_lines() {
+        let filter = filter().with_slop_unavailable(ComparisonReason::Partial);
+
+        assert!(matches!(
+            filter.slop_prior(),
+            PriorEvidence::Unavailable(ComparisonReason::Partial)
+        ));
+        assert_eq!(
+            filter.lines_of(Path::new("src/new.rs")),
+            Some(&ChangedLines::All)
+        );
     }
 }

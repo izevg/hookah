@@ -1,14 +1,14 @@
 //! Configuration, measurements, and policy for native sloppiness analysis.
 
+mod evidence;
 mod external;
 mod metrics;
 mod policy;
-mod score;
 
+pub use evidence::*;
 pub use external::*;
 pub use metrics::*;
 pub use policy::*;
-pub use score::*;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SlopMode {
@@ -73,7 +73,6 @@ pub struct SlopThresholds {
     pub max_params: u32,
     pub min_clone_tokens: usize,
     pub min_clone_lines: u32,
-    pub max_index_delta: u8,
     pub max_tokens_budget: usize,
     pub max_match_work_budget: usize,
     pub max_inline_comment_block: u32,
@@ -90,7 +89,6 @@ impl Default for SlopThresholds {
             max_params: 6,
             min_clone_tokens: 100,
             min_clone_lines: 3,
-            max_index_delta: 3,
             max_tokens_budget: 2_000_000,
             max_match_work_budget: 100_000_000,
             max_inline_comment_block: 5,

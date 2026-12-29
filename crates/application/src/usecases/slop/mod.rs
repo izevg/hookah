@@ -1,4 +1,4 @@
-//! On-demand sloppiness analysis and optional score gates.
+//! On-demand native and external sloppiness analysis.
 
 mod external;
 
@@ -8,48 +8,51 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Finding;
-use hookah_domain::path::normalize;
+use hookah_domain::light::CheckPolicy;
+use hookah_domain::path::{normalize, slashed};
 use hookah_domain::project::{Ecosystem, Manifest, Project, locate_project};
 use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::{
-    ExternalSlopReport, FileSlop, ProjectSlop, SlopConfig, SlopMode, SlopScore, SlopThresholds,
-    clone_findings, hotspot_findings, index_regression_notice, is_hotspot_rule, score_file,
-    score_project,
+    EvidenceVector, ExternalSlopReport, NativeEvidence, PROJECT_SCOPE, ProjectSlop, SlopConfig,
+    SlopMode, clone_findings, compare, is_hotspot_rule,
 };
 
 use self::external::ExternalTarget;
+use super::baseline::lookup;
 use crate::ports::SlopTarget;
 use crate::{PortError, Ports};
+
+pub use hookah_domain::slop::FileEvidenceRow as FileAudit;
 
 #[derive(Debug, Clone, Default)]
 pub struct SlopRequest {
     pub root: PathBuf,
     pub paths: Vec<PathBuf>,
     pub changed: bool,
-    pub max_score: Option<u8>,
     pub fail_on_regression: bool,
+    pub session: Option<String>,
+    pub policy: CheckPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileAudit {
-    pub path: PathBuf,
-    pub score: u8,
-    pub sloc: u32,
-    pub max_cc: u32,
-    pub findings: usize,
-    pub is_test: bool,
+pub struct SlopSelection {
+    pub mode: &'static str,
+    pub selected_paths: Vec<PathBuf>,
+    pub peer_universe: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlopAudit {
     pub root: PathBuf,
+    pub scope: &'static str,
     pub changed_only: bool,
-    pub score: SlopScore,
+    pub selection: SlopSelection,
+    pub evidence: EvidenceVector,
     pub files: Vec<FileAudit>,
     pub findings: Vec<Finding>,
     pub external: Vec<ExternalSlopReport>,
-    pub previous_index: Option<u8>,
     pub gate_failures: Vec<String>,
+    pub diagnostics: Vec<String>,
 }
 
 /// Resolves each file's nearest owning project (caching candidate manifests per parent directory
@@ -109,48 +112,94 @@ impl<'a> AuditSlop<'a> {
                 manifests: Vec::new(),
             },
         };
-        let mut config = self.ports.slop.config_for(&project);
+        let (mut config, mut diagnostics) = self.ports.slop.config_with_warnings(&project);
         if config.mode == SlopMode::Off {
             config.mode = SlopMode::Warn;
         }
-        let (score, mut files, mut findings, external_targets, discovered_files) =
-            if request.changed {
-                self.changed(&project, &config)?
-            } else {
-                self.selected(&project, &request.paths, &config)?
-            };
-        let external =
-            external::run_external(&self.ports, &project, &external_targets, &discovered_files);
-        files.sort_by(|a, b| {
-            (Reverse(a.score), Reverse(a.sloc), &a.path).cmp(&(
-                Reverse(b.score),
-                Reverse(b.sloc),
-                &b.path,
-            ))
-        });
-        findings.sort_by(|a, b| {
-            (&a.location.path, a.location.line, &a.rule).cmp(&(
-                &b.location.path,
-                b.location.line,
-                &b.rule,
-            ))
-        });
-        let previous_index = self
-            .ports
-            .statuses
-            .latest(&project.root)
-            .and_then(|record| record.status.slop_index);
-        let gate_failures = gate_failures(request, score.index, previous_index, &config.thresholds);
+        let measurement = if request.changed {
+            self.changed(&project, &config)?
+        } else {
+            self.selected(&project, &request.paths, &config)?
+        };
+        let (gate_failures, gate_diagnostics) = self.gate(request, &project, &config, &measurement);
+        diagnostics.extend(gate_diagnostics);
+        let external = external::run_external(
+            &self.ports,
+            &project,
+            &measurement.external_targets,
+            &measurement.discovered_files,
+        );
+        let scope = if request.changed {
+            "changed"
+        } else if request.paths.is_empty() {
+            "project"
+        } else {
+            "path"
+        };
+        let selection = SlopSelection {
+            mode: scope,
+            selected_paths: measurement.selected_paths(),
+            peer_universe: measurement.peer_universe,
+        };
+        let (evidence, files, findings) = measurement.present(&config);
         Ok(SlopAudit {
             root: project.root,
+            scope,
             changed_only: request.changed,
-            score,
+            selection,
+            evidence,
             files,
             findings,
             external,
-            previous_index,
             gate_failures,
+            diagnostics,
         })
+    }
+
+    fn gate(
+        &self,
+        request: &SlopRequest,
+        project: &Project,
+        config: &SlopConfig,
+        measurement: &Measurement,
+    ) -> (Vec<String>, Vec<String>) {
+        if !request.fail_on_regression {
+            return (Vec::new(), Vec::new());
+        }
+        let filter =
+            lookup(&self.ports, project, request.session.as_deref(), false).reporting_filter();
+        let scope = if request.paths.is_empty() {
+            PROJECT_SCOPE
+        } else {
+            "path:production"
+        };
+        let comparison = compare(
+            filter.slop_prior(),
+            measurement.files(),
+            &measurement.native,
+            config,
+            scope,
+            SlopMode::Block,
+        );
+        let failures = request
+            .policy
+            .apply_finding_waivers(Some("hookah-slop"), comparison.findings)
+            .into_iter()
+            .map(|finding| format!("{}: {}", finding.location, finding.message))
+            .collect();
+        let diagnostics = comparison
+            .diagnostics
+            .into_iter()
+            .map(|(reason, path)| match path {
+                Some(path) => format!(
+                    "slop comparison skipped for {}: {}",
+                    path.display(),
+                    reason.message()
+                ),
+                None => format!("slop comparison skipped: {}", reason.message()),
+            })
+            .collect();
+        (failures, diagnostics)
     }
 
     fn changed(&self, project: &Project, config: &SlopConfig) -> Result<Measurement, PortError> {
@@ -166,14 +215,19 @@ impl<'a> AuditSlop<'a> {
                     .map(Path::to_path_buf)
             })
             .collect();
-        let measured = if touched.is_empty() {
-            ProjectSlop::default()
+        let (report, native) = if touched.is_empty() {
+            Default::default()
         } else {
-            self.analyze_project_classified(project, config)?
+            self.analyze_project_evidence_classified(project, config)?
         };
-        let external_targets = touched.iter().cloned().map(ExternalTarget::File).collect();
-        let (score, files, findings) = measure_project(measured, Some(&touched), config);
-        Ok((score, files, findings, external_targets, Vec::new()))
+        Ok(Measurement {
+            report,
+            native,
+            external_targets: touched.iter().cloned().map(ExternalTarget::File).collect(),
+            selected: Some(touched),
+            peer_universe: "project",
+            ..Measurement::default()
+        })
     }
 
     fn selected(
@@ -200,28 +254,33 @@ impl<'a> AuditSlop<'a> {
         if let [SlopTarget::File { path, is_test }] = targets.as_slice() {
             let classifier = ProjectRoleClassifier::new(&self.ports, project);
             let effective_is_test = *is_test || classifier.is_test(path);
-            let file = self
-                .ports
-                .slop
-                .analyze_file(project, path, effective_is_test, config)?;
-            let score = score_file(&file, &config.thresholds);
-            let row = file_row(&file, score.index, file.findings.len());
-            return Ok((
-                score,
-                vec![row],
-                file.findings,
+            let (file, native) =
+                self.ports
+                    .slop
+                    .analyze_file_evidence(project, path, effective_is_test, config)?;
+            let (production_clones, test_clones) = if file.is_test {
+                (Vec::new(), file.clones.clone())
+            } else {
+                (file.clones.clone(), Vec::new())
+            };
+            return Ok(Measurement {
+                selected: Some(BTreeSet::from([file.path.clone()])),
+                peer_universe: "local",
+                report: ProjectSlop {
+                    files: vec![file],
+                    production_clones,
+                    test_clones,
+                    ..ProjectSlop::default()
+                },
+                native,
                 external_targets,
-                Vec::new(),
-            ));
+                ..Measurement::default()
+            });
         }
-        let measured = self.analyze_project_classified(project, config)?;
-        let discovered_files: Vec<PathBuf> = measured
-            .files
-            .iter()
-            .map(|file| file.path.clone())
-            .collect();
-        let touched = (!targets.is_empty()).then(|| {
-            measured
+        let (report, native) = self.analyze_project_evidence_classified(project, config)?;
+        let discovered_files = report.files.iter().map(|file| file.path.clone()).collect();
+        let selected = (!targets.is_empty()).then(|| {
+            report
                 .files
                 .iter()
                 .filter(|file| {
@@ -233,129 +292,118 @@ impl<'a> AuditSlop<'a> {
                 .map(|file| file.path.clone())
                 .collect()
         });
-        let (score, files, findings) = measure_project(measured, touched.as_ref(), config);
-        Ok((score, files, findings, external_targets, discovered_files))
+        Ok(Measurement {
+            report,
+            native,
+            selected,
+            peer_universe: "project",
+            external_targets,
+            discovered_files,
+        })
     }
 
-    fn analyze_project_classified(
+    fn analyze_project_evidence_classified(
         &self,
         project: &Project,
         config: &SlopConfig,
-    ) -> Result<ProjectSlop, PortError> {
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
         let classifier = ProjectRoleClassifier::new(&self.ports, project);
         self.ports
             .slop
-            .analyze_project_with_roles(project, config, &|rel| classifier.is_test(rel))
+            .analyze_project_evidence_with_roles(project, config, &|rel| classifier.is_test(rel))
     }
 }
 
-type Measurement = (
-    SlopScore,
-    Vec<FileAudit>,
-    Vec<Finding>,
-    Vec<ExternalTarget>,
-    Vec<PathBuf>,
-);
+#[derive(Default)]
+struct Measurement {
+    report: ProjectSlop,
+    native: NativeEvidence,
+    selected: Option<BTreeSet<PathBuf>>,
+    peer_universe: &'static str,
+    external_targets: Vec<ExternalTarget>,
+    discovered_files: Vec<PathBuf>,
+}
 
-fn measure_project(
-    mut measured: ProjectSlop,
-    touched: Option<&BTreeSet<PathBuf>>,
-    config: &SlopConfig,
-) -> (SlopScore, Vec<FileAudit>, Vec<Finding>) {
-    if let Some(touched) = touched {
-        measured.files.retain(|file| touched.contains(&file.path));
-        measured
-            .production_clones
-            .retain(|group| group.members.iter().any(|m| touched.contains(&m.path)));
-        measured.production_duplicated_lines = measured
-            .files
-            .iter()
-            .filter(|file| !file.is_test)
-            .fold(0_u32, |total, file| {
-                total.saturating_add(file.duplicated_lines)
-            });
+impl Measurement {
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected
+            .as_ref()
+            .map(|paths| paths.iter().cloned().collect())
+            .unwrap_or_default()
     }
-    let score = score_project(&measured, &config.thresholds);
-    let mut findings = Vec::new();
-    if config.rules.duplication {
-        findings.extend(clone_findings(&measured.production_clones, touched));
-    }
-    for file in &mut measured.files {
-        if config.rules.complexity {
-            findings.extend(hotspot_findings(file, &config.thresholds, None));
-        }
-        findings.extend(file.findings.drain(..).filter(|finding| {
-            let rule = finding.rule.as_deref();
-            !is_hotspot_rule(rule) && rule != Some("slop/duplication")
-        }));
-    }
-    let mut counts = BTreeMap::new();
-    for finding in &findings {
-        *counts.entry(&finding.location.path).or_insert(0) += 1;
-    }
-    let files = measured
-        .files
-        .iter()
-        .map(|file| {
-            file_row(
-                file,
-                score_file(file, &config.thresholds).index,
-                counts.get(&file.path).copied().unwrap_or(0),
-            )
+
+    fn files(&self) -> impl Iterator<Item = &hookah_domain::slop::FileSlop> {
+        self.report.files.iter().filter(|file| {
+            self.selected
+                .as_ref()
+                .is_none_or(|paths| paths.contains(&file.path))
         })
-        .collect();
-    (score, files, findings)
-}
+    }
 
-fn file_row(file: &FileSlop, score: u8, findings: usize) -> FileAudit {
-    FileAudit {
-        path: file.path.clone(),
-        score,
-        sloc: file.sloc,
-        max_cc: file
-            .functions
-            .iter()
-            .map(|function| function.cc)
-            .max()
-            .unwrap_or(0),
-        findings,
-        is_test: file.is_test,
+    fn present(&self, config: &SlopConfig) -> (EvidenceVector, Vec<FileAudit>, Vec<Finding>) {
+        let selected = self.selected.as_ref();
+        let mut evidence =
+            EvidenceVector::from_project(&self.report, &self.native, config, selected);
+        let mut findings: Vec<_> = self
+            .files()
+            .flat_map(|file| {
+                file.findings
+                    .iter()
+                    .filter(|finding| {
+                        let rule = finding.rule.as_deref();
+                        rule != Some("slop/duplication")
+                            && (config.rules.complexity || !is_hotspot_rule(rule))
+                    })
+                    .cloned()
+            })
+            .collect();
+        if config.rules.duplication {
+            findings.extend(clone_findings(&self.report.production_clones, selected));
+            findings.extend(clone_findings(&self.report.test_clones, selected));
+        }
+        findings.sort_by(|a, b| {
+            (&a.location.path, a.location.line, &a.rule).cmp(&(
+                &b.location.path,
+                b.location.line,
+                &b.rule,
+            ))
+        });
+        let mut counts = std::collections::BTreeMap::new();
+        for finding in &findings {
+            *counts.entry(&finding.location.path).or_insert(0) += 1;
+        }
+        let mut production_findings = 0usize;
+        let mut test_findings = 0usize;
+        let mut files: Vec<_> = self
+            .files()
+            .map(|file| {
+                let mut row = FileAudit::measure(file, self.native.get(&file.path), config);
+                row.findings = counts.get(&file.path).copied().unwrap_or_default();
+                if row.is_test {
+                    test_findings += row.findings;
+                } else {
+                    production_findings += row.findings;
+                }
+                row
+            })
+            .collect();
+        evidence.set_role_findings(production_findings, test_findings);
+        files.sort_by_cached_key(|file| (Reverse(file.metric_rank()), slashed(&file.path)));
+        (evidence, files, findings)
     }
-}
-
-fn gate_failures(
-    request: &SlopRequest,
-    index: u8,
-    previous: Option<u8>,
-    thresholds: &SlopThresholds,
-) -> Vec<String> {
-    let mut failures = Vec::new();
-    if let Some(limit) = request.max_score
-        && index > limit
-    {
-        failures.push(format!(
-            "Sloppiness index {index} exceeds --max-score {limit}"
-        ));
-    }
-    if request.fail_on_regression
-        && let Some(prev) = previous
-        && let Some(message) = index_regression_notice(prev, index, thresholds)
-    {
-        failures.push(message);
-    }
-    failures
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ports::StatusStore;
-    use crate::ports::fakes::World;
-    use hookah_domain::session::Phase;
-    use hookah_domain::slop::{CloneGroup, CloneMember, FunctionMetrics, SlopProfile, warning};
-    use hookah_domain::status::Status;
-    use hookah_domain::verdict::Verdict;
+    use crate::ports::fakes::{World, tool};
+    use hookah_domain::slop::{
+        AnalysisState, BodyShape, CloneGroup, CloneMeasurement, CloneMember, EvidenceStatus,
+        FileSlop, FunctionMetrics, HandlerBreadth, HandlerSite, NativeFileEvidence, SlopProfile,
+        SourceObservations, warning,
+    };
+    use hookah_domain::toolchain::{CheckKind, Toolchain};
 
     fn request() -> SlopRequest {
         SlopRequest {
@@ -368,8 +416,32 @@ mod tests {
         FileSlop {
             path: path.into(),
             sloc,
+            state: AnalysisState::Complete,
             ..FileSlop::default()
         }
+    }
+
+    fn native_review(path: &str) -> NativeEvidence {
+        NativeEvidence::from([(
+            path.into(),
+            NativeFileEvidence {
+                language: Some("rust"),
+                structure_state: AnalysisState::Complete,
+                duplication: CloneMeasurement {
+                    state: AnalysisState::Complete,
+                    duplicated_lines: 8,
+                    ..Default::default()
+                },
+                observations: SourceObservations {
+                    handlers: vec![HandlerSite {
+                        line: 3,
+                        breadth: HandlerBreadth::Broad,
+                        body: BodyShape::Empty,
+                    }],
+                    ..Default::default()
+                },
+            },
+        )])
     }
 
     fn world() -> World {
@@ -418,16 +490,14 @@ mod tests {
         let world = world();
         let audit = AuditSlop::new(world.ports()).run(&request()).unwrap();
 
-        assert_eq!(
-            audit.score,
-            score_project(&world.slop_project, &world.slop_config.thresholds)
-        );
+        assert_eq!(audit.evidence.summary().structural_excess, 3);
+        assert_eq!(audit.evidence.summary().duplicated_lines, 16);
         let files: Vec<_> = audit.files.iter().map(|file| file.path.as_path()).collect();
         assert_eq!(
             files,
             ["src/new.rs", "src/peer.rs", "src/a.rs", "src/z.rs"].map(Path::new)
         );
-        assert_eq!(audit.files[0].max_cc, 13);
+        assert_eq!(audit.files[0].max_cc, Some(13));
         assert_eq!(audit.files[0].findings, 3);
         let findings: Vec<_> = audit
             .findings
@@ -483,23 +553,28 @@ mod tests {
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
         assert!(audit.changed_only);
-        assert!(!audit.score.partial);
-        assert_eq!(audit.score.index, 0);
-        assert_eq!(audit.score.dimensions.len(), 4);
-        assert!(
-            audit
-                .score
-                .dimensions
-                .iter()
-                .all(|d| d.points == 0 && d.normalized == 0.0)
+        assert!(!audit.evidence.partial());
+        assert_eq!(
+            audit.evidence.structural.coverage.status,
+            EvidenceStatus::Empty
         );
         assert!(audit.files.is_empty() && audit.findings.is_empty());
         assert_eq!(world.slop_project_calls.get(), 0);
     }
 
     #[test]
-    fn changed_audit_scores_only_touched_files_but_retains_cross_file_clones() {
+    fn file_rows_break_ties_by_the_emitted_path_string() {
         let mut world = world();
+        world.slop_project.files = vec![file("src/alpha/z.rs", 20), file("src/alpha-2.rs", 20)];
+        let audit = AuditSlop::new(world.ports()).run(&request()).unwrap();
+        let paths: Vec<_> = audit.files.iter().map(|row| slashed(&row.path)).collect();
+        assert_eq!(paths, ["src/alpha-2.rs", "src/alpha/z.rs"]);
+    }
+
+    #[test]
+    fn changed_audit_measures_only_touched_files_but_retains_cross_file_clones() {
+        let mut world = world();
+        world.slop_native = native_review("src/new.rs");
         world.files = ["/r/src/./new.rs", "src/new.rs", "../outside.rs"]
             .map(PathBuf::from)
             .to_vec();
@@ -510,15 +585,11 @@ mod tests {
 
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
-        let mut expected = world.slop_project.clone();
-        expected
-            .files
-            .retain(|file| file.path == Path::new("src/new.rs"));
-        expected.production_duplicated_lines = 8;
-        assert_eq!(
-            audit.score,
-            score_project(&expected, &world.slop_config.thresholds)
-        );
+        assert_eq!(audit.evidence.summary().duplicated_lines, 8);
+        assert_eq!(audit.evidence.summary().review_sites, 1);
+        assert_eq!(audit.selection.peer_universe, "project");
+        assert_eq!(audit.selection.selected_paths, [Path::new("src/new.rs")]);
+        assert_eq!(audit.evidence.summary().structural_excess, 3);
         assert_eq!(audit.files.len(), 1);
         assert_eq!(audit.files[0].path, Path::new("src/new.rs"));
         assert_eq!(audit.findings.len(), 3);
@@ -530,6 +601,28 @@ mod tests {
         );
         assert!(audit.findings[2].message.contains("src/peer.rs:9"));
         assert_eq!(world.slop_project_calls.get(), 1);
+    }
+
+    #[test]
+    fn changed_audit_sends_only_touched_files_to_external_analysis() {
+        let mut world = world();
+        world.files = vec!["src/new.rs".into()];
+        world.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]);
+        let request = SlopRequest {
+            changed: true,
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(
+            world.calls(),
+            [format!(
+                "polyscan {}",
+                Path::new("src").join("new.rs").display()
+            )]
+        );
+        assert_eq!(audit.external.len(), 1);
     }
 
     #[test]
@@ -553,14 +646,70 @@ mod tests {
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
         assert_eq!(
-            audit.score,
-            score_file(&source, &world.slop_config.thresholds)
+            audit.evidence.structural.coverage.status,
+            EvidenceStatus::Empty
         );
         assert_eq!(audit.files.len(), 1);
         assert!(audit.files[0].is_test);
-        assert_eq!(audit.files[0].findings, source.findings.len());
+        assert_eq!(audit.files[0].findings, 2);
+        assert_eq!(audit.evidence.summary().test.findings_count, 2);
+        assert_eq!(audit.selection.peer_universe, "local");
+        assert_eq!(audit.selection.selected_paths, [Path::new("src/new.rs")]);
         assert_eq!(world.slop_project_calls.get(), 0);
         assert_eq!(*world.slop_file_calls.borrow(), vec![(source.path, true)]);
+    }
+
+    #[test]
+    fn single_file_audit_preserves_native_review_and_production_clone_findings() {
+        let mut world = world();
+        let mut source = world.slop_project.files[3].clone();
+        source.clones = world.slop_project.production_clones.clone();
+        world.slop_native = native_review("src/new.rs");
+        world.slop_targets.insert(
+            source.path.clone(),
+            SlopTarget::File {
+                path: source.path.clone(),
+                is_test: false,
+            },
+        );
+        world.slop_files.insert(source.path.clone(), source);
+        let request = SlopRequest {
+            paths: vec!["src/new.rs".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(audit.evidence.summary().review_sites, 1);
+        assert_eq!(audit.evidence.summary().production.findings_count, 3);
+        assert_eq!(audit.evidence.duplication.clone_groups, 1);
+        assert_eq!(audit.findings[2].rule.as_deref(), Some("slop/duplication"));
+    }
+
+    #[test]
+    fn single_file_audit_reports_test_clone_findings_in_the_test_role() {
+        let mut world = world();
+        let mut source = world.slop_project.files[3].clone();
+        source.is_test = true;
+        source.clones = world.slop_project.production_clones.clone();
+        world.slop_targets.insert(
+            source.path.clone(),
+            SlopTarget::File {
+                path: source.path.clone(),
+                is_test: true,
+            },
+        );
+        world.slop_files.insert(source.path.clone(), source);
+        let request = SlopRequest {
+            paths: vec!["src/new.rs".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(audit.evidence.summary().test.findings_count, 3);
+        assert_eq!(audit.evidence.summary().production.findings_count, 0);
+        assert_eq!(audit.findings[2].rule.as_deref(), Some("slop/duplication"));
     }
 
     #[test]
@@ -641,80 +790,49 @@ mod tests {
                 .iter()
                 .map(|file| file.path.as_path())
                 .collect::<Vec<_>>(),
-            [Path::new("src/new.rs"), Path::new("tests/dispatch.rs")]
+            [Path::new("tests/dispatch.rs"), Path::new("src/new.rs")]
         );
-        assert_eq!(
-            audit.score.dimensions[1].summary,
-            "8 duplicated lines in 1 clone groups"
-        );
+        assert_eq!(audit.evidence.duplication.counts.duplicated_lines, 8);
+        assert_eq!(audit.evidence.duplication.clone_groups, 1);
         assert!(
             audit
                 .findings
                 .iter()
-                .all(|finding| !is_hotspot_rule(finding.rule.as_deref()))
+                .all(|finding| !hookah_domain::slop::is_hotspot_rule(finding.rule.as_deref()))
         );
         assert_eq!(world.slop_project_calls.get(), 1);
         assert!(world.slop_file_calls.borrow().is_empty());
     }
 
     #[test]
-    fn a_score_gate_allows_its_limit_and_rejects_scores_above_it() {
-        let world = world();
-        let audit = AuditSlop::new(world.ports());
-        let mut request = request();
-        let index = audit.run(&request).unwrap().score.index;
+    fn regression_gate_requires_comparable_session_evidence() {
+        use crate::ports::BaselineState;
+        use hookah_domain::finding::baseline::Baseline;
+        use hookah_domain::slop::snapshot_from_project;
 
-        request.max_score = Some(index);
-        assert!(audit.run(&request).unwrap().gate_failures.is_empty());
-
-        request.max_score = Some(index - 1);
-        assert_eq!(
-            audit.run(&request).unwrap().gate_failures,
-            [format!(
-                "Sloppiness index {index} exceeds --max-score {}",
-                index - 1
-            )]
-        );
-    }
-
-    #[test]
-    fn a_regression_gate_uses_the_latest_recorded_index_and_allows_the_configured_delta() {
         let world = world();
         let request = SlopRequest {
             fail_on_regression: true,
+            session: Some("s".into()),
             ..request()
         };
-        let use_case = AuditSlop::new(world.ports());
-        let no_previous = use_case.run(&request).unwrap();
-        let index = no_previous.score.index;
-        let delta = world.slop_config.thresholds.max_index_delta;
-        assert_eq!(no_previous.previous_index, None);
-        assert!(no_previous.gate_failures.is_empty());
+        let audit = AuditSlop::new(world.ports());
+        let absent = audit.run(&request).unwrap();
+        assert!(absent.gate_failures.is_empty());
+        assert!(absent.diagnostics[0].contains("Absent"));
 
-        let record = |previous| {
-            world
-                .record(
-                    &request.root,
-                    &Status::of(Phase::Stop, &Verdict::Pass).with_slop_index(previous),
-                )
-                .unwrap();
-        };
-        record(None);
-        assert!(use_case.run(&request).unwrap().gate_failures.is_empty());
-
-        record(Some(index - delta));
-        let within = use_case.run(&request).unwrap();
-        assert_eq!(within.previous_index, Some(index - delta));
-        assert!(within.gate_failures.is_empty());
-
-        let previous = index - delta - 1;
-        record(Some(previous));
-        assert_eq!(
-            use_case.run(&request).unwrap().gate_failures,
-            [format!(
-                "Sloppiness index rose from {previous} to {index} (allowed increase {delta})"
-            )]
+        let before = snapshot_from_project(
+            &ProjectSlop::default(),
+            &Default::default(),
+            &world.slop_config,
         );
+        world.set_baseline(
+            "s",
+            BaselineState::Ready(Baseline::default().with_slop(before)),
+        );
+        let compared = audit.run(&request).unwrap();
+        assert_eq!(compared.gate_failures.len(), 1);
+        assert!(compared.gate_failures[0].contains("cyclomatic complexity 13"));
     }
 
     #[test]

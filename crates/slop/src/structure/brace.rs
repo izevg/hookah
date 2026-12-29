@@ -1,6 +1,11 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use hookah_domain::slop::FunctionMetrics;
+
+use crate::evidence::{
+    BodyShape, HandlerBreadth, HandlerSite, body_shape, brace_handler, placeholders,
+};
 
 use super::{
     Delimiters, FunctionBody, Language, Lexed, Structure, SwallowedError, Token, angle_end, is,
@@ -31,8 +36,19 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
     let mut braces = Vec::new();
     let mut brace_controls = vec![None; tokens.len()];
     let mut skip_while = vec![false; tokens.len()];
+    let mut depths = Vec::new();
+    let mut depth_events = BTreeMap::<usize, Vec<(usize, bool)>>::new();
 
     for (index, token) in tokens.iter().enumerate() {
+        if let Some(events) = depth_events.remove(&index) {
+            for (function, enter) in events {
+                if enter {
+                    depths[function] += 1;
+                } else {
+                    depths[function] -= 1;
+                }
+            }
+        }
         while let Some(frame) = active.last().filter(|frame| frame.end < index) {
             controls.truncate(frame.control_base);
             active.pop();
@@ -66,6 +82,15 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     max_nesting: 0,
                     param_count: span.params,
                 });
+                result.add_profile();
+                depths.push(0usize);
+                if is(tokens, span.body, "{")
+                    && !crosses_cut(lexed, span.body, span.end)
+                    && let Some(site) =
+                        placeholders::sole_body(&tokens[span.body + 1..span.end], language)
+                {
+                    result.placeholders.push(site);
+                }
                 result.bodies.push(FunctionBody {
                     start_line: tokens[span.body].line,
                     end_line,
@@ -88,20 +113,6 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         let member = index
             .checked_sub(1)
             .is_some_and(|prior| member_access(tokens[prior].text, language));
-        if kind == Some(Control::Catch) && !member {
-            let head = index + 1;
-            let body = if is(tokens, head, "(") {
-                pairs.after_group(head)
-            } else {
-                head
-            };
-            if is(tokens, body, "{") && is(tokens, body + 1, "}") {
-                result.swallowed.push(SwallowedError {
-                    line: token.line,
-                    message: "Catch body is empty",
-                });
-            }
-        }
         let arm =
             language == Language::Rust && token.is("=>") && current_control == Some(Control::Match);
         if arm && empty_err_arm(tokens, pairs, index) {
@@ -112,14 +123,39 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         }
         let mut nested_until = None;
         let mut trailing_while = false;
+        let mut verified_catch = false;
         if let Some(kind) = kind {
             let in_header = active.last().is_some_and(|frame| index < frame.body);
             if !(member || in_header) {
                 trailing_while = keyword == "while" && skip_while[index];
+                let catch = kind == Control::Catch;
+                let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
+                verified_catch = handler;
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
                 {
-                    if is(tokens, body, "{") {
+                    if (!catch || handler)
+                        && let Some(frame) = active.last().filter(|frame| body <= frame.end)
+                    {
+                        depth_events
+                            .entry(body)
+                            .or_default()
+                            .push((frame.function, true));
+                        depth_events
+                            .entry(end.min(frame.end) + 1)
+                            .or_default()
+                            .push((frame.function, false));
+                    }
+                    if handler {
+                        let (breadth, binding) = brace_handler(&tokens[index + 1..body], language);
+                        let shape = if crosses_cut(lexed, body, end) {
+                            BodyShape::Unknown
+                        } else {
+                            body_shape(&tokens[body + 1..end], language, binding)
+                        };
+                        record_handler(&mut result, token.line, breadth, shape);
+                    }
+                    if is(tokens, body, "{") && (!catch || handler) {
                         brace_controls[body] = Some(kind);
                     }
                     if kind == Control::Do
@@ -129,16 +165,31 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     {
                         skip_while[end + 1] = true;
                     }
-                    if kind != Control::Catch {
+                    if !matches!(kind, Control::Catch | Control::Finally)
+                        || (language == Language::Php && kind == Control::Finally)
+                    {
                         nested_until = Some(end);
                     }
+                } else if handler {
+                    let first = index + 1;
+                    let breadth = if is(tokens, first, "(") {
+                        pairs
+                            .partner(first)
+                            .map_or(HandlerBreadth::Unknown, |close| {
+                                brace_handler(&tokens[first..=close], language).0
+                            })
+                    } else {
+                        brace_handler(&[], language).0
+                    };
+                    record_handler(&mut result, token.line, breadth, BodyShape::Unknown);
                 }
             }
         }
 
         if let Some(frame) = active.last().filter(|frame| index >= frame.body) {
-            let function = &mut result.functions[frame.function];
-            if !trailing_while
+            let allow_decision =
+                !trailing_while && (kind != Some(Control::Catch) || verified_catch);
+            if allow_decision
                 && decision(
                     tokens,
                     index,
@@ -147,10 +198,11 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     arm || php_arms.get(index) == Some(&true),
                 )
             {
-                function.cc += 1;
+                result.record_decision(frame.function, depths[frame.function], &keyword);
             }
             if let Some(end) = nested_until {
                 controls.push(end.min(frame.end));
+                let function = &mut result.functions[frame.function];
                 function.max_nesting = function
                     .max_nesting
                     .max((controls.len() - frame.control_base) as u32);
@@ -158,6 +210,39 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         }
     }
     result
+}
+
+fn crosses_cut(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
+    let cut = lexed.clone_cuts.partition_point(|&cut| cut <= start);
+    lexed.clone_cuts.get(cut).is_some_and(|&cut| cut <= end)
+}
+
+fn record_handler(result: &mut Structure, line: u32, breadth: HandlerBreadth, body: BodyShape) {
+    result.handlers.push(HandlerSite {
+        line,
+        breadth,
+        body,
+    });
+    if body == BodyShape::Empty {
+        result.swallowed.push(SwallowedError {
+            line,
+            message: "Catch body is empty",
+        });
+    }
+}
+
+fn handler_context(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    brace_controls: &[Option<Control>],
+    index: usize,
+) -> bool {
+    index.checked_sub(1).is_some_and(|close| {
+        is(tokens, close, "}")
+            && pairs.partner(close).is_some_and(|open| {
+                matches!(brace_controls[open], Some(Control::Try | Control::Catch))
+            })
+    })
 }
 
 struct Active {
@@ -176,6 +261,7 @@ enum Control {
     Match,
     Try,
     Catch,
+    Finally,
 }
 
 fn control(text: &str, language: Language) -> Option<Control> {
@@ -189,8 +275,8 @@ fn control(text: &str, language: Language) -> Option<Control> {
         "switch" if language != Language::Rust => Some(Control::Match),
         "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
         "try" => Some(Control::Try),
-        "finally" if language == Language::Php => Some(Control::Try),
-        "catch" | "finally" if language != Language::Rust => Some(Control::Catch),
+        "catch" if language != Language::Rust => Some(Control::Catch),
+        "finally" if language != Language::Rust => Some(Control::Finally),
         _ => None,
     }
 }
@@ -228,7 +314,11 @@ fn control_body(
             body
         }
         (_, Control::Conditional | Control::Loop | Control::Match) => {
-            let head = if is(tokens, next, "await") {
+            let head = if is(tokens, next, "await")
+                || (language == Language::Cpp
+                    && kind == Control::Conditional
+                    && (is(tokens, next, "constexpr") || is(tokens, next, "consteval")))
+            {
                 next + 1
             } else {
                 next
@@ -239,21 +329,36 @@ fn control_body(
             pairs.partner(head)? + 1
         }
         (_, Control::Try | Control::Catch) if is(tokens, next, "(") => pairs.partner(next)? + 1,
-        (_, Control::Try | Control::Catch) => next,
+        (_, Control::Try | Control::Catch | Control::Finally) => next,
     };
     if is(tokens, body, "{") {
         return Some((body, pairs.partner(body)?));
     }
-    if matches!(kind, Control::Match | Control::Try | Control::Catch) {
+    if matches!(
+        kind,
+        Control::Match | Control::Try | Control::Catch | Control::Finally
+    ) {
         return None;
     }
+    unbraced_body_end(tokens, pairs, body, language)
+}
+
+fn unbraced_body_end(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    body: usize,
+    language: Language,
+) -> Option<(usize, usize)> {
     let mut end = body;
     while let Some(token) = tokens.get(end) {
         if token.is(";") {
             return Some((body, end));
         }
         if token.is("}")
-            || (language != Language::Php && end > body && token.line > tokens[end - 1].end_line)
+            || (language != Language::Php
+                && end > body
+                && token.line > tokens[end - 1].end_line
+                && !unbraced_line_continues(tokens, pairs, end, language))
         {
             return Some((body, end - 1));
         }
@@ -265,6 +370,96 @@ fn control_body(
         end = next;
     }
     None
+}
+
+fn unbraced_line_continues(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    end: usize,
+    language: Language,
+) -> bool {
+    let close = end - 1;
+    let prev = tokens[close];
+    if language == Language::Java || continues_after_close(tokens, pairs, close, language) {
+        return true;
+    }
+    let after_member_access = is_member_property(tokens, close, language);
+    if is_restricted_break(prev, after_member_access) {
+        return false;
+    }
+    let next = tokens[end];
+    (!prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)))
+        || (!next.literal() && is_infix_continuation(next.text))
+        || postfix_line_continues(prev, next, after_member_access, language)
+}
+
+fn is_member_property(tokens: &[Token<'_>], index: usize, language: Language) -> bool {
+    index.checked_sub(1).is_some_and(|prior| {
+        member_access(tokens[prior].text, language)
+            || (language == Language::Node
+                && tokens[prior].is("#")
+                && prior
+                    .checked_sub(1)
+                    .is_some_and(|before| member_access(tokens[before].text, language)))
+    })
+}
+
+fn postfix_line_continues(
+    prev: Token<'_>,
+    next: Token<'_>,
+    after_member_access: bool,
+    language: Language,
+) -> bool {
+    let callee = prev.ident()
+        || prev.literal()
+        || (after_member_access && word(&prev))
+        || matches!(prev.text, ")" | "]" | "this" | "super");
+    let opener = (!next.literal() && matches!(next.text, "(" | "["))
+        || (language == Language::Node && next.literal() && next.text.starts_with('`'));
+    callee && opener
+}
+
+fn is_restricted_break(prev: Token<'_>, after_member_access: bool) -> bool {
+    !prev.literal()
+        && !after_member_access
+        && matches!(prev.text, "return" | "throw" | "break" | "continue")
+}
+
+fn continues_after_close(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    close: usize,
+    language: Language,
+) -> bool {
+    let Some(open) = pairs.partner(close) else {
+        return false;
+    };
+    if is(tokens, close, "}") && is(tokens, open, "${") {
+        return true;
+    }
+    is(tokens, close, ")")
+        && open.checked_sub(1).is_some_and(|kw| {
+            matches!(
+                keyword(tokens[kw].text, language).as_ref(),
+                "if" | "for" | "while" | "elseif" | "foreach"
+            )
+        })
+}
+
+fn is_prefix_continuation(text: &str) -> bool {
+    const OPS: &[&str] = &[
+        "=>", "!", "~", "typeof", "void", "delete", "await", "new", "of",
+    ];
+    OPS.contains(&text)
+}
+
+const INFIX_CONTINUATIONS: &str = concat!(
+    "&& || ?? &&= ||= ??= ? : , . ?. = += -= *= /= %= **= &= |= ^= <<= >>= >>>= ",
+    "== != === !== < <= > >= + - * / % ** & | ^ << >> >>> in instanceof as satisfies"
+);
+
+fn is_infix_continuation(text: &str) -> bool {
+    INFIX_CONTINUATIONS.split(' ').any(|op| op == text)
 }
 
 fn keyword(text: &str, language: Language) -> Cow<'_, str> {
@@ -282,10 +477,10 @@ fn keyword_eq(token: &Token<'_>, word: &str, language: Language) -> bool {
 }
 
 fn member_access(text: &str, language: Language) -> bool {
-    if language == Language::Php {
-        matches!(text, "->" | "?->" | "::" | "\\")
-    } else {
-        matches!(text, "." | "?." | "::")
+    match language {
+        Language::Php => matches!(text, "->" | "?->" | "::" | "\\"),
+        Language::Cpp => matches!(text, "." | "->" | "->*" | ".*" | "::"),
+        _ => matches!(text, "." | "?." | "::"),
     }
 }
 
@@ -300,6 +495,10 @@ fn decision(tokens: &[Token<'_>], at: usize, text: &str, language: Language, arm
             matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
                 || (arm && previous.is_some_and(|token| !token.is("_")))
         }
+        Language::Cpp => matches!(
+            text,
+            "if" | "for" | "while" | "do" | "case" | "catch" | "&&" | "||" | "and" | "or" | "?"
+        ),
         Language::Php => {
             arm || matches!(
                 text,
@@ -378,7 +577,20 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
     let mut java_switch = Vec::new();
     let mut java_pending_switch = None;
     let mut type_alias_end = 0;
+    let mut cpp_directive_line: Option<u32> = None;
     for (index, token) in tokens.iter().enumerate() {
+        if language == Language::Cpp {
+            if cpp_directive_line.is_some_and(|line| token.line != line) {
+                cpp_directive_line = None;
+            }
+            if !token.literal() && token.text == "#" {
+                cpp_directive_line = Some(token.line);
+                continue;
+            }
+            if cpp_directive_line.is_some() {
+                continue;
+            }
+        }
         if token.literal() {
             continue;
         }
@@ -439,7 +651,9 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
             (Language::Node, "=>") | (Language::Java, "->") => {
                 arrow(tokens, pairs, &ends, index, language)
             }
-            (Language::Node | Language::Java, "(") => method(tokens, pairs, index, language),
+            (Language::Node | Language::Java | Language::Cpp, "(") => {
+                method(tokens, pairs, index, language)
+            }
             _ => None,
         };
         if let Some(function) = function {
@@ -586,6 +800,21 @@ fn method<'a>(
                     | "new"
                     | "await"
                     | "super"
+                    | "delete"
+                    | "sizeof"
+                    | "alignof"
+                    | "decltype"
+                    | "typeid"
+                    | "static_assert"
+                    | "noexcept"
+                    | "requires"
+                    | "throw"
+                    | "else"
+                    | "co_return"
+                    | "co_yield"
+                    | "co_await"
+                    | "constexpr"
+                    | "consteval"
             ))
     {
         return None;
@@ -595,24 +824,46 @@ fn method<'a>(
         && prev.is_some_and(|t| {
             matches!(
                 t.text,
-                "." | "?." | "new" | "@" | "=" | "return" | "=>" | "extends" | "record"
+                "." | "?."
+                    | "->"
+                    | "->*"
+                    | ".*"
+                    | "new"
+                    | "delete"
+                    | "@"
+                    | "="
+                    | "return"
+                    | "throw"
+                    | "=>"
+                    | "extends"
+                    | "record"
+                    | ","
+                    | "("
+                    | "?"
+                    | "&&"
+                    | "||"
             )
         })
     {
         return None;
     }
     let body = close + 1;
-    let end_of_header = match tokens.get(body)?.text {
-        "{" => Some(body),
-        "throws" if language == Language::Java => body_after_type(tokens, pairs, body),
-        ":" if language == Language::Node => body_after_type(tokens, pairs, body),
-        _ => None,
+    let end_of_header = if language == Language::Cpp {
+        cpp_body_after_params(tokens, pairs, body)
+    } else {
+        match tokens.get(body)?.text {
+            "{" => Some(body),
+            "throws" if language == Language::Java => body_after_type(tokens, pairs, body),
+            ":" if language == Language::Node => body_after_type(tokens, pairs, body),
+            _ => None,
+        }
     }?;
     if language == Language::Node && is(tokens, end_of_header + 1, "=>") {
         return None;
     }
     let end = pairs.partner(end_of_header)?;
-    if !function_keyword
+    if language != Language::Cpp
+        && !function_keyword
         && !anonymous
         && body == end_of_header
         && tokens[body].line > tokens[close].line
@@ -660,6 +911,93 @@ fn generic_open(tokens: &[Token<'_>], close: usize) -> Option<usize> {
         }
     }
     None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CppTail {
+    Qualifiers,
+    TrailingReturn,
+    Requires,
+    InitList,
+}
+
+fn cpp_body_after_params(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> Option<usize> {
+    let mut state = CppTail::Qualifiers;
+    while let Some(token) = tokens.get(at) {
+        if !token.literal() && token.text == "{" {
+            if state == CppTail::InitList {
+                let close = pairs.partner(at)?;
+                if is(tokens, close + 1, ",") {
+                    at = close + 2;
+                    continue;
+                }
+                if is(tokens, close + 1, "{") {
+                    return Some(close + 1);
+                }
+            }
+            return Some(at);
+        }
+        at = cpp_tail_step(tokens, pairs, at, &mut state)?;
+    }
+    None
+}
+
+fn cpp_tail_step(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    state: &mut CppTail,
+) -> Option<usize> {
+    let token = tokens[at];
+    if token.literal() {
+        return matches!(state, CppTail::InitList | CppTail::Requires).then_some(at + 1);
+    }
+    match token.text {
+        ";" | "}" | ")" | "]" | "=" => None,
+        ":" if *state != CppTail::TrailingReturn => {
+            *state = CppTail::InitList;
+            Some(at + 1)
+        }
+        "->" => {
+            *state = CppTail::TrailingReturn;
+            Some(at + 1)
+        }
+        "requires" => {
+            *state = CppTail::Requires;
+            Some(at + 1)
+        }
+        "noexcept" | "throw" | "__attribute__" => Some(if is(tokens, at + 1, "(") {
+            pairs.after_group(at + 1)
+        } else {
+            at + 1
+        }),
+        "[" => Some(pairs.after_group(at)),
+        "<" if *state != CppTail::Qualifiers => angle_end(tokens, pairs, at),
+        "(" => cpp_tail_paren(tokens, pairs, at, *state),
+        text if *state != CppTail::Qualifiers || is_cpp_qualifier(text) => Some(at + 1),
+        _ => None,
+    }
+}
+
+fn cpp_tail_paren(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    state: CppTail,
+) -> Option<usize> {
+    let allowed = matches!(state, CppTail::InitList | CppTail::Requires)
+        || (state == CppTail::TrailingReturn
+            && at
+                .checked_sub(1)
+                .is_some_and(|prev| matches!(tokens[prev].text, "decltype" | "typeof")));
+    allowed.then(|| pairs.after_group(at))
+}
+
+fn is_cpp_qualifier(text: &str) -> bool {
+    matches!(
+        text,
+        "const" | "volatile" | "override" | "final" | "mutable" | "&" | "&&" | "try"
+    )
 }
 
 fn body_after_type(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> Option<usize> {
@@ -1163,15 +1501,16 @@ mod tests {
             (Language::Node, "elseif", None),
             (Language::Node, "foreach", None),
             (Language::Node, "try", Some(Control::Try)),
-            (Language::Node, "finally", Some(Control::Catch)),
+            (Language::Node, "finally", Some(Control::Finally)),
             (Language::Node, "switch", Some(Control::Match)),
             (Language::Node, "match", None),
             (Language::Php, "elseif", Some(Control::Conditional)),
             (Language::Php, "foreach", Some(Control::Loop)),
-            (Language::Php, "finally", Some(Control::Try)),
+            (Language::Php, "finally", Some(Control::Finally)),
             (Language::Rust, "do", None),
             (Language::Rust, "switch", None),
             (Language::Rust, "catch", None),
+            (Language::Rust, "finally", None),
             (Language::Rust, "match", Some(Control::Match)),
         ] {
             assert!(
@@ -1429,5 +1768,214 @@ mod tests {
         let lexed = lex(source, Language::Php);
         let result = extract(&lexed, Language::Php, &Delimiters::new(&lexed.tokens));
         assert_functions(&result, &[("walk", 2, 6, 5, 6, 2, 1)], &[(2, 6)]);
+    }
+
+    fn js_decision_load(body: &str) -> (u64, u64, u64) {
+        let source = format!("function f(ok, ready, flag, check, arr) {{ if (ok) {body} }}\n");
+        let lexed = lex(&source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+        let profile = &result.decisions[0];
+        let depth0_logical = profile
+            .histogram
+            .get(&(0, crate::evidence::DecisionKind::Logical))
+            .copied()
+            .unwrap_or(0);
+        let depth1_logical = profile
+            .histogram
+            .get(&(1, crate::evidence::DecisionKind::Logical))
+            .copied()
+            .unwrap_or(0);
+        (profile.load.unwrap_or(0), depth0_logical, depth1_logical)
+    }
+
+    #[test]
+    fn unbraced_js_call_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return check(ready && flag);");
+        let wrapped = js_decision_load("return check\n(ready && flag);");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_subscript_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr[ready && flag];");
+        let wrapped = js_decision_load("return arr\n[ready && flag];");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_restricted_return_terminates_before_next_line_unary_plus() {
+        let explicit = js_decision_load("return;\n +ready && check();");
+        let implicit = js_decision_load("return\n +ready && check();");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_postfix_increment_terminates_before_next_line_paren() {
+        let explicit = js_decision_load("ready++;\n(flag && check());");
+        let implicit = js_decision_load("ready++\n(flag && check());");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_postfix_decrement_terminates_before_next_line_bracket() {
+        let explicit = js_decision_load("ready--;\n[flag && check()];");
+        let implicit = js_decision_load("ready--\n[flag && check()];");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_tagged_template_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return check`y` && flag;");
+        let wrapped = js_decision_load("return check\n`y` && flag;");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_call_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.get(ready && flag);");
+        let wrapped = js_decision_load("return arr.get\n(ready && flag);");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_subscript_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.default[ready && flag];");
+        let wrapped = js_decision_load("return arr.default\n[ready && flag];");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_optional_keyword_member_call_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr?.default(ready && flag);");
+        let wrapped = js_decision_load("return arr?.default\n(ready && flag);");
+
+        assert_eq!(inline, (5, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_tagged_template_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.default`y` && flag;");
+        let wrapped = js_decision_load("return arr.default\n`y` && flag;");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn newline_before_the_first_else_body_token_does_not_end_the_body() {
+        let lexed = lex("else\nrun();", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let body = unbraced_body_end(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert_eq!(body, Some((1, 4)));
+    }
+
+    #[test]
+    fn java_return_can_continue_after_a_newline() {
+        let lexed = lex("return\nvalue;", Language::Java);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let body = unbraced_body_end(&lexed.tokens, &pairs, 0, Language::Java);
+
+        assert_eq!(body, Some((0, 2)));
+    }
+
+    #[test]
+    fn javascript_prefix_operator_continues_on_the_next_line() {
+        let lexed = lex("typeof\nvalue", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            1,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_callee_alone_does_not_continue_into_a_new_statement() {
+        let lexed = lex("value\nother()", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(!unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            1,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_statement_keyword_cannot_be_called_across_a_newline() {
+        let lexed = lex("debugger\n(ready && flag);", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let continues = unbraced_line_continues(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert!(!continues);
+    }
+
+    #[test]
+    fn javascript_string_literal_does_not_continue_the_previous_expression() {
+        let lexed = lex("value\n\"label\";", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let continues = unbraced_line_continues(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert!(!continues);
+    }
+
+    #[test]
+    fn private_field_name_requires_member_access_before_the_hash() {
+        let access = lex("receiver.#return", Language::Node);
+        let declaration = lex("class Widget { #return; }", Language::Node);
+
+        assert!(is_member_property(&access.tokens, 3, Language::Node));
+        assert!(!is_member_property(&declaration.tokens, 4, Language::Node));
+    }
+
+    #[test]
+    fn javascript_control_head_continues_to_the_unbraced_body() {
+        let lexed = lex("if (ready)\nrun()", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            4,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_object_close_is_not_a_template_interpolation() {
+        let lexed = lex("({ value: 1 })", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(!continues_after_close(
+            &lexed.tokens,
+            &pairs,
+            5,
+            Language::Node
+        ));
     }
 }

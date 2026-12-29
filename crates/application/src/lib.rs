@@ -14,6 +14,6 @@ pub use error::PortError;
 pub use ports::Ports;
 pub use usecases::{
     AuditSlop, CheckEdit, CheckRun, CheckSession, ComputeBaseline, EditRequest, FileAudit, Outcome,
-    ProjectStatus, ReadStatus, RunUpdate, ScheduleUpdate, SlopAudit, SlopRequest, StartRequest,
-    StartSession, StopRequest, UpdateEnv, UpdateMode, UpdateReport,
+    ProjectStatus, ReadStatus, RunUpdate, ScheduleUpdate, SlopAudit, SlopRequest, SlopSelection,
+    StartRequest, StartSession, StopRequest, UpdateEnv, UpdateMode, UpdateReport,
 };

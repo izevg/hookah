@@ -190,11 +190,12 @@ fn apply_phase(
 }
 
 macro_rules! slop_overrides {
-    ($section:ident => $target:ident { $($field:ident: $type:ty),+ $(,)? }) => {
+    ($section:ident => $target:ident { $($field:ident: $type:ty),+ $(,)? } $($extra:tt)*) => {
         #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
         #[serde(default)]
         pub struct $section {
-            $(pub $field: Option<$type>),+
+            $(pub $field: Option<$type>,)+
+            $($extra)*
         }
 
         impl $section {
@@ -220,12 +221,18 @@ slop_overrides!(SlopThresholdsSection => SlopThresholds {
     max_params: u32,
     min_clone_tokens: usize,
     min_clone_lines: u32,
-    max_index_delta: u8,
     max_tokens_budget: usize,
     max_match_work_budget: usize,
     max_inline_comment_block: u32,
     max_comment_ratio_pct: u32,
-});
+}
+    #[serde(deserialize_with = "present")]
+    pub max_index_delta: bool,
+);
+
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(value).map(|_| true)
+}
 
 slop_overrides!(SlopRulesSection => SlopRules {
     comments: bool,
@@ -340,6 +347,20 @@ mod tests {
         assert!(parse("[env]\nA = 1\n").is_err(), "values must be strings");
         assert!(parse("[[project]]\n").is_err(), "a section needs a path");
         assert!(!parse("[env]\nA = 1\n").unwrap_err().contains('\n'));
+    }
+
+    #[test]
+    fn retired_threshold_records_presence_even_when_the_value_is_false() {
+        let config = parse("[slop.thresholds]\nmax_index_delta = false").unwrap();
+
+        assert!(config.slop.thresholds.unwrap().max_index_delta);
+    }
+
+    #[test]
+    fn retired_threshold_still_rejects_a_malformed_value() {
+        let mut malformed = serde_json::Deserializer::from_str("[");
+
+        assert!(present(&mut malformed).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub(super) mod rust;
 use hookah_domain::slop::FunctionMetrics;
 
 use super::lexer::{Language, Lexed, Token};
+use crate::evidence::{DecisionProfile, HandlerSite, PlaceholderSite, TrackDecision, placeholders};
 
 #[derive(Debug)]
 pub(super) struct SwallowedError {
@@ -24,29 +25,55 @@ pub(super) struct Structure {
     pub functions: Vec<FunctionMetrics>,
     pub bodies: Vec<FunctionBody>,
     pub swallowed: Vec<SwallowedError>,
+    pub decisions: Vec<DecisionProfile>,
+    pub handlers: Vec<HandlerSite>,
+    pub placeholders: Vec<PlaceholderSite>,
     pub incomplete: bool,
+}
+
+impl Structure {
+    fn add_profile(&mut self) {
+        self.decisions
+            .push(DecisionProfile::new(self.functions.len() - 1));
+    }
+
+    fn record_decision(&mut self, function: usize, depth: usize, keyword: &str) {
+        let cc = &mut self.functions[function].cc;
+        if let Some(next) = cc.checked_add(1) {
+            *cc = next;
+        } else {
+            self.decisions[function].complete = false;
+        }
+        self.decisions[function].record(depth, keyword);
+    }
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language) -> Structure {
     let pairs = Delimiters::new(&lexed.tokens);
     let mut structure = match language {
         Language::Python => python::extract(lexed, &pairs),
-        // C/C++ uses lexical metrics only in 0.9.0 (no tree-sitter parser yet), so skip heuristic
-        // brace-function extraction to avoid mis-parsing templates, constructors, or #ifdef blocks.
-        Language::Ui | Language::Cpp => return Structure::default(),
+        Language::Ui => return Structure::default(),
         _ => brace::extract(lexed, language, &pairs),
     };
     structure.incomplete |= pairs.incomplete;
+    if language == Language::Rust {
+        structure.placeholders = placeholders::rust_macros(&lexed.tokens, &pairs);
+    }
+    if structure.incomplete || lexed.incomplete {
+        for profile in &mut structure.decisions {
+            profile.complete = false;
+        }
+    }
     structure
 }
 
-struct Delimiters {
+pub(crate) struct Delimiters {
     links: Vec<usize>,
     incomplete: bool,
 }
 
 impl Delimiters {
-    fn new(tokens: &[Token<'_>]) -> Self {
+    pub(crate) fn new(tokens: &[Token<'_>]) -> Self {
         let mut stack = Vec::new();
         let mut links = vec![usize::MAX; tokens.len()];
         let mut incomplete = false;
@@ -80,7 +107,7 @@ impl Delimiters {
         }
     }
 
-    fn partner(&self, at: usize) -> Option<usize> {
+    pub(crate) fn partner(&self, at: usize) -> Option<usize> {
         self.links
             .get(at)
             .copied()
@@ -92,7 +119,7 @@ impl Delimiters {
     }
 }
 
-fn is(tokens: &[Token<'_>], index: usize, text: &str) -> bool {
+pub(crate) fn is(tokens: &[Token<'_>], index: usize, text: &str) -> bool {
     tokens.get(index).is_some_and(|token| token.is(text))
 }
 
@@ -127,6 +154,11 @@ fn parameter_count(
     end: usize,
     language: Language,
 ) -> u32 {
+    if language == Language::Cpp
+        && matches!(tokens.get(start..end), Some([only]) if only.is("void"))
+    {
+        return 0;
+    }
     let mut at = start;
     let mut part = start;
     let mut count = 0;

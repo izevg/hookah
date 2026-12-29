@@ -17,7 +17,18 @@ If a formatter rewrites the file during `edit`, Hookah includes a notice telling
 
 ## Session baselines
 
-At session start (`SessionStart`, `session.created`, `on_session_start`, or lazily on the first edit if the harness sends no start event), Hookah spawns a detached background job (`hookah baseline --session=<id> --root <project>`). It records multiset fingerprints of pre-existing static findings (`kind | path | rule | normalized message`) plus a numeric `SlopSnapshot`.
+At session start (`SessionStart`, `session.created`, or `on_session_start`), Hookah records a
+claim-bound pre-edit content manifest (eligible file membership, byte lengths, and SHA-256
+digests, verified for capture-window coherence) and spawns a detached baseline job bound to the
+canonical project root and session ID. It records multiset fingerprints of pre-existing static
+findings (`kind | path | rule | normalized message`) and, when the analyzed bytes match the
+pre-edit manifest, a complete v2 `SlopSnapshot`. For harnesses without a start event, the first
+edit starts a static baseline lazily without a pre-edit epoch, storing a counts-only `Ready`
+record with no slop snapshot so structural comparison abstains as `Absent` (exit 0). When a
+pre-edit epoch is present but manifest capture exceeds its bounds, fails capture-window
+coherence, or files change before analysis completes, Hookah records an incomplete snapshot so
+structural comparison visibly abstains as `Partial` (exit 0) instead of treating post-edit code
+as pre-edit evidence.
 
 With a ready baseline:
 
@@ -25,6 +36,13 @@ With a ready baseline:
 - Unrelated edits that shift line numbers do not turn old findings into new failures.
 - When no baseline is ready (missing, in progress, or failed), Hookah falls back to reporting errors anywhere and warnings on changed lines only.
 - Test and mutation findings are never baseline-filtered because their selection is already scoped to changed code and related tests.
+
+The native [Evidence Vector v2](../slop/index.md#evidence-vector-v2) describes structural
+excess, duplication, and review sites. A structural regression requires excess to grow for
+the same unique function or file. New entities start at zero excess, and unrelated repairs
+give no credit. If the snapshot or an entity is incomparable, Hookah reports the reason and
+skips that comparison. [Formal verification](../slop/verification.md) documents the gate and
+session protocol properties checked in the models.
 
 ## Assist vs Strict policies
 

@@ -302,18 +302,15 @@ pub fn status_json(root: &Path, found: &[ProjectStatus]) -> String {
         .iter()
         .map(|p| {
             let status = p.recorded.as_ref().map(|r| {
-                let mut status = json!({
+                json!({
                     "phase": r.status.phase.name(),
                     "standing": r.status.standing.name(),
                     "problems": r.status.problems,
                     "detail": r.status.detail,
                     "at_ms": r.at_ms,
                     "lines": r.status.lines,
-                });
-                if let Some(index) = r.status.slop_index {
-                    status["slop_index"] = json!(index);
-                }
-                status
+                    "slop": crate::slop::render::summary_json(r.status.slop),
+                })
             });
             json!({"root": p.root.display().to_string(), "status": status})
         })
@@ -387,7 +384,7 @@ mod tests {
                     standing,
                     problems,
                     detail: detail.map(str::to_owned),
-                    slop_index: None,
+                    slop: None,
                     lines: if problems > 0 {
                         vec!["a.rs:1: msg".into()]
                     } else {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::project::{Ecosystem, Manifest};
-use hookah_domain::slop::{FileSlop, score_project};
+use hookah_domain::slop::{EvidenceVector, FileSlop};
 use hookah_domain::toolchain::{CheckKind, Toolchain};
 use hookah_domain::verdict::CheckStatus;
 
@@ -83,10 +83,12 @@ fn assert_single_external(audit: &SlopAudit, engine: &str, status: CheckStatus) 
 }
 
 #[test]
-fn audit_runs_external_slop_side_by_side_without_changing_native_score() {
+fn audit_runs_external_slop_side_by_side_without_changing_native_evidence() {
     let mut w = World::new("/r/Cargo.toml", vec![]);
+    w.slop_config.mode = hookah_domain::slop::SlopMode::Warn;
     w.slop_project.files = vec![file("src/new.rs", 40)];
-    let baseline_score = score_project(&w.slop_project, &w.slop_config.thresholds);
+    let native =
+        EvidenceVector::from_project(&w.slop_project, &Default::default(), &w.slop_config, None);
     w.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]);
     w.external_health_scores.insert("polyscan".into(), 78);
     w.findings.insert(
@@ -101,7 +103,7 @@ fn audit_runs_external_slop_side_by_side_without_changing_native_score() {
 
     let audit = run_paths(&w, &[]);
 
-    assert_eq!(audit.score, baseline_score);
+    assert_eq!(audit.evidence, native);
     assert_single_external(&audit, "polyscan", CheckStatus::Fail);
     assert_eq!(audit.external[0].health_score, Some(78));
     assert_eq!(audit.external[0].findings_count, 1);

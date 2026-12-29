@@ -60,7 +60,8 @@ DESCRIPTIONS = {
     "benchmarks/demo.md": "reproducible mutation-testing demo showing a green unit test suite with surviving boundary mutants caught at stop",
     "benchmarks/experiment.md": "reproducible comparative experiment harness measuring agent outcomes with Hookah vs without Hookah",
     "configuration.md": "[policy] modes, per-project tool environment, models filter, slop tuning, budgets, shell guard, and cache",
-    "slop/index.md": "native source quality rules, scoring math, heuristics, false positives, tuning, and the hookah slop command",
+    "slop/index.md": "native Evidence Vector, source observations, standalone structural gating, and the hookah slop command",
+    "slop/verification.md": "refuted hypotheses, Z3 and TLC checks, Lean proofs, and runtime verification boundaries",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",
     "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, PHP, and C/C++",
     "architecture.md": "layers, request flow, baseline, and failure handling",
@@ -185,7 +186,13 @@ def assemble():
     readme = OVERVIEW_SECTION.sub(include_section, readme)
     (SRC / "README.md").write_text(rewrite_links(readme, to_book_link("README.md")), encoding="utf-8")
     (SRC / "changelog.md").write_text(changelog(), encoding="utf-8")
-    shutil.copy2(ROOT / "site" / "SUMMARY.md", SRC / "SUMMARY.md")
+    summary = (ROOT / "site" / "SUMMARY.md").read_text(encoding="utf-8")
+    slop_chapter = "- [Sloppiness analysis](slop/index.md)\n"
+    verification_chapter = "  - [Formal verification](slop/verification.md)\n"
+    (SRC / "SUMMARY.md").write_text(
+        summary.replace(slop_chapter, slop_chapter + verification_chapter, 1),
+        encoding="utf-8",
+    )
     shutil.copy2(ROOT / "site" / "book.toml", OUT / "book.toml")
     shutil.copytree(ROOT / "site" / "theme", OUT / "theme")
     shutil.copy2(ROOT / "docs" / "assets" / "logo.svg", OUT / "theme" / "favicon.svg")

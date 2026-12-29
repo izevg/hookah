@@ -20,6 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hookah_application::error::PortError;
 use hookah_application::ports::StatusStore;
 use hookah_domain::session::Phase;
+use hookah_domain::slop::{RoleSlopSummary, SlopSummary};
 use hookah_domain::status::{RecordedStatus, Standing, Status};
 use serde::{Deserialize, Serialize};
 
@@ -38,8 +39,41 @@ struct Record {
     detail: Option<String>,
     lines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    slop_index: Option<u8>,
+    slop: Option<StoredSlopSummary>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RoleSlopSummary")]
+struct RoleSlopSummaryFields {
+    files: u32,
+    measured_files: u32,
+    structural_excess: u32,
+    over_limit_entities: u32,
+    duplicated_lines: u32,
+    review_sites: u32,
+    findings_count: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "SlopSummary")]
+struct SlopSummaryFields {
+    structural_excess: u32,
+    over_limit_entities: u32,
+    duplicated_lines: u32,
+    review_sites: u32,
+    findings_count: u32,
+    total_findings: u32,
+    measured_production_files: u32,
+    measured_test_files: u32,
+    #[serde(with = "RoleSlopSummaryFields")]
+    production: RoleSlopSummary,
+    #[serde(with = "RoleSlopSummaryFields")]
+    test: RoleSlopSummary,
+    partial: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredSlopSummary(#[serde(with = "SlopSummaryFields")] SlopSummary);
 
 /// Stores statuses as files in the project cache directory.
 #[derive(Debug, Clone, Default)]
@@ -97,7 +131,7 @@ fn write_in(dir: &Path, status: &Status, at_ms: u64) -> Result<(), PortError> {
         problems: status.problems,
         detail: status.detail.clone(),
         lines: status.lines.clone(),
-        slop_index: status.slop_index,
+        slop: status.slop.map(StoredSlopSummary),
     };
     let text = serde_json::to_string(&record)
         .map_err(|e| PortError::new(format!("cannot encode the status: {e}")))?;
@@ -126,7 +160,7 @@ fn read_in(dir: &Path) -> Option<RecordedStatus> {
             problems: record.problems,
             detail: record.detail,
             lines: record.lines,
-            slop_index: record.slop_index,
+            slop: record.slop.map(|summary| summary.0),
         },
     })
 }
@@ -151,15 +185,19 @@ mod tests {
     }
 
     #[test]
-    fn a_slop_index_round_trips_and_legacy_records_still_load() {
+    fn slop_summary_round_trips_and_legacy_index_is_ignored() {
         let d = dir("slop");
         let store = FileStatusStore::in_dir(&d);
         let root = Path::new("/p");
-        let status = failing().with_slop_index(Some(0));
+        let status = failing().with_slop(Some(SlopSummary {
+            structural_excess: 7,
+            partial: true,
+            ..SlopSummary::default()
+        }));
         store.record(root, &status).unwrap();
         assert_eq!(store.latest(root).unwrap().status, status);
 
-        fs::write(d.join(FILE), r#"{"v":1,"at_ms":42,"phase":"edit","standing":"pass","problems":0,"detail":null,"lines":[]}"#).unwrap();
+        fs::write(d.join(FILE), r#"{"v":1,"at_ms":42,"phase":"edit","standing":"pass","problems":0,"detail":null,"lines":[],"slop_index":99}"#).unwrap();
         assert_eq!(
             store.latest(root).unwrap().status,
             Status::of(Phase::Edit, &hookah_domain::verdict::Verdict::Pass)
@@ -174,7 +212,7 @@ mod tests {
             problems: 3,
             detail: None,
             lines: vec!["src/a.rs:4: message".into()],
-            slop_index: None,
+            slop: None,
         }
     }
 
@@ -201,7 +239,7 @@ mod tests {
             problems: 0,
             detail: Some("slow".into()),
             lines: vec![],
-            slop_index: None,
+            slop: None,
         };
         store.record(Path::new("/p"), &pass).unwrap();
         assert_eq!(store.latest(Path::new("/p")).unwrap().status, pass);

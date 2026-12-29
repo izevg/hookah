@@ -91,7 +91,11 @@ fn main() -> ExitCode {
         Command::Status { root, json } => exit(status(root.as_deref(), json)),
         Command::Config { path, model, hook } => exit(config(&path, model.as_deref(), hook)),
         Command::Detect { path } => exit(detect(&path)),
-        Command::Baseline { session, root } => exit(baseline(&root, &session)),
+        Command::Baseline {
+            session,
+            root,
+            generation,
+        } => exit(baseline(&root, &session, generation.as_deref())),
         Command::Update { check, background } => exit(update::run(check, background)),
         Command::Hook { harness } => exit(guarded_hook(harness, limit)),
         Command::Plugin { harness, out } => exit(plugin(harness, out.as_deref())),
@@ -105,10 +109,14 @@ fn exit(code: i32) -> ExitCode {
 }
 
 /// `hookah baseline`: the background job. Failures are recorded in the store; the exit code is
-/// always 0, and nothing is printed because nobody reads the output.
-fn baseline(root: &Path, session: &str) -> i32 {
+/// always 0, and publication contention emits a fail-open warning to stderr.
+fn baseline(root: &Path, session: &str, generation: Option<&str>) -> i32 {
     let adapters = wiring::build();
-    let _ = ComputeBaseline::new(adapters.ports()).run(root, session);
+    if let Err(err) = ComputeBaseline::new(adapters.ports()).run_claimed(root, session, generation)
+        && err.message().contains("baseline publication")
+    {
+        let _ = writeln!(std::io::stderr(), "hookah: warning: {err}");
+    }
     0
 }
 

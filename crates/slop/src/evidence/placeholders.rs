@@ -1,0 +1,125 @@
+use crate::evidence::review::{call, trim_semicolons, word};
+use crate::evidence::{PlaceholderKind, PlaceholderSite};
+use crate::lexer::{Language, Token};
+use crate::structure::{Delimiters, is};
+
+pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<PlaceholderSite> {
+    let tokens = trim_semicolons(tokens);
+    let (head, expression) = tokens.split_first()?;
+    let kind = match language {
+        Language::Python if head.is("raise") => {
+            let name = call(expression).map_or(expression, |(callee, _)| callee);
+            if !matches!(name, [name] if name.is("NotImplementedError")) {
+                return None;
+            }
+            PlaceholderKind::PythonNotImplemented
+        }
+        Language::Node | Language::Java | Language::Php if word(head, "throw", language) => {
+            let (new, expression) = expression.split_first()?;
+            let (callee, _) = call(expression)?;
+            if !word(new, "new", language) || !unsupported_operation(callee, language) {
+                return None;
+            }
+            PlaceholderKind::UnsupportedOperation
+        }
+        Language::Cpp if head.is("throw") => {
+            let (callee, _) = call(expression)?;
+            if !matches!(callee, [name] if name.is("UnsupportedOperationException"))
+                && !matches!(
+                    callee,
+                    [.., sep, name] if sep.is("::") && name.is("UnsupportedOperationException")
+                )
+            {
+                return None;
+            }
+            PlaceholderKind::UnsupportedOperation
+        }
+        _ => return None,
+    };
+    Some(site(head, kind))
+}
+
+fn unsupported_operation(name: &[Token<'_>], language: Language) -> bool {
+    let spelling = "UnsupportedOperationException";
+    match name {
+        [name] => word(name, spelling, language),
+        [slash, name] if language == Language::Php => {
+            slash.is("\\") && word(name, spelling, language)
+        }
+        [java, dot, lang, next, name] if language == Language::Java => {
+            java.is("java") && dot.is(".") && lang.is("lang") && next.is(".") && name.is(spelling)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<PlaceholderSite> {
+    let mut sites = Vec::new();
+    let mut skip_until = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        if at < skip_until {
+            continue;
+        }
+        let group = if token.is("#") {
+            let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
+            is(tokens, bracket, "[").then_some(bracket)
+        } else if token.ident() || token.is("macro_rules") {
+            macro_group(tokens, at)
+        } else {
+            None
+        };
+        if let Some(group) = group {
+            let Some(end) = pairs.partner(group) else {
+                break;
+            };
+            let kind = match token.text {
+                "todo" => Some(PlaceholderKind::RustTodo),
+                "unimplemented" => Some(PlaceholderKind::RustUnimplemented),
+                _ => None,
+            };
+            if let Some(kind) = kind
+                && standard_spelling(tokens, at)
+            {
+                sites.push(site(token, kind));
+            }
+            skip_until = end.saturating_add(1);
+        }
+    }
+    sites
+}
+
+fn macro_group(tokens: &[Token<'_>], at: usize) -> Option<usize> {
+    if !is(tokens, at + 1, "!") {
+        return None;
+    }
+    let open = at + if is(tokens, at, "macro_rules") { 3 } else { 2 };
+    ["(", "[", "{"]
+        .iter()
+        .any(|text| is(tokens, open, text))
+        .then_some(open)
+}
+
+fn standard_spelling(tokens: &[Token<'_>], at: usize) -> bool {
+    let Some(prior) = at.checked_sub(1) else {
+        return true;
+    };
+    if !is(tokens, prior, "::") {
+        return true;
+    }
+    prior.checked_sub(1).is_some_and(|prefix| {
+        matches!(tokens[prefix].text, "std" | "core")
+            && prefix.checked_sub(2).is_none_or(|before| {
+                let root = tokens[before];
+                let path = root.ident() || matches!(root.text, "crate" | "self" | "super" | "Self");
+                !path || !is(tokens, before + 1, "::")
+            })
+    })
+}
+
+fn site(token: &Token<'_>, kind: PlaceholderKind) -> PlaceholderSite {
+    PlaceholderSite {
+        line: token.line,
+        start_byte: token.start_byte,
+        kind,
+    }
+}

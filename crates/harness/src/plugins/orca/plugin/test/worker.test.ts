@@ -2,7 +2,7 @@
 import { assert, test } from 'orca/testing'
 import type { Exec, ExecResult } from '../src/hookah'
 import * as main from '../src/worker'
-import { mountHookahWorker, okResult, slopJson, tick, workspaceCtx } from './fixtures/hookah'
+import { mountHookahWorker, nativeEvidence, okResult, slopFile, slopJson, tick, workspaceCtx } from './fixtures/hookah'
 
 const WORKTREES = {
   workspaces: [
@@ -38,9 +38,9 @@ const DETECT_MISSING =
 const STATUS_BY_PATH = new Map<string, unknown>([
   ['/repo/feat', FAILING], ['/orphan/one', { v: 1, projects: [] }], ['/orphan/two', { v: 1, projects: [] }]
 ])
-const SLOP_FILES = [{ path: 'src/a.rs', score: 18, sloc: 30, max_cc: 3, findings: 0, is_test: false }]
-const SLOP_CHANGED = slopJson('/', 18, SLOP_FILES)
-const SLOP_OVERALL = slopJson('/', 36, SLOP_FILES)
+const changedFile = slopFile('src/a.rs', 18)
+const SLOP_CHANGED = slopJson('/', 18, { files: [changedFile], changedOnly: true })
+const SLOP_OVERALL = slopJson('/', 36, { files: [slopFile('src/a.rs', 36)] })
 const FAIL_CHECK: ExecResult = { code: 1, stdout: 'FAIL .\n  a.rs:1: x\n', stderr: '', failed: null }
 
 function worktreeEntries(path: string, detection: string): [string, ExecResult][] {
@@ -105,8 +105,8 @@ test('the status bar shows the focused worktree', async () => {
   const last = updates[updates.length - 1]
   assert.equal(last.text, 'hookah: 2 problems')
   assert.equal(last.tone, 'danger')
-  assert.match(String(last.tooltip), /^\* feat: 2 prob, diff 1f slop 18/)
-  assert.match(String(last.tooltip), /other: unchecked, diff 1f slop 18/)
+  assert.match(String(last.tooltip), /^\* feat: 2 prob, diff 1f 18 excess/)
+  assert.match(String(last.tooltip), /other: unchecked, diff 1f 18 excess/)
   assert.equal(String(last.tooltip).includes('far:'), false)
   assert.ok(String(last.tooltip).length <= 256)
   assert.deepEqual(worker.refusals, [])
@@ -160,7 +160,7 @@ test('the panel queries only local worktrees of the focused project, with focus 
   ])
   assert.equal(fake.calls.some((call) => /\/(other|orphan|srv)\//.test(call)), false)
   assert.equal(answer.worktrees[1].slop.changed?.filesCount, 1)
-  assert.equal(answer.worktrees[1].slop.changed?.index, 18)
+  assert.equal(nativeEvidence(answer.worktrees[1].slop.changed).summary.structuralExcess, 18)
   assert.deepEqual(fake.calls.filter((call) => /^hookah slop .*\/repo\/fix/.test(call)), [
     'hookah slop --changed --json --root /repo/fix /repo/fix'
   ])
@@ -191,7 +191,7 @@ test('a focus without a project ID stays isolated and detects tools at the workt
   await worker.deactivate()
 })
 
-test('tool health, agent hooks and both slop scores follow the inspected worktree', async () => {
+test('tool health, agent hooks and both slop evidence reports follow the inspected worktree', async () => {
   const { worker, fake } = await setupWorker()
   const answer = await worker.request('hookah.list')
   const focus = answer.worktrees[0]
@@ -201,13 +201,13 @@ test('tool health, agent hooks and both slop scores follow the inspected worktre
   assert.deepEqual(focus.agentHooks.map((h) => [h.harness, h.scope]), [
     ['claude', 'project'], ['antigravity', 'project'], ['zcode', 'user'], ['kimi', 'user'], ['codex', null]
   ])
-  assert.deepEqual([focus.slop.overall?.index, focus.slop.changed?.index], [36, 18])
+  assert.deepEqual([nativeEvidence(focus.slop.overall).summary.structuralExcess, nativeEvidence(focus.slop.changed).summary.structuralExcess], [36, 18])
 
   fake.calls.length = 0
   const { worktree: sibling, error } = await worker.request('hookah.inspect', { workspaceId: 'w2' })
   assert.equal(error, null)
   assert.equal(sibling?.projects[0].health[0].state, 'idle')
-  assert.equal(sibling?.slop.changed?.index, 18)
+  assert.equal(nativeEvidence(sibling?.slop.changed).summary.structuralExcess, 18)
   assert.ok(fake.calls.includes('hookah setup --detect /repo/fix'))
   assert.ok(fake.calls.includes('hookah slop --changed --json --root /repo/fix /repo/fix'))
   assert.equal(fake.calls.some((call) => call.endsWith('/repo/feat')), false)
@@ -334,8 +334,8 @@ test('a panel check that cannot launch exposes its error alongside the saved res
 test('the status command reports local worktrees across projects', async () => {
   const { worker } = await setupWorker()
   const text = String(await worker.command('hookah.status'))
-  assert.match(text, /^\* feat \(feat\): 2 problems, diff 1f, slop 18\/100\n  a\.rs:1: x/)
-  assert.match(text, /other \(main\): Unchecked, diff 1f, slop 18\/100/)
+  assert.match(text, /^\* feat \(feat\): 2 problems, diff 1f, 18 excess\n  a\.rs:1: x/)
+  assert.match(text, /other \(main\): Unchecked, diff 1f, 18 excess/)
   assert.equal(text.includes('far ('), false)
   await worker.deactivate()
 })

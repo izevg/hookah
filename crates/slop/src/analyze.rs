@@ -1,71 +1,84 @@
+mod bucket;
+pub(crate) mod manifest;
+mod sha256;
+
 use std::path::Path;
 
 use hookah_application::error::PortError;
+use hookah_domain::session::FileRole;
 use hookah_domain::slop::{
-    AnalysisState, CloneGroup, FileSlop, ProjectSlop, SlopConfig, clone_findings, hotspot_findings,
-    warning,
+    AnalysisState, CloneGroup, FileSlop, ProjectSlop, SlopConfig, SlopMode, clone_findings,
+    hotspot_findings, warning,
 };
 
 use super::SourceFile;
-use super::clones::{self, Input, Source};
+use super::clones::{Budget, Interner, Resources, Source};
 use super::lexer::{Language, lex_jsx};
 use super::{comments, escapes, structure};
+use crate::evidence::{
+    CloneBucketStatus, CloneTruncation, FileEvidence, SlopEvidence, suppressions,
+};
+use bucket::{Bucket, measure_bucket};
 
-pub(super) fn file(
+#[cfg(test)]
+fn file(
     path: &Path,
     is_test: bool,
     language: Language,
     text: &str,
     config: &SlopConfig,
 ) -> FileSlop {
-    let mut token_budget = config.thresholds.max_tokens_budget;
-    let (mut file, source) = measure(path, is_test, language, text, config, &mut token_budget);
-    if let Some(source) = source {
-        let input = Input {
-            path,
-            source: &source,
-        };
-        let mut work = config.thresholds.max_match_work_budget;
-        let result = clones::find(&[input], &config.thresholds, &mut work);
-        file.duplicated_lines = result.duplicated_lines.first().copied().unwrap_or(0);
-        file.findings.extend(clone_findings(&result.groups, None));
-        file.clones = result.groups;
-        if matches!(result.state, AnalysisState::Incomplete(_)) {
-            file.state = result.state;
-        }
-    }
-    order_findings(&mut file);
-    file
+    file_with_evidence(path, is_test, language, text, config).0
 }
 
-fn measure(
+pub(super) fn file_with_evidence(
     path: &Path,
     is_test: bool,
     language: Language,
     text: &str,
     config: &SlopConfig,
-    token_budget: &mut usize,
-) -> (FileSlop, Option<Source>) {
-    let mut file = FileSlop {
+) -> (FileSlop, SlopEvidence) {
+    let entry = SourceFile {
         path: path.into(),
+        language,
         is_test,
+    };
+    let (mut report, evidence) = scan(vec![entry], config, |_| Ok(text));
+    (report.files.pop().unwrap_or_default(), evidence)
+}
+
+fn measure(
+    entry: &SourceFile,
+    text: &str,
+    config: &SlopConfig,
+    clones: Option<(&mut Interner, &mut Budget<'_>)>,
+) -> (
+    FileSlop,
+    FileEvidence,
+    Option<Result<Source, CloneTruncation>>,
+) {
+    let path = &entry.path;
+    let language = entry.language;
+    let mut file = FileSlop {
+        path: path.clone(),
+        is_test: entry.is_test,
         state: AnalysisState::Complete,
         ..FileSlop::default()
     };
+    let mut evidence = FileEvidence::default();
     if language == Language::Ui {
+        file.state = AnalysisState::Unsupported;
         file.findings = escapes::ui_findings(path, text);
-        return (file, None);
+        return (file, evidence, None);
     }
     let jsx = path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext, "tsx" | "jsx"));
     let mut lexed = lex_jsx(text, language, jsx);
-    let cuts = if language == Language::Rust && !is_test {
-        structure::rust::exclude_test_code(&mut lexed)
-    } else {
-        Vec::new()
-    };
+    if language == Language::Rust && !entry.is_test {
+        lexed.clone_cuts = structure::rust::exclude_test_code(&mut lexed);
+    }
     let structure = if config.rules.comments || config.rules.complexity || config.rules.escapes {
         structure::extract(&lexed, language)
     } else {
@@ -73,18 +86,17 @@ fn measure(
     };
     file.sloc = lexed.sloc();
     file.comment_lines = lexed.comment_lines;
-    if lexed.incomplete || structure.incomplete {
+    evidence.structure_incomplete = lexed.incomplete || structure.incomplete;
+    if evidence.structure_incomplete {
         file.state = AnalysisState::Incomplete(
             "Source contains an unterminated literal, comment, or group".into(),
         );
     }
     if config.rules.comments {
-        let findings = comments::findings(path, &lexed, &structure, &config.thresholds);
-        file.slop_comment_count = findings.len() as u32;
-        file.findings.extend(findings);
+        evidence.comments = comments::scan(&lexed, &structure, &config.thresholds);
     }
     if config.rules.escapes {
-        let findings = escapes::findings(path, &lexed, language, is_test);
+        let findings = escapes::findings(path, &lexed, language, entry.is_test);
         file.escape_count = findings.len() as u32;
         file.findings.extend(findings);
         file.swallowed_error_count = structure.swallowed.len() as u32;
@@ -96,123 +108,115 @@ fn measure(
                 error.message,
             ));
         }
+        evidence.handlers = structure.handlers;
+        if !entry.is_test {
+            evidence.placeholders = structure.placeholders;
+        }
+        evidence.suppressions = suppressions(&lexed, language);
     }
     if config.rules.ui_a11y && jsx {
         file.findings.extend(escapes::ui_findings(path, text));
     }
     if config.rules.complexity {
         file.functions = structure.functions;
+        evidence.decisions = structure.decisions;
         file.findings
-            .extend(hotspot_findings(&file, &config.thresholds, None));
+            .extend(hotspot_findings(&file, &config.thresholds));
     }
-    let source = if config.rules.duplication {
-        if let Some(remaining) = token_budget.checked_sub(lexed.tokens.len()) {
-            *token_budget = remaining;
-            Some(Source::from_tokens(&lexed.tokens, cuts))
-        } else {
-            *token_budget = 0;
-            file.state = clones::token_budget_exhausted();
-            None
-        }
-    } else {
-        None
-    };
-    (file, source)
+    let source = clones
+        .filter(|_| !lexed.incomplete)
+        .map(|(interner, budget)| Source::new(&lexed, language, interner, budget));
+    (file, evidence, source)
 }
 
-pub(super) fn project(
+#[cfg(test)]
+fn project(
+    entries: Vec<SourceFile>,
+    config: &SlopConfig,
+    read: impl FnMut(&Path) -> Result<String, PortError>,
+) -> Result<ProjectSlop, PortError> {
+    Ok(scan(entries, config, read).0)
+}
+
+pub(super) fn scan<T: AsRef<str>>(
     mut entries: Vec<SourceFile>,
     config: &SlopConfig,
-    mut read: impl FnMut(&Path) -> Result<String, PortError>,
-) -> Result<ProjectSlop, PortError> {
-    // Production consumes the shared budgets first. Test coverage can never
-    // reduce the amount of production code analyzed for the score.
+    mut read: impl FnMut(&Path) -> Result<T, PortError>,
+) -> (ProjectSlop, SlopEvidence) {
+    let mut report = ProjectSlop::default();
+    let mut evidence = SlopEvidence::default();
+    if config.mode == SlopMode::Off {
+        return (report, evidence);
+    }
     entries.sort_unstable_by(|left, right| {
-        left.is_test
-            .cmp(&right.is_test)
-            .then_with(|| left.path.cmp(&right.path))
+        (left.is_test, left.language, &left.path).cmp(&(right.is_test, right.language, &right.path))
     });
-    let mut token_budget = config.thresholds.max_tokens_budget;
-    let mut measured = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let text = read(&entry.path)?;
-        let (file, source) = measure(
-            &entry.path,
-            entry.is_test,
-            entry.language,
-            &text,
-            config,
-            &mut token_budget,
-        );
-        measured.push((file, (entry.language, source)));
-    }
-    measured.sort_unstable_by(|(left, _), (right, _)| left.path.cmp(&right.path));
-    let (files, sources): (_, Vec<_>) = measured.into_iter().unzip();
-    let mut result = ProjectSlop {
-        files,
-        ..ProjectSlop::default()
-    };
+    let mut resources = Resources::new(&config.thresholds);
     if config.rules.duplication {
-        let mut work = config.thresholds.max_match_work_budget;
-        (
-            result.production_clones,
-            result.production_duplicated_lines,
-            result.duplication_state,
-        ) = project_clones(&mut result.files, &sources, false, config, &mut work);
-        (result.test_clones, result.test_duplicated_lines, _) =
-            project_clones(&mut result.files, &sources, true, config, &mut work);
+        report.duplication_state = AnalysisState::Complete;
     }
-    for file in &mut result.files {
+    for entries in entries.chunk_by(|a, b| (a.is_test, a.language) == (b.is_test, b.language)) {
+        let mut budget = resources.bucket();
+        let start = report.files.len();
+        if let Some(bucket) = measure_bucket(
+            entries,
+            config,
+            &mut read,
+            &mut budget,
+            &mut report.files,
+            &mut evidence,
+        ) {
+            record_bucket(&mut report, &mut evidence, bucket, start);
+        }
+    }
+    report.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    attach_clone_views(&mut report.production_clones, &mut report.files);
+    attach_clone_views(&mut report.test_clones, &mut report.files);
+    for file in &mut report.files {
         order_findings(file);
     }
-    Ok(result)
+    (report, evidence)
 }
 
-fn project_clones(
-    files: &mut [FileSlop],
-    sources: &[(Language, Option<Source>)],
-    is_test: bool,
-    config: &SlopConfig,
-    work: &mut usize,
-) -> (Vec<CloneGroup>, u32, AnalysisState) {
-    let mut state = AnalysisState::Complete;
-    let mut groups = Vec::new();
-    let mut total = 0_u32;
-    let token_budget_exhausted = clones::token_budget_exhausted();
-    for language in [
-        Language::Cpp,
-        Language::Rust,
-        Language::Node,
-        Language::Python,
-        Language::Java,
-        Language::Php,
-    ] {
-        let mut file_indices = Vec::new();
-        let mut inputs = Vec::new();
-        for (index, (file, (source_language, source))) in files.iter().zip(sources).enumerate() {
-            if file.is_test != is_test || *source_language != language {
-                continue;
+fn record_bucket(
+    project: &mut ProjectSlop,
+    evidence: &mut SlopEvidence,
+    bucket: Bucket,
+    start: usize,
+) {
+    let state = match bucket.report.status {
+        CloneBucketStatus::Truncated(reason) => {
+            let state = AnalysisState::Incomplete(reason.message().into());
+            for file in &mut project.files[start..] {
+                if file.state == AnalysisState::Complete {
+                    file.state = state.clone();
+                }
             }
-            if let Some(source) = source {
-                file_indices.push(index);
-                inputs.push(Input {
-                    path: &file.path,
-                    source,
-                });
-            } else if file.state == token_budget_exhausted {
-                state = token_budget_exhausted.clone();
-            }
+            state
         }
-        let result = clones::find(&inputs, &config.thresholds, work);
-        if matches!(result.state, AnalysisState::Incomplete(_)) {
-            state = result.state;
+        CloneBucketStatus::IncompletePeer => {
+            AnalysisState::Incomplete("Clone bucket has incomplete peers".into())
         }
-        for (index, lines) in file_indices.into_iter().zip(result.duplicated_lines) {
-            files[index].duplicated_lines = lines;
-            total = total.saturating_add(lines);
+        _ => AnalysisState::Complete,
+    };
+    if bucket.report.role == FileRole::Test {
+        project.test_clones.extend(bucket.groups);
+        project.test_duplicated_lines = project
+            .test_duplicated_lines
+            .saturating_add(bucket.covered_lines);
+    } else {
+        project.production_clones.extend(bucket.groups);
+        project.production_duplicated_lines = project
+            .production_duplicated_lines
+            .saturating_add(bucket.covered_lines);
+        if project.duplication_state == AnalysisState::Complete {
+            project.duplication_state = state;
         }
-        groups.extend(result.groups);
     }
+    evidence.clone_buckets.push(bucket.report);
+}
+
+fn attach_clone_views(groups: &mut [CloneGroup], files: &mut [FileSlop]) {
     groups.sort_by(|left, right| {
         right.token_count.cmp(&left.token_count).then_with(|| {
             left.members[0]
@@ -224,20 +228,12 @@ fn project_clones(
     for (index, group) in groups.iter_mut().enumerate() {
         group.id = format!("clone-group-{}", index + 1);
     }
-    if matches!(state, AnalysisState::Incomplete(_)) {
-        for file in files
-            .iter_mut()
-            .filter(|file| file.is_test == is_test && file.state == AnalysisState::Complete)
-        {
-            file.state = state.clone();
-        }
-    }
-    for finding in clone_findings(&groups, None) {
+    for finding in clone_findings(groups, None) {
         if let Ok(index) = files.binary_search_by(|file| file.path.cmp(&finding.location.path)) {
             files[index].findings.push(finding);
         }
     }
-    for group in &groups {
+    for group in groups {
         for local in group
             .members
             .chunk_by(|left, right| left.path == right.path)
@@ -262,7 +258,6 @@ fn project_clones(
             }
         }
     }
-    (groups, total, state)
 }
 
 fn order_findings(file: &mut FileSlop) {
@@ -366,7 +361,10 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(report.duplication_state, AnalysisState::Complete);
+        assert_eq!(
+            report.duplication_state,
+            AnalysisState::Incomplete("Clone bucket has incomplete peers".into())
+        );
         assert!(matches!(
             report.files[0].state,
             AnalysisState::Incomplete(_)
@@ -377,10 +375,14 @@ mod tests {
             report.files[3].state,
             AnalysisState::Incomplete(_)
         ));
-        let score = hookah_domain::slop::score_project(&report, &Default::default());
-        assert!(score.partial);
-        assert_eq!(score.dimensions[1].points, 0);
-        assert!(!score.dimensions[1].degraded);
+        let vector = hookah_domain::slop::EvidenceVector::from_project(
+            &report,
+            &Default::default(),
+            &SlopConfig::default(),
+            None,
+        );
+        assert!(vector.partial());
+        assert!(vector.duplication.coverage.status.is_partial());
     }
 
     #[test]
@@ -449,8 +451,8 @@ finish(second);
         ];
         let text = "one = 1;\ntwo = 2;\nthree = 3;";
         for (tokens, work, expected) in [
-            (15, 100, "Clone token budget exhausted"),
-            (100, 15, "Clone match work budget exhausted"),
+            (13, 1_000, "Clone token budget exhausted"),
+            (100, 50, "Clone match work budget exhausted"),
         ] {
             let config = SlopConfig {
                 thresholds: hookah_domain::slop::SlopThresholds {
@@ -482,21 +484,21 @@ finish(second);
             let state = AnalysisState::Incomplete(expected.into());
             assert_eq!(report.duplication_state, state);
             assert_eq!(report.files[0].state, state);
-            if tokens == 15 {
-                assert_eq!(report.files[1].state, state);
-                assert_eq!(report.files[2].state, state);
-            } else {
-                assert_eq!(
-                    report.files[1].state,
-                    AnalysisState::Incomplete(
-                        "Source contains an unterminated literal, comment, or group".into()
-                    )
-                );
-                assert_eq!(report.files[2].state, AnalysisState::Complete);
-            }
-            let score = hookah_domain::slop::score_project(&report, &config.thresholds);
-            assert_eq!(score.dimensions[1].normalized, 100.0);
-            assert!(score.dimensions[1].degraded);
+            assert_eq!(
+                report.files[1].state,
+                AnalysisState::Incomplete(
+                    "Source contains an unterminated literal, comment, or group".into()
+                )
+            );
+            assert_eq!(report.files[2].state, AnalysisState::Complete);
+            let vector = hookah_domain::slop::EvidenceVector::from_project(
+                &report,
+                &Default::default(),
+                &config,
+                None,
+            );
+            assert_eq!(vector.duplication.duplicated_fraction(), None);
+            assert!(vector.duplication.coverage.status.is_partial());
         }
     }
 
@@ -541,13 +543,19 @@ finish(second);
         let mut config = SlopConfig::default();
         config.rules.escapes = false;
         config.rules.complexity = false;
-        let comments = file(path, false, Language::Rust, source, &config);
-        assert_eq!(comments.slop_comment_count, 1);
+        let entries = vec![SourceFile {
+            path: path.into(),
+            language: Language::Rust,
+            is_test: false,
+        }];
+        let (legacy, evidence) = scan(entries, &config, |_| Ok(source));
+        assert_eq!(legacy.files[0].slop_comment_count, 0);
+        assert!(legacy.files[0].findings.is_empty());
+        assert!(legacy.files[0].functions.is_empty());
         assert_eq!(
-            comments.findings[0].rule.as_deref(),
-            Some("slop/comment-density")
+            evidence.files[path].comments.regions[0].tag,
+            crate::evidence::CommentTag::Density
         );
-        assert!(comments.functions.is_empty());
 
         config.rules.comments = false;
         config.rules.complexity = true;

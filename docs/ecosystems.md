@@ -792,7 +792,7 @@ by name alone. Generated build directories are skipped during nested project dis
 | Unused | None | n/a | No standalone whole-program unused-code claim in 0.9.0 |
 | Test | CMake + CTest | `[cpp].tests = "ctest"` with `[[cpp.test]]` mappings | Ordered build barrier at stop: builds each mapped target before inspecting and running exact CTest registrations |
 | Mutation | None | n/a | Returns `MutationSelection::None` in 0.9.0 |
-| Slop | Native lexer, `polyscan` | Built-in; `polyscan` when configured or listed in `[slop.external].engines` | Native lexical metrics cover all 11 extensions; `polyscan` covers `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, `.ipp`, and `.inl` (not `.c` or `.tpp`) |
+| Slop | Native Evidence Vector v2, `polyscan` | Built-in; `polyscan` when configured or listed in `[slop.external].engines` | Native structural metrics, Baker clones, and review sites (`catch`, `NOLINT`, `#pragma clang\|GCC diagnostic ignored`, comments, placeholders) cover all 11 extensions; `polyscan` covers `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, `.ipp`, and `.inl` (not `.c` or `.tpp`) |
 
 **Single-TU checks and compilation database.** Semantic tools read an existing
 `compile_commands.json` (for example from `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
@@ -841,8 +841,5 @@ Otherwise Hookah classifies files under `tests/`, `test/`, or `__tests__/`, and 
   `clang-cl`, and MSVC driver profiles are follow-ups.
 - Automatic CMake File API test mapping, Meson test execution, and mutation testing (such as Mull)
   are not included in 0.9.0.
-- Native sloppiness analysis for C and C++ is lexical only (SLOC, comments, raw strings,
-  preprocessor directives, and token clones); function-level complexity and nesting metrics wait on
-  a parser.
 
 [php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

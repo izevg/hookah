@@ -21,66 +21,40 @@ pub struct PluginFile {
     pub text: &'static str,
 }
 
+macro_rules! plugin_file {
+    ($path:literal) => {
+        PluginFile {
+            path: $path,
+            text: include_str!(concat!("plugin/", $path)),
+        }
+    };
+}
+
 /// The files Orca loads, in the order they are written.
 pub const PLUGIN_FILES: &[PluginFile] = &[
-    PluginFile {
-        path: "orca-plugin.json",
-        text: include_str!("plugin/orca-plugin.json"),
-    },
-    PluginFile {
-        path: "src/hookah.ts",
-        text: include_str!("plugin/src/hookah.ts"),
-    },
-    PluginFile {
-        path: "src/panel.tsx",
-        text: include_str!("plugin/src/panel.tsx"),
-    },
-    PluginFile {
-        path: "src/protocol.ts",
-        text: include_str!("plugin/src/protocol.ts"),
-    },
-    PluginFile {
-        path: "src/worker.ts",
-        text: include_str!("plugin/src/worker.ts"),
-    },
-    PluginFile {
-        path: "src/remote/cache.ts",
-        text: include_str!("plugin/src/remote/cache.ts"),
-    },
-    PluginFile {
-        path: "src/remote/router.ts",
-        text: include_str!("plugin/src/remote/router.ts"),
-    },
-    PluginFile {
-        path: "src/remote/ssh.ts",
-        text: include_str!("plugin/src/remote/ssh.ts"),
-    },
-    PluginFile {
-        path: "src/wsl/bridge.ts",
-        text: include_str!("plugin/src/wsl/bridge.ts"),
-    },
-    PluginFile {
-        path: "src/tabs/overview.tsx",
-        text: include_str!("plugin/src/tabs/overview.tsx"),
-    },
-    PluginFile {
-        path: "src/tabs/settings.tsx",
-        text: include_str!("plugin/src/tabs/settings.tsx"),
-    },
-    PluginFile {
-        path: "src/tabs/slop.tsx",
-        text: include_str!("plugin/src/tabs/slop.tsx"),
-    },
-    PluginFile {
-        path: "src/tabs/worktrees.tsx",
-        text: include_str!("plugin/src/tabs/worktrees.tsx"),
-    },
+    plugin_file!("orca-plugin.json"),
+    plugin_file!("src/hookah.ts"),
+    plugin_file!("src/panel.tsx"),
+    plugin_file!("src/protocol.ts"),
+    plugin_file!("src/slop/evidence.ts"),
+    plugin_file!("src/slop/parse.ts"),
+    plugin_file!("src/worker.ts"),
+    plugin_file!("src/remote/cache.ts"),
+    plugin_file!("src/remote/router.ts"),
+    plugin_file!("src/remote/ssh.ts"),
+    plugin_file!("src/wsl/bridge.ts"),
+    plugin_file!("src/tabs/overview.tsx"),
+    plugin_file!("src/tabs/settings.tsx"),
+    plugin_file!("src/tabs/slop.tsx"),
+    plugin_file!("src/tabs/worktrees.tsx"),
 ];
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::Value;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -100,6 +74,42 @@ mod tests {
         for path in [main, panel] {
             assert!(PLUGIN_FILES.iter().any(|f| f.path == path), "{path}");
         }
+    }
+
+    fn collect_sources(dir: &Path, paths: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                collect_sources(&path, paths);
+            } else if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "tsx")
+            ) {
+                paths.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn the_bundle_contains_every_typescript_source_exactly_once() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins/orca/plugin");
+        let mut sources = Vec::new();
+        collect_sources(&root.join("src"), &mut sources);
+        let mut expected: Vec<_> = sources
+            .iter()
+            .map(|path| hookah_domain::path::slashed(path.strip_prefix(&root).unwrap()))
+            .collect();
+        expected.sort_unstable();
+
+        let mut bundled: Vec<_> = PLUGIN_FILES
+            .iter()
+            .map(|file| file.path)
+            .filter(|path| *path != "orca-plugin.json")
+            .collect();
+        bundled.sort_unstable();
+
+        assert_eq!(bundled, expected);
     }
 
     #[test]

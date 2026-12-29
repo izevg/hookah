@@ -1,0 +1,5 @@
+name = "hookah-formal"
+defaultTargets = ["HookahFormal"]
+
+[[lean_lib]]
+name = "HookahFormal"

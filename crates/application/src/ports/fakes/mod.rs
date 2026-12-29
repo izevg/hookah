@@ -1,5 +1,7 @@
 //! One in-memory world implementing every port, configured field by field.
 
+mod slop;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Manifest, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig, SlopMode};
+use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode};
 use hookah_domain::status::{RecordedStatus, Status};
 use hookah_domain::toolchain::{
     Arg, CheckKind, CommandSpec, MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
@@ -65,6 +67,7 @@ pub struct World {
     pub files_fail: bool,
     /// Baseline states by `root|session`.
     pub baseline_states: RefCell<HashMap<String, BaselineState>>,
+    pub baseline_claim: Option<BaselineClaim>,
     pub begin_fails: bool,
     pub spawn_fails: bool,
     /// `(root, session)` of every `spawn` call.
@@ -77,8 +80,10 @@ pub struct World {
     pub slop_configs_used: RefCell<Vec<SlopConfig>>,
     pub slop_files: HashMap<PathBuf, FileSlop>,
     pub slop_project: ProjectSlop,
+    pub slop_native: NativeEvidence,
     pub slop_analyzed_projects: RefCell<Vec<Project>>,
     pub slop_fails: bool,
+    pub baseline_evidence_coherent: bool,
     pub slop_file_calls: RefCell<Vec<(PathBuf, bool)>>,
     pub slop_project_calls: Cell<usize>,
 }
@@ -117,6 +122,7 @@ impl World {
             files: vec![],
             files_fail: false,
             baseline_states: RefCell::new(HashMap::new()),
+            baseline_claim: None,
             begin_fails: false,
             spawn_fails: false,
             spawned: RefCell::new(vec![]),
@@ -130,8 +136,10 @@ impl World {
             slop_configs_used: RefCell::new(vec![]),
             slop_files: HashMap::new(),
             slop_project: ProjectSlop::default(),
+            slop_native: NativeEvidence::new(),
             slop_analyzed_projects: RefCell::new(vec![]),
             slop_fails: false,
+            baseline_evidence_coherent: true,
             slop_file_calls: RefCell::new(vec![]),
             slop_project_calls: Cell::new(0),
         }
@@ -186,57 +194,6 @@ pub fn tool(name: &str, kind: CheckKind) -> Tool {
         name: name.into(),
         kind,
         command: CommandSpec::new(name, vec![Arg::Targets], "/r", Duration::from_secs(5)),
-    }
-}
-
-impl SlopAnalyzer for World {
-    fn config_for(&self, _: &Project) -> SlopConfig {
-        self.slop_config.clone()
-    }
-
-    fn resolve_target(&self, _: &Path, path: &Path) -> Result<SlopTarget, PortError> {
-        self.slop_targets
-            .get(path)
-            .cloned()
-            .ok_or_else(|| PortError::new("target unavailable"))
-    }
-
-    fn analyze_file(
-        &self,
-        _: &Project,
-        file: &Path,
-        is_test: bool,
-        config: &SlopConfig,
-    ) -> Result<FileSlop, PortError> {
-        self.slop_configs_used.borrow_mut().push(config.clone());
-        self.slop_file_calls
-            .borrow_mut()
-            .push((file.to_path_buf(), is_test));
-        if self.slop_fails {
-            return Err(PortError::new("analysis failed"));
-        }
-        Ok(self.slop_files.get(file).cloned().unwrap_or_default())
-    }
-
-    fn analyze_project(
-        &self,
-        project: &Project,
-        config: &SlopConfig,
-    ) -> Result<ProjectSlop, PortError> {
-        self.slop_configs_used.borrow_mut().push(config.clone());
-        self.slop_analyzed_projects
-            .borrow_mut()
-            .push(project.clone());
-        self.slop_project_calls
-            .set(self.slop_project_calls.get() + 1);
-        if self.slop_fails {
-            return Err(PortError::new("analysis failed"));
-        }
-        Ok(self.slop_project.clone())
-    }
-
-    fn external_health_score(&self, tool: &Tool, _: &ProcessOutput) -> Option<u8> {
-        self.external_health_scores.get(&tool.name).copied()
     }
 }
 
@@ -426,6 +383,10 @@ impl BaselineStore for World {
         }
         self.set_baseline_at(root, session, BaselineState::InProgress);
         Ok(true)
+    }
+
+    fn claim(&self, _: &Path, _: &str) -> Result<Option<BaselineClaim>, PortError> {
+        Ok(self.baseline_claim.clone())
     }
 
     fn save(&self, root: &Path, session: &str, baseline: &Baseline) -> Result<(), PortError> {

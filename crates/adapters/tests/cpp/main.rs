@@ -891,7 +891,14 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
         statuses: &noop,
         slop: &slop33,
     };
-    ComputeBaseline::new(ports33).run(&tree33.0, "s33").unwrap();
+    assert!(baselines33.begin(&tree33.0, "s33").unwrap());
+    let claim33 = baselines33
+        .claim(&tree33.0, "s33")
+        .unwrap()
+        .expect("pre-edit claim for s33");
+    ComputeBaseline::new(ports33)
+        .run_claimed(&tree33.0, "s33", Some(&claim33.generation))
+        .unwrap();
     let BaselineState::Ready(base33) = baselines33.state(&tree33.0, "s33") else {
         panic!("expected ready baseline with slop snapshot at 33 TUs");
     };
@@ -1375,20 +1382,32 @@ names = ["A.Works"]
             .counts()
             .filter(|(fp, _)| fp.as_str().contains("slop/duplication"))
             .count();
-        (edit.verdict, edit_is_test, stop.verdict, base_dup_count)
+        let edit_has_prod_finding = edit.notices.iter().any(|notice| {
+            matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/prod-only-check"))
+        });
+        let stop_has_dup_advisory = stop.notices.iter().any(|notice| {
+            matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/duplication"))
+        });
+        (
+            edit_has_prod_finding,
+            edit_is_test,
+            stop_has_dup_advisory,
+            base_dup_count,
+        )
     };
 
-    let (edit_as_prod, edit_flag_prod, stop_as_prod, base_dup_prod) =
+    let (edit_as_prod, edit_flag_prod, stop_adv_prod, base_dup_prod) =
         run_all("role-as-prod", false);
-    let (edit_as_test, edit_flag_test, stop_as_test, base_dup_test) = run_all("role-as-test", true);
+    let (edit_as_test, edit_flag_test, stop_adv_test, base_dup_test) =
+        run_all("role-as-test", true);
 
     assert_eq!(edit_flag_prod, Some(false));
-    assert!(matches!(edit_as_prod, Verdict::Fail(_)));
+    assert!(edit_as_prod);
     assert_eq!(edit_flag_test, Some(true));
-    assert_eq!(edit_as_test, Verdict::Pass);
+    assert!(!edit_as_test);
 
-    assert!(matches!(stop_as_prod, Verdict::Fail(_)));
-    assert_eq!(stop_as_test, Verdict::Pass);
+    assert!(stop_adv_prod);
+    assert!(!stop_adv_test);
 
     assert!(base_dup_prod > 0);
     assert_eq!(base_dup_test, 0);
@@ -1461,7 +1480,10 @@ fn slop_audit_handles_utf8_comments_headers_and_spliced_literals_end_to_end() {
         })
         .unwrap();
 
-    assert!(!audit.score.partial, "expected complete parse, got partial");
+    assert!(
+        !audit.evidence.partial(),
+        "expected complete parse, got partial"
+    );
     assert_eq!(audit.files.len(), 2);
 }
 

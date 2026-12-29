@@ -796,10 +796,13 @@ by name alone. Generated build directories are skipped during nested project dis
 
 **Single-TU checks and compilation database.** Semantic tools read an existing
 `compile_commands.json` (for example from `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
-Hookah never configures CMake, installs packages, or runs `make` inside a hook. When
-`compile_commands.json` is missing or stale, semantic checks skip cleanly instead of guessing flags
-or synthesizing a fake command line. Single-TU tools (`clang-tidy`, `clang`) never receive `.` as a
-session baseline target.
+Hookah expects a preconfigured build tree and never runs `cmake -S ... -B ...` to configure from
+scratch or install packages. During stop-phase test runs, Hookah invokes
+`cmake --build <build_dir> --target <target>` for mapped targets; CMake delegates that build to
+the tree's configured generator (such as Ninja or Make), which may also run CMake regeneration
+steps if build files changed. When `compile_commands.json` is missing or stale, semantic checks
+skip cleanly instead of guessing flags or synthesizing a fake command line. Single-TU tools
+(`clang-tidy`, `clang`) never receive `.` as a session baseline target.
 
 **Ordered test barrier.** C/C++ tests run only at `stop` and only for explicit `[[cpp.test]]`
 mappings (see [configuration](configuration.md#the-cpp-table-and-test-mappings)). Hookah never

@@ -232,6 +232,7 @@ export type UnsupportedWorkspace = {
 /** One worktree as the panel shows it. A worktree can hold several projects (a monorepo). */
 export type WorktreeRow = {
   workspaceId: string
+  hostId?: string | null
   name: string
   branch: string | null
   path: string

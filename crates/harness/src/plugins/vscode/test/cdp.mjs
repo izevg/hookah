@@ -52,15 +52,20 @@ async function openCdpSocket(wsUrl, onDisconnect) {
   let nextId = 0;
   const pending = new Map();
   const listeners = new Map();
+  const disconnectListeners = new Set();
   let disconnected = false;
+  let disconnectReason = null;
   let resolveClosed;
   const closed = new Promise(resolve => { resolveClosed = resolve; });
   const handleDisconnect = reason => {
     if (disconnected) return;
     disconnected = true;
+    disconnectReason = reason;
     for (const waiter of pending.values()) waiter.reject(new Error(reason));
     pending.clear();
     listeners.clear();
+    for (const listener of disconnectListeners) listener(reason);
+    disconnectListeners.clear();
     onDisconnect?.();
     resolveClosed();
   };
@@ -92,6 +97,14 @@ async function openCdpSocket(wsUrl, onDisconnect) {
     },
     subscribe: (sessionId, fn) => listeners.set(sessionId, fn),
     unsubscribe: sessionId => listeners.delete(sessionId),
+    onDisconnect(fn) {
+      if (disconnected) {
+        fn(disconnectReason ?? 'Chrome DevTools WebSocket closed.');
+        return () => {};
+      }
+      disconnectListeners.add(fn);
+      return () => disconnectListeners.delete(fn);
+    },
     close: () => {
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close();
     },
@@ -100,9 +113,16 @@ async function openCdpSocket(wsUrl, onDisconnect) {
 }
 
 let sharedBrowser = null;
+let profileRemovalHook = null;
 const reclaiming = new Set();
 const liveBrowsers = new Set();
 let exitHookRegistered = false;
+
+export function setProfileRemovalHook(hook) {
+  const previous = profileRemovalHook;
+  profileRemovalHook = hook;
+  return () => { profileRemovalHook = previous; };
+}
 
 function registerExitHook() {
   if (exitHookRegistered) return;
@@ -157,12 +177,15 @@ async function stopChild(child) {
 async function startBrowser(onBroken) {
   const chromeBin = findChrome();
   const userDataDir = mkdtempSync(join(tmpdir(), 'hookah-chrome-'));
-  const removeProfile = () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  const removeProfile = () => {
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    profileRemovalHook?.(userDataDir);
+  };
   let child = null;
   const forceCleanup = () => {
     liveBrowsers.delete(forceCleanup);
     if (child && child.exitCode === null) child.kill('SIGKILL');
-    removeProfile();
+    rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   };
   const rollbacks = [() => {
     liveBrowsers.delete(forceCleanup);
@@ -171,7 +194,7 @@ async function startBrowser(onBroken) {
   liveBrowsers.add(forceCleanup);
   registerExitHook();
   let shutdownPromise = null;
-  let reclaimPromise = null;
+  let reclaimRecord = null;
   const shutdown = () => {
     shutdownPromise ??= runRollbacks(rollbacks);
     return shutdownPromise;
@@ -187,14 +210,22 @@ async function startBrowser(onBroken) {
     const cdp = await openCdpSocket(wsUrl, () => {
       onBroken();
       if (shutdownPromise) return;
-      reclaimPromise = shutdown();
-      reclaiming.add(reclaimPromise);
+      reclaimRecord = {
+        settled: shutdown().then(() => null, error => error),
+        claimed: false,
+      };
+      reclaiming.add(reclaimRecord);
     });
     rollbacks.push(() => cdp.close());
     return {
       ...cdp,
       shutdown,
-      waitReclaimed: () => reclaimPromise ?? Promise.resolve(),
+      waitReclaimed: async () => {
+        if (reclaimRecord === null) return;
+        reclaimRecord.claimed = true;
+        const failure = await reclaimRecord.settled;
+        if (failure !== null) throw failure;
+      },
     };
   });
 }
@@ -221,14 +252,27 @@ export async function disconnectSharedBrowser() {
   await browser.closed;
 }
 
+async function collectUnclaimedReclamations() {
+  const records = [...reclaiming];
+  reclaiming.clear();
+  const unclaimed = records.filter(record => !record.claimed);
+  const settled = await Promise.all(unclaimed.map(record => record.settled));
+  return settled.filter(error => error !== null);
+}
+
+export async function drainReclaimedBrowsers() {
+  const failure = combineErrors(await collectUnclaimedReclamations(), 'Browser shutdown failed');
+  if (failure !== null) throw failure;
+}
+
 after(async () => {
   const active = sharedBrowser;
   sharedBrowser = null;
-  const tasks = [...reclaiming];
-  reclaiming.clear();
-  if (active) tasks.push((await active).shutdown());
-  const results = await Promise.allSettled(tasks);
-  const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  const failures = await collectUnclaimedReclamations();
+  if (active) {
+    const activeError = await active.then(browser => browser.shutdown()).then(() => null, error => error);
+    if (activeError !== null) failures.push(activeError);
+  }
   const failure = combineErrors(failures, 'Browser shutdown failed');
   if (failure !== null) throw failure;
 });

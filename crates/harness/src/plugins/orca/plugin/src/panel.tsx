@@ -9,9 +9,10 @@ import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
 import Worktrees from './tabs/worktrees'
 import {
-  activeTab, branchVisible, compareBranch, invalidateComparison, needsBranchLoad, scope, syncBranch, type TabId
+  activeTab, branchVisible, compareBranch, comparisonTarget, invalidateComparison, needsBranchLoad, resetComparison,
+  scope, syncBranch, type ComparisonTarget, type TabId
 } from './branch/state'
-import { invalidateRefs } from './branch/controls/picker'
+import { invalidateRefs, resetRefs } from './branch/controls/picker'
 
 type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
 type ActionReport = { workspaceId: string; message: string }
@@ -48,30 +49,62 @@ function openTab(value: string): void {
   if (tab === 'slop') loadBranch()
 }
 
-function activeWorkspaceId(): string | null {
-  const pick = read(selected)
-  return pick === null ? read(snapshot)?.focusedWorkspaceId ?? null : pick.worktree?.workspaceId ?? pick.workspaceId
+function focusedWorktree(data: WorktreeList | null): WorktreeRow | null {
+  const id = data?.focusedWorkspaceId ?? null
+  return id === null ? null : data?.worktrees.find((w) => w.workspaceId === id) ?? null
 }
 
-function visibleBranchWorkspace(): string | null {
+function activeTarget(): ComparisonTarget | null {
+  const pick = read(selected)
+  const row = pick === null ? focusedWorktree(read(snapshot)) : pick.worktree
+  if (row !== null) return comparisonTarget(row)
+  if (pick === null) return null
+  const fallback = read(snapshot)?.worktrees.find((w) => w.workspaceId === pick.workspaceId)
+  return fallback === undefined
+    ? comparisonTarget({ workspaceId: pick.workspaceId })
+    : comparisonTarget(fallback)
+}
+
+function visibleBranchTarget(): ComparisonTarget | null {
   if (!branchVisible()) return null
   const pick = read(selected)
-  return (pick === null ? read(snapshot)?.focusedWorkspaceId : pick.worktree?.workspaceId) ?? null
+  const row = pick === null ? focusedWorktree(read(snapshot)) : pick.worktree
+  return row === null ? null : comparisonTarget(row)
+}
+
+function targetKeyForId(workspaceId: string | null): string | null {
+  if (workspaceId === null) return null
+  const pick = read(selected)
+  if (pick?.worktree?.workspaceId === workspaceId) return comparisonTarget(pick.worktree).key
+  const data = read(snapshot)
+  const row = data?.worktrees.find((w) => w.workspaceId === workspaceId)
+  if (row !== undefined) return comparisonTarget(row).key
+  const sample = data?.worktrees[0]
+  return comparisonTarget({ workspaceId, hostId: sample?.hostId, hostLabel: sample?.hostLabel }).key
 }
 
 function loadBranch(): void {
-  const id = visibleBranchWorkspace()
-  if (id !== null) void compareBranch(id)
+  const target = visibleBranchTarget()
+  if (target !== null) void compareBranch(target)
 }
 
 function syncLoadedBranch(): void {
-  const id = visibleBranchWorkspace()
-  if (id !== null && needsBranchLoad(id)) void syncBranch(id)
+  const target = visibleBranchTarget()
+  if (target !== null && needsBranchLoad(target)) void syncBranch(target)
+}
+
+function listFocusKey(list: WorktreeList | null): string | null {
+  const row = focusedWorktree(list)
+  return row !== null ? comparisonTarget(row).key : list?.focusedWorkspaceId ?? null
 }
 
 function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeList, pick: Selection): boolean {
-  if (previous?.focusedWorkspaceId !== answer.focusedWorkspaceId) return true
+  if (listFocusKey(previous) !== listFocusKey(answer)) return true
   if (previous?.projectId !== answer.projectId) return true
+  if (pick.worktree !== null) {
+    const key = comparisonTarget(pick.worktree).key
+    return !answer.worktrees.some((w) => comparisonTarget(w).key === key)
+  }
   return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
 }
 
@@ -126,10 +159,15 @@ export function setup(ctx: PanelContext): void {
       resetSelection()
       set(snapshot, null)
       set(requestError, null)
+      resetComparison()
+      resetRefs()
+      invalidateComparison(null)
+    } else {
+      const key = targetKeyForId(workspaceId)
+      invalidateComparison(key)
+      invalidateRefs(key)
     }
     if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
-    invalidateComparison(workspaceId)
-    invalidateRefs(workspaceId)
     void refresh(false)
   }))
   if (read(activeTab) === 'settings') void refreshSettings()
@@ -183,9 +221,9 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
-    const activeId = activeWorkspaceId()
-    invalidateComparison(activeId, true)
-    invalidateRefs(activeId)
+    const key = activeTarget()?.key ?? null
+    invalidateComparison(key, true)
+    invalidateRefs(key)
     return refresh(true)
   }} />
 }

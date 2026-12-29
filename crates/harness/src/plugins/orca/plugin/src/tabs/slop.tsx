@@ -3,7 +3,7 @@ import type { CloneBucket, SlopEvidence, SlopSummary, WorktreeRow } from '../pro
 import { EvidenceFamilies, EvidenceSummary, ExternalAnalyzers } from '../slop/cards'
 import { formatEvidence, isEmptyScope, isHotspot } from '../slop/evidence'
 import { compactPath, measured } from '../slop/metrics'
-import { compareBranch, scope } from '../branch/state'
+import { compareBranch, comparisonTarget, scope, type ComparisonTarget } from '../branch/state'
 import BranchView from '../branch/view'
 
 function BucketNotices({ buckets }: { buckets: CloneBucket[] }) {
@@ -70,10 +70,10 @@ function EvidenceDetails({ report, choice }: { report: SlopEvidence; choice: str
   )
 }
 
-function ScopeControls({ choice, workingTreeClean, workspaceId }: {
+function ScopeControls({ choice, workingTreeClean, target }: {
   choice: 'project' | 'branch' | 'changed'
   workingTreeClean: boolean
-  workspaceId: string
+  target: ComparisonTarget
 }) {
   return (
     <Stack gap="xs" align="start">
@@ -82,7 +82,7 @@ function ScopeControls({ choice, workingTreeClean, workspaceId }: {
           Project
         </Button>
         <Button size="sm" variant={choice === 'branch' ? 'solid' : 'outline'}
-          onPress={() => { set(scope, 'branch'); return compareBranch(workspaceId) }}>
+          onPress={() => { set(scope, 'branch'); return compareBranch(target) }}>
           Branch
         </Button>
         <Button size="sm" variant={choice === 'changed' ? 'solid' : 'outline'} onPress={() => set(scope, 'changed')}>
@@ -104,7 +104,8 @@ function ScopeReport({ report, choice }: { report: SlopSummary | null; choice: s
 }
 
 export default function Slop({ worktree }: { worktree: WorktreeRow }) {
-  const { slop: { overall, changed }, workspaceId } = worktree
+  const { slop: { overall, changed } } = worktree
+  const target = comparisonTarget(worktree)
   const choice = read(scope)
   const selected = { project: overall, changed, branch: null }[choice]
   const report = selected ?? overall ?? changed
@@ -112,8 +113,8 @@ export default function Slop({ worktree }: { worktree: WorktreeRow }) {
   return (
     <Stack gap="sm">
       <ScopeControls choice={choice}
-        workspaceId={workspaceId} workingTreeClean={changed !== null && isEmptyScope(changed)} />
-      {choice === 'branch' ? <BranchView workspaceId={workspaceId} /> : <>
+        target={target} workingTreeClean={changed !== null && isEmptyScope(changed)} />
+      {choice === 'branch' ? <BranchView target={target} /> : <>
         {selected === null && report !== null && <Text muted size="xs">{fallback}</Text>}
         <ScopeReport report={report} choice={choice} />
       </>}

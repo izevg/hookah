@@ -6,8 +6,9 @@ import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import extension from '../extension/extension.js';
-import { disconnectSharedBrowser, mountDashboard } from './browser.mjs';
+import { closeServer, disconnectSharedBrowser, mountDashboard } from './browser.mjs';
 import { makeOverview } from './dashboard.mjs';
+import { captureRejection, withTimeout } from './lifecycle/chrome.mjs';
 
 const { bridgeApi, isApiRequest, parsePort, renderDashboard, statusText } = extension;
 const asset = name => readFileSync(
@@ -27,7 +28,9 @@ for (const [label, line, expected] of [
   ['rejects leading text before the announcement', 'prefix hookah ui: http://127.0.0.1:9', null],
 ]) {
   test(`parsePort ${label}`, () => {
-    assert.equal(parsePort(line), expected);
+    const actual = parsePort(line);
+
+    assert.equal(actual, expected);
   });
 }
 
@@ -53,7 +56,9 @@ for (const [method, path, expected] of [
   ['CONNECT', '/api/check', false],
 ]) {
   test(`isApiRequest ${expected ? 'allows' : 'rejects'} ${method} ${JSON.stringify(path)}`, () => {
-    assert.equal(isApiRequest(method, path), expected);
+    const actual = isApiRequest(method, path);
+
+    assert.equal(actual, expected);
   });
 }
 
@@ -86,7 +91,7 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(() => closeServer(server));
   const { port } = server.address();
 
   const body = '{"worktree":"résumé"}';
@@ -336,9 +341,10 @@ test('shared app keeps the browser fetch and clipboard transport', async t => {
   await app.clickButton('Copy');
   await app.waitFor("document.getElementById('toast')?.textContent === 'Copied'");
   const copied = await app.evalJs('navigator.clipboard.readText()');
+  const name = await app.text('#name');
 
   assert.deepEqual(app.requests, [{ method: 'GET', path: '/api/overview' }]);
-  assert.equal(await app.text('#name'), 'repo');
+  assert.equal(name, 'repo');
   assert.equal(copied, 'src/app.ts:1: fixture finding');
 });
 
@@ -408,16 +414,18 @@ test('shared browser recovers cleanly and closes the fixture server after a mid-
   await first.settle();
 
   await disconnectSharedBrowser();
-  await assert.rejects(
-    () => first.close(),
-    error => error instanceof AggregateError
-      && error.errors.length === 3
-      && /disconnect-diagnostic/.test(error.errors[0].message)
-      && /CDP WebSocket closed before Target\.closeTarget/.test(error.errors[1].message)
-      && /CDP WebSocket closed before Target\.disposeBrowserContext/.test(error.errors[2].message),
-  );
-  await assert.rejects(() => fetch(origin + '/api/overview'));
-
+  const closeError = await captureRejection(withTimeout(first.close(), 5000, 'first.close timed out'));
+  const staleFetchError = await captureRejection(fetch(origin + '/api/overview'));
   const recovered = await mountDashboard(t, { routes });
-  assert.equal(await recovered.text('#name'), 'repo');
+  const recoveredName = await recovered.text('#name');
+  const recoveredCloseError = await captureRejection(recovered.close());
+
+  assert.ok(closeError instanceof AggregateError);
+  assert.equal(closeError.errors.length, 3);
+  assert.match(closeError.errors[0].message, /disconnect-diagnostic/);
+  assert.match(closeError.errors[1].message, /CDP WebSocket closed before Target\.closeTarget/);
+  assert.match(closeError.errors[2].message, /CDP WebSocket closed before Target\.disposeBrowserContext/);
+  assert.ok(staleFetchError instanceof Error);
+  assert.equal(recoveredName, 'repo');
+  assert.equal(recoveredCloseError, null);
 });

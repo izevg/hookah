@@ -49,6 +49,18 @@ async function runSlop(cwd: string, args: string[]): Promise<string> {
   return res.stdout
 }
 
+async function readLiveEvidence(dir: string) {
+  const stdout = await runSlop(dir, ['--json', '--root', dir])
+  const raw = JSON.parse(stdout) as { root: string; summary: unknown }
+  const report = nativeEvidence(parseSlop(stdout, raw.root))
+  return {
+    report,
+    clean: isCleanEvidence(report),
+    label: formatEvidence(report),
+    vscodeLabel: vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
+  }
+}
+
 function makeFixture(files: Record<string, string>): { dir: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hookah-f2-wire-'))
   for (const [rel, content] of Object.entries(files)) {
@@ -89,11 +101,12 @@ if (hookahBin !== null) {
 
       const report = await client.slopBranch(fixture.dir, 'HEAD', true)
       const parsed = parseFinding(report.after.findings[0], new Set(report.after.selection.selectedPaths))
+      const findingOnChangedLine = parsed !== null && onChangedLine(parsed.location, report.changedLines)
 
       assert.equal(report.before.filesCount, 0)
       assert.equal(report.after.filesCount, 1)
       assert.deepEqual(report.changedLines, { 'added.ts': [[1, 1]] })
-      assert.ok(parsed !== null && onChangedLine(parsed.location, report.changedLines))
+      assert.equal(findingOnChangedLine, true)
     } finally {
       fixture.cleanup()
     }
@@ -201,14 +214,10 @@ if (hookahBin !== null) {
   test('live producer: test-only CC 13 file is never labeled clean in Orca or VS Code (M05, M06)', async () => {
     const fixture = makeFixture({ 'package.json': '{}', 'a.test.ts': CC13_FN })
     try {
-      const stdout = await runSlop(fixture.dir, ['--json', '--root', fixture.dir])
-      const raw = JSON.parse(stdout) as { root: string; summary: unknown }
+      const { report, clean, label, vscodeLabel } = await readLiveEvidence(fixture.dir)
 
-      const report = nativeEvidence(parseSlop(stdout, raw.root))
-      const vscodeLabel = vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
-
-      assert.equal(isCleanEvidence(report), false)
-      assert.equal(formatEvidence(report), 'test: 3 excess')
+      assert.equal(clean, false)
+      assert.equal(label, 'test: 3 excess')
       assert.equal(report.totalFindings, 1)
       assert.equal(report.summary.findingsCount, 0)
       assert.equal(report.summary.test.findingsCount, 1)
@@ -261,16 +270,12 @@ if (hookahBin !== null) {
       'heavy.test.ts': CC13_FN
     })
     try {
-      const stdout = await runSlop(fixture.dir, ['--json', '--root', fixture.dir])
-      const raw = JSON.parse(stdout) as { root: string; summary: unknown }
-
-      const report = nativeEvidence(parseSlop(stdout, raw.root))
-      const vscodeLabel = vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
+      const { report, clean, label, vscodeLabel } = await readLiveEvidence(fixture.dir)
 
       assert.equal(report.summary.measuredProductionFiles, 0)
       assert.equal(report.summary.measuredTestFiles, 0)
-      assert.equal(isCleanEvidence(report), false)
-      assert.equal(formatEvidence(report), 'disabled')
+      assert.equal(clean, false)
+      assert.equal(label, 'disabled')
       assert.equal(vscodeLabel, '$(pass) Hookah \u00b7 unmeasured')
     } finally {
       fixture.cleanup()
@@ -299,20 +304,15 @@ if (hookahBin !== null) {
       'Panel.tsx': 'export function Panel() { return <span className="h-screen">Hi</span>; }\n'
     })
     try {
-      const cleanOut = await runSlop(cleanFixture.dir, ['--json', '--root', cleanFixture.dir])
-      const dirtyOut = await runSlop(dirtyFixture.dir, ['--json', '--root', dirtyFixture.dir])
-      const cleanRaw = JSON.parse(cleanOut) as { root: string; summary: unknown }
-      const dirtyRaw = JSON.parse(dirtyOut) as { root: string; summary: unknown }
+      const cleanEvidence = await readLiveEvidence(cleanFixture.dir)
+      const dirtyEvidence = await readLiveEvidence(dirtyFixture.dir)
 
-      const cleanReport = nativeEvidence(parseSlop(cleanOut, cleanRaw.root))
-      const dirtyReport = nativeEvidence(parseSlop(dirtyOut, dirtyRaw.root))
-
-      assert.equal(cleanReport.summary.measuredProductionFiles, 1)
-      assert.equal(isCleanEvidence(cleanReport), true)
-      assert.equal(formatEvidence(cleanReport), 'clean')
-      assert.equal(dirtyReport.summary.measuredProductionFiles, 1)
-      assert.equal(isCleanEvidence(dirtyReport), false)
-      assert.equal(formatEvidence(dirtyReport), '1 finding')
+      assert.equal(cleanEvidence.report.summary.measuredProductionFiles, 1)
+      assert.equal(cleanEvidence.clean, true)
+      assert.equal(cleanEvidence.label, 'clean')
+      assert.equal(dirtyEvidence.report.summary.measuredProductionFiles, 1)
+      assert.equal(dirtyEvidence.clean, false)
+      assert.equal(dirtyEvidence.label, '1 finding')
     } finally {
       cleanFixture.cleanup()
       dirtyFixture.cleanup()

@@ -5,7 +5,10 @@ import type { BranchReport, SlopEvidence } from '../protocol'
 import { EvidenceFamilies } from '../slop/cards'
 import { dot } from '../slop/metrics'
 import { onChangedLine, parseFinding, safeLocation } from './report'
-import { changedOnly, compareBranch, comparison, openFinding, retryBranch, visibleFindings, type Comparison } from './state'
+import {
+  changedOnly, compareBranch, comparison, openFinding, retryBranch, visibleFindings,
+  type Comparison, type ComparisonTarget
+} from './state'
 import { BaseControls } from './controls/picker'
 import { BranchSummary, metricRows } from './evidence/summary'
 import { BranchRates } from './evidence/rates'
@@ -65,7 +68,7 @@ function EvidenceComparison({ report }: { report: BranchReport }) {
   )
 }
 
-function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport; workspaceId: string; canOpen: boolean }) {
+function BranchFindings({ report, target, canOpen }: { report: BranchReport; target: ComparisonTarget; canOpen: boolean }) {
   const filter = read(changedOnly)
   const max = read(visibleFindings)
   const paths = new Set(report.after.selection.selectedPaths)
@@ -101,7 +104,7 @@ function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport
         return (
           <Stack key={index} gap="xs">
             {canOpen && safeLocation(location)
-              ? <Link onPress={() => openFinding(workspaceId, location)}>{position}</Link>
+              ? <Link onPress={() => openFinding(target, location)}>{position}</Link>
               : <Code>{position}</Code>}
             <Text size="xs">{message}</Text>
           </Stack>
@@ -113,13 +116,14 @@ function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport
 }
 
 function ComparisonResult({ state }: { state: Comparison }) {
-  const { response, busy, workspaceId, openError } = state
+  const { key, workspaceId, response, busy, openError } = state
+  const target = { key, workspaceId }
   if (busy) return <Spinner label="Comparing branch" />
   if (response === null) return null
   if (response.error !== null) {
     return <>
       <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>
-      <Button size="sm" variant="outline" onPress={() => retryBranch(workspaceId)}>Retry</Button>
+      <Button size="sm" variant="outline" onPress={() => retryBranch(target)}>Retry</Button>
     </>
   }
   if (response.report === null) {
@@ -132,7 +136,7 @@ function ComparisonResult({ state }: { state: Comparison }) {
   return (
     <>
       <EvidenceComparison report={response.report} />
-      <BranchFindings report={response.report} workspaceId={workspaceId} canOpen={response.canOpen} />
+      <BranchFindings report={response.report} target={target} canOpen={response.canOpen} />
       {openError && <Callout tone="warning" title="Could not open finding">{openError}</Callout>}
       <Heading level={3}>After evidence</Heading>
       <EvidenceFamilies report={response.report.after} />
@@ -140,14 +144,14 @@ function ComparisonResult({ state }: { state: Comparison }) {
   )
 }
 
-export default function BranchView({ workspaceId }: { workspaceId: string }) {
+export default function BranchView({ target }: { target: ComparisonTarget }) {
   const state = read(comparison)
-  if (state?.workspaceId !== workspaceId) return <Spinner label="Reading branch base" />
+  if (state?.key !== target.key) return <Spinner label="Reading branch base" />
   return (
     <Stack gap="sm">
       <BaseControls state={state} />
       <Checkbox label="Include uncommitted changes" checked={state.includeUncommitted} disabled={state.busy}
-        onChange={(checked) => compareBranch(workspaceId, { includeUncommitted: checked })} />
+        onChange={(checked) => compareBranch(target, { includeUncommitted: checked })} />
       <ComparisonResult state={state} />
     </Stack>
   )

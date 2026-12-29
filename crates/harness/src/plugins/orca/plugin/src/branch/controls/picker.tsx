@@ -1,7 +1,8 @@
 import { atom, Box, Button, Callout, Input, List, ListItem, plugin, read, Row, set, Spinner, Text } from 'orca'
-import { compareBranch, comparison, updateDraft, type Comparison } from '../state'
+import { compareBranch, comparison, updateDraft, type Comparison, type ComparisonTarget } from '../state'
 
 type RefPicker = {
+  key: string
   workspaceId: string
   session: number
   open: boolean
@@ -17,7 +18,7 @@ let latestRequest = 0
 
 function matchesComparison(entry: RefPicker | null, state: Comparison | null): entry is RefPicker {
   return entry !== null && state !== null
-    && entry.workspaceId === state.workspaceId && entry.session === state.session
+    && entry.key === state.key && entry.session === state.session
 }
 
 function compactError(error: unknown): string {
@@ -25,15 +26,17 @@ function compactError(error: unknown): string {
   return message.replace(/\s+/g, ' ').trim().slice(0, 160) || 'Could not list Git branches.'
 }
 
-async function loadRefs(workspaceId: string, session: number, query = '') {
+async function loadRefs(target: ComparisonTarget, session: number, query = '') {
   const request = ++latestRequest
   const previous = read(picker)
-  const existing = previous?.workspaceId === workspaceId && previous.session === session ? previous.refs : []
-  set(picker, { workspaceId, session, open: true, loading: true, query, refs: existing, error: null })
-  const result = await plugin.request('hookah.slop.refs', { workspaceId })
+  const existing = previous?.key === target.key && previous.session === session ? previous.refs : []
+  set(picker, {
+    key: target.key, workspaceId: target.workspaceId, session, open: true, loading: true, query, refs: existing, error: null
+  })
+  const result = await plugin.request('hookah.slop.refs', { workspaceId: target.workspaceId })
     .catch((error: unknown) => ({ refs: [], error: compactError(error) }))
   const current = read(picker)
-  if (request === latestRequest && current?.workspaceId === workspaceId && current.session === session) {
+  if (request === latestRequest && current?.key === target.key && current.session === session) {
     set(picker, {
       ...current,
       refs: result.refs,
@@ -43,20 +46,25 @@ async function loadRefs(workspaceId: string, session: number, query = '') {
   }
 }
 
-export function invalidateRefs(workspaceId: string | null): void {
+export function resetRefs(): void {
+  latestRequest++
+  set(picker, null)
+}
+
+export function invalidateRefs(key: string | null): void {
   const current = read(picker)
   if (current === null) return
   if (!matchesComparison(current, read(comparison))) {
     set(picker, null)
     return
   }
-  if (workspaceId !== null && current.workspaceId !== workspaceId) return
-  if (current.open) void loadRefs(current.workspaceId, current.session, current.query)
+  if (key !== null && current.key !== key) return
+  if (current.open) void loadRefs({ key: current.key, workspaceId: current.workspaceId }, current.session, current.query)
   else set(picker, null)
 }
 
-function togglePicker(workspaceId: string, session: number, current: RefPicker | null) {
-  if (current === null || !current.open) return loadRefs(workspaceId, session, '')
+function togglePicker(target: ComparisonTarget, session: number, current: RefPicker | null) {
+  if (current === null || !current.open) return loadRefs(target, session, '')
   set(picker, { ...current, open: false, query: '' })
 }
 
@@ -64,7 +72,10 @@ function RefOptions({ current }: { current: RefPicker }) {
   if (current.loading) return <Spinner label="Loading Git branches" />
   if (current.error !== null) return <>
     <Callout tone="warning" title="Could not list branches">{`${current.error} Retry or enter a Git ref directly.`}</Callout>
-    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId, current.session, current.query)}>Retry branches</Button>
+    <Button size="sm" variant="outline"
+      onPress={() => loadRefs({ key: current.key, workspaceId: current.workspaceId }, current.session, current.query)}>
+      Retry branches
+    </Button>
   </>
   const query = current.query.toLowerCase()
   const matches = current.refs.filter((ref) => ref.toLowerCase().includes(query))
@@ -74,7 +85,7 @@ function RefOptions({ current }: { current: RefPicker }) {
       <List label="Matching Git branches">
         {matches.slice(0, maxRefs).map((ref) => (
           <ListItem key={ref} title={ref} onPress={() => {
-            updateDraft(current.workspaceId, ref)
+            updateDraft(current.key, ref)
             set(picker, { ...current, open: false })
           }} />
         ))}
@@ -90,10 +101,11 @@ function PickerActions({ state, current, apply, reset }: {
   apply: () => void | Promise<void>
   reset: () => void | Promise<void>
 }) {
+  const target = { key: state.key, workspaceId: state.workspaceId }
   return (
     <Row gap="xs" wrap>
       <Button size="sm" disabled={state.busy || state.draft.trim() === ''} onPress={apply}>Apply</Button>
-      <Button size="sm" variant="outline" disabled={state.busy} onPress={() => togglePicker(state.workspaceId, state.session, current)}>
+      <Button size="sm" variant="outline" disabled={state.busy} onPress={() => togglePicker(target, state.session, current)}>
         {current?.open ? 'Hide branches' : 'Browse branches'}
       </Button>
       {state.response?.baseOverride != null && <Button size="sm" variant="ghost" disabled={state.busy}
@@ -103,21 +115,22 @@ function PickerActions({ state, current, apply, reset }: {
 }
 
 export function BaseControls({ state }: { state: Comparison }) {
-  const { workspaceId, response, busy, draft } = state
+  const { key, workspaceId, response, busy, draft } = state
+  const target = { key, workspaceId }
   const detected = response?.detectedBase ?? null
   const entry = read(picker)
   const current = matchesComparison(entry, state) ? entry : null
   const apply = (value = draft) => {
     if (value.trim() === '') return
     if (current !== null) set(picker, { ...current, open: false, query: '' })
-    return compareBranch(workspaceId, { baseOverride: value })
+    return compareBranch(target, { baseOverride: value })
   }
   const reset = () => {
     if (current !== null) set(picker, { ...current, open: false, query: '' })
-    return compareBranch(workspaceId, { baseOverride: null })
+    return compareBranch(target, { baseOverride: null })
   }
   const update = (value: string) => {
-    updateDraft(workspaceId, value)
+    updateDraft(key, value)
     if (current?.open) set(picker, { ...current, query: value })
   }
   return (

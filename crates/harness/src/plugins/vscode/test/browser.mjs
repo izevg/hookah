@@ -2,9 +2,12 @@ import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { collectRollbacks, combineErrors, disconnectSharedBrowser, getBrowser, withRollbacks } from './cdp.mjs';
+import {
+  collectRollbacks, combineErrors, disconnectSharedBrowser, drainReclaimedBrowsers, getBrowser,
+  setProfileRemovalHook, withRollbacks,
+} from './cdp.mjs';
 
-export { disconnectSharedBrowser };
+export { disconnectSharedBrowser, drainReclaimedBrowsers, setProfileRemovalHook };
 
 const asset = name => readFileSync(
   new URL('../../../../../cli/src/ui/assets/' + name, import.meta.url), 'utf8'
@@ -57,12 +60,55 @@ function sendStatic(res, kind, body, status = 200) {
   res.end(body);
 }
 
-async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus }) {
+export async function closeServer(server) {
+  const closed = new Promise((resolve, reject) => {
+    server.close(error => (error ? reject(error) : resolve()));
+  });
+  const dropConnections = Promise.resolve().then(() => server.closeAllConnections?.());
+  const results = await Promise.allSettled([closed, dropConnections]);
+  const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  const failure = combineErrors(failures, 'HTTP server close failed');
+  if (failure !== null) throw failure;
+}
+
+function createLoadWaiter(browser, timeoutMs) {
+  let settled = false;
+  let resolveWait = null;
+  let rejectWait = null;
+  const markLoaded = () => {
+    settled = true;
+    resolveWait?.();
+  };
+  const wait = () => {
+    if (settled) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (callback, value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        offDisconnect();
+        callback(value);
+      };
+      resolveWait = () => finish(resolve);
+      rejectWait = error => finish(reject, error);
+      const timer = setTimeout(
+        () => rejectWait(new Error('Timed out waiting for Page.loadEventFired.')),
+        timeoutMs,
+      );
+      const offDisconnect = browser.onDisconnect(reason => rejectWait(new Error(reason)));
+    });
+  };
+  return { markLoaded, wait };
+}
+
+async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus, onAppJs }) {
+  const sendAppJs = (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200);
   const handlers = new Map([
     ['GET /', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', indexHtml, 200)],
     ['GET /editor', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', editorPage(storage, bodyClass), 200)],
     ['GET /style.css', (_req, res) => sendStatic(res, 'text/css; charset=utf-8', styleCss, 200)],
-    ['GET /app.js', (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200)],
+    ['GET /app.js', (req, res) => (onAppJs ? onAppJs(req, res, () => sendAppJs(req, res)) : sendAppJs(req, res))],
     ['GET /favicon.ico', (_req, res) => sendStatic(res, 'image/x-icon', '', 204)],
     ['POST /__bridge', async (req, res) => {
       const msg = JSON.parse(await text(req));
@@ -176,6 +222,7 @@ function createHelpers(browser, sessionId, editor) {
 
 export async function mountDashboard(t, {
   routes, storage = new Map(), editor = false, bodyClass = '', allowedHttpStatuses = [],
+  loadTimeoutMs = 15_000, onServer, wrapSend, onAppJs,
 } = {}) {
   const requests = [];
   const errors = [];
@@ -197,53 +244,51 @@ export async function mountDashboard(t, {
 
   return withRollbacks(rollbacks, async () => {
     const browser = await getBrowser();
+    const send = wrapSend ? wrapSend(browser.send.bind(browser)) : browser.send.bind(browser);
     rollbacks.push(() => browser.waitReclaimed());
     const { server, port } = await startFixtureServer({
-      routes, storage, requests, bodyClass,
+      routes, storage, requests, bodyClass, onAppJs,
       onEditorStatus: (method, path, status) => {
         if (status >= 500 && !allowedStatuses.has(status)) {
           errors.push(`editor HTTP ${status}: ${method} ${path}`);
         }
       },
     });
-    rollbacks.push(async () => {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-    });
+    onServer?.(server);
+    rollbacks.push(() => closeServer(server));
 
-    const { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
-    rollbacks.push(() => browser.send('Target.disposeBrowserContext', { browserContextId }));
+    const { browserContextId } = await send('Target.createBrowserContext', { disposeOnDetach: true });
+    rollbacks.push(() => send('Target.disposeBrowserContext', { browserContextId }));
 
     if (!editor) {
-      await browser.send('Browser.grantPermissions', {
+      await send('Browser.grantPermissions', {
         permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
         origin: `http://127.0.0.1:${port}`,
         browserContextId,
       });
     }
 
-    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
-    rollbacks.push(() => browser.send('Target.closeTarget', { targetId }));
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank', browserContextId });
+    rollbacks.push(() => send('Target.closeTarget', { targetId }));
 
-    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-    let resolveLoaded;
-    const loaded = new Promise(resolve => { resolveLoaded = resolve; });
-    browser.subscribe(sessionId, createSessionMonitor(errors, allowedStatuses, () => resolveLoaded()));
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    const loadWaiter = createLoadWaiter(browser, loadTimeoutMs);
+    browser.subscribe(sessionId, createSessionMonitor(errors, allowedStatuses, loadWaiter.markLoaded));
     rollbacks.push(() => browser.unsubscribe(sessionId));
 
-    await browser.send('Runtime.enable', {}, sessionId);
-    await browser.send('Page.enable', {}, sessionId);
-    await browser.send('Network.enable', {}, sessionId);
+    await send('Runtime.enable', {}, sessionId);
+    await send('Page.enable', {}, sessionId);
+    await send('Network.enable', {}, sessionId);
 
     if (!editor && storage.size > 0) {
       const entries = JSON.stringify([...storage.entries()]);
-      await browser.send('Page.addScriptToEvaluateOnNewDocument', {
+      await send('Page.addScriptToEvaluateOnNewDocument', {
         source: `if (location.origin !== 'null') { for (const [k, v] of ${entries}) localStorage.setItem(k, v); }`,
       }, sessionId);
     }
 
-    await browser.send('Page.navigate', { url: `http://127.0.0.1:${port}${editor ? '/editor' : '/'}` }, sessionId);
-    await loaded;
+    await send('Page.navigate', { url: `http://127.0.0.1:${port}${editor ? '/editor' : '/'}` }, sessionId);
+    await loadWaiter.wait();
 
     const helpers = createHelpers(browser, sessionId, editor);
     await helpers.waitFor("document.getElementById('name')?.textContent !== 'Dashboard' || document.getElementById('error')?.hidden === false");

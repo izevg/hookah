@@ -470,7 +470,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
     return {
-      workspaceId: w.id, name: w.name, branch: w.branch, path: w.path,
+      workspaceId: w.id, hostId: w.hostId, name: w.name, branch: w.branch, path: w.path,
       hostLabel: w.hostLabel ?? (w.wslDistro !== null ? `WSL: ${w.wslDistro}` : null),
       running: running.has(w.id), statusError, checkError: checkErrors.get(w.id) ?? null,
       ...summarize(rows),

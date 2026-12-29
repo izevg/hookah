@@ -18,11 +18,12 @@ pub(super) struct Span<'a> {
     pub(super) end: usize,
     pub(super) name: &'a str,
     pub(super) params: u32,
+    pub(super) try_body: bool,
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
     let tokens = &lexed.tokens;
-    let mut spans = functions(tokens, language, pairs);
+    let (mut spans, fn_incomplete) = functions(tokens, language, pairs);
     spans.sort_by_key(|span| span.start);
     let php_arms = if language == Language::Php {
         php::match_arms(tokens, pairs, &spans)
@@ -30,7 +31,10 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         Vec::new()
     };
     let mut spans = spans.into_iter().peekable();
-    let mut result = Structure::default();
+    let mut result = Structure {
+        incomplete: fn_incomplete,
+        ..Structure::default()
+    };
     let mut active: Vec<Active> = Vec::new();
     let mut controls = Vec::new();
     let mut braces = Vec::new();
@@ -84,7 +88,11 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                 });
                 result.add_profile();
                 depths.push(0usize);
-                if is(tokens, span.body, "{")
+                if span.try_body && is(tokens, span.body, "{") {
+                    brace_controls[span.body] = Some(Control::Try);
+                }
+                if !span.try_body
+                    && is(tokens, span.body, "{")
                     && !crosses_cut(lexed, span.body, span.end)
                     && let Some(site) =
                         placeholders::sole_body(&tokens[span.body + 1..span.end], language)
@@ -97,10 +105,10 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                 });
             }
         }
-        if token.literal() {
+        if token.literal() || token.directive {
             continue;
         }
-        if matches!(token.text, "{" | "${") {
+        if matches!(token.spelling(), "{" | "${") {
             braces.push(index);
         }
         let current_brace = braces.last().copied();
@@ -108,11 +116,11 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         if token.is("}") {
             braces.pop();
         }
-        let keyword = keyword(token.text, language);
+        let keyword = keyword(token.spelling(), language);
         let kind = control(&keyword, language);
         let member = index
             .checked_sub(1)
-            .is_some_and(|prior| member_access(tokens[prior].text, language));
+            .is_some_and(|prior| member_access(tokens[prior].spelling(), language));
         let arm =
             language == Language::Rust && token.is("=>") && current_control == Some(Control::Match);
         if arm && empty_err_arm(tokens, pairs, index) {
@@ -313,11 +321,26 @@ fn control_body(
             }
             body
         }
+        (Language::Cpp, Control::Conditional) if is(tokens, next, "consteval") => {
+            let body = next + 1;
+            return is(tokens, body, "{")
+                .then_some(body)
+                .and_then(|b| Some((b, pairs.partner(b)?)));
+        }
+        (Language::Cpp, Control::Conditional)
+            if (is(tokens, next, "!") || is(tokens, next, "not"))
+                && is(tokens, next + 1, "consteval") =>
+        {
+            let body = next + 2;
+            return is(tokens, body, "{")
+                .then_some(body)
+                .and_then(|b| Some((b, pairs.partner(b)?)));
+        }
         (_, Control::Conditional | Control::Loop | Control::Match) => {
             let head = if is(tokens, next, "await")
                 || (language == Language::Cpp
                     && kind == Control::Conditional
-                    && (is(tokens, next, "constexpr") || is(tokens, next, "consteval")))
+                    && is(tokens, next, "constexpr"))
             {
                 next + 1
             } else {
@@ -379,7 +402,7 @@ fn unbraced_line_continues(
     language: Language,
 ) -> bool {
     let close = end - 1;
-    let prev = tokens[close];
+    let prev = &tokens[close];
     if language == Language::Java || continues_after_close(tokens, pairs, close, language) {
         return true;
     }
@@ -387,42 +410,43 @@ fn unbraced_line_continues(
     if is_restricted_break(prev, after_member_access) {
         return false;
     }
-    let next = tokens[end];
-    (!prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)))
-        || (!next.literal() && is_infix_continuation(next.text))
+    let next = &tokens[end];
+    (!prev.literal()
+        && (is_infix_continuation(prev.spelling()) || is_prefix_continuation(prev.spelling())))
+        || (!next.literal() && is_infix_continuation(next.spelling()))
         || postfix_line_continues(prev, next, after_member_access, language)
 }
 
 fn is_member_property(tokens: &[Token<'_>], index: usize, language: Language) -> bool {
     index.checked_sub(1).is_some_and(|prior| {
-        member_access(tokens[prior].text, language)
+        member_access(tokens[prior].spelling(), language)
             || (language == Language::Node
                 && tokens[prior].is("#")
                 && prior
                     .checked_sub(1)
-                    .is_some_and(|before| member_access(tokens[before].text, language)))
+                    .is_some_and(|before| member_access(tokens[before].spelling(), language)))
     })
 }
 
 fn postfix_line_continues(
-    prev: Token<'_>,
-    next: Token<'_>,
+    prev: &Token<'_>,
+    next: &Token<'_>,
     after_member_access: bool,
     language: Language,
 ) -> bool {
     let callee = prev.ident()
         || prev.literal()
-        || (after_member_access && word(&prev))
-        || matches!(prev.text, ")" | "]" | "this" | "super");
-    let opener = (!next.literal() && matches!(next.text, "(" | "["))
+        || (after_member_access && word(prev))
+        || matches!(prev.spelling(), ")" | "]" | "this" | "super");
+    let opener = (!next.literal() && matches!(next.spelling(), "(" | "["))
         || (language == Language::Node && next.literal() && next.text.starts_with('`'));
     callee && opener
 }
 
-fn is_restricted_break(prev: Token<'_>, after_member_access: bool) -> bool {
+fn is_restricted_break(prev: &Token<'_>, after_member_access: bool) -> bool {
     !prev.literal()
         && !after_member_access
-        && matches!(prev.text, "return" | "throw" | "break" | "continue")
+        && matches!(prev.spelling(), "return" | "throw" | "break" | "continue")
 }
 
 fn continues_after_close(
@@ -440,7 +464,7 @@ fn continues_after_close(
     is(tokens, close, ")")
         && open.checked_sub(1).is_some_and(|kw| {
             matches!(
-                keyword(tokens[kw].text, language).as_ref(),
+                keyword(tokens[kw].spelling(), language).as_ref(),
                 "if" | "for" | "while" | "elseif" | "foreach"
             )
         })
@@ -471,9 +495,9 @@ fn keyword(text: &str, language: Language) -> Cow<'_, str> {
 }
 
 fn keyword_eq(token: &Token<'_>, word: &str, language: Language) -> bool {
+    let text = token.spelling();
     !token.literal()
-        && (token.text == word
-            || (language == Language::Php && token.text.eq_ignore_ascii_case(word)))
+        && (text == word || (language == Language::Php && text.eq_ignore_ascii_case(word)))
 }
 
 fn member_access(text: &str, language: Language) -> bool {
@@ -485,8 +509,8 @@ fn member_access(text: &str, language: Language) -> bool {
 }
 
 fn decision(tokens: &[Token<'_>], at: usize, text: &str, language: Language, arm: bool) -> bool {
-    let previous = at.checked_sub(1).map(|prior| tokens[prior]);
-    if previous.is_some_and(|token| member_access(token.text, language)) && text != "?" {
+    let previous = at.checked_sub(1).map(|prior| &tokens[prior]);
+    if previous.is_some_and(|token| member_access(token.spelling(), language)) && text != "?" {
         return false;
     }
     match language {
@@ -570,31 +594,27 @@ fn empty_err_arm(tokens: &[Token<'_>], pairs: &Delimiters, arrow: usize) -> bool
     pattern && body
 }
 
-fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -> Vec<Span<'a>> {
+fn functions<'a>(
+    tokens: &'a [Token<'_>],
+    language: Language,
+    pairs: &Delimiters,
+) -> (Vec<Span<'a>>, bool) {
     let mut found = Vec::new();
+    let mut incomplete = false;
     let ends = expression_ends(tokens, language, pairs);
     // Only switch braces track whether an arm is waiting for its separator.
     let mut java_switch = Vec::new();
     let mut java_pending_switch = None;
     let mut type_alias_end = 0;
-    let mut cpp_directive_line: Option<u32> = None;
+    let mut cpp_header_tails: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        if language == Language::Cpp {
-            if cpp_directive_line.is_some_and(|line| token.line != line) {
-                cpp_directive_line = None;
-            }
-            if !token.literal() && token.text == "#" {
-                cpp_directive_line = Some(token.line);
-                continue;
-            }
-            if cpp_directive_line.is_some() {
-                continue;
-            }
-        }
-        if token.literal() {
+        if token.literal() || token.directive {
             continue;
         }
-        let text = token.text;
+        let text = token.spelling();
+        if language == Language::Cpp {
+            cpp_header_tails.retain(|range| index < range.end);
+        }
         if language == Language::Node {
             if index < type_alias_end {
                 continue;
@@ -651,8 +671,20 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
             (Language::Node, "=>") | (Language::Java, "->") => {
                 arrow(tokens, pairs, &ends, index, language)
             }
-            (Language::Node | Language::Java | Language::Cpp, "(") => {
-                method(tokens, pairs, index, language)
+            (Language::Node | Language::Java, "(") => {
+                method(tokens, pairs, index, language, &mut incomplete)
+            }
+            (Language::Cpp, "(")
+                if !cpp_header_tails.iter().any(|range| range.contains(&index)) =>
+            {
+                let matched = method(tokens, pairs, index, language, &mut incomplete);
+                if let Some(ref span) = matched
+                    && let Some(close) = pairs.partner(index)
+                    && span.body > close + 1
+                {
+                    cpp_header_tails.push((close + 1)..span.body);
+                }
+                matched
             }
             _ => None,
         };
@@ -660,17 +692,17 @@ fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -
             found.push(function);
         }
     }
-    found
+    (found, incomplete)
 }
 
 fn expression_ends(tokens: &[Token<'_>], language: Language, pairs: &Delimiters) -> Vec<usize> {
     let mut ends = vec![tokens.len(); tokens.len() + 1];
     for index in (0..tokens.len()).rev() {
-        let token = tokens[index];
+        let token = &tokens[index];
         let next_index = pairs.after_group(index);
         let asi = language == Language::Node
             && tokens.get(next_index).is_some_and(|next| {
-                let previous = tokens[next_index - 1];
+                let previous = &tokens[next_index - 1];
                 next.line > previous.end_line
                     && (next.ident()
                         || matches!(
@@ -701,8 +733,15 @@ fn expression_prefix(tokens: &[Token<'_>], index: usize) -> bool {
         )
 }
 
-fn rust_function<'a>(tokens: &[Token<'a>], pairs: &Delimiters, start: usize) -> Option<Span<'a>> {
-    let name = tokens.get(start + 1).filter(|token| word(token))?.text;
+fn rust_function<'a>(
+    tokens: &'a [Token<'_>],
+    pairs: &Delimiters,
+    start: usize,
+) -> Option<Span<'a>> {
+    let name = tokens
+        .get(start + 1)
+        .filter(|token| word(token))?
+        .spelling();
     let mut open = start + 2;
     if is(tokens, open, "<") {
         open = angle_end(tokens, pairs, open)?;
@@ -718,11 +757,12 @@ fn rust_function<'a>(tokens: &[Token<'a>], pairs: &Delimiters, start: usize) -> 
         end: pairs.partner(body)?,
         name,
         params: parameter_count(tokens, pairs, open + 1, close, Language::Rust),
+        try_body: false,
     })
 }
 
 fn rust_closure<'a>(
-    tokens: &[Token<'a>],
+    tokens: &'a [Token<'_>],
     pairs: &Delimiters,
     ends: &[usize],
     start: usize,
@@ -763,19 +803,21 @@ fn rust_closure<'a>(
         end,
         name: assigned_name(tokens, start),
         params,
+        try_body: false,
     })
 }
 
 fn method<'a>(
-    tokens: &[Token<'a>],
+    tokens: &'a [Token<'_>],
     pairs: &Delimiters,
     open: usize,
     language: Language,
+    incomplete: &mut bool,
 ) -> Option<Span<'a>> {
     let close = pairs.partner(open)?;
     let start = method_start(tokens, open)?;
     let name_token = tokens.get(start)?;
-    let name = name_token.text;
+    let name = name_token.spelling();
     let prev = start.checked_sub(1).and_then(|i| tokens.get(i));
     let function_keyword = prev.is_some_and(|token| token.is("function"))
         || (prev.is_some_and(|token| token.is("*"))
@@ -784,90 +826,54 @@ fn method<'a>(
                 .is_some_and(|prior| is(tokens, prior, "function")));
     let anonymous =
         name == "function" || (name == "*" && prev.is_some_and(|token| token.is("function")));
-    if !anonymous
-        && (!word(name_token)
-            || matches!(
-                name,
-                "if" | "while"
-                    | "for"
-                    | "switch"
-                    | "catch"
-                    | "with"
-                    | "try"
-                    | "synchronized"
-                    | "do"
-                    | "return"
-                    | "new"
-                    | "await"
-                    | "super"
-                    | "delete"
-                    | "sizeof"
-                    | "alignof"
-                    | "decltype"
-                    | "typeid"
-                    | "static_assert"
-                    | "noexcept"
-                    | "requires"
-                    | "throw"
-                    | "else"
-                    | "co_return"
-                    | "co_yield"
-                    | "co_await"
-                    | "constexpr"
-                    | "consteval"
-            ))
-    {
+    if !anonymous && (!word(name_token) || is_disallowed_method_name(name, language)) {
         return None;
     }
     if !function_keyword
         && !anonymous
-        && prev.is_some_and(|t| {
-            matches!(
-                t.text,
-                "." | "?."
-                    | "->"
-                    | "->*"
-                    | ".*"
-                    | "new"
-                    | "delete"
-                    | "@"
-                    | "="
-                    | "return"
-                    | "throw"
-                    | "=>"
-                    | "extends"
-                    | "record"
-                    | ","
-                    | "("
-                    | "?"
-                    | "&&"
-                    | "||"
-            )
-        })
+        && prev.is_some_and(|t| is_disallowed_method_prev(t.spelling(), language))
     {
         return None;
     }
     let body = close + 1;
-    let end_of_header = if language == Language::Cpp {
-        cpp_body_after_params(tokens, pairs, body)
+    let (end_of_header, try_body) = if language == Language::Cpp {
+        match cpp_body_after_params(tokens, pairs, body) {
+            CppBodyOutcome::Found { body, try_body } => (body, try_body),
+            CppBodyOutcome::Incomplete => {
+                *incomplete = true;
+                return None;
+            }
+            CppBodyOutcome::NotFunction => return None,
+        }
     } else {
-        match tokens.get(body)?.text {
+        let header_end = match tokens.get(body)?.spelling() {
             "{" => Some(body),
             "throws" if language == Language::Java => body_after_type(tokens, pairs, body),
             ":" if language == Language::Node => body_after_type(tokens, pairs, body),
             _ => None,
-        }
-    }?;
+        }?;
+        (header_end, false)
+    };
     if language == Language::Node && is(tokens, end_of_header + 1, "=>") {
         return None;
     }
-    let end = pairs.partner(end_of_header)?;
+    let mut end = pairs.partner(end_of_header)?;
+    if try_body {
+        while tokens.get(end + 1).is_some_and(|t| t.is("catch")) {
+            let Some((_, catch_end)) =
+                control_body(tokens, pairs, end + 1, Control::Catch, language)
+            else {
+                break;
+            };
+            end = catch_end;
+        }
+    }
     if language != Language::Cpp
         && !function_keyword
         && !anonymous
         && body == end_of_header
         && tokens[body].line > tokens[close].line
-        && prev.is_none_or(|t| matches!(t.text, ";" | "}" | "{" | ")"))
+        && prev.is_none_or(|t| matches!(t.spelling(), ";" | "}" | "{" | ")"))
     {
         return None;
     }
@@ -883,7 +889,55 @@ fn method<'a>(
         end,
         name,
         params: parameter_count(tokens, pairs, open + 1, close, language),
+        try_body,
     })
+}
+
+fn is_disallowed_method_name(name: &str, language: Language) -> bool {
+    matches!(
+        name,
+        "if" | "while"
+            | "for"
+            | "switch"
+            | "catch"
+            | "with"
+            | "try"
+            | "synchronized"
+            | "do"
+            | "return"
+            | "new"
+            | "await"
+            | "super"
+    ) || (language == Language::Cpp
+        && matches!(
+            name,
+            "delete"
+                | "sizeof"
+                | "alignof"
+                | "decltype"
+                | "typeid"
+                | "static_assert"
+                | "noexcept"
+                | "requires"
+                | "throw"
+                | "else"
+                | "co_return"
+                | "co_yield"
+                | "co_await"
+                | "constexpr"
+                | "consteval"
+        ))
+}
+
+fn is_disallowed_method_prev(prev: &str, language: Language) -> bool {
+    matches!(
+        prev,
+        "." | "?." | "new" | "@" | "=" | "return" | "=>" | "extends" | "record"
+    ) || (language == Language::Cpp
+        && matches!(
+            prev,
+            "->" | "->*" | ".*" | "delete" | "throw" | "," | "(" | "?" | "&&" | "||"
+        ))
 }
 
 fn method_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
@@ -921,25 +975,81 @@ enum CppTail {
     InitList,
 }
 
-fn cpp_body_after_params(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> Option<usize> {
+enum CppBodyOutcome {
+    Found { body: usize, try_body: bool },
+    Incomplete,
+    NotFunction,
+}
+
+fn cpp_body_after_params(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    mut at: usize,
+) -> CppBodyOutcome {
     let mut state = CppTail::Qualifiers;
+    let mut expect_requires_body = false;
+    let mut saw_try = false;
     while let Some(token) = tokens.get(at) {
-        if !token.literal() && token.text == "{" {
+        if token.directive {
+            at += 1;
+            continue;
+        }
+        if !token.literal() && token.spelling() == "{" {
+            if state == CppTail::Requires && expect_requires_body {
+                let Some(close) = pairs.partner(at) else {
+                    return CppBodyOutcome::Incomplete;
+                };
+                at = close + 1;
+                expect_requires_body = false;
+                continue;
+            }
             if state == CppTail::InitList {
-                let close = pairs.partner(at)?;
+                let Some(close) = pairs.partner(at) else {
+                    return CppBodyOutcome::Incomplete;
+                };
                 if is(tokens, close + 1, ",") {
                     at = close + 2;
                     continue;
                 }
                 if is(tokens, close + 1, "{") {
-                    return Some(close + 1);
+                    return CppBodyOutcome::Found {
+                        body: close + 1,
+                        try_body: saw_try,
+                    };
                 }
             }
-            return Some(at);
+            return CppBodyOutcome::Found {
+                body: at,
+                try_body: saw_try,
+            };
         }
-        at = cpp_tail_step(tokens, pairs, at, &mut state)?;
+        if expect_requires_body {
+            if !token.literal() && token.spelling() == "(" {
+                let Some(close) = pairs.partner(at) else {
+                    return CppBodyOutcome::Incomplete;
+                };
+                at = close + 1;
+                continue;
+            }
+            return CppBodyOutcome::Incomplete;
+        }
+        let Some(next) = cpp_tail_step(
+            tokens,
+            pairs,
+            at,
+            &mut state,
+            &mut expect_requires_body,
+            &mut saw_try,
+        ) else {
+            return CppBodyOutcome::NotFunction;
+        };
+        at = next;
     }
-    None
+    if expect_requires_body {
+        CppBodyOutcome::Incomplete
+    } else {
+        CppBodyOutcome::NotFunction
+    }
 }
 
 fn cpp_tail_step(
@@ -947,12 +1057,14 @@ fn cpp_tail_step(
     pairs: &Delimiters,
     at: usize,
     state: &mut CppTail,
+    expect_requires_body: &mut bool,
+    saw_try: &mut bool,
 ) -> Option<usize> {
-    let token = tokens[at];
+    let token = &tokens[at];
     if token.literal() {
         return matches!(state, CppTail::InitList | CppTail::Requires).then_some(at + 1);
     }
-    match token.text {
+    match token.spelling() {
         ";" | "}" | ")" | "]" | "=" => None,
         ":" if *state != CppTail::TrailingReturn => {
             *state = CppTail::InitList;
@@ -963,7 +1075,16 @@ fn cpp_tail_step(
             Some(at + 1)
         }
         "requires" => {
-            *state = CppTail::Requires;
+            if *state == CppTail::Requires {
+                *expect_requires_body = true;
+            } else {
+                *state = CppTail::Requires;
+            }
+            Some(at + 1)
+        }
+        "try" if *state != CppTail::InitList => {
+            *saw_try = true;
+            *state = CppTail::Qualifiers;
             Some(at + 1)
         }
         "noexcept" | "throw" | "__attribute__" => Some(if is(tokens, at + 1, "(") {
@@ -989,14 +1110,14 @@ fn cpp_tail_paren(
         || (state == CppTail::TrailingReturn
             && at
                 .checked_sub(1)
-                .is_some_and(|prev| matches!(tokens[prev].text, "decltype" | "typeof")));
+                .is_some_and(|prev| matches!(tokens[prev].spelling(), "decltype" | "typeof")));
     allowed.then(|| pairs.after_group(at))
 }
 
 fn is_cpp_qualifier(text: &str) -> bool {
     matches!(
         text,
-        "const" | "volatile" | "override" | "final" | "mutable" | "&" | "&&" | "try"
+        "const" | "volatile" | "override" | "final" | "mutable" | "&" | "&&"
     )
 }
 
@@ -1032,7 +1153,7 @@ fn body_after_type(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> O
 }
 
 fn arrow<'a>(
-    tokens: &[Token<'a>],
+    tokens: &'a [Token<'_>],
     pairs: &Delimiters,
     ends: &[usize],
     at: usize,
@@ -1076,6 +1197,7 @@ fn arrow<'a>(
         end,
         name: assigned_name(tokens, start),
         params,
+        try_body: false,
     })
 }
 
@@ -1093,13 +1215,13 @@ fn body_end(
     }
 }
 
-fn assigned_name<'a>(tokens: &[Token<'a>], start: usize) -> &'a str {
+fn assigned_name<'a>(tokens: &'a [Token<'_>], start: usize) -> &'a str {
     let at = tokens[..start]
         .iter()
-        .rposition(|token| !matches!(token.text, "async" | "move"))
+        .rposition(|token| !matches!(token.spelling(), "async" | "move"))
         .map_or(0, |prior| prior + 1);
-    if at >= 2 && matches!(tokens[at - 1].text, "=" | ":") && word(&tokens[at - 2]) {
-        tokens[at - 2].text
+    if at >= 2 && matches!(tokens[at - 1].spelling(), "=" | ":") && word(&tokens[at - 2]) {
+        tokens[at - 2].spelling()
     } else {
         ""
     }
@@ -1108,7 +1230,7 @@ fn assigned_name<'a>(tokens: &[Token<'a>], start: usize) -> &'a str {
 fn word(token: &Token<'_>) -> bool {
     !token.literal()
         && token
-            .text
+            .spelling()
             .chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))

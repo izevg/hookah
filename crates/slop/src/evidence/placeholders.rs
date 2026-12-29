@@ -1,4 +1,4 @@
-use crate::evidence::review::{call, trim_semicolons, word};
+use crate::evidence::review::{brace_init, call, trim_semicolons, word};
 use crate::evidence::{PlaceholderKind, PlaceholderSite};
 use crate::lexer::{Language, Token};
 use crate::structure::{Delimiters, is};
@@ -23,7 +23,7 @@ pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<Plac
             PlaceholderKind::UnsupportedOperation
         }
         Language::Cpp if head.is("throw") => {
-            let (callee, _) = call(expression)?;
+            let (callee, _) = call(expression).or_else(|| brace_init(expression))?;
             if !matches!(callee, [name] if name.is("UnsupportedOperationException"))
                 && !matches!(
                     callee,
@@ -109,7 +109,7 @@ fn standard_spelling(tokens: &[Token<'_>], at: usize) -> bool {
     prior.checked_sub(1).is_some_and(|prefix| {
         matches!(tokens[prefix].text, "std" | "core")
             && prefix.checked_sub(2).is_none_or(|before| {
-                let root = tokens[before];
+                let root = &tokens[before];
                 let path = root.ident() || matches!(root.text, "crate" | "self" | "super" | "Self");
                 !path || !is(tokens, before + 1, "::")
             })

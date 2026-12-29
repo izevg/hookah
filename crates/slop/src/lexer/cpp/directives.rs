@@ -1,5 +1,7 @@
 //! Preprocessor directive scanner for C/C++ with backslash line continuations.
 
+use std::borrow::Cow;
+
 use super::super::{Language, Scanner, TokenClass, symbol_class, word_class};
 use super::{
     comment, cpp_symbol, line_splice_len, line_splice_len_bytes, literals, scan_spliced_word,
@@ -8,7 +10,8 @@ use super::{
 /// Scans one preprocessor directive beginning at `#`, continuing across `\` + newline splices
 /// until an unescaped newline or EOF.
 pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
-    scanner.token(1, symbol_class("#"));
+    let start_tok = scanner.lexed.tokens.len();
+    scanner.token_with_logical(1, symbol_class("#"), None, true);
     let mut expect_directive_name = true;
     let mut expect_header_name = false;
 
@@ -16,7 +19,7 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
         let input = scanner.rest();
         if byte == b'\n' {
             scanner.advance(1);
-            return;
+            break;
         }
         if matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
             scanner.advance(1);
@@ -34,7 +37,7 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
         if expect_header_name && byte == b'<' {
             let (len, closed) = scan_angle_header(input);
             scanner.lexed.incomplete |= !closed;
-            scanner.token(len, TokenClass::LITERAL);
+            scanner.token_with_logical(len, TokenClass::LITERAL, None, true);
             expect_header_name = false;
             continue;
         }
@@ -46,26 +49,36 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
         }
         debug_assert!(scanner.rest().len() < input.len());
     }
+    let end_tok = scanner.lexed.tokens.len();
+    if end_tok > start_tok {
+        scanner.lexed.directive_ranges.push(start_tok..end_tok);
+    }
 }
 
 fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> bool {
     if let Some((end, closed)) = literals::scan_literal(input) {
         scanner.lexed.incomplete |= !closed;
-        scanner.token(end, TokenClass::LITERAL);
+        scanner.token_with_logical(end, TokenClass::LITERAL, None, true);
         return false;
     }
     if byte.is_ascii_digit()
         || (byte == b'.' && input.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
     {
-        scanner.token(literals::number_len(input), TokenClass::LITERAL);
+        scanner.token_with_logical(literals::number_len(input), TokenClass::LITERAL, None, true);
         return false;
     }
     if let Some((physical_len, logical)) = scan_spliced_word(input) {
-        scanner.token(physical_len, word_class(Language::Cpp, &logical));
-        return matches!(logical.as_str(), "include" | "include_next");
+        let is_inc = matches!(logical.as_ref(), "include" | "include_next");
+        let class = word_class(Language::Cpp, &logical);
+        let owned = match logical {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        scanner.token_with_logical(physical_len, class, owned, true);
+        return is_inc;
     }
     let text = cpp_symbol(input);
-    scanner.token(text.len(), symbol_class(text));
+    scanner.token_with_logical(text.len(), symbol_class(text), None, true);
     false
 }
 

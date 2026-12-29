@@ -4,6 +4,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::slop::warning;
 
 use super::lexer::{Language, Lexed, Token};
+use crate::evidence::{CppNolintKind, cpp_comment_nolints, cpp_pragma_sites};
 
 pub(super) fn findings(
     path: &Path,
@@ -17,6 +18,19 @@ pub(super) fn findings(
         .iter()
         .filter(|comment| !comment.doc || language == Language::Php)
     {
+        if language == Language::Cpp {
+            for found in cpp_comment_nolints(comment) {
+                if found.kind != CppNolintKind::End {
+                    findings.push(warning(
+                        path,
+                        found.line,
+                        "slop/escape-hatch",
+                        "Suppresses clang-tidy checking",
+                    ));
+                }
+            }
+            continue;
+        }
         let body = comment.text.trim_start_matches(['/', '#']);
         for (line, text) in body.lines().enumerate() {
             let text = text.trim().trim_start_matches('*').trim_start();
@@ -24,7 +38,6 @@ pub(super) fn findings(
                 Language::Node => node_directive(text),
                 Language::Php => php_directive(text),
                 Language::Python if python_directive(text) => Some("Python check suppression"),
-                Language::Cpp => cpp_directive(text),
                 _ => None,
             };
             if let Some(reason) = reason {
@@ -102,26 +115,17 @@ pub(super) fn findings(
                 ));
             }
         }
-        Language::Cpp => cpp_pragmas(path, tokens, &mut findings),
+        Language::Cpp => cpp_pragmas(path, lexed, &mut findings),
         _ => {}
     }
     findings
 }
 
-fn cpp_pragmas(path: &Path, tokens: &[Token<'_>], findings: &mut Vec<Finding>) {
-    for group in tokens.windows(6).filter(|group| {
-        let line = group[0].line;
-        group.iter().all(|t| t.line == line)
-            && group[0].is("#")
-            && group[1].is("pragma")
-            && matches!(group[2].text, "clang" | "GCC")
-            && group[3].is("diagnostic")
-            && group[4].is("ignored")
-            && group[5].literal()
-    }) {
+fn cpp_pragmas(path: &Path, lexed: &Lexed<'_>, findings: &mut Vec<Finding>) {
+    for site in cpp_pragma_sites(lexed) {
         findings.push(warning(
             path,
-            group[0].line,
+            site.line,
             "slop/escape-hatch",
             "Suppresses C/C++ compiler diagnostics",
         ));
@@ -134,17 +138,6 @@ fn directive<'a>(text: &'a str, name: &str) -> Option<&'a str> {
             .first()
             .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
     })
-}
-
-fn cpp_directive(text: &str) -> Option<&'static str> {
-    if ["NOLINTNEXTLINE", "NOLINTBEGIN", "NOLINT"]
-        .iter()
-        .any(|name| directive(text, name).is_some())
-    {
-        Some("Suppresses clang-tidy checking")
-    } else {
-        None
-    }
 }
 
 fn node_directive(text: &str) -> Option<&'static str> {

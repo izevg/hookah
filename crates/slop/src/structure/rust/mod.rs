@@ -64,8 +64,8 @@ fn end_address(text: &str) -> usize {
 }
 
 fn including_comments(lexed: &Lexed<'_>, range: &Range<usize>) -> Range<usize> {
-    let first = lexed.tokens[range.start];
-    let last = lexed.tokens[range.end - 1];
+    let first = &lexed.tokens[range.start];
+    let last = &lexed.tokens[range.end - 1];
     let mut start = address(first.text);
     let mut end = end_address(last.text);
     let mut line = first.line;
@@ -281,7 +281,7 @@ fn scope_item_start(tokens: &[Token<'_>], pairs: &Delimiters, open: usize) -> Op
     let mut angles = 0_usize;
     let mut item = None;
     while let Some(prior) = at.checked_sub(1) {
-        let token = tokens[prior];
+        let token = &tokens[prior];
         if token.literal() {
             at = prior;
             continue;
@@ -320,7 +320,7 @@ fn scope_item_start(tokens: &[Token<'_>], pairs: &Delimiters, open: usize) -> Op
     let mut start = item?;
 
     while let Some(prior) = start.checked_sub(1) {
-        let token = tokens[prior];
+        let token = &tokens[prior];
         let next = if token.literal()
             && let Some(head) = prior
                 .checked_sub(1)

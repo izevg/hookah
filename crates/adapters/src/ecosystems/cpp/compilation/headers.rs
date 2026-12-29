@@ -877,13 +877,19 @@ fn allocate_probe_depfile(project_root: &Path) -> Option<TempDepfileGuard> {
 }
 
 fn inject_depfile_flags(dep_args: Vec<String>, depfile: &Path) -> Vec<String> {
-    let mut out = Vec::with_capacity(dep_args.len() + 8);
+    let mut out = Vec::with_capacity(dep_args.len() + 9);
     let mut inserted = false;
     for arg in dep_args {
+        if !inserted && arg == "-w" {
+            // Strip `-w` during discovery probes so `-Wgnu-line-marker` is never silenced by
+            // command-line warning suppression.
+            continue;
+        }
         let is_h = !inserted && arg == "-H";
         out.push(arg);
         if is_h {
             out.push("-dI".into());
+            out.push("-fshow-skipped-includes".into());
             out.push("-MD".into());
             out.push("-MF".into());
             out.push(depfile.to_string_lossy().into_owned());
@@ -929,10 +935,10 @@ fn run_compiler_dep_probe(
     let Ok(output) = run_result else {
         return CompilerDepProbe::Inconclusive;
     };
-    if output.timed_out || output.output_incomplete {
-        return CompilerDepProbe::Inconclusive;
-    }
-    if stderr_has_gnu_line_marker_warning(&output.stderr) {
+    if output.timed_out
+        || output.output_incomplete
+        || stderr_has_gnu_line_marker_warning(&output.stderr)
+    {
         return CompilerDepProbe::Inconclusive;
     }
     let opened_keys = fs::read_to_string(&depfile_guard.0)
@@ -941,78 +947,97 @@ fn run_compiler_dep_probe(
     if output.exit_code == Some(0) && opened_keys.is_none() {
         return CompilerDepProbe::Inconclusive;
     }
-
     let di_parsed = parse_di_entered_paths(&output.stdout);
     if di_parsed.has_conflict {
         return CompilerDepProbe::Inconclusive;
     }
-    let trace_paths = parse_include_trace_paths(&output.stderr);
-    let mut trace_by_key: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    for raw in trace_paths {
-        let joined = join_entry_path(&entry.directory, &raw);
-        let Ok(canon) = dunce::canonicalize(&joined) else {
-            return CompilerDepProbe::Inconclusive;
-        };
-        let key = canonical_key_from_canonical(canon);
-        let spellings = trace_by_key.entry(key).or_default();
-        if !spellings.contains(&raw) {
-            spellings.push(raw);
-        }
-    }
-
-    let mut deps: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-    let mut inconclusive: BTreeSet<PathBuf> = BTreeSet::new();
-
-    for entered in di_parsed.entered {
-        // Resolve symlinks and `..` segments using real filesystem semantics BEFORE any lexical
-        // collapse so `link/../include/a.hpp` credits the symlink's real parent.
-        let joined = join_entry_path(&entry.directory, &entered.path);
-        let Ok(canon) = dunce::canonicalize(&joined) else {
-            return CompilerDepProbe::Inconclusive;
-        };
-        let key = canonical_key_from_canonical(canon);
-        if let Some(ref opened) = opened_keys
-            && !opened.contains(&key)
-        {
-            // A genuinely entered include missing from the validated depfile proves inconsistent
-            // dependency evidence and must never silently turn an inclusion into an exclusion.
-            return CompilerDepProbe::Inconclusive;
-        }
-        if !entered.from_command_line
-            && output.exit_code == Some(0)
-            && !trace_by_key.contains_key(&key)
-        {
-            // A non-forced `-dI` enter event that never appeared in Clang's `-H` trace lacks
-            // consistent provenance and must not certify inclusion.
-            inconclusive.insert(key);
-            continue;
-        }
-        let spellings = deps.entry(key).or_default();
-        if !spellings.contains(&entered.path) {
-            spellings.push(entered.path);
-        }
-    }
-
-    for (key, raw_list) in trace_by_key {
-        if let Some(spellings) = deps.get_mut(&key) {
-            for raw in raw_list {
-                if !spellings.contains(&raw) {
-                    spellings.push(raw);
-                }
-            }
-        } else {
-            // Any `-H` trace entry not backed by a verified `-dI` + `-MD` inclusion must be
-            // treated as inconclusive for that key regardless of whether the depfile contained it,
-            // so a truncated depfile or failed directive decode never becomes a silent exclusion.
-            inconclusive.insert(key);
-        }
-    }
-
     if output.exit_code == Some(0) {
-        CompilerDepProbe::Complete { deps, inconclusive }
+        reconcile_complete_probe(entry, &di_parsed, &output.stderr, opened_keys.as_ref())
     } else {
-        CompilerDepProbe::Partial(deps)
+        reconcile_partial_probe(entry, &di_parsed, opened_keys.as_ref())
     }
+}
+
+fn canonicalize_probe_path(directory: &Path, raw: &str) -> Option<PathBuf> {
+    let joined = join_entry_path(directory, raw);
+    dunce::canonicalize(&joined)
+        .ok()
+        .map(canonical_key_from_canonical)
+}
+
+fn record_spelling(deps: &mut BTreeMap<PathBuf, Vec<String>>, key: PathBuf, raw: String) {
+    let spellings = deps.entry(key).or_default();
+    if !spellings.contains(&raw) {
+        spellings.push(raw);
+    }
+}
+
+fn reconcile_complete_probe(
+    entry: &CompileEntry,
+    di_parsed: &DiParseResult,
+    stderr: &str,
+    opened_keys: Option<&BTreeSet<PathBuf>>,
+) -> CompilerDepProbe {
+    let h_entries = parse_include_trace_entries(stderr);
+    if h_entries.len() != di_parsed.source_events.len() {
+        return CompilerDepProbe::Inconclusive;
+    }
+    let mut deps: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for cmd_path in &di_parsed.cmd_entered {
+        let Some(key) = canonicalize_probe_path(&entry.directory, cmd_path) else {
+            return CompilerDepProbe::Inconclusive;
+        };
+        if opened_keys.is_some_and(|opened| !opened.contains(&key)) {
+            return CompilerDepProbe::Inconclusive;
+        }
+        record_spelling(&mut deps, key, cmd_path.clone());
+    }
+    for (event, (h_depth, h_path)) in di_parsed.source_events.iter().zip(h_entries) {
+        if h_depth != event.depth {
+            return CompilerDepProbe::Inconclusive;
+        }
+        let Some(h_key) = canonicalize_probe_path(&entry.directory, &h_path) else {
+            return CompilerDepProbe::Inconclusive;
+        };
+        if let Some(ref di_path) = event.entered_path {
+            let Some(di_key) = canonicalize_probe_path(&entry.directory, di_path) else {
+                return CompilerDepProbe::Inconclusive;
+            };
+            if di_key != h_key || opened_keys.is_some_and(|opened| !opened.contains(&di_key)) {
+                return CompilerDepProbe::Inconclusive;
+            }
+            record_spelling(&mut deps, di_key.clone(), di_path.clone());
+            record_spelling(&mut deps, di_key, h_path);
+        }
+    }
+    CompilerDepProbe::Complete {
+        deps,
+        inconclusive: BTreeSet::new(),
+    }
+}
+
+fn reconcile_partial_probe(
+    entry: &CompileEntry,
+    di_parsed: &DiParseResult,
+    opened_keys: Option<&BTreeSet<PathBuf>>,
+) -> CompilerDepProbe {
+    let mut deps: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    let all_entered = di_parsed.cmd_entered.iter().chain(
+        di_parsed
+            .source_events
+            .iter()
+            .filter_map(|e| e.entered_path.as_ref()),
+    );
+    for raw in all_entered {
+        let Some(key) = canonicalize_probe_path(&entry.directory, raw) else {
+            return CompilerDepProbe::Inconclusive;
+        };
+        if opened_keys.is_some_and(|opened| !opened.contains(&key)) {
+            return CompilerDepProbe::Inconclusive;
+        }
+        record_spelling(&mut deps, key, raw.clone());
+    }
+    CompilerDepProbe::Partial(deps)
 }
 
 fn stderr_has_gnu_line_marker_warning(stderr: &str) -> bool {
@@ -1079,12 +1104,11 @@ fn split_depfile_colon(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parses Clang `-H` include trace lines (`^\\.+ <raw_path>$`) from stderr without any Make
-/// unescaping, preserving raw paths containing `$`, `#`, spaces, non-ASCII UTF-8, and relative
-/// segments verbatim. Every returned path is reconciled against `-dI` executed include events and
-/// `-MD -MF` dependency keys; any unmatched `-H` path is marked inconclusive rather than excluded.
-fn parse_include_trace_paths(stderr: &str) -> Vec<String> {
-    let mut paths = Vec::new();
+/// Parses Clang `-H` include trace lines (`^(\.+) (<raw_path>)$`) from stderr without any Make
+/// unescaping, preserving `(depth, raw_path)` verbatim while skipping macOS SDK `SDKSettings.json`
+/// metadata entries.
+fn parse_include_trace_entries(stderr: &str) -> Vec<(usize, String)> {
+    let mut entries = Vec::new();
     for raw_line in stderr.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let dot_count = line.bytes().take_while(|&b| b == b'.').count();
@@ -1093,25 +1117,36 @@ fn parse_include_trace_paths(stderr: &str) -> Vec<String> {
         }
         if let Some(path) = line[dot_count..].strip_prefix(' ')
             && !path.is_empty()
+            && !is_sdk_metadata_trace_entry(path)
         {
-            paths.push(path.to_owned());
+            entries.push((dot_count, path.to_owned()));
         }
     }
-    paths
+    entries
+}
+
+fn is_sdk_metadata_trace_entry(raw: &str) -> bool {
+    Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "SDKSettings.json")
 }
 
 struct DiDirective {
     is_include_next: bool,
+    is_angled: bool,
     target_path: String,
+    source_event_idx: Option<usize>,
 }
 
-struct DiEnteredHeader {
-    path: String,
-    from_command_line: bool,
+struct DiSourceEvent {
+    depth: usize,
+    entered_path: Option<String>,
 }
 
 struct DiParseResult {
-    entered: Vec<DiEnteredHeader>,
+    source_events: Vec<DiSourceEvent>,
+    cmd_entered: Vec<String>,
     has_conflict: bool,
 }
 
@@ -1152,58 +1187,65 @@ fn advance_lex_state(line: &str, state: &mut LexState) {
     let mut i = 0usize;
     while i < bytes.len() {
         match state {
-            LexState::BlockComment => {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            LexState::BlockComment => i = advance_block_comment(bytes, i, state),
+            LexState::RawString(delim) => {
+                if let Some(next) = match_raw_string_end(bytes, i, delim) {
                     *state = LexState::Normal;
-                    i += 2;
+                    i = next;
                 } else {
                     i += 1;
                 }
             }
-            LexState::RawString(delim) => {
-                if bytes[i] == b')' {
-                    let close_start = i + 1;
-                    let close_end = close_start + delim.len();
-                    if close_end < bytes.len()
-                        && &bytes[close_start..close_end] == delim.as_bytes()
-                        && bytes[close_end] == b'"'
-                    {
-                        *state = LexState::Normal;
-                        i = close_end + 1;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            LexState::Normal => {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                    return;
-                }
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    *state = LexState::BlockComment;
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'R'
-                    && bytes.get(i + 1) == Some(&b'"')
-                    && is_raw_string_prefix_boundary(bytes, i)
-                    && let Some((delim, body_start)) = parse_raw_string_header(bytes, i + 2)
-                {
-                    *state = LexState::RawString(delim);
-                    i = body_start;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i = skip_quoted_literal(bytes, i + 1, b'"');
-                    continue;
-                }
-                if bytes[i] == b'\'' && !is_digit_separator(bytes, i) {
-                    i = skip_quoted_literal(bytes, i + 1, b'\'');
-                    continue;
-                }
-                i += 1;
+            LexState::Normal => match advance_normal_byte(bytes, i, state) {
+                Some(next) => i = next,
+                None => return,
+            },
+        }
+    }
+}
+
+fn advance_block_comment(bytes: &[u8], i: usize, state: &mut LexState) -> usize {
+    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+        *state = LexState::Normal;
+        i + 2
+    } else {
+        i + 1
+    }
+}
+
+fn match_raw_string_end(bytes: &[u8], i: usize, delim: &str) -> Option<usize> {
+    if bytes[i] != b')' {
+        return None;
+    }
+    let close_start = i + 1;
+    let close_end = close_start + delim.len();
+    if close_end < bytes.len()
+        && &bytes[close_start..close_end] == delim.as_bytes()
+        && bytes[close_end] == b'"'
+    {
+        return Some(close_end + 1);
+    }
+    None
+}
+
+fn advance_normal_byte(bytes: &[u8], i: usize, state: &mut LexState) -> Option<usize> {
+    match bytes[i] {
+        b'/' if bytes.get(i + 1) == Some(&b'/') => None,
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            *state = LexState::BlockComment;
+            Some(i + 2)
+        }
+        b'R' if bytes.get(i + 1) == Some(&b'"') && is_raw_string_prefix_boundary(bytes, i) => {
+            if let Some((delim, body_start)) = parse_raw_string_header(bytes, i + 2) {
+                *state = LexState::RawString(delim);
+                Some(body_start)
+            } else {
+                Some(i + 1)
             }
         }
+        b'"' => Some(skip_quoted_literal(bytes, i + 1, b'"')),
+        b'\'' if !is_digit_separator(bytes, i) => Some(skip_quoted_literal(bytes, i + 1, b'\'')),
+        _ => Some(i + 1),
     }
 }
 
@@ -1288,62 +1330,54 @@ fn skip_quoted_literal(bytes: &[u8], mut i: usize, quote: u8) -> usize {
 /// resolve consistently; conflicting destinations mark `has_conflict = true` so callers fail
 /// closed as inconclusive.
 fn parse_di_entered_paths(stdout: &str) -> DiParseResult {
-    let mut entered = Vec::new();
+    let mut source_events: Vec<DiSourceEvent> = Vec::new();
+    let mut cmd_entered: Vec<String> = Vec::new();
     let mut has_conflict = false;
     let mut state = DiEnterState::Idle;
     let mut file_stack: Vec<String> = Vec::new();
-    let mut resolved_directives: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut resolved_directives: BTreeMap<(String, bool, String), String> = BTreeMap::new();
 
     for line in extract_top_level_preprocessor_lines(stdout) {
-        if let Some(directive) = parse_di_include_directive(line) {
+        if pragma_suppresses_line_marker(line) {
+            has_conflict = true;
+            state = DiEnterState::Idle;
+            continue;
+        }
+        if let Some(mut directive) = parse_di_include_directive(line) {
+            let in_cmd_context = is_in_cmd_context(&file_stack);
+            if !in_cmd_context {
+                let depth = file_stack.len().max(1);
+                directive.source_event_idx = Some(source_events.len());
+                source_events.push(DiSourceEvent {
+                    depth,
+                    entered_path: None,
+                });
+            }
             state = DiEnterState::AfterDirective(directive);
             continue;
         }
         if let Some((line_num, path, flags)) = parse_linemarker(line) {
             let has_enter = flags.contains(&"1");
             let has_return = flags.contains(&"2");
-            let in_cmd_context = file_stack
-                .iter()
-                .any(|f| matches!(f.as_str(), "<built-in>" | "<command line>"));
+            let in_cmd_context = is_in_cmd_context(&file_stack);
             let current_includer = file_stack.last().cloned().unwrap_or_default();
 
-            state = match state {
-                DiEnterState::AfterDirective(directive)
-                    if !has_enter
-                        && !has_return
-                        && (file_stack.is_empty() || path == current_includer) =>
-                {
-                    DiEnterState::AfterIncluderReset(directive)
-                }
-                DiEnterState::AfterIncluderReset(directive)
-                    if line_num == 1
-                        && has_enter
-                        && !(path.starts_with('<') && path.ends_with('>')) =>
-                {
-                    if di_target_matches(&directive.target_path, &path) {
-                        let norm_entered = normalized_path_segments(&path).join("/");
-                        if !directive.is_include_next {
-                            let target_key =
-                                normalized_path_segments(&directive.target_path).join("/");
-                            let lookup_key = (current_includer.clone(), target_key);
-                            if let Some(prev) = resolved_directives.get(&lookup_key) {
-                                if prev != &norm_entered {
-                                    has_conflict = true;
-                                }
-                            } else {
-                                resolved_directives.insert(lookup_key, norm_entered);
-                            }
-                        }
-                        entered.push(DiEnteredHeader {
-                            path: path.clone(),
-                            from_command_line: in_cmd_context,
-                        });
-                    }
-                    DiEnterState::Idle
-                }
-                _ => DiEnterState::Idle,
-            };
-
+            state = step_di_linemarker(
+                state,
+                &DiLinemarkerStep {
+                    line_num,
+                    path: &path,
+                    has_enter,
+                    has_return,
+                    in_cmd_context,
+                    current_includer: &current_includer,
+                    stack_empty: file_stack.is_empty(),
+                },
+                &mut resolved_directives,
+                &mut source_events,
+                &mut cmd_entered,
+                &mut has_conflict,
+            );
             update_file_stack(&mut file_stack, path, has_enter, has_return);
             continue;
         }
@@ -1351,8 +1385,128 @@ fn parse_di_entered_paths(stdout: &str) -> DiParseResult {
     }
 
     DiParseResult {
-        entered,
+        source_events,
+        cmd_entered,
         has_conflict,
+    }
+}
+
+fn is_in_cmd_context(file_stack: &[String]) -> bool {
+    file_stack
+        .iter()
+        .any(|f| matches!(f.as_str(), "<built-in>" | "<command line>"))
+}
+
+fn pragma_suppresses_line_marker(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(is_make_ascii_whitespace);
+    let Some(after_hash) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    let after_hash = after_hash.trim_start_matches(is_make_ascii_whitespace);
+    let Some(rest) = after_hash.strip_prefix("pragma") else {
+        return false;
+    };
+    if !rest.starts_with(is_make_ascii_whitespace) {
+        return false;
+    }
+    rest.contains("diagnostic")
+        && rest.contains("ignored")
+        && (rest.contains("-Wgnu-line-marker")
+            || rest.contains("\"-Wgnu\"")
+            || rest.contains("\"-Weverything\""))
+}
+
+struct DiLinemarkerStep<'a> {
+    line_num: u32,
+    path: &'a str,
+    has_enter: bool,
+    has_return: bool,
+    in_cmd_context: bool,
+    current_includer: &'a str,
+    stack_empty: bool,
+}
+
+fn is_includer_reset(step: &DiLinemarkerStep<'_>) -> bool {
+    !step.has_enter && !step.has_return && (step.stack_empty || step.path == step.current_includer)
+}
+
+fn is_file_enter(step: &DiLinemarkerStep<'_>) -> bool {
+    step.line_num == 1
+        && step.has_enter
+        && !(step.path.starts_with('<') && step.path.ends_with('>'))
+}
+
+fn step_di_linemarker(
+    state: DiEnterState,
+    step: &DiLinemarkerStep<'_>,
+    resolved_directives: &mut BTreeMap<(String, bool, String), String>,
+    source_events: &mut [DiSourceEvent],
+    cmd_entered: &mut Vec<String>,
+    has_conflict: &mut bool,
+) -> DiEnterState {
+    match state {
+        DiEnterState::AfterDirective(directive) if is_includer_reset(step) => {
+            DiEnterState::AfterIncluderReset(directive)
+        }
+        DiEnterState::AfterDirective(directive) if step.in_cmd_context && is_file_enter(step) => {
+            record_di_entry(
+                &directive,
+                step,
+                resolved_directives,
+                source_events,
+                cmd_entered,
+                has_conflict,
+            );
+            DiEnterState::Idle
+        }
+        DiEnterState::AfterIncluderReset(directive) if is_file_enter(step) => {
+            record_di_entry(
+                &directive,
+                step,
+                resolved_directives,
+                source_events,
+                cmd_entered,
+                has_conflict,
+            );
+            DiEnterState::Idle
+        }
+        _ => DiEnterState::Idle,
+    }
+}
+
+fn record_di_entry(
+    directive: &DiDirective,
+    step: &DiLinemarkerStep<'_>,
+    resolved_directives: &mut BTreeMap<(String, bool, String), String>,
+    source_events: &mut [DiSourceEvent],
+    cmd_entered: &mut Vec<String>,
+    has_conflict: &mut bool,
+) {
+    if !di_target_matches(&directive.target_path, step.path) {
+        return;
+    }
+    let norm_entered = normalized_path_segments(step.path).join("/");
+    if !directive.is_include_next {
+        let target_key = normalized_path_segments(&directive.target_path).join("/");
+        let lookup_key = (
+            step.current_includer.to_owned(),
+            directive.is_angled,
+            target_key,
+        );
+        if let Some(prev) = resolved_directives.get(&lookup_key) {
+            if prev != &norm_entered {
+                *has_conflict = true;
+            }
+        } else {
+            resolved_directives.insert(lookup_key, norm_entered);
+        }
+    }
+    if step.in_cmd_context {
+        cmd_entered.push(step.path.to_owned());
+    } else if let Some(idx) = directive.source_event_idx
+        && let Some(event) = source_events.get_mut(idx)
+    {
+        event.entered_path = Some(step.path.to_owned());
     }
 }
 
@@ -1391,16 +1545,23 @@ fn parse_di_include_directive(line: &str) -> Option<DiDirective> {
                 .map(|r| (false, r))
         })?;
     let rest = rest.trim_matches(is_make_ascii_whitespace);
-    let target = rest
+    let (is_angled, target) = rest
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| rest.strip_prefix('<').and_then(|s| s.strip_suffix('>')))?;
+        .map(|quoted| (false, quoted))
+        .or_else(|| {
+            rest.strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .map(|angled| (true, angled))
+        })?;
     if target.is_empty() {
         return None;
     }
     Some(DiDirective {
         is_include_next,
+        is_angled,
         target_path: target.to_owned(),
+        source_event_idx: None,
     })
 }
 
@@ -1457,100 +1618,80 @@ fn parse_c_quoted_string(rest: &str) -> Option<(String, &str)> {
         }
         if b == b'\\' {
             i += 1;
-            let esc = *bytes.get(i)?;
-            match esc {
-                b'0'..=b'7' => {
-                    let mut val: u32 = u32::from(esc - b'0');
-                    i += 1;
-                    for _ in 0..2 {
-                        if let Some(&next) = bytes.get(i)
-                            && (b'0'..=b'7').contains(&next)
-                        {
-                            val = val * 8 + u32::from(next - b'0');
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    out.push(u8::try_from(val).ok()?);
-                }
-                b'x' => {
-                    i += 1;
-                    let mut val: u32 = 0;
-                    let mut digits = 0usize;
-                    while let Some(&next) = bytes.get(i)
-                        && digits < 2
-                    {
-                        let d = match next {
-                            b'0'..=b'9' => u32::from(next - b'0'),
-                            b'a'..=b'f' => u32::from(next - b'a' + 10),
-                            b'A'..=b'F' => u32::from(next - b'A' + 10),
-                            _ => break,
-                        };
-                        val = val * 16 + d;
-                        i += 1;
-                        digits += 1;
-                    }
-                    if digits == 0 {
-                        return None;
-                    }
-                    out.push(u8::try_from(val).ok()?);
-                }
-                b'\\' => {
-                    out.push(b'\\');
-                    i += 1;
-                }
-                b'"' => {
-                    out.push(b'"');
-                    i += 1;
-                }
-                b'\'' => {
-                    out.push(b'\'');
-                    i += 1;
-                }
-                b'?' => {
-                    out.push(b'?');
-                    i += 1;
-                }
-                b'a' => {
-                    out.push(0x07);
-                    i += 1;
-                }
-                b'b' => {
-                    out.push(0x08);
-                    i += 1;
-                }
-                b'f' => {
-                    out.push(0x0c);
-                    i += 1;
-                }
-                b'n' => {
-                    out.push(b'\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push(b'\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push(b'\t');
-                    i += 1;
-                }
-                b'v' => {
-                    out.push(0x0b);
-                    i += 1;
-                }
-                other => {
-                    out.push(other);
-                    i += 1;
-                }
-            }
+            out.push(decode_c_escape(bytes, &mut i)?);
         } else {
             out.push(b);
             i += 1;
         }
     }
     None
+}
+
+const SIMPLE_C_ESCAPES: &[(u8, u8)] = &[
+    (b'\\', b'\\'),
+    (b'"', b'"'),
+    (b'\'', b'\''),
+    (b'?', b'?'),
+    (b'a', 0x07),
+    (b'b', 0x08),
+    (b'f', 0x0c),
+    (b'n', b'\n'),
+    (b'r', b'\r'),
+    (b't', b'\t'),
+    (b'v', 0x0b),
+];
+
+fn decode_c_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    let esc = *bytes.get(*i)?;
+    if (b'0'..=b'7').contains(&esc) {
+        return decode_c_octal_escape(bytes, i);
+    }
+    if esc == b'x' {
+        *i += 1;
+        return decode_c_hex_escape(bytes, i);
+    }
+    *i += 1;
+    let mapped = SIMPLE_C_ESCAPES
+        .iter()
+        .find_map(|&(k, v)| (k == esc).then_some(v));
+    Some(mapped.unwrap_or(esc))
+}
+
+fn decode_c_octal_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    let mut val = u32::from(bytes[*i] - b'0');
+    *i += 1;
+    for _ in 0..2 {
+        let Some(&next) = bytes.get(*i) else { break };
+        if !(b'0'..=b'7').contains(&next) {
+            break;
+        }
+        val = val * 8 + u32::from(next - b'0');
+        *i += 1;
+    }
+    u8::try_from(val).ok()
+}
+
+fn decode_c_hex_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
+    let mut val: u32 = 0;
+    let mut digits = 0usize;
+    while digits < 2 {
+        let Some(d) = bytes.get(*i).copied().and_then(hex_nibble) else {
+            break;
+        };
+        val = val * 16 + d;
+        *i += 1;
+        digits += 1;
+    }
+    (digits > 0).then(|| u8::try_from(val).ok()).flatten()
+}
+
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
 }
 
 fn normalized_rel(path: &Path) -> String {
@@ -1806,7 +1947,8 @@ mod tests {
                     trace.push_str(&dep_str);
                     trace.push('\n');
                     di_stdout.push_str(&format!(
-                        "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{}\"\n# 1 \"{dep_str}\" 1\n",
+                        "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{}\"\n# 1 \"{dep_str}\" 1\n# 2 \"{}\" 2\n",
+                        tu.to_string_lossy(),
                         tu.to_string_lossy()
                     ));
                 }

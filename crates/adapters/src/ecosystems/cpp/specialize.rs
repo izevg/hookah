@@ -452,7 +452,7 @@ struct TidyGroup {
 
 struct TidyServices<'a> {
     caches: CppCaches<'a>,
-    probe_runner: &'a dyn CheckRunner,
+    probe_runner: Option<&'a dyn CheckRunner>,
 }
 
 fn specialize_tidy(
@@ -464,7 +464,7 @@ fn specialize_tidy(
 ) -> Specialization {
     let services = TidyServices {
         caches,
-        probe_runner: &ProcessRunner,
+        probe_runner: None,
     };
     specialize_tidy_with_services(project, host, tool, targets, &services)
 }
@@ -489,7 +489,7 @@ fn specialize_tidy_with_services(
         .caches
         .request_tidy_failures
         .unwrap_or(&local_tidy_failures);
-    let probe = HeaderProbeContext::new(
+    let mut probe = HeaderProbeContext::new(
         &project.root,
         host,
         &path_dirs,
@@ -503,8 +503,10 @@ fn specialize_tidy_with_services(
         tool,
         cache: services.caches.tidy_configs,
         request_failures: Some(request_tidy_failures),
-    })
-    .with_runner(services.probe_runner);
+    });
+    if let Some(runner) = services.probe_runner {
+        probe = probe.with_runner(runner);
+    }
     let mut groups: Vec<TidyGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -1955,7 +1957,7 @@ mod tests {
 
         let services = TidyServices {
             caches: CppCaches::default(),
-            probe_runner: &runner,
+            probe_runner: Some(&runner),
         };
         let spec = specialize_tidy_with_services(
             &dir.project(),

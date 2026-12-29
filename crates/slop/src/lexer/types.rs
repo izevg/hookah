@@ -10,9 +10,11 @@ impl TokenClass {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Token<'a> {
     pub text: &'a str,
+    logical: Option<Box<str>>,
+    pub directive: bool,
     pub start_byte: usize,
     pub line: u32,
     pub end_line: u32,
@@ -21,8 +23,12 @@ pub(crate) struct Token<'a> {
 }
 
 impl Token<'_> {
+    pub fn spelling(&self) -> &str {
+        self.logical.as_deref().unwrap_or(self.text)
+    }
+
     pub fn is(&self, text: &str) -> bool {
-        !self.literal() && self.text == text
+        !self.literal() && self.spelling() == text
     }
 
     pub fn literal(&self) -> bool {
@@ -53,6 +59,7 @@ pub(crate) struct Comment<'a> {
 pub(crate) struct Lexed<'a> {
     pub tokens: Vec<Token<'a>>,
     pub clone_cuts: Vec<usize>,
+    pub directive_ranges: Vec<std::ops::Range<usize>>,
     pub comments: Vec<Comment<'a>>,
     pub code_lines: Vec<u32>,
     pub comment_lines: u32,
@@ -437,6 +444,16 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn token(&mut self, n: usize, class: TokenClass) {
+        self.token_with_logical(n, class, None, false);
+    }
+
+    pub fn token_with_logical(
+        &mut self,
+        n: usize,
+        class: TokenClass,
+        logical: Option<String>,
+        directive: bool,
+    ) {
         let line = self.line;
         let start_byte = self.at;
         let text = &self.rest()[..n];
@@ -444,6 +461,8 @@ impl<'a> Scanner<'a> {
         let end_line = self.line - u32::from(text.ends_with('\n'));
         self.lexed.tokens.push(Token {
             text,
+            logical: logical.map(String::into_boxed_str),
+            directive,
             start_byte,
             line,
             end_line,

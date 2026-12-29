@@ -69,6 +69,7 @@ pub(super) fn function<'a>(
         end,
         name,
         params: parameter_count(tokens, pairs, open + 1, close, Language::Php),
+        try_body: false,
     })
 }
 
@@ -110,7 +111,7 @@ pub(super) fn match_arms(
         let mut at = body + 1;
         let mut pattern = true;
         let mut default = false;
-        while let Some(&token) = tokens[..end].get(at) {
+        while let Some(token) = tokens[..end].get(at) {
             if !token.literal() {
                 match token.text {
                     "=>" if pattern && !arrows[at] => {
@@ -149,7 +150,7 @@ mod tests {
         let mut spans = Vec::new();
         let mut ends = vec![lexed.tokens.len(); lexed.tokens.len() + 1];
         for index in (0..lexed.tokens.len()).rev() {
-            let token = lexed.tokens[index];
+            let token = &lexed.tokens[index];
             let next_index = pairs.after_group(index);
             ends[index] = if !token.literal() && matches!(token.text, "," | ";" | ")" | "]" | "}") {
                 index

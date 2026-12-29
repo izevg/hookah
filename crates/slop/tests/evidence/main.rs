@@ -7,7 +7,9 @@ use std::path::Path;
 
 use hookah_domain::session::FileRole::{Source, Test};
 use hookah_domain::slop::{AnalysisState, SlopConfig, SlopThresholds};
-use hookah_slop::evidence::{CloneBucketStatus, CloneTruncation, Language};
+use hookah_slop::evidence::{
+    BodyShape, CloneBucketStatus, CloneTruncation, HandlerBreadth, Language, SuppressionBreadth,
+};
 
 mod placeholders;
 mod review;
@@ -423,5 +425,305 @@ fn cpp_evidence_vector_v2_covers_structure_and_parameterized_clones() {
     assert_eq!(
         score_profile.histogram.get(&(1, DecisionKind::Logical)),
         Some(&1)
+    );
+}
+
+#[test]
+fn js_object_shorthand_methods_and_java_delete_retain_release_grammar() {
+    let config = SlopConfig::default();
+    let js = concat!(
+        "const api = {\n",
+        "  read() { return 0; },\n",
+        "  write(x) {\n",
+        "    if (x == 0) return 0;\n",
+        "    if (x == 1) return 1;\n",
+        "    if (x == 2) return 2;\n",
+        "    return x;\n",
+        "  }\n",
+        "};\n",
+    );
+    let java = concat!(
+        "class Cache {\n",
+        "  int delete(int x) {\n",
+        "    if (x == 0) return 0;\n",
+        "    if (x == 1) return 1;\n",
+        "    return x;\n",
+        "  }\n",
+        "}\n",
+    );
+    let files = [
+        input("src/api.js", Language::Node, js),
+        input("src/Cache.java", Language::Java, java),
+    ];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    let js_file = project
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/api.js"))
+        .unwrap();
+    let js_summary: Vec<_> = js_file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(js_summary, [("read", 1), ("write", 4)]);
+
+    let java_file = project
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/Cache.java"))
+        .unwrap();
+    let java_summary: Vec<_> = java_file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(java_summary, [("delete", 3)]);
+}
+
+#[test]
+fn cpp_requires_expression_clause_selects_real_function_body() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "template<class T>\n",
+        "int score(T v) requires requires(T t) { t.get(); } {\n",
+        "  int x = v.get();\n",
+        "  if (x == 0) return 0;\n",
+        "  if (x == 1) return 1;\n",
+        "  if (x == 2) return 2;\n",
+        "  return x;\n",
+        "}\n",
+        "template<class T>\n",
+        "int decl_only(T v) requires requires(T t) { t.get(); };\n",
+    );
+    let files = [input("src/constrained.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    let summary: Vec<_> = project.files[0]
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc, f.param_count))
+        .collect();
+    assert_eq!(summary, [("score", 4, 1)]);
+    assert!(evidence.files[Path::new("src/constrained.cpp")].decisions[0].complete);
+}
+
+#[test]
+fn cpp_function_try_block_records_swallowed_handler_and_catch_decisions() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "void f() try { throw 42; } catch (...) {}\n",
+        "int score(int x) try {\n",
+        "  throw x;\n",
+        "} catch (int e) {\n",
+        "  if (e == 0) return 0;\n",
+        "  if (e == 1) return 1;\n",
+        "  return e;\n",
+        "}\n",
+    );
+    let files = [input("src/try_fn.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    let summary: Vec<_> = project.files[0]
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(summary, [("f", 2), ("score", 4)]);
+    assert_eq!(project.files[0].swallowed_error_count, 1);
+    let handlers = &evidence.files[Path::new("src/try_fn.cpp")].handlers;
+    assert_eq!(handlers.len(), 2);
+    assert_eq!(handlers[0].breadth, HandlerBreadth::Broad);
+    assert_eq!(handlers[0].body, BodyShape::Empty);
+    assert_eq!(handlers[1].breadth, HandlerBreadth::Specific);
+    assert_eq!(handlers[1].body, BodyShape::Other);
+}
+
+#[test]
+fn cpp_preprocessor_directives_never_count_as_decisions_or_phantom_functions() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "#define WRAP(x) \\\n",
+        "  int phantom(int a) { if (a) return x; return 0; }\n",
+        "int score(int x) {\n",
+        "#if defined(X) && defined(Y)\n",
+        "#elif defined(Z) || defined(W)\n",
+        "#endif\n",
+        "  return x;\n",
+        "}\n",
+    );
+    let files = [input("src/pp.cpp", Language::Cpp, source)];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    let summary: Vec<_> = project.files[0]
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(summary, [("score", 1)]);
+}
+
+#[test]
+fn cpp_parenthesized_constructor_member_initializer_counts_as_one_function() {
+    let config = SlopConfig::default();
+    let source = "class Box { int value; public: Box(int v) : value(v) { if (v) value++; } };\n";
+    let files = [input("src/box.cpp", Language::Cpp, source)];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    let summary: Vec<_> = project.files[0]
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc, f.param_count))
+        .collect();
+    assert_eq!(summary, [("Box", 2, 1)]);
+}
+
+#[test]
+fn cpp_if_consteval_and_negated_consteval_track_nesting_and_decision_load() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "constexpr int pos(int a) {\n",
+        "  if consteval { if (a) return 1; }\n",
+        "  return 0;\n",
+        "}\n",
+        "constexpr int neg(int a) {\n",
+        "  if !consteval { if (a) return 1; }\n",
+        "  return 0;\n",
+        "}\n",
+    );
+    let files = [input("src/consteval.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].functions[0].cc, 3);
+    assert_eq!(project.files[0].functions[0].max_nesting, 2);
+    assert_eq!(project.files[0].functions[1].cc, 3);
+    assert_eq!(project.files[0].functions[1].max_nesting, 2);
+    let decisions = &evidence.files[Path::new("src/consteval.cpp")].decisions;
+    assert_eq!(decisions[0].load, Some(3));
+    assert_eq!(decisions[1].load, Some(3));
+}
+
+#[test]
+fn cpp_nolint_inline_and_whitespace_before_paren_match_clang_tidy_semantics() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "int *p = 0; // NOLINT (misc-unused-parameters)\n",
+        "int *q = 0; // reason: NOLINT(modernize-use-nullptr)\n",
+        "int *r = 0; // NOLINT(misc-unused-parameters)\n",
+    );
+    let files = [input("src/nolint.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].escape_count, 3);
+    let sites = &evidence.files[Path::new("src/nolint.cpp")]
+        .suppressions
+        .sites;
+    assert_eq!(sites.len(), 3);
+    assert_eq!(sites[0].line, 1);
+    assert_eq!(sites[0].breadth, SuppressionBreadth::Blanket);
+    assert_eq!(sites[1].line, 2);
+    assert_eq!(
+        sites[1].breadth,
+        SuppressionBreadth::Named(vec!["modernize-use-nullptr".into()])
+    );
+    assert_eq!(sites[2].line, 3);
+    assert_eq!(
+        sites[2].breadth,
+        SuppressionBreadth::Named(vec!["misc-unused-parameters".into()])
+    );
+}
+
+#[test]
+fn cpp_line_spliced_keywords_and_continued_pragmas_retain_semantics() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "#pragma clang diagnostic \\\n",
+        "  ignored \"-Wunused-variable\"\n",
+        "void f() {\n",
+        "  tr\\\n",
+        "y {\n",
+        "    throw 42;\n",
+        "  } ca\\\n",
+        "tch (...) {}\n",
+        "}\n",
+    );
+    let files = [input("src/spliced.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    assert_eq!(project.files[0].functions.len(), 1);
+    assert_eq!(project.files[0].functions[0].name, "f");
+    assert_eq!(project.files[0].swallowed_error_count, 1);
+    assert_eq!(project.files[0].escape_count, 1);
+    let file_ev = &evidence.files[Path::new("src/spliced.cpp")];
+    assert_eq!(file_ev.handlers.len(), 1);
+    assert_eq!(file_ev.handlers[0].breadth, HandlerBreadth::Broad);
+    assert_eq!(file_ev.handlers[0].body, BodyShape::Empty);
+    assert_eq!(file_ev.suppressions.sites.len(), 1);
+    assert_eq!(
+        file_ev.suppressions.sites[0].breadth,
+        SuppressionBreadth::Named(vec!["-Wunused-variable".into()])
+    );
+}
+
+#[test]
+fn cpp_list_initialized_placeholder_throw_is_recorded() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "struct UnsupportedOperationException {};\n",
+        "void f() { throw UnsupportedOperationException(); }\n",
+        "void g() { throw UnsupportedOperationException{}; }\n",
+    );
+    let files = [input("src/placeholder.cpp", Language::Cpp, source)];
+
+    let (_, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let placeholders = &evidence.files[Path::new("src/placeholder.cpp")].placeholders;
+    assert_eq!(placeholders.len(), 2);
+    assert_eq!(placeholders[0].line, 2);
+    assert_eq!(placeholders[1].line, 3);
+}
+
+#[test]
+fn cpp_builtin_catch_types_named_and_unnamed_are_specific() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "void f() {\n",
+        "  try { throw 1; }\n",
+        "  catch (const std::exception& e) { throw; }\n",
+        "  catch (int e) { throw; }\n",
+        "  catch (const unsigned long&) { throw; }\n",
+        "  catch (...) { throw; }\n",
+        "}\n",
+    );
+    let files = [input("src/builtin_catch.cpp", Language::Cpp, source)];
+
+    let (_, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let breadths: Vec<_> = evidence.files[Path::new("src/builtin_catch.cpp")]
+        .handlers
+        .iter()
+        .map(|h| h.breadth)
+        .collect();
+    assert_eq!(
+        breadths,
+        [
+            HandlerBreadth::Broad,
+            HandlerBreadth::Specific,
+            HandlerBreadth::Specific,
+            HandlerBreadth::Broad,
+        ]
     );
 }

@@ -11,8 +11,8 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
         Language::Rust => rust_sites(&lexed.tokens),
         Language::Java => java_sites(&lexed.tokens),
         Language::Cpp => {
-            let mut sites = comment_sites(lexed, language);
-            sites.extend(cpp_pragma_sites(&lexed.tokens));
+            let mut sites = cpp_comment_sites(lexed);
+            sites.extend(cpp_pragma_sites(lexed));
             sites
         }
         _ => comment_sites(lexed, language),
@@ -49,7 +49,6 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
 fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> {
     let mut sites = Vec::<SuppressionSite>::new();
     let mut disables = Vec::<EslintDisable>::new();
-    let mut nolint_begins = Vec::<usize>::new();
     let last_line = lexed.code_lines.last().copied().unwrap_or(0);
     for (line, text, comment) in lexed
         .comments
@@ -138,23 +137,6 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
                     )
                 })
             }),
-            Language::Cpp => {
-                if cpp_nolint_end(text) {
-                    if let Some(open_index) = nolint_begins.pop() {
-                        let code_before = line == comment.line && comment.trailing;
-                        close_region(&mut sites[open_index], line, last_line, code_before);
-                    }
-                    continue;
-                }
-                let parsed = cpp_nolint(text, line, here, next, last_line);
-                if parsed
-                    .as_ref()
-                    .is_some_and(|(name, _, _)| *name == "NOLINTBEGIN")
-                {
-                    nolint_begins.push(sites.len());
-                }
-                parsed
-            }
             _ => None,
         };
         if let Some((directive, breadth, scope)) = site {
@@ -364,78 +346,185 @@ fn rust_allow(
     Some((end, named(&rule_names)))
 }
 
-fn cpp_nolint_end(text: &str) -> bool {
-    text.strip_prefix("NOLINTEND").is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with(['(', ':']) || rest.starts_with(char::is_whitespace)
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CppNolintKind {
+    Line,
+    NextLine,
+    Begin,
+    End,
 }
 
-fn cpp_nolint(
-    text: &str,
-    line: u32,
-    here: SuppressionScope,
-    next: SuppressionScope,
-    last_line: u32,
-) -> Option<(&'static str, SuppressionBreadth, SuppressionScope)> {
-    for (prefix, scope) in [
-        ("NOLINTNEXTLINE", next),
-        (
-            "NOLINTBEGIN",
-            SuppressionScope::Region {
-                start_line: line,
-                end_line: last_line.max(line),
-            },
-        ),
-        ("NOLINT", here),
-    ] {
-        let Some(rest) = text.strip_prefix(prefix) else {
-            continue;
-        };
-        if !(rest.is_empty()
-            || rest.starts_with(['(', ':'])
-            || rest.starts_with(char::is_whitespace))
-        {
-            continue;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppNolintMatch {
+    pub(crate) line: u32,
+    pub(crate) kind: CppNolintKind,
+    pub(crate) directive: &'static str,
+    pub(crate) breadth: SuppressionBreadth,
+}
+
+/// Parses clang-tidy `NOLINT*` directives from a single C/C++ comment, handling backslash-newline
+/// continuations, inline occurrences at valid word boundaries, and immediate-parenthesis semantics
+/// (where whitespace before `(` leaves the directive as a blanket suppression).
+pub(crate) fn cpp_comment_nolints(comment: &Comment<'_>) -> Vec<CppNolintMatch> {
+    let mut matches = Vec::new();
+    for (line, text) in cpp_logical_comment_lines(comment) {
+        for found in scan_cpp_nolint_line(&text) {
+            matches.push(CppNolintMatch {
+                line,
+                kind: found.0,
+                directive: found.1,
+                breadth: found.2,
+            });
         }
-        let trimmed = rest.trim_start();
-        let breadth = if let Some(inner) = trimmed
-            .strip_prefix('(')
-            .and_then(|s| s.split_once(')'))
-            .map(|(inside, _)| inside.trim())
-        {
-            named(inner)
-        } else {
-            SuppressionBreadth::Blanket
-        };
-        return Some((prefix, breadth, scope));
     }
-    None
+    matches
 }
 
-fn cpp_pragma_sites(tokens: &[Token<'_>]) -> Vec<SuppressionSite> {
-    let mut sites = Vec::new();
-    for (idx, token) in tokens.iter().enumerate() {
-        if !token.is("#") {
+fn cpp_logical_comment_lines(comment: &Comment<'_>) -> Vec<(u32, String)> {
+    let body = comment.text.strip_prefix("/*").map_or_else(
+        || content(comment.text),
+        |block| block.strip_suffix("*/").unwrap_or(block),
+    );
+    let raw_lines: Vec<&str> = body.lines().collect();
+    let mut logical = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw_lines.len() {
+        let start_line = comment
+            .line
+            .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+        let mut combined = String::new();
+        loop {
+            let segment = raw_lines[idx].strip_suffix('\r').unwrap_or(raw_lines[idx]);
+            if let Some(prefix) = segment.strip_suffix('\\') {
+                combined.push_str(prefix);
+                if idx + 1 < raw_lines.len() {
+                    idx += 1;
+                    continue;
+                }
+            } else {
+                combined.push_str(segment);
+            }
+            break;
+        }
+        let cleaned = combined
+            .trim_start()
+            .trim_start_matches('*')
+            .trim_start()
+            .to_owned();
+        logical.push((start_line, cleaned));
+        idx += 1;
+    }
+    logical
+}
+
+fn scan_cpp_nolint_line(text: &str) -> Vec<(CppNolintKind, &'static str, SuppressionBreadth)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_word_byte(bytes[i]) {
+            i += 1;
             continue;
         }
-        let line = token.line;
-        let Some(slice) = tokens.get(idx..idx + 6) else {
+        let start = i;
+        while i < bytes.len() && is_word_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        let Some((kind, directive)) = (match word {
+            "NOLINTNEXTLINE" => Some((CppNolintKind::NextLine, "NOLINTNEXTLINE")),
+            "NOLINTBEGIN" => Some((CppNolintKind::Begin, "NOLINTBEGIN")),
+            "NOLINTEND" => Some((CppNolintKind::End, "NOLINTEND")),
+            "NOLINT" => Some((CppNolintKind::Line, "NOLINT")),
+            _ => None,
+        }) else {
             continue;
         };
-        if slice.iter().any(|t| t.line != line) {
+        let rest = &text[i..];
+        // clang-tidy requires `(` immediately after the directive with NO intervening whitespace;
+        // `NOLINT (check-name)` is a blanket suppression.
+        let (breadth, consumed) = if let Some(after_open) = rest.strip_prefix('(')
+            && let Some((inside, _)) = after_open.split_once(')')
+        {
+            (named(inside.trim()), inside.len() + 2)
+        } else {
+            (SuppressionBreadth::Blanket, 0)
+        };
+        out.push((kind, directive, breadth));
+        i += consumed;
+    }
+    out
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn cpp_comment_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {
+    let mut sites = Vec::<SuppressionSite>::new();
+    let mut nolint_begins = Vec::<usize>::new();
+    let last_line = lexed.code_lines.last().copied().unwrap_or(0);
+    for comment in lexed.comments.iter().filter(|comment| !comment.doc) {
+        let next = SuppressionScope::Line(comment.end_line.saturating_add(1));
+        for found in cpp_comment_nolints(comment) {
+            match found.kind {
+                CppNolintKind::End => {
+                    if let Some(open_index) = nolint_begins.pop() {
+                        let code_before = found.line == comment.line && comment.trailing;
+                        close_region(&mut sites[open_index], found.line, last_line, code_before);
+                    }
+                }
+                CppNolintKind::Line => sites.push(SuppressionSite {
+                    line: found.line,
+                    directive: found.directive,
+                    breadth: found.breadth,
+                    scope: SuppressionScope::Line(found.line),
+                }),
+                CppNolintKind::NextLine => sites.push(SuppressionSite {
+                    line: found.line,
+                    directive: found.directive,
+                    breadth: found.breadth,
+                    scope: next,
+                }),
+                CppNolintKind::Begin => {
+                    nolint_begins.push(sites.len());
+                    sites.push(SuppressionSite {
+                        line: found.line,
+                        directive: found.directive,
+                        breadth: found.breadth,
+                        scope: SuppressionScope::Region {
+                            start_line: found.line,
+                            end_line: last_line.max(found.line),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    sites
+}
+
+pub(crate) fn cpp_pragma_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {
+    let mut sites = Vec::new();
+    for range in &lexed.directive_ranges {
+        let Some(slice) = lexed.tokens.get(range.clone()) else {
+            continue;
+        };
+        if slice.len() < 6 {
             continue;
         }
-        if slice[1].is("pragma")
-            && matches!(slice[2].text, "clang" | "GCC")
+        if slice[0].is("#")
+            && slice[1].is("pragma")
+            && matches!(slice[2].spelling(), "clang" | "GCC")
             && slice[3].is("diagnostic")
             && slice[4].is("ignored")
             && slice[5].literal()
         {
-            let flag = slice[5]
-                .text
+            let unspliced = slice[5].text.replace("\\\r\n", "").replace("\\\n", "");
+            let flag = unspliced
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(slice[5].text);
+                .unwrap_or(&unspliced);
             let breadth =
                 if flag.is_empty() || matches!(flag, "-Wall" | "-Wextra" | "-Weverything" | "-w") {
                     SuppressionBreadth::Blanket
@@ -443,7 +532,7 @@ fn cpp_pragma_sites(tokens: &[Token<'_>]) -> Vec<SuppressionSite> {
                     SuppressionBreadth::Named(vec![flag.to_owned()])
                 };
             sites.push(SuppressionSite {
-                line,
+                line: slice[0].line,
                 directive: "pragma diagnostic ignored",
                 breadth,
                 scope: SuppressionScope::Unknown,

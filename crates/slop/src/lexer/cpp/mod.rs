@@ -7,6 +7,8 @@
 mod directives;
 mod literals;
 
+use std::borrow::Cow;
+
 use super::{Language, Lexed, Scanner, TokenClass, symbol_class, word_class, word_len};
 
 pub(super) fn lex(source: &str) -> Lexed<'_> {
@@ -46,14 +48,19 @@ fn scan_code_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) {
     {
         scanner.token(literals::number_len(input), TokenClass::LITERAL);
     } else if let Some((physical_len, logical)) = scan_spliced_word(input) {
-        scanner.token(physical_len, word_class(Language::Cpp, &logical));
+        let class = word_class(Language::Cpp, &logical);
+        let owned = match logical {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        scanner.token_with_logical(physical_len, class, owned, false);
     } else {
         let text = cpp_symbol(input);
         scanner.token(text.len(), symbol_class(text));
     }
 }
 
-pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, String)> {
+pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, Cow<'_, str>)> {
     let first_len = word_len(input);
     if first_len == 0 {
         return None;
@@ -75,10 +82,11 @@ pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, String)> {
         logical.push_str(&input[after..after + next_len]);
         end = after + next_len;
     }
-    if !spliced {
-        logical.push_str(&input[..end]);
+    if spliced {
+        Some((end, Cow::Owned(logical)))
+    } else {
+        Some((end, Cow::Borrowed(&input[..end])))
     }
-    Some((end, logical))
 }
 
 fn word_continue_len(input: &str) -> usize {

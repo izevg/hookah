@@ -6427,315 +6427,74 @@ fn real_tidy_and_clang_share_one_lazy_edit_budget_across_distinct_arguments() {
 }
 
 #[cfg(unix)]
-#[test]
-fn real_r9_m2_explicit_mapping_rejects_unresolved_relative_competitor() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::{EditRequest, StopRequest};
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::{CheckStatus, Verdict};
-
-    for (order_label, reverse) in [("good-first", false), ("unresolved-first", true)] {
-        let tree = Tree::new(&format!("r9-m2-unresolved-rel-{order_label}"));
-        tree.write("CMakeLists.txt", "project(r9m2)\n");
-        let hdr = tree.write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
-        tree.write("a.cpp", "#include \"a.hpp\"\nint main() { return 0; }\n");
-        tree.write(
-            ".hookah.toml",
-            concat!(
-                "[cpp]\n",
-                "typecheck = \"clang\"\n",
-                "[[cpp.test]]\n",
-                "sources = [\"a.cpp\", \"a.hpp\"]\n",
-                "target = \"unit\"\n",
-                "names = [\"One\"]\n",
-            ),
-        );
-        let good_row = serde_json::json!({
-            "directory": tree.0.to_string_lossy(),
-            "file": "a.cpp",
-            "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=0", "-c", "a.cpp"]
-        });
-        let unresolved_row = serde_json::json!({
-            "directory": format!("{}/missing/..", tree.0.display()),
-            "file": "a.cpp",
-            "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=1", "-c", "a.cpp"]
-        });
-        let rows = if reverse {
-            serde_json::json!([unresolved_row, good_row])
-        } else {
-            serde_json::json!([good_row, unresolved_row])
-        };
-        tree.write("compile_commands.json", &rows.to_string());
-
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&clangxx_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Typecheck];
-
-        let edit_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        let stop_run =
-            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-        for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-            assert!(
-                matches!(run.outcome.verdict, Verdict::Fail(_)),
-                "R9-M2 ({order_label}/{phase}): explicit mapping must NOT bypass unresolved relative competitor: {run:?}"
-            );
-            assert!(
-                run.checks
-                    .iter()
-                    .any(|c| c.kind == CheckKind::Typecheck && c.status == CheckStatus::Skipped),
-                "R9-M2 ({order_label}/{phase}): expected Typecheck skipped/inconclusive, got: {:?}",
-                run.checks
-            );
-        }
+fn require_llvm_tool(test_name: &str, tool: &str) -> Option<std::path::PathBuf> {
+    if let Some(bin) = find_real_llvm_bin(tool) {
+        return Some(bin);
     }
+    let require_tools =
+        std::env::var_os("HOOKAH_REQUIRE_CPP_TOOLS").is_some() || std::env::var_os("CI").is_none();
+    assert!(
+        !require_tools,
+        "{test_name}: required LLVM tool missing ({tool}); install LLVM or set CI=true"
+    );
+    eprintln!("SKIPPED {test_name}: missing LLVM tool {tool}");
+    None
 }
 
-#[cfg(unix)]
-#[test]
-fn real_r9_m3_relative_compdb_preserves_lexical_alias_path_for_clang_tidy() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    use std::os::unix::fs::symlink;
-
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::{EditRequest, StopRequest};
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::Verdict;
-
-    for (label, two_aliases) in [("two-aliases", true), ("single-alias", false)] {
-        let tree = Tree::new(&format!("r9-m3-rel-dir-alias-{label}"));
-        tree.write("CMakeLists.txt", "project(r9m3)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(".hookah.toml", "[cpp]\nlint = \"clang-tidy\"\n");
-        let hdr = tree.write("a.hpp", "int x = missing;\n");
-        tree.write(
-            "real/a.cpp",
-            "#ifndef SKIP\n#include \"../a.hpp\"\n#endif\nint ok() { return 0; }\n",
-        );
-        tree.write(
-            "real/.clang-tidy",
-            "Checks: '-*,modernize-use-nullptr'\nExtraArgs: ['-DSKIP']\n",
-        );
-        std::fs::create_dir_all(tree.0.join("v1")).unwrap();
-        symlink("../real/a.cpp", tree.0.join("v1/a.cpp")).unwrap();
-        let mut rows = vec![serde_json::json!({
-            "directory": ".",
-            "file": "v1/a.cpp",
-            "arguments": [clangxx_bin.to_string_lossy(), "-c", "v1/a.cpp"]
-        })];
-        if two_aliases {
-            std::fs::create_dir_all(tree.0.join("v2")).unwrap();
-            symlink("../real/a.cpp", tree.0.join("v2/a.cpp")).unwrap();
-            rows.push(serde_json::json!({
-                "directory": ".",
-                "file": "v2/a.cpp",
-                "arguments": [clangxx_bin.to_string_lossy(), "-c", "v1/a.cpp"]
-            }));
-        }
-        tree.write(
-            "compile_commands.json",
-            &serde_json::Value::Array(rows).to_string(),
-        );
-
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint];
-
-        let edit_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        let stop_run =
-            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-        for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-            assert!(
-                matches!(
-                    run.outcome.verdict,
-                    Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
-                        f.location.path == std::path::Path::new("a.hpp")
-                            && f.location.line == Some(1)
-                    })
-                ),
-                "R9-M3 ({label}/{phase}): clang-tidy must preserve v1/a.cpp and expose a.hpp:1 error instead of loading real/.clang-tidy: {run:?}"
-            );
-        }
-    }
+struct StrictSemanticHarness {
+    tree: Tree,
+    host_bin: std::path::PathBuf,
+    required: Vec<CheckKind>,
 }
 
-#[cfg(unix)]
-#[test]
-fn real_r9_m4_and_m5_raw_string_and_skipped_pragma_once_never_certify_header() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+impl StrictSemanticHarness {
+    fn new(label: &str, host_bin: std::path::PathBuf, required: Vec<CheckKind>) -> Self {
+        let tree = Tree::new(label);
+        tree.write("CMakeLists.txt", "project(semantic_fixture)\n");
+        Self {
+            tree,
+            host_bin,
+            required,
+        }
+    }
 
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::{EditRequest, StopRequest};
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::{CheckStatus, Verdict};
+    fn run_edit(
+        &self,
+        target: &std::path::Path,
+    ) -> hookah_application::usecases::request::CheckRun {
+        self.run_with_host(
+            llvm_host_path(&self.host_bin),
+            vec![target.to_path_buf()],
+            Some(target),
+        )
+    }
 
-    let cases: &[(&str, &str)] = &[
-        (
-            "m4-raw-string",
-            concat!(
-                "#if __has_include(\"a.hpp\")\n",
-                "#endif\n",
-                "const char* sample=R\"cpp(\n",
-                "#include \"a.hpp\" /* clang -E -dI */\n",
-                "# 2 \"a.cpp\"\n",
-                "# 1 \"a.hpp\" 1\n",
-                ")cpp\";\n",
-            ),
-        ),
-        (
-            "m4-raw-string-plus-marker",
-            concat!(
-                "#if __has_include(\"a.hpp\")\n",
-                "#endif\n",
-                "const char* sample=R\"cpp(\n",
-                "#include \"a.hpp\" /* clang -E -dI */\n",
-                "# 2 \"a.cpp\"\n",
-                "# 1 \"a.hpp\" 1\n",
-                ")cpp\";\n",
-                "# 1 \"a.hpp\" 1\n",
-                "int fake;\n",
-                "# 10 \"a.cpp\" 2\n",
-            ),
-        ),
-        (
-            "m5-pragma-once-gnu-marker",
-            concat!(
-                "#if __has_include(\"a.hpp\")\n",
-                "#endif\n",
-                "#include \"other/a.hpp\"\n",
-                "#include \"other/a.hpp\"\n",
-                "# 4 \"a.cpp\"\n",
-                "# 1 \"a.hpp\" 1\n",
-                "int a;\n",
-                "# 2 \"a.cpp\" 2\n",
-            ),
-        ),
-        (
-            "m5-pragma-once-line-directive",
-            concat!(
-                "#if __has_include(\"a.hpp\")\n",
-                "#endif\n",
-                "#include \"other/a.hpp\"\n",
-                "#include \"other/a.hpp\"\n",
-                "#line 4 \"a.cpp\"\n",
-                "# 1 \"a.hpp\" 1\n",
-                "int a;\n",
-                "# 2 \"a.cpp\" 2\n",
-            ),
-        ),
-        (
-            "m5-pragma-once-warning-suppressed",
-            concat!(
-                "#pragma clang diagnostic ignored \"-Wgnu-line-marker\"\n",
-                "#if __has_include(\"a.hpp\")\n",
-                "#endif\n",
-                "#include \"other/a.hpp\"\n",
-                "#include \"other/a.hpp\"\n",
-                "#line 5 \"a.cpp\"\n",
-                "# 1 \"a.hpp\" 1\n",
-                "int a;\n",
-                "# 2 \"a.cpp\" 2\n",
-            ),
-        ),
-    ];
+    fn run_stop(
+        &self,
+        changed: Vec<std::path::PathBuf>,
+    ) -> hookah_application::usecases::request::CheckRun {
+        self.run_with_host(llvm_host_path(&self.host_bin), changed, None)
+    }
 
-    for (label, source) in cases {
-        let tree = Tree::new(&format!("r9-{label}"));
-        tree.write("CMakeLists.txt", "project(r9m45)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        let hdr = tree.write("a.hpp", "int x = missing;\n");
-        tree.write("other/a.hpp", "#pragma once\nint other;\n");
-        let tu = tree.write("a.cpp", source);
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": tu.to_string_lossy(),
-                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
-            }])
-            .to_string(),
-        );
+    fn run_with_host(
+        &self,
+        host: hookah_adapters::config::env::Host,
+        changed: Vec<std::path::PathBuf>,
+        edit_target: Option<&std::path::Path>,
+    ) -> hookah_application::usecases::request::CheckRun {
+        use hookah_adapters::ecosystems::cache::CacheConfig;
+        use hookah_adapters::fs::FsLocator;
+        use hookah_adapters::process::ProcessRunner;
+        use hookah_application::ports::Ports;
+        use hookah_application::usecases::check_edit::CheckEdit;
+        use hookah_application::usecases::check_session::CheckSession;
+        use hookah_application::usecases::request::{EditRequest, StopRequest};
+        use hookah_domain::light::CheckPolicy;
 
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
+        let detector =
+            Ecosystems::with_cache_and_host(CacheConfig::from_lookup(|_| Some("1".into())), host);
         let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
+        let changes = super::StaticChanges { files: changed };
         let noop = super::NoopPorts;
         let ports = Ports {
             locator: &locator,
@@ -6749,522 +6508,717 @@ fn real_r9_m4_and_m5_raw_string_and_skipped_pragma_once_never_certify_header() {
             slop: &noop,
         };
         let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-
-        let edit_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        let stop_run =
-            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-        for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-            assert!(
-                matches!(run.outcome.verdict, Verdict::Fail(_)),
-                "R9 ({label}/{phase}): synthetic/spoofed include must NEVER pass: {run:?}"
-            );
-            for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-                assert!(
-                    run.checks
-                        .iter()
-                        .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
-                    "R9 ({label}/{phase}): expected {kind:?} skipped/uncovered, got: {:?}",
-                    run.checks
-                );
+        strict.required_checks = self.required.clone();
+        match edit_target {
+            Some(target) => CheckEdit::new(ports, 20)
+                .run_detailed(&EditRequest::new(target, &self.tree.0), &strict),
+            None => {
+                CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&self.tree.0), &strict)
             }
         }
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn real_r9_m6_and_m7_octal_escapes_non_ascii_includes_and_unmatched_trace_entries() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+fn assert_skipped_kinds(
+    run: &hookah_application::usecases::request::CheckRun,
+    kinds: &[CheckKind],
+    label: &str,
+) {
+    use hookah_domain::verdict::{CheckStatus, Verdict};
+
+    assert!(
+        matches!(run.outcome.verdict, Verdict::Fail(_)),
+        "{label}: expected strict fail-closed skip, got: {run:?}"
+    );
+    for &kind in kinds {
+        assert!(
+            run.checks
+                .iter()
+                .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
+            "{label}: expected {kind:?} skipped, got: {:?}",
+            run.checks
+        );
+    }
+}
+
+fn run_r9_m2_unresolved_same_name_case(label: &str, reverse: bool) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
         return;
     };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+    let fx = StrictSemanticHarness::new(label, clangxx_bin.clone(), vec![CheckKind::Typecheck]);
+    let hdr = fx
+        .tree
+        .write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
+    fx.tree
+        .write("a.cpp", "#include \"a.hpp\"\nint main() { return 0; }\n");
+    fx.tree.write(
+        ".hookah.toml",
+        concat!(
+            "[cpp]\n",
+            "typecheck = \"clang\"\n",
+            "[[cpp.test]]\n",
+            "sources = [\"a.cpp\", \"a.hpp\"]\n",
+            "target = \"unit\"\n",
+            "names = [\"One\"]\n",
+        ),
+    );
+    let good_row = serde_json::json!({
+        "directory": fx.tree.0.to_string_lossy(),
+        "file": "a.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=0", "-c", "a.cpp"]
+    });
+    let unresolved_row = serde_json::json!({
+        "directory": format!("{}/missing/..", fx.tree.0.display()),
+        "file": "a.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=1", "-c", "a.cpp"]
+    });
+    let rows = if reverse {
+        serde_json::json!([unresolved_row, good_row])
+    } else {
+        serde_json::json!([good_row, unresolved_row])
+    };
+    fx.tree.write("compile_commands.json", &rows.to_string());
+
+    let edit_run = fx.run_edit(&hdr);
+    let stop_run = fx.run_stop(vec![hdr]);
+    assert_skipped_kinds(&edit_run, &[CheckKind::Typecheck], label);
+    assert_skipped_kinds(&stop_run, &[CheckKind::Typecheck], label);
+}
+
+#[test]
+fn real_r9_m2_unresolved_relative_competitor_good_first_skips() {
+    run_r9_m2_unresolved_same_name_case("r9-m2-good-first", false);
+}
+
+#[test]
+fn real_r9_m2_unresolved_relative_competitor_unresolved_first_skips() {
+    run_r9_m2_unresolved_same_name_case("r9-m2-unresolved-first", true);
+}
+
+#[cfg(unix)]
+fn run_r9_m3_relative_compdb_alias_case(label: &str, two_aliases: bool) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
+        return;
+    };
+    use hookah_domain::verdict::Verdict;
+    use std::os::unix::fs::symlink;
+
+    let fx = StrictSemanticHarness::new(label, tidy_bin, vec![CheckKind::Lint]);
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree
+        .write(".hookah.toml", "[cpp]\nlint = \"clang-tidy\"\n");
+    let hdr = fx.tree.write("a.hpp", "int x = missing;\n");
+    fx.tree.write(
+        "real/a.cpp",
+        "#ifndef SKIP\n#include \"../a.hpp\"\n#endif\nint ok() { return 0; }\n",
+    );
+    fx.tree.write(
+        "real/.clang-tidy",
+        "Checks: '-*,modernize-use-nullptr'\nExtraArgs: ['-DSKIP']\n",
+    );
+    std::fs::create_dir_all(fx.tree.0.join("v1")).unwrap();
+    symlink("../real/a.cpp", fx.tree.0.join("v1/a.cpp")).unwrap();
+    let mut rows = vec![serde_json::json!({
+        "directory": ".",
+        "file": "v1/a.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-c", "v1/a.cpp"]
+    })];
+    if two_aliases {
+        std::fs::create_dir_all(fx.tree.0.join("v2")).unwrap();
+        symlink("../real/a.cpp", fx.tree.0.join("v2/a.cpp")).unwrap();
+        rows.push(serde_json::json!({
+            "directory": ".",
+            "file": "v2/a.cpp",
+            "arguments": [clangxx_bin.to_string_lossy(), "-c", "v1/a.cpp"]
+        }));
+    }
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::Value::Array(rows).to_string(),
+    );
+
+    let edit_run = fx.run_edit(&hdr);
+    let stop_run = fx.run_stop(vec![hdr]);
+    assert!(
+        matches!(
+            edit_run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp") && f.location.line == Some(1)
+            })
+        ),
+        "{label} edit: expected a.hpp:1 error, got: {edit_run:?}"
+    );
+    assert!(
+        matches!(
+            stop_run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp") && f.location.line == Some(1)
+            })
+        ),
+        "{label} stop: expected a.hpp:1 error, got: {stop_run:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m3_relative_compdb_single_alias_preserves_lexical_path() {
+    run_r9_m3_relative_compdb_alias_case("r9-m3-single-alias", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m3_relative_compdb_two_aliases_preserves_lexical_path() {
+    run_r9_m3_relative_compdb_alias_case("r9-m3-two-aliases", true);
+}
+
+#[cfg(unix)]
+fn run_spoofed_include_never_certifies_case(label: &str, extra_flags: &[&str], source: &str) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
+        return;
+    };
+    let fx =
+        StrictSemanticHarness::new(label, tidy_bin, vec![CheckKind::Lint, CheckKind::Typecheck]);
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = fx.tree.write("a.hpp", "int x = missing;\n");
+    fx.tree.write("other/a.hpp", "#pragma once\nint other;\n");
+    let tu = fx.tree.write("a.cpp", source);
+    let mut args = vec![
+        clangxx_bin.to_string_lossy().into_owned(),
+        "-std=c++17".into(),
+    ];
+    args.extend(extra_flags.iter().map(|s| (*s).to_owned()));
+    args.extend(["-c".into(), "a.cpp".into()]);
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": args
+        }])
+        .to_string(),
+    );
+
+    let edit_run = fx.run_edit(&hdr);
+    let stop_run = fx.run_stop(vec![hdr]);
+    assert_skipped_kinds(&edit_run, &[CheckKind::Lint, CheckKind::Typecheck], label);
+    assert_skipped_kinds(&stop_run, &[CheckKind::Lint, CheckKind::Typecheck], label);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m4_raw_string_never_certifies_header() {
+    run_spoofed_include_never_certifies_case(
+        "r9-m4-raw-string",
+        &[],
+        concat!(
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "const char* sample=R\"cpp(\n",
+            "#include \"a.hpp\" /* clang -E -dI */\n",
+            "# 2 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            ")cpp\";\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m4_raw_string_plus_marker_never_certifies_header() {
+    run_spoofed_include_never_certifies_case(
+        "r9-m4-raw-string-plus-marker",
+        &[],
+        concat!(
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "const char* sample=R\"cpp(\n",
+            "#include \"a.hpp\" /* clang -E -dI */\n",
+            "# 2 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            ")cpp\";\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int fake;\n",
+            "# 10 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m5_skipped_pragma_once_gnu_marker_never_certifies_header() {
+    run_spoofed_include_never_certifies_case(
+        "r9-m5-gnu-marker",
+        &[],
+        concat!(
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "#include \"other/a.hpp\"\n",
+            "#include \"other/a.hpp\"\n",
+            "# 4 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int a;\n",
+            "# 2 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m5_skipped_pragma_once_line_directive_never_certifies_header() {
+    run_spoofed_include_never_certifies_case(
+        "r9-m5-line-directive",
+        &[],
+        concat!(
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "#include \"other/a.hpp\"\n",
+            "#include \"other/a.hpp\"\n",
+            "#line 4 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int a;\n",
+            "# 2 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m5_skipped_pragma_once_warning_suppressed_never_certifies_header() {
+    run_spoofed_include_never_certifies_case(
+        "r9-m5-warning-suppressed",
+        &[],
+        concat!(
+            "#pragma clang diagnostic ignored \"-Wgnu-line-marker\"\n",
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "#include \"other/a.hpp\"\n",
+            "#include \"other/a.hpp\"\n",
+            "#line 5 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int a;\n",
+            "# 2 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_octal_escape_collision_never_credits_literal_digits_dir() {
+    let Some(clangxx_bin) = require_llvm_tool("r9-m6-octal", "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool("r9-m6-octal", "clang-tidy") else {
+        return;
+    };
+    let fx = StrictSemanticHarness::new(
+        "r9-m6-octal-collision",
+        tidy_bin,
+        vec![CheckKind::Lint, CheckKind::Typecheck],
+    );
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    fx.tree.write("x\u{00A0}y/a.hpp", "int decl;\n");
+    let target_hdr = fx.tree.write("x302240y/a.hpp", "int x = missing;\n");
+    let tu = fx.tree.write(
+        "a.cpp",
+        "#if __has_include(\"x302240y/a.hpp\")\n#endif\n#include \"x\u{00A0}y/a.hpp\"\nint f() { return decl; }\n",
+    );
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
+        }])
+        .to_string(),
+    );
+
+    let edit_run = fx.run_edit(&target_hdr);
+    let stop_run = fx.run_stop(vec![target_hdr]);
+    assert_skipped_kinds(
+        &edit_run,
+        &[CheckKind::Lint, CheckKind::Typecheck],
+        "r9-m6-octal edit",
+    );
+    assert_skipped_kinds(
+        &stop_run,
+        &[CheckKind::Lint, CheckKind::Typecheck],
+        "r9-m6-octal stop",
+    );
+}
+
+#[cfg(unix)]
+fn run_r9_m6_unrelated_nonascii_include_case(label: &str, dir_name: &str) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
+        return;
+    };
+    use hookah_domain::verdict::Verdict;
+
+    let fx =
+        StrictSemanticHarness::new(label, tidy_bin, vec![CheckKind::Lint, CheckKind::Typecheck]);
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    fx.tree
+        .write(&format!("{dir_name}/lib.hpp"), "int lib_val = 0;\n");
+    let hdr = fx.tree.write("a.hpp", "int x = missing;\n");
+    let tu = fx.tree.write(
+        "a.cpp",
+        &format!(
+            "#include \"{dir_name}/lib.hpp\"\n#include \"a.hpp\"\nint f() {{ return lib_val; }}\n"
+        ),
+    );
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
+        }])
+        .to_string(),
+    );
+
+    let run = fx.run_edit(&hdr);
+    assert!(
+        matches!(
+            run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp")
+                    && f.kind == CheckKind::Typecheck
+            }) && rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp")
+                    && f.kind == CheckKind::Lint
+            })
+        ),
+        "{label}: unrelated non-ASCII include must preserve real diagnostics: {run:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_unrelated_cyrillic_include_preserves_diagnostics() {
+    run_r9_m6_unrelated_nonascii_include_case("r9-m6-cyrillic", "тест");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_unrelated_cjk_include_preserves_diagnostics() {
+    run_r9_m6_unrelated_nonascii_include_case("r9-m6-cjk", "中文");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_unrelated_nbsp_include_preserves_diagnostics() {
+    run_r9_m6_unrelated_nonascii_include_case("r9-m6-nbsp", "u\u{00A0}d");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_unrelated_em_space_include_preserves_diagnostics() {
+    run_r9_m6_unrelated_nonascii_include_case("r9-m6-em-space", "u\u{2003}d");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m6_unique_nonascii_header_and_exact_two_tu_ambiguity() {
+    let Some(clangxx_bin) = require_llvm_tool("r9-m6-unique", "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool("r9-m6-unique", "clang-tidy") else {
+        return;
+    };
+    use hookah_domain::verdict::{CheckStatus, Verdict};
+
+    let fx = StrictSemanticHarness::new(
+        "r9-m6-unique-and-ambig",
+        tidy_bin,
+        vec![CheckKind::Lint, CheckKind::Typecheck],
+    );
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = fx.tree.write("тест/a.hpp", "int x = missing;\n");
+    let tu1 = fx.tree.write(
+        "foo/a.cpp",
+        "#include \"../тест/a.hpp\"\nint f() { return 0; }\n",
+    );
+    let tu2 = fx.tree.write(
+        "bar/a.cpp",
+        "#include \"../тест/a.hpp\"\nint b() { return 0; }\n",
+    );
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu1.to_string_lossy(),
+            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "foo/a.cpp"]
+        }])
+        .to_string(),
+    );
+
+    let unique_run = fx.run_edit(&hdr);
+    assert!(
+        matches!(
+            unique_run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("тест/a.hpp")
+            })
+        ),
+        "R9-M6 unique non-ASCII header must expose error: {unique_run:?}"
+    );
+
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([
+            {
+                "directory": fx.tree.0.to_string_lossy(),
+                "file": tu1.to_string_lossy(),
+                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "foo/a.cpp"]
+            },
+            {
+                "directory": fx.tree.0.to_string_lossy(),
+                "file": tu2.to_string_lossy(),
+                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "bar/a.cpp"]
+            }
+        ])
+        .to_string(),
+    );
+    let ambig_run = fx.run_edit(&hdr);
+    assert!(
+        ambig_run.checks.iter().any(|c| {
+            c.status == CheckStatus::Skipped
+                && c.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("multiple translation units"))
+        }),
+        "R9-M6 exact ambiguity must report multiple translation units, got: {:?}",
+        ambig_run.checks
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r9_m7_unmatched_trace_with_missing_depfile_key_skips() {
+    let Some(clangxx_bin) = require_llvm_tool("r9-m7", "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool("r9-m7", "clang-tidy") else {
         return;
     };
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::{EditRequest, StopRequest};
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::{CheckStatus, Verdict};
-
-    // 1. R9-M6 Part A: Two-directory octal collision (`x\u{00A0}y/a.hpp` vs `x302240y/a.hpp`).
-    {
-        let tree = Tree::new("r9-m6-octal-collision");
-        tree.write("CMakeLists.txt", "project(r9m6a)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        tree.write("x\u{00A0}y/a.hpp", "int decl;\n");
-        let target_hdr = tree.write("x302240y/a.hpp", "int x = missing;\n");
-        let tu = tree.write(
-            "a.cpp",
-            "#if __has_include(\"x302240y/a.hpp\")\n#endif\n#include \"x\u{00A0}y/a.hpp\"\nint f() { return decl; }\n",
-        );
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": tu.to_string_lossy(),
-                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
-            }])
-            .to_string(),
-        );
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![target_hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-        let edit_run = CheckEdit::new(ports, 20)
-            .run_detailed(&EditRequest::new(&target_hdr, &tree.0), &strict);
-        let stop_run =
-            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-        for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-            assert!(
-                matches!(run.outcome.verdict, Verdict::Fail(_)),
-                "R9-M6 collision ({phase}): octal-escaped x\\302\\240y must NEVER credit x302240y: {run:?}"
-            );
-            for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-                assert!(
-                    run.checks
-                        .iter()
-                        .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
-                    "R9-M6 collision ({phase}): expected {kind:?} skipped, got: {:?}",
-                    run.checks
-                );
-            }
-        }
-    }
-
-    // 2. R9-M6 Part B: Unrelated non-ASCII include (Cyrillic, CJK, U+00A0, U+2003) before real
-    //    `a.hpp` MUST still resolve `a.hpp` and expose real diagnostics in both tools.
-    for (label, dir_name) in [
-        ("cyrillic", "тест"),
-        ("cjk", "中文"),
-        ("nbsp", "u\u{00A0}d"),
-        ("em-space", "u\u{2003}d"),
-    ] {
-        let tree = Tree::new(&format!("r9-m6-unrelated-nonascii-{label}"));
-        tree.write("CMakeLists.txt", "project(r9m6b)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        tree.write(&format!("{dir_name}/lib.hpp"), "int lib_val = 0;\n");
-        let hdr = tree.write("a.hpp", "int x = missing;\n");
-        let tu = tree.write(
-            "a.cpp",
-            &format!(
-                "#include \"{dir_name}/lib.hpp\"\n#include \"a.hpp\"\nint f() {{ return lib_val; }}\n"
+    let fx = StrictSemanticHarness::new(
+        "r9-m7-unmatched-trace-missing-dep",
+        tidy_bin,
+        vec![CheckKind::Lint, CheckKind::Typecheck],
+    );
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = fx
+        .tree
+        .write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
+    std::fs::create_dir_all(fx.tree.0.join("bar")).unwrap();
+    symlink("../a.hpp", fx.tree.0.join("bar/тест.hpp")).unwrap();
+    fx.tree.write(
+        "bar/a.cpp",
+        "#include \"тест.hpp\"\nint b() { return 0; }\n",
+    );
+    fx.tree.write(
+        "foo/a.cpp",
+        "#include \"../a.hpp\"\nint f() { return 0; }\n",
+    );
+    let wrap_clang = fx.tree.write(
+        "wrap/clang++",
+        &format!(
+            concat!(
+                "#!/bin/sh\n",
+                "mf=\"\"\n",
+                "is_bar=0\n",
+                "is_probe=0\n",
+                "prev=\"\"\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$prev\" = \"-MF\" ]; then mf=\"$a\"; fi\n",
+                "  if [ \"$a\" = \"-H\" ]; then is_probe=1; fi\n",
+                "  if [ \"$a\" = \"bar/a.cpp\" ]; then is_bar=1; fi\n",
+                "  prev=\"$a\"\n",
+                "done\n",
+                "if [ \"$is_probe\" = \"1\" ] && [ \"$is_bar\" = \"1\" ]; then\n",
+                "  \"{}\" \"$@\" >/dev/null\n",
+                "  rc=$?\n",
+                "  if [ -n \"$mf\" ]; then printf 'probe: bar/a.cpp\\n' > \"$mf\"; fi\n",
+                "  exit $rc\n",
+                "fi\n",
+                "exec \"{}\" \"$@\"\n",
             ),
-        );
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": tu.to_string_lossy(),
-                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
-            }])
-            .to_string(),
-        );
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-        let run = CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        assert!(
-            matches!(
-                run.outcome.verdict,
-                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
-                    f.location.path == std::path::Path::new("a.hpp")
-                        && f.kind == CheckKind::Typecheck
+            clangxx_bin.display(),
+            clangxx_bin.display()
+        ),
+    );
+    std::fs::set_permissions(&wrap_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([
+            {
+                "directory": fx.tree.0.to_string_lossy(),
+                "file": "bar/a.cpp",
+                "arguments": [wrap_clang.to_string_lossy(), "-DBAD=1", "-c", "bar/a.cpp"]
+            },
+            {
+                "directory": fx.tree.0.to_string_lossy(),
+                "file": "foo/a.cpp",
+                "arguments": [wrap_clang.to_string_lossy(), "-DBAD=0", "-c", "foo/a.cpp"]
+            }
+        ])
+        .to_string(),
+    );
+
+    let edit_run = fx.run_edit(&hdr);
+    let stop_run = fx.run_stop(vec![hdr]);
+    assert_skipped_kinds(
+        &edit_run,
+        &[CheckKind::Lint, CheckKind::Typecheck],
+        "r9-m7 edit",
+    );
+    assert_skipped_kinds(
+        &stop_run,
+        &[CheckKind::Lint, CheckKind::Typecheck],
+        "r9-m7 stop",
+    );
+}
+
+#[cfg(unix)]
+fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
+        return;
+    };
+    use hookah_domain::verdict::Verdict;
+
+    let fx =
+        StrictSemanticHarness::new(label, tidy_bin, vec![CheckKind::Lint, CheckKind::Typecheck]);
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = fx
+        .tree
+        .write("a.hpp", "int *p = 0;\n#warning new_warning\n");
+    let tu_rel = format!("{dir_name}/a.cpp");
+    fx.tree.write(
+        &tu_rel,
+        "#include \"../a.hpp\"\nint f() { return p != nullptr; }\n",
+    );
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu_rel,
+            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", tu_rel]
+        }])
+        .to_string(),
+    );
+
+    let edit_run = fx.run_edit(&hdr);
+    let stop_run = fx.run_stop(vec![hdr]);
+    let has_both = |run: &hookah_application::usecases::request::CheckRun| {
+        matches!(
+            run.outcome.verdict,
+            Verdict::Fail(ref rep)
+                if rep.findings().iter().any(|f| {
+                    f.kind == CheckKind::Lint
+                        && f.location.path == std::path::Path::new("a.hpp")
+                        && f.location.line == Some(1)
+                        && f.rule.as_deref() == Some("modernize-use-nullptr")
                 }) && rep.findings().iter().any(|f| {
-                    f.location.path == std::path::Path::new("a.hpp")
-                        && f.kind == CheckKind::Lint
+                    f.kind == CheckKind::Typecheck
+                        && f.location.path == std::path::Path::new("a.hpp")
+                        && f.location.line == Some(2)
                 })
-            ),
-            "R9-M6 ({label}): unrelated non-ASCII include before a.hpp must NOT abort discovery: {run:?}"
-        );
-    }
-
-    // 3. R9-M6 Part C: Unique non-ASCII included header exposes real diagnostics, and exact
-    //    two-TU ambiguity reports "multiple translation units" (not inconclusive abort).
-    {
-        let tree = Tree::new("r9-m6-unique-and-ambig");
-        tree.write("CMakeLists.txt", "project(r9m6c)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        let hdr = tree.write("тест/a.hpp", "int x = missing;\n");
-        let tu1 = tree.write(
-            "foo/a.cpp",
-            "#include \"../тест/a.hpp\"\nint f() { return 0; }\n",
-        );
-        let tu2 = tree.write(
-            "bar/a.cpp",
-            "#include \"../тест/a.hpp\"\nint b() { return 0; }\n",
-        );
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": tu1.to_string_lossy(),
-                "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "foo/a.cpp"]
-            }])
-            .to_string(),
-        );
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-        let unique_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        assert!(
-            matches!(
-                unique_run.outcome.verdict,
-                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
-                    f.location.path == std::path::Path::new("тест/a.hpp")
-                })
-            ),
-            "R9-M6 unique non-ASCII header must expose error: {unique_run:?}"
-        );
-
-        // Now add second TU including the same non-ASCII header -> exact ambiguity reason.
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([
-                {
-                    "directory": tree.0.to_string_lossy(),
-                    "file": tu1.to_string_lossy(),
-                    "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "foo/a.cpp"]
-                },
-                {
-                    "directory": tree.0.to_string_lossy(),
-                    "file": tu2.to_string_lossy(),
-                    "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", "bar/a.cpp"]
-                }
-            ])
-            .to_string(),
-        );
-        let ambig_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        assert!(
-            ambig_run.checks.iter().any(|c| {
-                c.status == CheckStatus::Skipped
-                    && c.reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("multiple translation units"))
-            }),
-            "R9-M6 exact ambiguity must report multiple translation units, got: {:?}",
-            ambig_run.checks
-        );
-    }
-
-    // 4. R9-M7: Unmatched `-H` trace entry (even when -dI fails to match AND depfile omits key)
-    //    must mark the key inconclusive and NEVER silently exclude bar to pass via foo.
-    {
-        let tree = Tree::new("r9-m7-unmatched-trace-missing-dep");
-        tree.write("CMakeLists.txt", "project(r9m7)\n");
-        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        let hdr = tree.write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
-        std::fs::create_dir_all(tree.0.join("bar")).unwrap();
-        symlink("../a.hpp", tree.0.join("bar/тест.hpp")).unwrap();
-        tree.write(
-            "bar/a.cpp",
-            "#include \"тест.hpp\"\nint b() { return 0; }\n",
-        );
-        tree.write(
-            "foo/a.cpp",
-            "#include \"../a.hpp\"\nint f() { return 0; }\n",
-        );
-        // Forwarding wrapper strips BOTH bar's depfile key AND bar's `-dI` marker on stdout so
-        // only the `-H` trace on stderr names `bar/тест.hpp`, testing R9-M7 independently of the
-        // octal decoder.
-        let wrap_clang = tree.write(
-            "wrap/clang++",
-            &format!(
-                concat!(
-                    "#!/bin/sh\n",
-                    "mf=\"\"\n",
-                    "is_bar=0\n",
-                    "is_probe=0\n",
-                    "prev=\"\"\n",
-                    "for a in \"$@\"; do\n",
-                    "  if [ \"$prev\" = \"-MF\" ]; then mf=\"$a\"; fi\n",
-                    "  if [ \"$a\" = \"-H\" ]; then is_probe=1; fi\n",
-                    "  if [ \"$a\" = \"bar/a.cpp\" ]; then is_bar=1; fi\n",
-                    "  prev=\"$a\"\n",
-                    "done\n",
-                    "if [ \"$is_probe\" = \"1\" ] && [ \"$is_bar\" = \"1\" ]; then\n",
-                    "  \"{}\" \"$@\" >/dev/null\n",
-                    "  rc=$?\n",
-                    "  if [ -n \"$mf\" ]; then printf 'probe: bar/a.cpp\\n' > \"$mf\"; fi\n",
-                    "  exit $rc\n",
-                    "fi\n",
-                    "exec \"{}\" \"$@\"\n",
-                ),
-                clangxx_bin.display(),
-                clangxx_bin.display()
-            ),
-        );
-        std::fs::set_permissions(&wrap_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([
-                {
-                    "directory": tree.0.to_string_lossy(),
-                    "file": "bar/a.cpp",
-                    "arguments": [wrap_clang.to_string_lossy(), "-DBAD=1", "-c", "bar/a.cpp"]
-                },
-                {
-                    "directory": tree.0.to_string_lossy(),
-                    "file": "foo/a.cpp",
-                    "arguments": [wrap_clang.to_string_lossy(), "-DBAD=0", "-c", "foo/a.cpp"]
-                }
-            ])
-            .to_string(),
-        );
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges {
-            files: vec![hdr.clone()],
-        };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-        let edit_run =
-            CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-        let stop_run =
-            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-        for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-            assert!(
-                matches!(run.outcome.verdict, Verdict::Fail(_)),
-                "R9-M7 ({phase}): unmatched -H trace with missing depfile key must NEVER pass via foo: {run:?}"
-            );
-            for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-                assert!(
-                    run.checks
-                        .iter()
-                        .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
-                    "R9-M7 ({phase}): expected {kind:?} skipped/inconclusive, got: {:?}",
-                    run.checks
-                );
-            }
-        }
-    }
+        )
+    };
+    assert!(
+        has_both(&edit_run),
+        "{label} edit: must preserve both clang-tidy and clang warnings: {edit_run:?}"
+    );
+    assert!(
+        has_both(&stop_run),
+        "{label} stop: must preserve both clang-tidy and clang warnings: {stop_run:?}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn real_r9_m8_leading_whitespace_relative_path_preserves_clang_and_tidy_warnings() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::check_session::CheckSession;
-    use hookah_application::usecases::request::{EditRequest, StopRequest};
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::Verdict;
-
-    let tree = Tree::new("r9-m8-leading-space-diag");
-    tree.write("CMakeLists.txt", "project(r9m8)\n");
-    tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-    tree.write(
-        ".hookah.toml",
-        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-    );
-    let hdr = tree.write("a.hpp", "int *p = 0;\n#warning new_warning\n");
-    tree.write(
-        " src/a.cpp",
-        "#include \"../a.hpp\"\nint f() { return p != nullptr; }\n",
-    );
-    tree.write(
-        "compile_commands.json",
-        &serde_json::json!([{
-            "directory": tree.0.to_string_lossy(),
-            "file": " src/a.cpp",
-            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-c", " src/a.cpp"]
-        }])
-        .to_string(),
-    );
-
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&tidy_bin),
-    );
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges {
-        files: vec![hdr.clone()],
-    };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-
-    let edit_run =
-        CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
-    let stop_run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
-    for (phase, run) in [("edit", &edit_run), ("stop", &stop_run)] {
-        assert!(
-            matches!(
-                run.outcome.verdict,
-                Verdict::Fail(ref rep)
-                    if rep.findings().iter().any(|f| {
-                        f.kind == CheckKind::Lint
-                            && f.location.path == std::path::Path::new("a.hpp")
-                            && f.location.line == Some(1)
-                            && f.rule.as_deref() == Some("modernize-use-nullptr")
-                    }) && rep.findings().iter().any(|f| {
-                        f.kind == CheckKind::Typecheck
-                            && f.location.path == std::path::Path::new("a.hpp")
-                            && f.location.line == Some(2)
-                    })
-            ),
-            "R9-M8 ({phase}): leading-whitespace path must preserve both clang-tidy and clang warnings: {run:?}"
-        );
-    }
+    run_relative_dir_diagnostic_preservation_case("r9-m8-leading-space", " src");
 }
 
 #[cfg(unix)]
 #[test]
 fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
+    let Some(clangxx_bin) = require_llvm_tool("r9-m10", "clang++") else {
         return;
     };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
+    let Some(tidy_bin) = require_llvm_tool("r9-m10", "clang-tidy") else {
         return;
     };
+    use hookah_adapters::config::env::Host;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_application::ports::Ports;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::request::EditRequest;
-    use hookah_domain::light::CheckPolicy;
-    use hookah_domain::verdict::{CheckStatus, Verdict};
-
-    let tree = Tree::new("r9-m10-pipe-drain-budget");
-    tree.write("CMakeLists.txt", "project(r9m10)\n");
-    tree.write(
+    let fx = StrictSemanticHarness::new(
+        "r9-m10-pipe-drain-budget",
+        tidy_bin.clone(),
+        vec![CheckKind::Lint, CheckKind::Typecheck],
+    );
+    fx.tree.write(
         ".clang-tidy",
         "Checks: '-*,modernize-use-nullptr'\nExtraArgs: ['-DSPECIAL']\n",
     );
-    tree.write(
+    fx.tree.write(
         ".hookah.toml",
         "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
     );
-    let hdr = tree.write("a.hpp", "int *p = 0;\n");
-    let tu = tree.write(
+    let hdr = fx.tree.write("a.hpp", "int *p = 0;\n");
+    let tu = fx.tree.write(
         "a.cpp",
         "#include \"a.hpp\"\nint f() { return p != nullptr; }\n",
     );
-    let dump_log = tree.0.join("dump.log");
-    let probe_log = tree.0.join("probe.log");
-    let wrap_tidy = tree.write(
+    let dump_log = fx.tree.0.join("dump.log");
+    let probe_log = fx.tree.0.join("probe.log");
+    let wrap_tidy = fx.tree.write(
         "wrap/clang-tidy",
         &format!(
             concat!(
@@ -7281,7 +7235,7 @@ fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
             tidy_bin.display()
         ),
     );
-    let wrap_clang = tree.write(
+    let wrap_clang = fx.tree.write(
         "wrap/clang++",
         &format!(
             concat!(
@@ -7303,10 +7257,10 @@ fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
     );
     std::fs::set_permissions(&wrap_tidy, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&wrap_clang, std::fs::Permissions::from_mode(0o755)).unwrap();
-    tree.write(
+    fx.tree.write(
         "compile_commands.json",
         &serde_json::json!([{
-            "directory": tree.0.to_string_lossy(),
+            "directory": fx.tree.0.to_string_lossy(),
             "file": tu.to_string_lossy(),
             "arguments": [wrap_clang.to_string_lossy(), "-std=c++17", "-c", "a.cpp"]
         }])
@@ -7314,38 +7268,22 @@ fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
     );
     let path_str = format!(
         "{}:{}",
-        tree.0.join("wrap").display(),
+        fx.tree.0.join("wrap").display(),
         clangxx_bin.parent().unwrap().display()
     );
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| path_str.clone())),
-            windows: false,
-        },
-    );
-    let locator = FsLocator::with_home(None);
-    let changes = super::StaticChanges {
-        files: vec![hdr.clone()],
+    let host = Host {
+        var: Box::new(move |k| (k == "PATH").then(|| path_str.clone())),
+        windows: false,
     };
-    let noop = super::NoopPorts;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &noop,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &noop,
-    };
-    let mut strict = CheckPolicy::strict();
-    strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
 
     let started = Instant::now();
-    let run = CheckEdit::new(ports, 20).run_detailed(&EditRequest::new(&hdr, &tree.0), &strict);
+    let run = fx.run_with_host(host, vec![hdr.clone()], Some(&hdr));
     let elapsed = started.elapsed();
+    let finished_wall = std::time::SystemTime::now();
+    let dump_started = std::fs::metadata(&dump_log).unwrap().modified().unwrap();
+    let since_dump_entry = finished_wall
+        .duration_since(dump_started)
+        .unwrap_or_default();
     let dumps = std::fs::read_to_string(&dump_log)
         .unwrap_or_default()
         .lines()
@@ -7355,23 +7293,250 @@ fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
         .lines()
         .count();
 
-    assert!(
-        matches!(run.outcome.verdict, Verdict::Fail(_)),
-        "R9-M10: pipe-drain overrun must fail closed: {run:?}"
-    );
-    for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-        assert!(
-            run.checks
-                .iter()
-                .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
-            "R9-M10: expected {kind:?} skipped, got: {:?}",
-            run.checks
-        );
-    }
+    assert_skipped_kinds(&run, &[CheckKind::Lint, CheckKind::Typecheck], "r9-m10");
     assert_eq!(dumps, 1, "R9-M10: expected 1 dump, got {dumps}");
     assert_eq!(probes, 1, "R9-M10: expected 1 probe, got {probes}");
     assert!(
-        elapsed.as_secs_f64() < 3.6,
-        "R9-M10: shared 2.5s edit budget must bound post-exit pipe collection (took {elapsed:?})"
+        since_dump_entry.as_secs_f64() < 2.85,
+        "R10-M5: production tidy discovery from --dump-config entry must enforce 2.5s hard drain deadline (took {since_dump_entry:?}, total {elapsed:?})"
+    );
+    assert!(
+        elapsed.as_secs_f64() < 3.2,
+        "R10-M5: total edit discovery must stay bounded near 2.5s (took {elapsed:?}, from dump {since_dump_entry:?})"
+    );
+}
+
+#[cfg(unix)]
+fn run_r10_m2_diff_basename_alias_case(label: &str, reverse: bool) {
+    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
+        return;
+    };
+    use std::os::unix::fs::symlink;
+
+    let fx = StrictSemanticHarness::new(label, clangxx_bin.clone(), vec![CheckKind::Typecheck]);
+    let hdr = fx
+        .tree
+        .write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
+    let tu = fx
+        .tree
+        .write("a.cpp", "#include \"a.hpp\"\nint main() { return 0; }\n");
+    symlink("a.cpp", fx.tree.0.join("alias.cpp")).unwrap();
+    fx.tree.write(
+        ".hookah.toml",
+        concat!(
+            "[cpp]\n",
+            "typecheck = \"clang\"\n",
+            "[[cpp.test]]\n",
+            "sources = [\"a.cpp\", \"a.hpp\"]\n",
+            "target = \"unit\"\n",
+            "names = [\"One\"]\n",
+        ),
+    );
+    let good_row = serde_json::json!({
+        "directory": fx.tree.0.to_string_lossy(),
+        "file": "a.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=0", "-c", "a.cpp"]
+    });
+    let unresolved_row = serde_json::json!({
+        "directory": format!("{}/missing/..", fx.tree.0.display()),
+        "file": "alias.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=1", "-c", "alias.cpp"]
+    });
+    let rows = if reverse {
+        serde_json::json!([unresolved_row, good_row])
+    } else {
+        serde_json::json!([good_row, unresolved_row])
+    };
+    fx.tree.write("compile_commands.json", &rows.to_string());
+
+    let hdr_edit = fx.run_edit(&hdr);
+    let tu_edit = fx.run_edit(&tu);
+    let stop_run = fx.run_stop(vec![hdr, tu]);
+    assert_skipped_kinds(&hdr_edit, &[CheckKind::Typecheck], label);
+    assert_skipped_kinds(&tu_edit, &[CheckKind::Typecheck], label);
+    assert_skipped_kinds(&stop_run, &[CheckKind::Typecheck], label);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m2_unresolved_diff_basename_alias_good_first_skips() {
+    run_r10_m2_diff_basename_alias_case("r10-m2-good-first", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m2_unresolved_diff_basename_alias_unresolved_first_skips() {
+    run_r10_m2_diff_basename_alias_case("r10-m2-unresolved-first", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m2_restoring_alias_dir_conflicts_and_sole_alias_exposes_error() {
+    let Some(clangxx_bin) = require_llvm_tool("r10-m2-restore", "clang++") else {
+        return;
+    };
+    use hookah_domain::verdict::Verdict;
+    use std::os::unix::fs::symlink;
+
+    let fx = StrictSemanticHarness::new(
+        "r10-m2-restore",
+        clangxx_bin.clone(),
+        vec![CheckKind::Typecheck],
+    );
+    let hdr = fx
+        .tree
+        .write("a.hpp", "#if BAD\nint x = missing;\n#endif\n");
+    fx.tree
+        .write("a.cpp", "#include \"a.hpp\"\nint main() { return 0; }\n");
+    symlink("a.cpp", fx.tree.0.join("alias.cpp")).unwrap();
+    std::fs::create_dir_all(fx.tree.0.join("missing")).unwrap();
+    fx.tree.write(
+        ".hookah.toml",
+        concat!(
+            "[cpp]\n",
+            "typecheck = \"clang\"\n",
+            "[[cpp.test]]\n",
+            "sources = [\"a.cpp\", \"a.hpp\"]\n",
+            "target = \"unit\"\n",
+            "names = [\"One\"]\n",
+        ),
+    );
+    let alias_row = serde_json::json!({
+        "directory": format!("{}/missing/..", fx.tree.0.display()),
+        "file": "alias.cpp",
+        "arguments": [clangxx_bin.to_string_lossy(), "-DBAD=1", "-c", "alias.cpp"]
+    });
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([alias_row]).to_string(),
+    );
+
+    let run = fx.run_edit(&hdr);
+    assert!(
+        matches!(
+            run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp") && f.location.line == Some(2)
+            })
+        ),
+        "R10-M2 sole alias row after creating directory must expose a.hpp:2: {run:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m3_suppressed_angle_skip_line_reset_skips() {
+    run_spoofed_include_never_certifies_case(
+        "r10-m3-line-reset",
+        &["-Iother"],
+        concat!(
+            "#pragma clang diagnostic ignored \"-Wgnu-line-marker\"\n",
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "#include \"other/a.hpp\"\n",
+            "#include <a.hpp>\n",
+            "#line 6 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int a;\n",
+            "# 2 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m3_suppressed_angle_skip_gnu_reset_skips() {
+    run_spoofed_include_never_certifies_case(
+        "r10-m3-gnu-reset",
+        &["-Iother"],
+        concat!(
+            "#pragma clang diagnostic ignored \"-Wgnu-line-marker\"\n",
+            "#if __has_include(\"a.hpp\")\n",
+            "#endif\n",
+            "#include \"other/a.hpp\"\n",
+            "#include <a.hpp>\n",
+            "# 6 \"a.cpp\"\n",
+            "# 1 \"a.hpp\" 1\n",
+            "int a;\n",
+            "# 2 \"a.cpp\" 2\n",
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m3_genuine_quoted_root_include_exposes_error() {
+    let Some(clangxx_bin) = require_llvm_tool("r10-m3-real", "clang++") else {
+        return;
+    };
+    let Some(tidy_bin) = require_llvm_tool("r10-m3-real", "clang-tidy") else {
+        return;
+    };
+    use hookah_domain::verdict::Verdict;
+
+    let fx = StrictSemanticHarness::new(
+        "r10-m3-real-control",
+        tidy_bin,
+        vec![CheckKind::Lint, CheckKind::Typecheck],
+    );
+    fx.tree
+        .write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+    fx.tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = fx.tree.write("a.hpp", "int x = missing;\n");
+    fx.tree.write("other/a.hpp", "#pragma once\nint other;\n");
+    let tu = fx
+        .tree
+        .write("a.cpp", "#include \"other/a.hpp\"\n#include \"a.hpp\"\n");
+    fx.tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": fx.tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": [clangxx_bin.to_string_lossy(), "-std=c++17", "-Iother", "-c", "a.cpp"]
+        }])
+        .to_string(),
+    );
+
+    let run = fx.run_edit(&hdr);
+    assert!(
+        matches!(
+            run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp") && f.kind == CheckKind::Typecheck
+            }) && rep.findings().iter().any(|f| {
+                f.location.path == std::path::Path::new("a.hpp") && f.kind == CheckKind::Lint
+            })
+        ),
+        "R10-M3 real quoted root include control must expose errors: {run:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m4_tilde_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r10-m4-tilde", "~src");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m4_caret_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r10-m4-caret", "^src");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m4_in_function_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r10-m4-in-fn", "In function src");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_r10_m4_in_file_included_from_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case(
+        "r10-m4-in-file-inc",
+        "In file included from src",
     );
 }

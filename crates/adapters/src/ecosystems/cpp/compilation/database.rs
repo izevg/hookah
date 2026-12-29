@@ -71,13 +71,20 @@ enum TuRecord {
     Ambiguous(Vec<PathBuf>),
 }
 
+#[derive(Debug, Clone)]
+struct UnresolvableRelativeRow {
+    raw_directory: String,
+    raw_file: PathBuf,
+}
+
 /// Indexed compilation database keyed by normalized TU path.
 #[derive(Debug, Clone)]
 pub(crate) struct CompilationDatabase {
     pub(crate) location: DatabaseLocation,
+    db_dir: PathBuf,
     records: BTreeMap<PathBuf, TuRecord>,
     unresolvable_stems: BTreeSet<OsString>,
-    unresolvable_relative_files: Vec<PathBuf>,
+    unresolvable_relative_rows: Vec<UnresolvableRelativeRow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,15 +188,22 @@ impl CompilationDatabase {
             .unwrap_or(&location.build_dir);
         let mut records: BTreeMap<PathBuf, TuRecord> = BTreeMap::new();
         let mut unresolvable_stems: BTreeSet<OsString> = BTreeSet::new();
-        let mut unresolvable_relative_files: Vec<PathBuf> = Vec::new();
+        let mut unresolvable_relative_rows: Vec<UnresolvableRelativeRow> = Vec::new();
         for item in raw {
             match decode_entry(item, db_dir)? {
                 DecodedRow::Valid(entry) => insert_entry(&mut records, entry),
-                DecodedRow::Unresolvable { abs_file, raw_file } => {
+                DecodedRow::Unresolvable {
+                    abs_file,
+                    raw_directory,
+                    raw_file,
+                } => {
                     if let Some(path) = abs_file {
                         insert_unresolvable(&mut records, path);
                     } else {
-                        unresolvable_relative_files.push(raw_file.clone());
+                        unresolvable_relative_rows.push(UnresolvableRelativeRow {
+                            raw_directory,
+                            raw_file: raw_file.clone(),
+                        });
                     }
                     if is_compiled_source(&raw_file)
                         && let Some(stem) = raw_file.file_stem()
@@ -201,23 +215,29 @@ impl CompilationDatabase {
             }
         }
         Ok(Self {
+            db_dir: db_dir.to_path_buf(),
             location,
             records,
             unresolvable_stems,
-            unresolvable_relative_files,
+            unresolvable_relative_rows,
         })
     }
 
     /// Returns `true` when any unresolvable row in the compilation database named a compiled
-    /// source file with `stem`.
+    /// source file with `stem` or could alias a compiled source file via an unresolved directory.
     pub(crate) fn has_unresolvable_stem(&self, stem: &OsStr) -> bool {
         self.unresolvable_stems.contains(stem)
+            || self
+                .unresolvable_relative_rows
+                .iter()
+                .any(|row| is_compiled_source(&row.raw_file))
     }
 
     /// Returns `true` when any unresolvable relative row (whose `directory` could not be resolved)
-    /// could denote `abs_file` or one of its known lexical spellings.
+    /// could denote `abs_file` or one of its known lexical spellings, including through a
+    /// symlink alias with a different basename (e.g. `alias.cpp -> a.cpp`).
     fn matches_unresolvable_relative(&self, abs_file: &Path, spellings: &[PathBuf]) -> bool {
-        if self.unresolvable_relative_files.is_empty() {
+        if self.unresolvable_relative_rows.is_empty() {
             return false;
         }
         let canon = canonical_key(abs_file);
@@ -226,8 +246,16 @@ impl CompilationDatabase {
             .chain(spellings.iter().map(PathBuf::as_path))
             .filter_map(Path::file_name)
             .collect();
-        for raw in &self.unresolvable_relative_files {
-            let Some(raw_name) = raw.file_name() else {
+        for row in &self.unresolvable_relative_rows {
+            if is_compiled_source(&row.raw_file) {
+                return true;
+            }
+            let lexical_guess =
+                normalize(&join_entry_path(&self.db_dir, &row.raw_directory).join(&row.raw_file));
+            if canonical_key(&lexical_guess) == canon {
+                return true;
+            }
+            let Some(raw_name) = row.raw_file.file_name() else {
                 return true;
             };
             if candidate_names
@@ -495,6 +523,7 @@ enum DecodedRow {
     Valid(CompileEntry),
     Unresolvable {
         abs_file: Option<PathBuf>,
+        raw_directory: String,
         raw_file: PathBuf,
     },
     Skip,
@@ -524,7 +553,11 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<DecodedRow, PortError> 
         } else {
             None
         };
-        return Ok(DecodedRow::Unresolvable { abs_file, raw_file });
+        return Ok(DecodedRow::Unresolvable {
+            abs_file,
+            raw_directory: dir_raw.to_owned(),
+            raw_file,
+        });
     };
     let file = resolve_entry_file(&directory, file_raw);
     Ok(DecodedRow::Valid(CompileEntry {

@@ -23,7 +23,9 @@ pub use hookah_domain::slop::{
 pub(crate) use review::TrackDecision;
 
 pub(crate) use review::{body_shape, brace_handler, python_handler};
-pub(crate) use suppressions::scan as suppressions;
+pub(crate) use suppressions::{
+    CppNolintKind, cpp_comment_nolints, cpp_pragma_sites, scan as suppressions,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MatchClass {

@@ -240,7 +240,7 @@ fn parse_diagnostic_line(
     kind: CheckKind,
     run_ctx: &TargetRunContext,
 ) -> ParsedDiagnostic {
-    if is_non_diagnostic_line(line) {
+    if line.is_empty() {
         return ParsedDiagnostic::Ignored;
     }
     let Some((prefix, diag_sev, rest)) = split_severity(line) else {
@@ -254,8 +254,8 @@ fn parse_diagnostic_line(
     let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
         return ParsedDiagnostic::Ignored;
     };
-    if raw_path.starts_with(char::is_whitespace)
-        && !leading_ws_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
+    if is_suspicious_excerpt_prefix(raw_path)
+        && !suspicious_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
     {
         return ParsedDiagnostic::Ignored;
     }
@@ -315,7 +315,15 @@ fn filter_by_header_mode(
     (severity == Severity::Warning).then_some(ParsedDiagnostic::Ignored)
 }
 
-fn leading_ws_path_is_real(
+fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
+    raw_path.starts_with(char::is_whitespace)
+        || raw_path.starts_with(['|', '^', '~'])
+        || raw_path.starts_with("In file included from ")
+        || raw_path.starts_with("In member function ")
+        || raw_path.starts_with("In function ")
+}
+
+fn suspicious_path_is_real(
     project_root: &Path,
     cwd: &Path,
     raw_path: &str,

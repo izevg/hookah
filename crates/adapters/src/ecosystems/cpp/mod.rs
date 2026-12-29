@@ -1,7 +1,14 @@
-//! C and C++ ecosystem adapter (Wave 1 foundation stub).
+//! C and C++ ecosystem adapter.
 //!
-//! Full tool detection, compilation database indexing, semantic diagnostics parsing, and
-//! ordered CMake/CTest test preparation land in Wave 2A inside this module.
+//! Supports configured `clang-format`, `clang-tidy`, opt-in `clang -fsyntax-only` via a
+//! validated `compile_commands.json`, and CMake/CTest execution behind an ordered build and
+//! post-build registration barrier.
+
+pub(crate) mod compilation;
+mod detect;
+pub(crate) mod output;
+mod specialize;
+pub(crate) mod tests;
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +17,16 @@ use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{
+    MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
+};
+
+use crate::config::cpp::load_project;
+
+use compilation::database::{CompilationDatabase, DatabaseDiscovery, locate_database};
+use detect::{CLANG, CLANG_TIDY};
+
+const BASELINE_TU_LIMIT: usize = 32;
 
 /// C and C++ toolchain detector and output parser.
 #[derive(Debug, Default)]
@@ -21,30 +37,40 @@ impl CppEcosystem {
     pub fn new() -> Self {
         Self
     }
+
+    /// Returns bounded project-relative TUs from a validated `compile_commands.json` for baseline
+    /// checks. Never returns `.`; falls back to empty when no valid DB exists or TU count exceeds
+    /// the limit.
+    pub(crate) fn baseline_targets(project: &Project, tool: &Tool) -> Vec<String> {
+        if !matches!(tool.name.as_str(), CLANG_TIDY | CLANG) {
+            return Vec::new();
+        }
+        let (cfg, _) = load_project(&project.root);
+        let DatabaseDiscovery::Found(loc) = locate_database(&project.root, &cfg) else {
+            return Vec::new();
+        };
+        let Ok(db) = CompilationDatabase::load(&loc) else {
+            return Vec::new();
+        };
+        db.project_tus(&project.root, BASELINE_TU_LIMIT)
+    }
 }
 
 impl ToolchainDetector for CppEcosystem {
-    fn detect(&self, _project: &Project) -> Result<Toolchain, PortError> {
-        Ok(Toolchain::default())
+    fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+        Ok(detect::detect(project))
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
-        let rel = project
-            .relative(file)
-            .unwrap_or_else(|_| file.to_path_buf());
-        if is_test_path(&rel) {
-            FileRole::Test
-        } else {
-            FileRole::Source
-        }
+        tests::classify(project, file)
     }
 
     fn select_tests(
         &self,
-        _project: &Project,
-        _changed: &[PathBuf],
+        project: &Project,
+        changed: &[PathBuf],
     ) -> Result<TestSelection, PortError> {
-        Ok(TestSelection::None)
+        tests::select_tests(project, changed)
     }
 
     fn select_mutants(
@@ -56,102 +82,89 @@ impl ToolchainDetector for CppEcosystem {
         MutationSelection::None
     }
 
+    fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
+        specialize::specialize(project, tool, targets)
+    }
+
+    fn prepare_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<TestPreparation, PortError> {
+        tests::prepare_tests(project, tool, targets)
+    }
+
+    fn finalize_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        inspect_outputs: &[ProcessOutput],
+    ) -> Result<Vec<Tool>, PortError> {
+        tests::finalize_tests(project, tool, targets, inspect_outputs)
+    }
+
     fn parse(
         &self,
-        _project: &Project,
-        _tool: &Tool,
-        _output: &ProcessOutput,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        Ok(Vec::new())
+        output::parse(project, tool, output)
     }
-}
-
-fn is_test_path(path: &Path) -> bool {
-    let dirs = path.parent().unwrap_or_else(|| Path::new(""));
-    if dirs
-        .iter()
-        .any(|part| part == "tests" || part == "test" || part == "__tests__")
-    {
-        return true;
-    }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    name.starts_with("test_")
-        || stem.ends_with("_test")
-        || stem.ends_with("_tests")
-        || stem.ends_with("Test")
-        || stem.ends_with("Tests")
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+mod unit_tests {
     use hookah_domain::project::Ecosystem;
-    use hookah_domain::toolchain::{CheckKind, CommandSpec};
-    use std::time::Duration;
+
+    use crate::ecosystems::testing::abs;
 
     use super::*;
 
-    fn cpp_project() -> Project {
-        Project {
-            root: PathBuf::from("/proj"),
+    #[test]
+    fn select_mutants_always_returns_none() {
+        let eco = CppEcosystem::new();
+        let proj = Project {
+            root: abs("/ws/proj"),
             ecosystem: Ecosystem::Cpp,
             manifests: vec![],
-        }
-    }
-
-    #[test]
-    fn stub_detect_select_and_parse_return_empty_defaults() {
-        let eco = CppEcosystem::new();
-        let proj = cpp_project();
-        let tool = Tool {
-            name: "clang-tidy".into(),
-            kind: CheckKind::Lint,
-            command: CommandSpec::new("clang-tidy", vec![], "/proj", Duration::from_secs(5)),
         };
 
-        let toolchain = eco.detect(&proj).unwrap();
-        let tests = eco
-            .select_tests(&proj, &[PathBuf::from("/proj/src/foo.cpp")])
-            .unwrap();
         let mutants = eco.select_mutants(
             &proj,
-            &[PathBuf::from("/proj/tests/foo_test.cpp")],
-            &[PathBuf::from("/proj/src/foo.cpp")],
+            &[abs("/ws/proj/tests/foo_test.cpp")],
+            &[abs("/ws/proj/src/foo.cpp")],
         );
-        let findings = eco.parse(&proj, &tool, &ProcessOutput::default()).unwrap();
 
-        assert!(toolchain.is_empty());
-        assert_eq!(tests, TestSelection::None);
         assert_eq!(mutants, MutationSelection::None);
-        assert!(findings.is_empty());
     }
 
     #[test]
     fn classify_recognizes_conservative_cpp_test_names_and_directories() {
         let eco = CppEcosystem::new();
-        let proj = cpp_project();
+        let proj = Project {
+            root: abs("/ws/proj"),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
         let changed = ChangedLines::All;
 
         let test_roles = (
-            eco.classify(&proj, Path::new("/proj/tests/foo.cpp"), &changed),
-            eco.classify(&proj, Path::new("/proj/test/bar.c"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/foo_test.cpp"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/foo_tests.cc"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/test_foo.c"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/FooTest.cxx"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/FooTests.hpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/tests/foo.cpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/test/bar.c"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/foo_test.cpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/foo_tests.cc"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/test_foo.c"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/FooTest.cxx"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/FooTests.hpp"), &changed),
         );
         let source_roles = (
-            eco.classify(&proj, Path::new("/proj/src/foo.cpp"), &changed),
-            eco.classify(&proj, Path::new("/proj/include/foo.hpp"), &changed),
-            eco.classify(&proj, Path::new("/proj/src/contest.cpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/foo.cpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/include/foo.hpp"), &changed),
+            eco.classify(&proj, &abs("/ws/proj/src/contest.cpp"), &changed),
         );
 
         assert_eq!(

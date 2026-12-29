@@ -1,0 +1,469 @@
+//! Positive semantic flag allowlist and Clang `-fsyntax-only` command builder.
+
+use std::path::Path;
+use std::time::Duration;
+
+use hookah_domain::toolchain::{Arg, CommandSpec};
+
+use super::database::CompileEntry;
+
+const UNSAFE_PREFIXES: &[&str] = &[
+    "@",
+    "-fplugin=",
+    "-fplugin-arg-",
+    "-fpass-plugin=",
+    "-save-temps=",
+    "-ftime-trace=",
+    "-fmodules-cache-path=",
+    "-Wl,",
+    "-Wp,",
+    "-Wa,",
+];
+
+const STRIPPED_JOINED_PREFIXES: &[&str] = &["-o", "-MF", "-MT", "-MQ", "-MJ"];
+
+const ALLOWED_PREFIXES: &[&str] = &[
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-F",
+    "-iframework",
+    "-D",
+    "-U",
+    "-include",
+    "-imacros",
+    "-std=",
+    "--std=",
+    "-target=",
+    "--target=",
+    "--sysroot=",
+    "-isysroot",
+    "-stdlib=",
+    "--gcc-toolchain=",
+    "-W",
+];
+
+const ALLOWED_F_PREFIXES: &[&str] = &[
+    "-fvisibility=",
+    "-fms-compatibility-version=",
+    "-fconstexpr-depth=",
+    "-fconstexpr-steps=",
+    "-ftemplate-depth=",
+    "-ftemplate-backtrace-limit=",
+    "-ferror-limit=",
+    "-fmacro-backtrace-limit=",
+    "-finput-charset=",
+    "-fexec-charset=",
+    "-ftrivial-auto-var-init=",
+];
+
+/// Returns `true` when `program` names a Clang family compiler driver (`clang`, `clang++`,
+/// `clang-18`, `clang++-20`, etc.), rejecting wrappers, shells, and other drivers.
+pub(crate) fn is_clang_driver(program: &str) -> bool {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let trimmed = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    let Some(rest) = trimmed
+        .strip_prefix("clang++")
+        .or_else(|| trimmed.strip_prefix("clang"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix('-').is_some_and(is_dotted_digits)
+}
+
+fn is_dotted_digits(version: &str) -> bool {
+    !version.is_empty()
+        && version
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Returns `true` when `args` contains flags unsafe to replay (plugins, frontend forwarding,
+/// unverified response files, or side-output emitters).
+pub(crate) fn has_unsafe_flags(args: &[String]) -> bool {
+    args.iter().any(|arg| is_explicitly_unsafe(arg))
+}
+
+/// Builds a sanitized `-fsyntax-only` [`CommandSpec`] from a compilation database entry.
+pub(crate) fn build_syntax_command(
+    entry: &CompileEntry,
+    abs_tu: &Path,
+    timeout: Duration,
+) -> Option<CommandSpec> {
+    let (program, sanitized) = sanitize_syntax_args(&entry.arguments, abs_tu)?;
+    let args = sanitized.into_iter().map(Arg::Literal).collect();
+    Some(CommandSpec::new(program, args, &entry.directory, timeout))
+}
+
+/// Filters `arguments` through the positive semantic allowlist and appends `-fsyntax-only` flags
+/// plus `abs_tu`.
+pub(crate) fn sanitize_syntax_args(
+    arguments: &[String],
+    abs_tu: &Path,
+) -> Option<(String, Vec<String>)> {
+    let (program, rest) = arguments.split_first()?;
+    if !is_clang_driver(program) {
+        return None;
+    }
+    let mut filter = ArgFilter::default();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        idx = filter.consume(rest, idx)?;
+    }
+    filter.kept.push("-fsyntax-only".into());
+    filter.kept.push("-fno-color-diagnostics".into());
+    filter.kept.push("-fno-caret-diagnostics".into());
+    filter.kept.push(abs_tu.to_string_lossy().into_owned());
+    Some((program.clone(), filter.kept))
+}
+
+#[derive(Default)]
+struct ArgFilter {
+    kept: Vec<String>,
+    inputs: usize,
+}
+
+impl ArgFilter {
+    fn consume(&mut self, rest: &[String], idx: usize) -> Option<usize> {
+        let arg = &rest[idx];
+        if is_explicitly_unsafe(arg) {
+            return None;
+        }
+        if arg == "--" {
+            return self.consume_double_dash(&rest[idx + 1..], rest.len());
+        }
+        if is_stripped_zero_arg(arg) || has_nonempty_prefix(arg, STRIPPED_JOINED_PREFIXES) {
+            return Some(idx + 1);
+        }
+        if is_stripped_one_arg(arg) {
+            return (idx + 1 < rest.len()).then_some(idx + 2);
+        }
+        if is_allowed_two_token_flag(arg) {
+            return self.consume_two_token(arg, rest.get(idx + 1)?, idx);
+        }
+        if is_allowed_single_flag(arg) {
+            self.kept.push(arg.clone());
+            return Some(idx + 1);
+        }
+        self.consume_positional(arg, idx)
+    }
+
+    fn consume_double_dash(&mut self, remaining: &[String], end: usize) -> Option<usize> {
+        if remaining.len() != 1 || self.inputs > 0 {
+            return None;
+        }
+        self.inputs += 1;
+        Some(end)
+    }
+
+    fn consume_two_token(&mut self, flag: &str, value: &str, idx: usize) -> Option<usize> {
+        if flag == "-x" && !is_allowed_language(value) {
+            return None;
+        }
+        self.kept.push(flag.to_owned());
+        self.kept.push(value.to_owned());
+        Some(idx + 2)
+    }
+
+    fn consume_positional(&mut self, arg: &str, idx: usize) -> Option<usize> {
+        if arg.starts_with('-') || self.inputs >= 1 {
+            return None;
+        }
+        self.inputs += 1;
+        Some(idx + 1)
+    }
+}
+
+fn is_explicitly_unsafe(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-Xclang"
+            | "-Xpreprocessor"
+            | "-Xassembler"
+            | "-Xlinker"
+            | "-load"
+            | "-mllvm"
+            | "-save-temps"
+            | "--serialize-diagnostics"
+            | "-ftime-trace"
+            | "-emit-pch"
+            | "-emit-module"
+    ) || UNSAFE_PREFIXES.iter().any(|prefix| arg.starts_with(prefix))
+}
+
+fn is_stripped_zero_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-c" | "-S"
+            | "-E"
+            | "-MD"
+            | "-MMD"
+            | "-MP"
+            | "-M"
+            | "-MM"
+            | "-MG"
+            | "-MV"
+            | "-fsyntax-only"
+            | "-fcolor-diagnostics"
+            | "-fno-color-diagnostics"
+            | "-fdiagnostics-color"
+            | "-fcaret-diagnostics"
+            | "-fno-caret-diagnostics"
+    ) || arg.starts_with("-fdiagnostics-color=")
+}
+
+fn is_stripped_one_arg(arg: &str) -> bool {
+    matches!(arg, "-o" | "-MF" | "-MT" | "-MQ" | "-MJ")
+}
+
+fn is_allowed_two_token_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-I" | "-isystem"
+            | "-iquote"
+            | "-idirafter"
+            | "-F"
+            | "-iframework"
+            | "-D"
+            | "-U"
+            | "-include"
+            | "-imacros"
+            | "-target"
+            | "-isysroot"
+            | "--sysroot"
+            | "-x"
+            | "-arch"
+            | "-stdlib"
+            | "--gcc-toolchain"
+    )
+}
+
+fn is_allowed_language(lang: &str) -> bool {
+    matches!(lang, "c" | "c++" | "c-header" | "c++-header")
+}
+
+fn is_allowed_single_flag(arg: &str) -> bool {
+    if let Some(lang) = arg.strip_prefix("-x") {
+        return !lang.is_empty() && is_allowed_language(lang);
+    }
+    has_nonempty_prefix(arg, ALLOWED_PREFIXES)
+        || (arg.starts_with("-m") && arg.len() > 2 && arg != "-mllvm")
+        || is_allowed_misc_flag(arg)
+        || is_allowed_f_flag(arg)
+}
+
+fn is_allowed_misc_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-w" | "-pedantic"
+            | "-pedantic-errors"
+            | "-ansi"
+            | "-pthread"
+            | "-nostdinc"
+            | "-nostdinc++"
+            | "-nobuiltininc"
+            | "-undef"
+            | "-O"
+            | "-O0"
+            | "-O1"
+            | "-O2"
+            | "-O3"
+            | "-Os"
+            | "-Oz"
+            | "-Og"
+            | "-g"
+            | "-g0"
+            | "-g1"
+            | "-g2"
+            | "-g3"
+    ) || arg.starts_with("-gdwarf-")
+}
+
+fn has_nonempty_prefix(arg: &str, prefixes: &[&str]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
+}
+
+fn is_allowed_f_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-fexceptions"
+            | "-fno-exceptions"
+            | "-frtti"
+            | "-fno-rtti"
+            | "-fPIC"
+            | "-fpic"
+            | "-fPIE"
+            | "-fpie"
+            | "-fno-PIC"
+            | "-fno-pic"
+            | "-fno-PIE"
+            | "-fno-pie"
+            | "-fsigned-char"
+            | "-funsigned-char"
+            | "-fshort-enums"
+            | "-fno-short-enums"
+            | "-fshort-wchar"
+            | "-fstrict-aliasing"
+            | "-fno-strict-aliasing"
+            | "-fvisibility-inlines-hidden"
+            | "-fcoroutines"
+            | "-fcoroutines-ts"
+            | "-fconcepts"
+            | "-fchar8_t"
+            | "-fno-char8_t"
+            | "-fms-extensions"
+            | "-fms-compatibility"
+            | "-fgnu-keywords"
+            | "-fno-gnu-keywords"
+            | "-fblocks"
+            | "-fno-common"
+            | "-fcommon"
+            | "-fwrapv"
+            | "-fno-wrapv"
+            | "-fstack-protector"
+            | "-fstack-protector-strong"
+            | "-fstack-protector-all"
+            | "-fno-stack-protector"
+            | "-ffreestanding"
+            | "-fhosted"
+            | "-fdiagnostics-show-option"
+            | "-fpermissive"
+            | "-fno-elide-constructors"
+            | "-fomit-frame-pointer"
+            | "-fno-omit-frame-pointer"
+            | "-funroll-loops"
+            | "-ffast-math"
+            | "-fno-fast-math"
+            | "-fmath-errno"
+            | "-fno-math-errno"
+            | "-fstrict-overflow"
+            | "-fno-strict-overflow"
+    ) || has_nonempty_prefix(arg, ALLOWED_F_PREFIXES)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use crate::ecosystems::testing::abs;
+
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn is_clang_driver_accepts_clang_family_and_rejects_wrappers() {
+        let accepted = (
+            is_clang_driver("clang"),
+            is_clang_driver("clang++"),
+            is_clang_driver("/usr/bin/clang-18"),
+            is_clang_driver(r"C:\LLVM\bin\clang++-20.exe"),
+            is_clang_driver("/opt/llvm/bin/clang-18.1"),
+        );
+        let rejected = (
+            is_clang_driver("gcc"),
+            is_clang_driver("g++"),
+            is_clang_driver("clang-cl"),
+            is_clang_driver("ccache"),
+            is_clang_driver("sh"),
+            is_clang_driver("clang-foo"),
+        );
+
+        assert_eq!(accepted, (true, true, true, true, true));
+        assert_eq!(rejected, (false, false, false, false, false, false));
+    }
+
+    #[test]
+    fn sanitize_preserves_semantic_flags_and_strips_output_and_dep_flags() {
+        let args = vec_s(&[
+            "/usr/bin/clang++",
+            "-I",
+            "../include",
+            "-isystem",
+            "/sys/inc",
+            "-DFOO=1",
+            "-U",
+            "BAR",
+            "-std=c++20",
+            "-Wall",
+            "-fexceptions",
+            "-fno-rtti",
+            "-MD",
+            "-MT",
+            "foo.o",
+            "-MF",
+            "foo.d",
+            "-o",
+            "foo.o",
+            "-c",
+            "../src/foo.cpp",
+        ]);
+        let tu = abs("/ws/proj/src/foo.cpp");
+
+        let (program, out) = sanitize_syntax_args(&args, &tu).unwrap();
+
+        assert_eq!(program, "/usr/bin/clang++");
+        assert_eq!(
+            out,
+            vec![
+                "-I".to_owned(),
+                "../include".to_owned(),
+                "-isystem".to_owned(),
+                "/sys/inc".to_owned(),
+                "-DFOO=1".to_owned(),
+                "-U".to_owned(),
+                "BAR".to_owned(),
+                "-std=c++20".to_owned(),
+                "-Wall".to_owned(),
+                "-fexceptions".to_owned(),
+                "-fno-rtti".to_owned(),
+                "-fsyntax-only".to_owned(),
+                "-fno-color-diagnostics".to_owned(),
+                "-fno-caret-diagnostics".to_owned(),
+                tu.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_rejects_plugin_response_file_xclang_and_save_temps() {
+        let tu = abs("/ws/proj/src/foo.cpp");
+
+        let results = (
+            sanitize_syntax_args(&vec_s(&["clang++", "-fplugin=bad.so", "src/foo.cpp"]), &tu),
+            sanitize_syntax_args(
+                &vec_s(&["clang++", "-fpass-plugin=bad.so", "src/foo.cpp"]),
+                &tu,
+            ),
+            sanitize_syntax_args(&vec_s(&["clang++", "-Xclang", "-load", "src/foo.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "@flags.rsp", "src/foo.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-save-temps", "src/foo.cpp"]), &tu),
+        );
+
+        assert_eq!(results, (None, None, None, None, None));
+    }
+
+    #[test]
+    fn sanitize_rejects_multiple_inputs_unknown_flags_and_missing_operands() {
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let results = (
+            sanitize_syntax_args(&vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-funknown-flag", "src/a.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-I"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-o"]), &tu),
+        );
+
+        assert_eq!(results, (None, None, None, None));
+    }
+}

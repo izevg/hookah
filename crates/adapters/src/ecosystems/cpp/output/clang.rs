@@ -1,0 +1,354 @@
+//! Diagnostic parsers for `clang-format`, `clang-tidy`, and `clang -fsyntax-only`.
+
+use std::path::{Path, PathBuf};
+
+use hookah_application::error::PortError;
+use hookah_application::ports::ProcessOutput;
+use hookah_domain::finding::{Finding, Location, Severity};
+use hookah_domain::project::Project;
+use hookah_domain::toolchain::{CheckKind, Tool};
+
+use crate::ecosystems::output::{cap, normalize, relative, strip_ansi};
+
+use super::compact_tool_error;
+
+const SEVERITY_MARKERS: &[(&str, DiagSeverity)] = &[
+    (": fatal error: ", DiagSeverity::Error),
+    (": error: ", DiagSeverity::Error),
+    (": warning: ", DiagSeverity::Warning),
+    (": note: ", DiagSeverity::Note),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagSeverity {
+    Error,
+    Warning,
+    Note,
+}
+
+/// Parses `clang-format` output. Exit 0 succeeds with no findings; non-zero emits parsed
+/// diagnostics or a compact port error.
+pub(crate) fn parse_clang_format(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+) -> Result<Vec<Finding>, PortError> {
+    if output.exit_code == Some(0) {
+        return Ok(Vec::new());
+    }
+    let findings = extract_diagnostics(project, &tool.command.cwd, CheckKind::Format, output);
+    if !findings.is_empty() {
+        return Ok(findings);
+    }
+    Err(PortError::new(compact_tool_error("clang-format", output)))
+}
+
+/// Parses `clang-tidy` and `clang -fsyntax-only` diagnostics from `stderr` and `stdout`.
+pub(crate) fn parse_clang_diagnostics(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+) -> Result<Vec<Finding>, PortError> {
+    let findings = extract_diagnostics(project, &tool.command.cwd, tool.kind, output);
+    if findings.is_empty() && output.exit_code != Some(0) {
+        return Err(PortError::new(compact_tool_error(&tool.name, output)));
+    }
+    Ok(findings)
+}
+
+fn extract_diagnostics(
+    project: &Project,
+    cwd: &Path,
+    kind: CheckKind,
+    output: &ProcessOutput,
+) -> Vec<Finding> {
+    let stderr = strip_ansi(&output.stderr).replace('\r', "");
+    let stdout = strip_ansi(&output.stdout).replace('\r', "");
+    let mut findings = Vec::new();
+    for line in stderr.lines().chain(stdout.lines()) {
+        if let Some(finding) = parse_diagnostic_line(line, &project.root, cwd, kind)
+            && !findings.contains(&finding)
+        {
+            findings.push(finding);
+        }
+    }
+    findings
+}
+
+fn parse_diagnostic_line(
+    line: &str,
+    project_root: &Path,
+    cwd: &Path,
+    kind: CheckKind,
+) -> Option<Finding> {
+    let (prefix, diag_sev, rest) = split_severity(line)?;
+    let severity = match diag_sev {
+        DiagSeverity::Error => Severity::Error,
+        DiagSeverity::Warning => Severity::Warning,
+        DiagSeverity::Note => return None,
+    };
+    let (raw_path, line_num, col_num) = split_location(prefix)?;
+    let (message, rule) = split_rule(rest);
+    if message.is_empty() {
+        return None;
+    }
+    let rel_path = resolve_diag_path(project_root, cwd, raw_path);
+    let location = match col_num {
+        Some(col) => Location::at(rel_path, line_num, col),
+        None => Location::line(rel_path, line_num),
+    };
+    let mut finding = Finding::new(kind, severity, location, cap(message, 200));
+    if let Some(rule_id) = rule {
+        finding = finding.with_rule(rule_id);
+    }
+    Some(finding)
+}
+
+fn split_severity(line: &str) -> Option<(&str, DiagSeverity, &str)> {
+    let mut best: Option<(usize, &str, DiagSeverity, &str)> = None;
+    for &(marker, severity) in SEVERITY_MARKERS {
+        let Some(pos) = line.find(marker) else {
+            continue;
+        };
+        let prefix = &line[..pos];
+        if split_location(prefix).is_none() {
+            continue;
+        }
+        let rest = &line[pos + marker.len()..];
+        if best.is_none_or(|(best_pos, _, _, _)| pos < best_pos) {
+            best = Some((pos, prefix, severity, rest));
+        }
+    }
+    best.map(|(_, prefix, sev, rest)| (prefix, sev, rest))
+}
+
+fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
+    let (before_last, last_str) = prefix.rsplit_once(':')?;
+    let last_num = parse_positive_u32(last_str)?;
+    if let Some((path, line_str)) = before_last.rsplit_once(':')
+        && let Some(line_num) = parse_positive_u32(line_str)
+        && !path.trim().is_empty()
+    {
+        return Some((path.trim(), line_num, Some(last_num)));
+    }
+    if before_last.trim().is_empty() {
+        return None;
+    }
+    Some((before_last.trim(), last_num, None))
+}
+
+fn parse_positive_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn split_rule(rest: &str) -> (&str, Option<String>) {
+    let trimmed = rest.trim();
+    let Some(without_close) = trimmed.strip_suffix(']') else {
+        return (trimmed, None);
+    };
+    let Some((message, rule)) = without_close.rsplit_once(" [") else {
+        return (trimmed, None);
+    };
+    if rule.is_empty() || rule.chars().any(char::is_whitespace) {
+        return (trimmed, None);
+    }
+    (message.trim_end(), Some(rule.to_owned()))
+}
+
+fn resolve_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf {
+    let root_text = project_root.to_string_lossy();
+    if is_windows_drive_path(raw_file) && is_windows_drive_path(&root_text) {
+        return relative_windows_paths(&root_text, raw_file);
+    }
+    let path = Path::new(raw_file);
+    if path.is_absolute() {
+        return relative(project_root, raw_file);
+    }
+    let joined = if !cwd.as_os_str().is_empty() && cwd != project_root {
+        normalize(&cwd.join(path))
+    } else {
+        normalize(path)
+    };
+    relative(project_root, &joined.to_string_lossy())
+}
+
+fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn relative_windows_paths(root: &str, file: &str) -> PathBuf {
+    let norm_root = root.replace('\\', "/");
+    let norm_root = norm_root.trim_end_matches('/');
+    let norm_file = file.replace('\\', "/");
+    let root_lower = norm_root.to_ascii_lowercase();
+    let file_lower = norm_file.to_ascii_lowercase();
+    if let Some(rest) = file_lower.strip_prefix(&root_lower)
+        && rest.starts_with('/')
+    {
+        return normalize(Path::new(&norm_file[norm_root.len() + 1..]));
+    }
+    normalize(Path::new(&norm_file))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::time::Duration;
+
+    use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::CommandSpec;
+
+    use crate::ecosystems::testing::{abs, rooted};
+
+    use super::*;
+
+    fn cpp_project(root: PathBuf) -> Project {
+        Project {
+            root,
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        }
+    }
+
+    fn tool(name: &str, kind: CheckKind, cwd: PathBuf) -> Tool {
+        Tool {
+            name: name.into(),
+            kind,
+            command: CommandSpec::new(name, vec![], cwd, Duration::from_secs(30)),
+        }
+    }
+
+    #[test]
+    fn parses_clang_tidy_warning_with_rule_and_ignores_notes_and_carets() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: rooted(
+                "\u{1b}[1m/ws/proj/src/foo.cpp:12:5: warning: use nullptr [modernize-use-nullptr]\u{1b}[0m\r\n  int* p = 0;\r\n           ^\r\n/ws/proj/src/foo.cpp:12:5: note: FIX-IT applied suggested code changes\r\n",
+            ),
+            stderr: String::new(),
+            timed_out: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+
+        assert_eq!(
+            findings,
+            vec![
+                Finding::new(
+                    CheckKind::Lint,
+                    Severity::Warning,
+                    Location::at("src/foo.cpp", 12, 5),
+                    "use nullptr",
+                )
+                .with_rule("modernize-use-nullptr")
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_windows_drive_paths_with_and_without_column() {
+        let proj = cpp_project(PathBuf::from(r"C:\proj"));
+        let clang = tool("clang", CheckKind::Typecheck, PathBuf::from(r"C:\proj"));
+        let out = ProcessOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: concat!(
+                "C:\\proj\\src\\foo.cpp:12:5: error: expected ';' [clang-diagnostic-error]\r\n",
+                "C:/proj/include/bar.hpp:4: fatal error: 'missing.h' file not found\r\n",
+            )
+            .into(),
+            timed_out: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &clang, &out).unwrap();
+
+        assert_eq!(
+            findings,
+            vec![
+                Finding::new(
+                    CheckKind::Typecheck,
+                    Severity::Error,
+                    Location::at("src/foo.cpp", 12, 5),
+                    "expected ';'",
+                )
+                .with_rule("clang-diagnostic-error"),
+                Finding::new(
+                    CheckKind::Typecheck,
+                    Severity::Error,
+                    Location::line("include/bar.hpp", 4),
+                    "'missing.h' file not found",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_relative_diagnostic_path_against_build_cwd() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let clang = tool("clang", CheckKind::Typecheck, abs("/ws/proj/build"));
+        let out = ProcessOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "../src/foo.cpp:8:3: error: undeclared identifier 'x'\n".into(),
+            timed_out: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &clang, &out).unwrap();
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location, Location::at("src/foo.cpp", 8, 3));
+    }
+
+    #[test]
+    fn returns_port_error_on_nonzero_exit_without_parsed_findings() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let clang = tool("clang", CheckKind::Typecheck, abs("/ws/proj"));
+        let out = ProcessOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "clang: error: unknown argument: '-bad'\n".into(),
+            timed_out: false,
+        };
+
+        let err = parse_clang_diagnostics(&proj, &clang, &out).unwrap_err();
+
+        assert!(err.message().contains("unknown argument"));
+    }
+
+    #[test]
+    fn clang_format_succeeds_silently_on_zero_and_errors_on_nonzero_without_diags() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let fmt = tool("clang-format", CheckKind::Format, abs("/ws/proj"));
+        let ok = ProcessOutput {
+            exit_code: Some(0),
+            ..ProcessOutput::default()
+        };
+        let bad = ProcessOutput {
+            exit_code: Some(1),
+            stderr: "YAML:1:1: error: invalid configuration\n".into(),
+            ..ProcessOutput::default()
+        };
+        let crash = ProcessOutput {
+            exit_code: Some(2),
+            stderr: "Configuration file(s) do(es) not support C++\n".into(),
+            ..ProcessOutput::default()
+        };
+
+        let ok_findings = parse_clang_format(&proj, &fmt, &ok).unwrap();
+        let bad_findings = parse_clang_format(&proj, &fmt, &bad).unwrap();
+        let crash_err = parse_clang_format(&proj, &fmt, &crash).unwrap_err();
+
+        assert!(ok_findings.is_empty());
+        assert_eq!(bad_findings.len(), 1);
+        assert!(crash_err.message().contains("Configuration file"));
+    }
+}

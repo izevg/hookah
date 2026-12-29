@@ -79,10 +79,10 @@ The same audit with `--json` emits one object. Its `families` array is shown bel
   one, contributes no swallowed-handler site.
 - **Suppressions.** The scanner records breadth (named, blanket, unknown) and scope
   (line, file, region, unknown). Examples include TypeScript and ESLint directives and Java
-  `@SuppressWarnings`. Rust evidence covers `#[allow(...)]` on identifiable items and
-  `#![allow(...)]` at file or enclosing-brace scope. Rust escape advisories cover selected
-  lint suppressions in production code. An `unsafe` block or `.unwrap()` call alone does
-  not trigger that rule.
+  `@SuppressWarnings`. Rust evidence records `#[allow(...)]` with region scope on identifiable
+  items and unknown scope otherwise. It records `#![allow(...)]` with file or enclosing-brace
+  scope. Rust escape advisories flag both attribute forms in production code regardless of
+  lint name. An `unsafe` block or `.unwrap()` call alone does not trigger this rule.
 - **Comments.** Prose indicators such as banners, narration, and vague TODOs are advisory
   only. Multiple tags on the same byte span count once in `comment_spans`. Density and long
   comment blocks are tracked as regions. `advisory_comments` counts advisory spans and regions.

@@ -19,7 +19,7 @@ use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
 use super::{
-    has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
+    SymlinkCheck, has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
     latest_symlink_change_along, split_make_dep_words,
 };
 
@@ -291,9 +291,18 @@ fn parse_dep_probe_output(
                     cwd.display()
                 )
             })?;
+            let symlink_mtime = match latest_symlink_change_along(&candidate) {
+                SymlinkCheck::Fresh => None,
+                SymlinkCheck::Changed(t) => Some(t),
+                SymlinkCheck::DepthLimitExceeded => {
+                    return Err(format!(
+                        "symlink chain depth limit exceeded for compiler dependency {raw_dep:?}"
+                    ));
+                }
+            };
             let entry = ProbeDepEntry {
                 lexical_key: canonical_key(&normalize(&candidate)),
-                symlink_mtime: latest_symlink_change_along(&candidate),
+                symlink_mtime,
             };
             deps.entry(canonical_key_from_canonical(canon))
                 .or_default()

@@ -12,13 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::CheckRunner;
 use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, Tool};
 
 use crate::config::cpp::{CppConfig, is_safe_build_target, is_safe_relative_path};
-use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
 use crate::ecosystems::cpp::compilation::headers::escape_regex;
 use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
 use crate::ecosystems::output::normalize;
+use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::mapping::mapping_for_test_name;
@@ -487,34 +489,54 @@ fn verify_configured_build_target_abs_cached(
     }
 }
 
+pub(crate) struct RegistrationCheck<'a> {
+    pub(crate) project_root: &'a Path,
+    pub(crate) abs_build: &'a Path,
+    pub(crate) build_dir: Option<&'a Path>,
+    pub(crate) cmake_program: Option<&'a str>,
+    pub(crate) cfg: &'a CppConfig,
+    pub(crate) configuration: Option<&'a str>,
+    pub(crate) targets: &'a [String],
+    pub(crate) planned: &'a [RegisteredTest],
+    pub(crate) matched_inputs: &'a BTreeMap<String, Vec<PathBuf>>,
+}
+
+#[derive(Clone, Copy)]
+struct TargetedRebuildCtx<'a> {
+    build_dir: &'a Path,
+    cmake_program: &'a str,
+}
+
 /// Verifies every selected test is present in the filtered CTest plan with a non-empty command,
 /// proves the mapped build target produces the registered executable (both when `executable` is
 /// explicitly configured and when omitted), verifies the built executable and active compilation
 /// graph are not stale relative to any matched changed input file at full filesystem timestamp
-/// precision, and ensures CTest's filtered plan adds no unmapped extra tests (such as
-/// `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
-pub(crate) fn verify_registrations(
-    project_root: &Path,
-    abs_build: &Path,
-    cfg: &CppConfig,
-    configuration: Option<&str>,
-    targets: &[String],
-    planned: &[RegisteredTest],
-    matched_inputs: &BTreeMap<String, Vec<PathBuf>>,
+/// precision (resolving ambiguous ancestor directory mutations via bounded single-object
+/// invalidation and targeted rebuild), and ensures CTest's filtered plan adds no unmapped extra
+/// tests.
+pub(crate) fn verify_registrations_checked(
+    req: &RegistrationCheck<'_>,
 ) -> Result<Vec<String>, PortError> {
-    let unique = deduplicate_targets(targets)?;
-    reject_unmapped_planned_tests(&unique, planned)?;
+    let retry_ctx = match (req.build_dir, req.cmake_program) {
+        (Some(build_dir), Some(cmake_program)) => Some(TargetedRebuildCtx {
+            build_dir,
+            cmake_program,
+        }),
+        _ => None,
+    };
+    let unique = deduplicate_targets(req.targets)?;
+    reject_unmapped_planned_tests(&unique, req.planned)?;
     let mut verifier = RegistrationVerifier {
-        project_root,
-        abs_build,
-        configuration,
+        project_root: req.project_root,
+        abs_build: req.abs_build,
+        configuration: req.configuration,
         verified_omitted_targets: BTreeSet::new(),
         cache: PostBuildVerificationCache::default(),
     };
     let mut freshness_groups: BTreeMap<(String, PathBuf), (PathBuf, String, BTreeSet<PathBuf>)> =
         BTreeMap::new();
     for name in &unique {
-        let reg = find_unique_registration(planned, name)?;
+        let reg = find_unique_registration(req.planned, name)?;
         let exe = reg
             .command
             .first()
@@ -524,9 +546,9 @@ pub(crate) fn verify_registrations(
                     "ctest registration {name:?} has no executable command"
                 ))
             })?;
-        let mapping = mapping_for_test_name(cfg, name)?;
+        let mapping = mapping_for_test_name(req.cfg, name)?;
         let verified_exe = verifier.resolve_mapping_exe(reg, name, exe, mapping)?;
-        if let Some(inputs) = matched_inputs.get(name)
+        if let Some(inputs) = req.matched_inputs.get(name)
             && !inputs.is_empty()
         {
             let group_key = (mapping.target.clone(), canonical_key(&verified_exe));
@@ -538,18 +560,115 @@ pub(crate) fn verify_registrations(
     }
     for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
         let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
-        let req = FreshnessCheck {
-            project_root,
-            abs_build,
+        let fresh_req = FreshnessCheck {
+            project_root: req.project_root,
+            abs_build: req.abs_build,
             target: &target,
-            configuration,
+            configuration: req.configuration,
             name: &rep_name,
             exe_path: &verified_exe,
             matched_inputs: &inputs,
         };
-        verify_post_build_freshness_cached(&req, &mut verifier.cache)?;
+        verify_group_freshness_with_retry(&fresh_req, retry_ctx, &mut verifier.cache)?;
     }
     Ok(unique)
+}
+
+fn verify_group_freshness_with_retry(
+    req: &FreshnessCheck<'_>,
+    retry_ctx: Option<TargetedRebuildCtx<'_>>,
+    cache: &mut PostBuildVerificationCache,
+) -> Result<(), PortError> {
+    let outcome = verify_post_build_freshness_cached(req, cache)?;
+    if outcome.ambiguous_objects.is_empty() {
+        return Ok(());
+    }
+    let Some(retry) = retry_ctx else {
+        return Err(ambiguous_unresolved_err(&outcome, req.name));
+    };
+    invalidate_ambiguous_artifacts(req.abs_build, &outcome, req.name)?;
+    run_targeted_cmake_rebuild(req, retry)?;
+    *cache = PostBuildVerificationCache::default();
+    let rechecked = verify_post_build_freshness_cached(req, cache)?;
+    if !rechecked.ambiguous_objects.is_empty() {
+        return Err(ambiguous_unresolved_err(&rechecked, req.name));
+    }
+    Ok(())
+}
+
+fn ambiguous_unresolved_err(outcome: &FreshnessOutcome, name: &str) -> PortError {
+    let sample = outcome
+        .ambiguous_objects
+        .iter()
+        .next()
+        .map_or_else(|| "<object>".to_owned(), |p| p.display().to_string());
+    PortError::new(format!(
+        "built object {sample} for ctest {name:?} predates an ancestor directory mutation and could not be refreshed"
+    ))
+}
+
+fn invalidate_ambiguous_artifacts(
+    abs_build: &Path,
+    outcome: &FreshnessOutcome,
+    name: &str,
+) -> Result<(), PortError> {
+    for obj in &outcome.ambiguous_objects {
+        if !is_safe_removable_object(abs_build, obj) {
+            return Err(PortError::new(format!(
+                "refusing to invalidate unsafe object path {} for ctest {name:?}",
+                obj.display()
+            )));
+        }
+        fs::remove_file(obj).map_err(|err| {
+            PortError::new(format!(
+                "cannot invalidate ambiguous object {} for ctest {name:?}: {err}",
+                obj.display()
+            ))
+        })?;
+    }
+    for artifact in &outcome.ambiguous_make_consumers {
+        if is_safe_removable_build_artifact(abs_build, artifact) {
+            fs::remove_file(artifact).map_err(|err| {
+                PortError::new(format!(
+                    "cannot invalidate Make consumer artifact {} for ctest {name:?}: {err}",
+                    artifact.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn run_targeted_cmake_rebuild(
+    req: &FreshnessCheck<'_>,
+    retry: TargetedRebuildCtx<'_>,
+) -> Result<(), PortError> {
+    let cmd = build_command(
+        retry.cmake_program,
+        req.project_root,
+        retry.build_dir,
+        req.configuration,
+        req.target,
+    );
+    let out = ProcessRunner.run(&cmd.command, &[]).map_err(|err| {
+        PortError::new(format!(
+            "targeted rebuild of CMake target {:?} for ctest {:?} failed to start: {err}",
+            req.target, req.name
+        ))
+    })?;
+    if out.timed_out || out.output_incomplete {
+        return Err(PortError::new(format!(
+            "targeted rebuild of CMake target {:?} for ctest {:?} timed out or returned incomplete output",
+            req.target, req.name
+        )));
+    }
+    if out.exit_code != Some(0) {
+        return Err(PortError::new(format!(
+            "targeted rebuild of CMake target {:?} for ctest {:?} failed with exit code {:?}",
+            req.target, req.name, out.exit_code
+        )));
+    }
+    Ok(())
 }
 
 fn reject_unmapped_planned_tests(
@@ -655,19 +774,75 @@ pub(super) fn metadata_ctime(_meta: &fs::Metadata) -> Option<SystemTime> {
     None
 }
 
+#[derive(Debug, Default)]
+pub(super) struct FreshnessOutcome {
+    pub(super) ambiguous_objects: BTreeSet<PathBuf>,
+    pub(super) ambiguous_make_consumers: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SymlinkCheck {
+    Fresh,
+    Changed(SystemTime),
+    DepthLimitExceeded,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecordedDepTime {
+    pub(super) definite_time: SystemTime,
+    pub(super) ancestor_ctime: Option<SystemTime>,
+}
+
+pub(super) fn is_safe_removable_build_artifact(abs_build: &Path, path: &Path) -> bool {
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !lmeta.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_obj) = dunce::canonicalize(path) else {
+        return false;
+    };
+    let build_key = canonical_key(abs_build);
+    let obj_key = canonical_key_from_canonical(canon_obj);
+    obj_key.starts_with(&build_key) && obj_key != build_key
+}
+
+pub(super) fn is_safe_removable_object(abs_build: &Path, obj_path: &Path) -> bool {
+    let is_obj_ext = obj_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("o") || e.eq_ignore_ascii_case("obj"));
+    is_obj_ext && is_safe_removable_build_artifact(abs_build, obj_path)
+}
+
+fn merge_symlink_check(a: SymlinkCheck, b: SymlinkCheck) -> SymlinkCheck {
+    match (a, b) {
+        (SymlinkCheck::DepthLimitExceeded, _) | (_, SymlinkCheck::DepthLimitExceeded) => {
+            SymlinkCheck::DepthLimitExceeded
+        }
+        (SymlinkCheck::Changed(t1), SymlinkCheck::Changed(t2)) => SymlinkCheck::Changed(t1.max(t2)),
+        (SymlinkCheck::Changed(t), SymlinkCheck::Fresh)
+        | (SymlinkCheck::Fresh, SymlinkCheck::Changed(t)) => SymlinkCheck::Changed(t),
+        (SymlinkCheck::Fresh, SymlinkCheck::Fresh) => SymlinkCheck::Fresh,
+    }
+}
+
 /// Walks every prefix component of `path` with `symlink_metadata` (`lstat`) and returns the newest
-/// `mtime` or Unix `ctime` among any traversed symlink (recursively following chained targets).
-pub(super) fn latest_symlink_change_along(path: &Path) -> Option<SystemTime> {
+/// `mtime` or Unix `ctime` among any traversed symlink (recursively following chained targets up
+/// to `MAX_SYMLINK_CHAIN` hops). Exceeding the hop bound fails closed as
+/// [`SymlinkCheck::DepthLimitExceeded`].
+pub(super) fn latest_symlink_change_along(path: &Path) -> SymlinkCheck {
     latest_symlink_change_bounded(path, 0)
 }
 
-fn latest_symlink_change_bounded(path: &Path, depth: u8) -> Option<SystemTime> {
-    const MAX_SYMLINK_CHAIN: u8 = 16;
+fn latest_symlink_change_bounded(path: &Path, depth: u8) -> SymlinkCheck {
+    const MAX_SYMLINK_CHAIN: u8 = 40;
     if depth >= MAX_SYMLINK_CHAIN {
-        return None;
+        return SymlinkCheck::DepthLimitExceeded;
     }
     let mut cur = PathBuf::new();
-    let mut latest: Option<SystemTime> = None;
+    let mut state = SymlinkCheck::Fresh;
     for comp in path.components() {
         cur.push(comp);
         if !matches!(comp, Component::Normal(_)) {
@@ -679,30 +854,40 @@ fn latest_symlink_change_bounded(path: &Path, depth: u8) -> Option<SystemTime> {
         if !meta.file_type().is_symlink() {
             continue;
         }
-        if let Ok(mt) = meta.modified() {
-            latest = Some(latest.map_or(mt, |prev| prev.max(mt)));
-        }
-        if let Some(ct) = metadata_ctime(&meta) {
-            latest = Some(latest.map_or(ct, |prev| prev.max(ct)));
-        }
+        state = merge_symlink_meta(state, &meta);
         if let Ok(target) = fs::read_link(&cur) {
             let resolved_target = if target.is_absolute() {
                 target
             } else {
                 cur.parent().map_or(target.clone(), |p| p.join(&target))
             };
-            if let Some(nested) = latest_symlink_change_bounded(&resolved_target, depth + 1) {
-                latest = Some(latest.map_or(nested, |prev| prev.max(nested)));
+            state = merge_symlink_check(
+                state,
+                latest_symlink_change_bounded(&resolved_target, depth + 1),
+            );
+            if state == SymlinkCheck::DepthLimitExceeded {
+                return state;
             }
         }
     }
-    latest
+    state
+}
+
+fn merge_symlink_meta(mut state: SymlinkCheck, meta: &fs::Metadata) -> SymlinkCheck {
+    if let Ok(mt) = meta.modified() {
+        state = merge_symlink_check(state, SymlinkCheck::Changed(mt));
+    }
+    if let Some(ct) = metadata_ctime(meta) {
+        state = merge_symlink_check(state, SymlinkCheck::Changed(ct));
+    }
+    state
 }
 
 /// Walks every ancestor directory of `path` strictly inside `project_root` (with no depth cap) and
-/// returns the newest Unix `ctime` among directories showing the POSIX `rename(2)` signature
-/// (`ctime > mtime`). Sibling creation sets `ctime == mtime` and never triggers this check.
-fn ancestor_rename_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Option<SystemTime> {
+/// returns the newest Unix `ctime` among those directories. Any ancestor `ctime > obj_mtime`
+/// (whether `ctime > mtime` or `ctime == mtime`) is treated as an ambiguous directory mutation
+/// resolved via targeted single-object invalidation and rebuild inside the validated build barrier.
+fn ancestor_change_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Option<SystemTime> {
     let mut latest: Option<SystemTime> = None;
     let mut cur = path.parent();
     while let Some(dir) = cur {
@@ -713,8 +898,7 @@ fn ancestor_rename_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Opt
             break;
         }
         if let Ok(meta) = fs::metadata(dir)
-            && let (Ok(mt), Some(ct)) = (meta.modified(), metadata_ctime(&meta))
-            && ct > mt
+            && let Some(ct) = metadata_ctime(&meta)
         {
             latest = Some(latest.map_or(ct, |prev| prev.max(ct)));
         }
@@ -723,53 +907,74 @@ fn ancestor_rename_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Opt
     latest
 }
 
-/// Computes the effective change time for a direct recorded dependency hit, combining leaf `mtime`
-/// and Unix `ctime`, ancestor directory POSIX `rename(2)` `ctime > mtime`, and traversed symlink
-/// `mtime`/`ctime` along both `input` and every raw uncanonicalized recorded dependency spelling.
+/// Computes definite and ambiguous-ancestor change times for a direct recorded dependency hit.
+/// Fails closed if any traversed symlink chain exceeds the hop bound.
 pub(super) fn effective_recorded_dep_time(
     project_root: &Path,
     input: &Path,
     input_mtime: SystemTime,
     raw_paths: &[PathBuf],
-) -> SystemTime {
-    let mut effective = input_mtime;
+) -> Result<RecordedDepTime, PortError> {
+    let mut definite_time = input_mtime;
     if let Some(ct) = fs::metadata(input).ok().and_then(|m| metadata_ctime(&m)) {
-        effective = effective.max(ct);
+        definite_time = definite_time.max(ct);
     }
     if let Some(ct) = fs::symlink_metadata(input)
         .ok()
         .and_then(|m| metadata_ctime(&m))
     {
-        effective = effective.max(ct);
+        definite_time = definite_time.max(ct);
     }
-    if let Some(st) = latest_symlink_change_along(input) {
-        effective = effective.max(st);
-    }
+    apply_symlink_check(
+        input,
+        latest_symlink_change_along(input),
+        &mut definite_time,
+    )?;
     let norm_root = normalize(project_root);
     let canon_root = dunce::canonicalize(project_root).unwrap_or_else(|_| norm_root.clone());
+    let mut ancestor_ctime: Option<SystemTime> = None;
     if let Ok(canon_input) = dunce::canonicalize(input)
-        && let Some(rt) = ancestor_rename_time(&canon_input, &canon_root, &norm_root)
+        && let Some(rt) = ancestor_change_time(&canon_input, &canon_root, &norm_root)
     {
-        effective = effective.max(rt);
+        ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
     }
     for raw in raw_paths {
-        if let Some(st) = latest_symlink_change_along(raw) {
-            effective = effective.max(st);
-        }
+        apply_symlink_check(raw, latest_symlink_change_along(raw), &mut definite_time)?;
         let norm_raw = normalize(raw);
-        if let Some(rt) = ancestor_rename_time(&norm_raw, &canon_root, &norm_root) {
-            effective = effective.max(rt);
+        if let Some(rt) = ancestor_change_time(&norm_raw, &canon_root, &norm_root) {
+            ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
         }
     }
-    effective
+    Ok(RecordedDepTime {
+        definite_time,
+        ancestor_ctime,
+    })
+}
+
+fn apply_symlink_check(
+    path: &Path,
+    check: SymlinkCheck,
+    definite_time: &mut SystemTime,
+) -> Result<(), PortError> {
+    match check {
+        SymlinkCheck::Fresh => Ok(()),
+        SymlinkCheck::Changed(st) => {
+            *definite_time = (*definite_time).max(st);
+            Ok(())
+        }
+        SymlinkCheck::DepthLimitExceeded => Err(PortError::new(format!(
+            "symlink chain depth limit exceeded for {}; cannot prove freshness",
+            path.display()
+        ))),
+    }
 }
 
 fn verify_post_build_freshness_cached(
     req: &FreshnessCheck<'_>,
     cache: &mut PostBuildVerificationCache,
-) -> Result<(), PortError> {
+) -> Result<FreshnessOutcome, PortError> {
     if req.matched_inputs.is_empty() {
-        return Ok(());
+        return Ok(FreshnessOutcome::default());
     }
     let resolved_exe = resolve_existing_executable(req.exe_path).ok_or_else(|| {
         PortError::new(format!(
@@ -1099,15 +1304,20 @@ mod tests {
             },
         ];
 
-        let err = verify_registrations(
-            &proj,
-            &proj.join("build"),
-            &cfg,
-            None,
-            &["CaseC".into()],
-            &planned,
-            &BTreeMap::new(),
-        )
+        let build = proj.join("build");
+        let empty = BTreeMap::new();
+        let targets = vec!["CaseC".into()];
+        let err = verify_registrations_checked(&RegistrationCheck {
+            project_root: &proj,
+            abs_build: &build,
+            build_dir: None,
+            cmake_program: None,
+            cfg: &cfg,
+            configuration: None,
+            targets: &targets,
+            planned: &planned,
+            matched_inputs: &empty,
+        })
         .unwrap_err();
         let _ = fs::remove_dir_all(&proj);
 
@@ -1115,9 +1325,7 @@ mod tests {
         assert!(err.message().contains("FixtureCleanup"));
     }
 
-    #[test]
-    fn verify_configured_build_target_checks_makefile_and_ninja_and_rejects_helpers() {
-        let proj = scratch_dir("gen-target");
+    fn setup_make_target_fixture(proj: &Path) -> PathBuf {
         let make_build = proj.join("make_build");
         fs::create_dir_all(make_build.join("CMakeFiles/math_test.dir")).unwrap();
         fs::write(
@@ -1146,6 +1354,10 @@ mod tests {
             ),
         )
         .unwrap();
+        make_build
+    }
+
+    fn setup_ninja_target_fixture(proj: &Path) -> PathBuf {
         let ninja_build = proj.join("ninja_build");
         fs::create_dir_all(&ninja_build).unwrap();
         fs::write(
@@ -1162,56 +1374,65 @@ mod tests {
             ),
         )
         .unwrap();
+        ninja_build
+    }
 
-        assert!(
-            verify_configured_build_target(&proj, &make_build, "math_test", None, None).is_ok()
+    #[test]
+    fn verify_configured_build_target_checks_makefile_and_rejects_helpers() {
+        let proj = scratch_dir("gen-make-target");
+        let make_build = setup_make_target_fixture(&proj);
+
+        let valid = verify_configured_build_target(&proj, &make_build, "math_test", None, None);
+        let helper = verify_configured_build_target(
+            &proj,
+            &make_build,
+            "cmake_check_build_system",
+            None,
+            None,
         );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &make_build,
-                "cmake_check_build_system",
-                None,
-                None
-            )
-            .is_err()
-        );
-        assert!(verify_configured_build_target(&proj, &make_build, "a.o", None, None).is_err());
-        assert!(verify_configured_build_target(&proj, &make_build, "missing", None, None).is_err());
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "math_test",
-                Some(Path::new("ninja_build/bin/math_test")),
-                None
-            )
-            .is_ok()
-        );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "math_test",
-                Some(Path::new("ninja_build/bin/other_exe")),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "stale_alias",
-                Some(Path::new("ninja_build/bin/stale_only")),
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            verify_configured_build_target(&proj, &ninja_build, "missing", None, None).is_err()
-        );
+        let obj = verify_configured_build_target(&proj, &make_build, "a.o", None, None);
+        let missing = verify_configured_build_target(&proj, &make_build, "missing", None, None);
         let _ = fs::remove_dir_all(&proj);
+
+        assert!(valid.is_ok());
+        assert!(helper.is_err());
+        assert!(obj.is_err());
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn verify_configured_build_target_checks_ninja_and_rejects_mismatched_aliases() {
+        let proj = scratch_dir("gen-ninja-target");
+        let ninja_build = setup_ninja_target_fixture(&proj);
+
+        let valid = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "math_test",
+            Some(Path::new("ninja_build/bin/math_test")),
+            None,
+        );
+        let wrong_exe = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "math_test",
+            Some(Path::new("ninja_build/bin/other_exe")),
+            None,
+        );
+        let stale_alias = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "stale_alias",
+            Some(Path::new("ninja_build/bin/stale_only")),
+            None,
+        );
+        let missing = verify_configured_build_target(&proj, &ninja_build, "missing", None, None);
+        let _ = fs::remove_dir_all(&proj);
+
+        assert!(valid.is_ok());
+        assert!(wrong_exe.is_err());
+        assert!(stale_alias.is_err());
+        assert!(missing.is_err());
     }
 
     #[test]
@@ -1281,37 +1502,37 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "unit",
-                Some(Path::new("build/my bin/unit")),
-                None
-            )
-            .is_ok()
+        let unit_ok = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "unit",
+            Some(Path::new("build/my bin/unit")),
+            None,
         );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "other",
-                Some(Path::new("build/my bin/unit")),
-                None
-            )
-            .is_err()
+        let other_err = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "other",
+            Some(Path::new("build/my bin/unit")),
+            None,
         );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &ninja_build,
-                "noop",
-                Some(Path::new("build/my bin/unit")),
-                None
-            )
-            .is_err()
+        let noop_err = verify_configured_build_target(
+            &proj,
+            &ninja_build,
+            "noop",
+            Some(Path::new("build/my bin/unit")),
+            None,
         );
+        let _ = fs::remove_dir_all(&proj);
 
+        assert!(unit_ok.is_ok());
+        assert!(other_err.is_err());
+        assert!(noop_err.is_err());
+    }
+
+    #[test]
+    fn verify_configured_build_target_checks_make_direct_outputs_noop_and_escaped_spaces() {
+        let proj = scratch_dir("make-spaces");
         let make_build = proj.join("make_build");
         let unit_dir = make_build.join("CMakeFiles/unit.dir");
         let noop_dir = make_build.join("CMakeFiles/noop.dir");
@@ -1361,36 +1582,31 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &make_build,
-                "unit",
-                Some(Path::new("make_build/my bin/unit")),
-                None
-            )
-            .is_ok()
+        let unit_ok = verify_configured_build_target(
+            &proj,
+            &make_build,
+            "unit",
+            Some(Path::new("make_build/my bin/unit")),
+            None,
         );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &make_build,
-                "noop",
-                Some(Path::new("make_build/noop")),
-                None
-            )
-            .is_err()
+        let noop_self = verify_configured_build_target(
+            &proj,
+            &make_build,
+            "noop",
+            Some(Path::new("make_build/noop")),
+            None,
         );
-        assert!(
-            verify_configured_build_target(
-                &proj,
-                &make_build,
-                "noop",
-                Some(Path::new("make_build/my bin/unit")),
-                None
-            )
-            .is_err()
+        let noop_other = verify_configured_build_target(
+            &proj,
+            &make_build,
+            "noop",
+            Some(Path::new("make_build/my bin/unit")),
+            None,
         );
         let _ = fs::remove_dir_all(&proj);
+
+        assert!(unit_ok.is_ok());
+        assert!(noop_self.is_err());
+        assert!(noop_other.is_err());
     }
 }

@@ -971,6 +971,11 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
+    const CLANGXX_EXE: &str = "clang++.exe";
+    #[cfg(not(windows))]
+    const CLANGXX_EXE: &str = "clang++";
+
     #[test]
     fn resolve_clang_driver_anchors_relative_driver_path_against_row_directory() {
         let base = std::env::temp_dir().join(format!("hookah-drv-rel-{}", std::process::id()));
@@ -978,13 +983,8 @@ mod tests {
         let path_bin = base.join("path_bin");
         std::fs::create_dir_all(&tools).unwrap();
         std::fs::create_dir_all(&path_bin).unwrap();
-        let exe = if cfg!(windows) {
-            "clang++.exe"
-        } else {
-            "clang++"
-        };
-        let local_drv = tools.join(exe);
-        let path_drv = path_bin.join(exe);
+        let local_drv = tools.join(CLANGXX_EXE);
+        let path_drv = path_bin.join(CLANGXX_EXE);
         std::fs::write(&local_drv, "").unwrap();
         std::fs::write(&path_drv, "").unwrap();
         #[cfg(unix)]

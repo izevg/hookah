@@ -1,0 +1,455 @@
+//! Unix Makefiles build-graph validation, `Makefile2` dispatch verification, and post-build
+//! freshness checking with compiler dependency verification for older compiled objects.
+
+mod graph;
+mod makefile2;
+mod vars;
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use hookah_application::error::PortError;
+
+use crate::ecosystems::cpp::compilation::database::canonical_key;
+
+use super::probe::{ObjectDepProbeCache, ObjectProbeRequest};
+use super::{
+    FreshnessCheck, FreshnessOutcome, effective_recorded_dep_time, input_modified_time,
+    is_safe_removable_object, resolve_existing_executable,
+};
+
+pub(super) use makefile2::{Makefile2, parse_makefile2};
+
+use graph::{MakeTargetGraph, parse_make_probe_command, parse_make_target_graph};
+use makefile2::{collect_makefile2_closure, resolve_makefile2_target_dir};
+
+pub(super) fn verify_unix_makefiles_target(
+    abs_build: &Path,
+    target: &str,
+    expected_abs: Option<&Path>,
+) -> Result<(), PortError> {
+    let mf2 = parse_makefile2(abs_build)?;
+    verify_unix_makefiles_target_with_mf2(abs_build, &mf2, target, expected_abs)
+}
+
+pub(super) fn verify_unix_makefiles_target_with_mf2(
+    abs_build: &Path,
+    mf2: &Makefile2,
+    target: &str,
+    expected_abs: Option<&Path>,
+) -> Result<(), PortError> {
+    let (_, target_dir) = resolve_makefile2_target_dir(abs_build, mf2, target)?;
+    if let Some(expected_exe) = expected_abs {
+        let build_make = target_dir.join("build.make");
+        if !build_make.is_file() {
+            return Err(PortError::new(format!(
+                "missing {} for CMake target {target:?}; cannot verify mapped executable {}",
+                build_make.display(),
+                expected_exe.display()
+            )));
+        }
+        let make_text = fs::read_to_string(&build_make).map_err(|err| {
+            PortError::new(format!("cannot read {}: {err}", build_make.display()))
+        })?;
+        graph::verify_build_make_artifact(
+            abs_build,
+            &target_dir,
+            &make_text,
+            target,
+            expected_exe,
+        )?;
+    }
+    Ok(())
+}
+
+struct MakeFreshnessCtx<'a> {
+    project_root: &'a Path,
+    abs_build: &'a Path,
+    graphs: &'a [MakeTargetGraph],
+    resolved_exe: &'a Path,
+    exe_mtime: SystemTime,
+    name: &'a str,
+}
+
+pub(super) fn verify_unix_makefiles_freshness(
+    req: &FreshnessCheck<'_>,
+    mf2: &Makefile2,
+    resolved_exe: &Path,
+    probe_cache: &mut ObjectDepProbeCache,
+) -> Result<FreshnessOutcome, PortError> {
+    let exe_mtime = fs::metadata(resolved_exe)
+        .and_then(|meta| meta.modified())
+        .map_err(|err| {
+            PortError::new(format!(
+                "cannot read timestamp of built executable {} for ctest {:?}: {err}",
+                resolved_exe.display(),
+                req.name
+            ))
+        })?;
+    let (root_dir_token, _) = resolve_makefile2_target_dir(req.abs_build, mf2, req.target)?;
+    let closure = collect_makefile2_closure(req.abs_build, mf2, &root_dir_token)?;
+    let mut graphs = Vec::with_capacity(closure.len());
+    for dir_token in closure {
+        let is_root = dir_token == root_dir_token;
+        graphs.push(parse_make_target_graph(
+            req.abs_build,
+            &dir_token,
+            is_root,
+            resolved_exe,
+        )?);
+    }
+    let ctx = MakeFreshnessCtx {
+        project_root: req.project_root,
+        abs_build: req.abs_build,
+        graphs: &graphs,
+        resolved_exe,
+        exe_mtime,
+        name: req.name,
+    };
+
+    let mut outcome = FreshnessOutcome::default();
+    for input in req.matched_inputs {
+        verify_make_input_freshness(&ctx, input, probe_cache, &mut outcome)?;
+    }
+    Ok(outcome)
+}
+
+fn verify_make_input_freshness(
+    ctx: &MakeFreshnessCtx<'_>,
+    input: &Path,
+    probe_cache: &mut ObjectDepProbeCache,
+    outcome: &mut FreshnessOutcome,
+) -> Result<(), PortError> {
+    let Some(input_mtime) = input_modified_time(input) else {
+        return Ok(());
+    };
+    let input_key = canonical_key(input);
+    let (mut matched_any_object, refreshed_deps) =
+        verify_make_direct_objects(ctx, input, &input_key, input_mtime, outcome)?;
+    verify_make_consumer_link_freshness(ctx, refreshed_deps, input)?;
+    matched_any_object |=
+        verify_unmatched_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
+    if !matched_any_object {
+        verify_unmatched_make_artifacts(
+            ctx.graphs,
+            ctx.resolved_exe,
+            ctx.exe_mtime,
+            input,
+            input_mtime,
+            ctx.name,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_make_direct_objects(
+    ctx: &MakeFreshnessCtx<'_>,
+    input: &Path,
+    input_key: &Path,
+    input_mtime: SystemTime,
+    outcome: &mut FreshnessOutcome,
+) -> Result<(bool, VecDeque<(PathBuf, SystemTime)>), PortError> {
+    let mut matched_any = false;
+    let mut refreshed_deps = VecDeque::new();
+    for graph in ctx.graphs {
+        for obj in &graph.objects {
+            let Some(raw_paths) = obj.deps.get(input_key) else {
+                continue;
+            };
+            matched_any = true;
+            let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
+            let dep_time =
+                effective_recorded_dep_time(ctx.project_root, input, input_mtime, raw_paths)?;
+            check_make_object_dep_time(
+                ctx,
+                graph,
+                (&obj.path, obj_mtime),
+                (input, dep_time),
+                outcome,
+            )?;
+            refreshed_deps.push_back((canonical_key(&obj.path), obj_mtime));
+            verify_graph_outputs_after_object(
+                graph,
+                obj_mtime,
+                input,
+                ctx.name,
+                &mut refreshed_deps,
+            )?;
+        }
+    }
+    Ok((matched_any, refreshed_deps))
+}
+
+fn check_make_object_dep_time(
+    ctx: &MakeFreshnessCtx<'_>,
+    owner_graph: &MakeTargetGraph,
+    obj: (&Path, SystemTime),
+    changed: (&Path, super::RecordedDepTime),
+    outcome: &mut FreshnessOutcome,
+) -> Result<(), PortError> {
+    let (obj_path, obj_mtime) = obj;
+    let (input, dep_time) = changed;
+    if dep_time.definite_time > obj_mtime {
+        return Err(PortError::new(format!(
+            "built object {} for ctest {:?} predates changed input {}; rebuild did not refresh the object",
+            obj_path.display(),
+            ctx.name,
+            input.display()
+        )));
+    }
+    if dep_time.ancestor_ctime.is_some_and(|ct| ct > obj_mtime) {
+        if !is_safe_removable_object(ctx.abs_build, obj_path) {
+            return Err(PortError::new(format!(
+                "built object {} for ctest {:?} has ambiguous ancestor change for {} and cannot be safely refreshed",
+                obj_path.display(),
+                ctx.name,
+                input.display()
+            )));
+        }
+        outcome.ambiguous_objects.insert(obj_path.to_path_buf());
+        collect_make_consumer_artifacts(
+            ctx,
+            owner_graph,
+            obj_path,
+            &mut outcome.ambiguous_make_consumers,
+        );
+    }
+    Ok(())
+}
+
+fn collect_make_consumer_artifacts(
+    ctx: &MakeFreshnessCtx<'_>,
+    owner_graph: &MakeTargetGraph,
+    obj_path: &Path,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let obj_key = canonical_key(obj_path);
+    seen.insert(obj_key.clone());
+    queue.push_back(obj_key);
+    enqueue_concrete_outputs(&owner_graph.concrete_outputs, &mut seen, &mut queue, out);
+    while let Some(dep_key) = queue.pop_front() {
+        for consumer in ctx.graphs {
+            if consumer.link_deps.contains(&dep_key) {
+                enqueue_concrete_outputs(&consumer.concrete_outputs, &mut seen, &mut queue, out);
+            }
+        }
+    }
+}
+
+fn enqueue_concrete_outputs(
+    outputs: &[PathBuf],
+    seen: &mut BTreeSet<PathBuf>,
+    queue: &mut VecDeque<PathBuf>,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    for artifact in outputs {
+        let Some(existing) = resolve_existing_executable(artifact) else {
+            continue;
+        };
+        let key = canonical_key(&existing);
+        if seen.insert(key.clone()) {
+            queue.push_back(key);
+        }
+        out.insert(existing);
+    }
+}
+
+fn verify_graph_outputs_after_object(
+    graph: &MakeTargetGraph,
+    obj_mtime: SystemTime,
+    input: &Path,
+    name: &str,
+    refreshed_deps: &mut VecDeque<(PathBuf, SystemTime)>,
+) -> Result<(), PortError> {
+    for artifact in &graph.concrete_outputs {
+        let existing = resolve_existing_executable(artifact).ok_or_else(|| {
+            PortError::new(format!(
+                "built artifact {} for ctest {name:?} predates changed input {}; artifact is missing after build",
+                artifact.display(),
+                input.display()
+            ))
+        })?;
+        let artifact_mtime = fs::metadata(&existing)
+            .and_then(|meta| meta.modified())
+            .map_err(|err| {
+                PortError::new(format!(
+                    "cannot read timestamp of built artifact {} for ctest {name:?}: {err}",
+                    existing.display()
+                ))
+            })?;
+        if obj_mtime > artifact_mtime {
+            return Err(PortError::new(format!(
+                "built artifact {} for ctest {name:?} predates changed input {}; rebuild did not refresh the artifact",
+                existing.display(),
+                input.display()
+            )));
+        }
+        refreshed_deps.push_back((canonical_key(&existing), artifact_mtime));
+    }
+    Ok(())
+}
+
+fn verify_unmatched_make_objects(
+    ctx: &MakeFreshnessCtx<'_>,
+    input: &Path,
+    input_key: &Path,
+    input_mtime: SystemTime,
+    probe_cache: &mut ObjectDepProbeCache,
+) -> Result<bool, PortError> {
+    let mut matched_alias = false;
+    for graph in ctx.graphs {
+        for obj in &graph.objects {
+            if obj.deps.contains_key(input_key) {
+                continue;
+            }
+            let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
+            let probe_req = ObjectProbeRequest {
+                obj_path: &obj.path,
+                obj_mtime,
+                input,
+                input_key,
+                input_mtime,
+                historical_deps: Some(&obj.deps),
+                test_name: ctx.name,
+            };
+            if probe_cache.verify_object_excludes_input(&probe_req, || {
+                let raw = obj.compile_command.as_deref().ok_or_else(|| {
+                    PortError::new(format!(
+                        "cannot locate compile command in build.make for {}",
+                        obj.path.display()
+                    ))
+                })?;
+                parse_make_probe_command(ctx.abs_build, raw)
+            })? {
+                matched_alias = true;
+                let mut refreshed = VecDeque::new();
+                refreshed.push_back((canonical_key(&obj.path), obj_mtime));
+                verify_graph_outputs_after_object(
+                    graph,
+                    obj_mtime,
+                    input,
+                    ctx.name,
+                    &mut refreshed,
+                )?;
+                verify_make_consumer_link_freshness(ctx, refreshed, input)?;
+            }
+        }
+    }
+    Ok(matched_alias)
+}
+
+fn verify_unmatched_make_artifacts(
+    graphs: &[MakeTargetGraph],
+    resolved_exe: &Path,
+    exe_mtime: SystemTime,
+    input: &Path,
+    input_mtime: SystemTime,
+    name: &str,
+) -> Result<(), PortError> {
+    if input_mtime > exe_mtime {
+        return Err(PortError::new(format!(
+            "built executable {} for ctest {name:?} predates changed input {}; rebuild did not refresh the binary",
+            resolved_exe.display(),
+            input.display()
+        )));
+    }
+    for graph in graphs {
+        for obj in &graph.objects {
+            let obj_mtime = read_object_mtime(&obj.path, input, name)?;
+            if input_mtime > obj_mtime {
+                return Err(PortError::new(format!(
+                    "built object {} for ctest {name:?} predates changed input {}; cannot prove freshness",
+                    obj.path.display(),
+                    input.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_object_mtime(obj_path: &Path, input: &Path, name: &str) -> Result<SystemTime, PortError> {
+    fs::metadata(obj_path)
+        .and_then(|meta| meta.modified())
+        .map_err(|_| {
+            PortError::new(format!(
+                "built object {} for ctest {name:?} is missing after build; cannot prove freshness for {}",
+                obj_path.display(),
+                input.display()
+            ))
+        })
+}
+
+fn verify_make_consumer_link_freshness(
+    ctx: &MakeFreshnessCtx<'_>,
+    mut queue: VecDeque<(PathBuf, SystemTime)>,
+    input: &Path,
+) -> Result<(), PortError> {
+    let mut best_seen: HashMap<PathBuf, SystemTime> = HashMap::new();
+    while let Some((dep_key, dep_mtime)) = queue.pop_front() {
+        if best_seen
+            .get(&dep_key)
+            .is_some_and(|prev| *prev >= dep_mtime)
+        {
+            continue;
+        }
+        best_seen.insert(dep_key.clone(), dep_mtime);
+        for consumer in ctx.graphs {
+            if !consumer.link_deps.contains(&dep_key) {
+                continue;
+            }
+            verify_single_consumer_fresh(ctx, consumer, dep_mtime, input, &mut queue)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_single_consumer_fresh(
+    ctx: &MakeFreshnessCtx<'_>,
+    consumer: &MakeTargetGraph,
+    dep_mtime: SystemTime,
+    input: &Path,
+    queue: &mut VecDeque<(PathBuf, SystemTime)>,
+) -> Result<(), PortError> {
+    if consumer.is_root && dep_mtime > ctx.exe_mtime {
+        return Err(PortError::new(format!(
+            "built executable {} for ctest {:?} predates changed input {}; rebuild did not relink the binary",
+            ctx.resolved_exe.display(),
+            ctx.name,
+            input.display()
+        )));
+    }
+    for artifact in &consumer.concrete_outputs {
+        let existing = resolve_existing_executable(artifact).ok_or_else(|| {
+            PortError::new(format!(
+                "built artifact {} for ctest {:?} predates changed input {}; artifact is missing after build",
+                artifact.display(),
+                ctx.name,
+                input.display()
+            ))
+        })?;
+        let artifact_mtime = fs::metadata(&existing)
+            .and_then(|meta| meta.modified())
+            .map_err(|err| {
+                PortError::new(format!(
+                    "cannot read timestamp of built artifact {} for ctest {:?}: {err}",
+                    existing.display(),
+                    ctx.name
+                ))
+            })?;
+        if dep_mtime > artifact_mtime {
+            return Err(PortError::new(format!(
+                "built artifact {} for ctest {:?} predates changed input {}; rebuild did not relink the artifact",
+                existing.display(),
+                ctx.name,
+                input.display()
+            )));
+        }
+        queue.push_back((canonical_key(&existing), artifact_mtime));
+    }
+    Ok(())
+}

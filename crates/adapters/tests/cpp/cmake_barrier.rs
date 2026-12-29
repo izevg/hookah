@@ -1151,11 +1151,8 @@ names = ["One"]
         assert_executable_path_with_spaces("Ninja");
     }
 
-    #[test]
-    #[ignore = "requires live C/C++ host tools"]
-    fn real_cmake_accepts_user_target_cmake_tests_and_rejects_cmake_check_build_system() {
-        require_cmake_toolchain();
-        let tree = Tree::new("r3-m12-cmake-tests");
+    fn setup_cmake_prefix_project(label: &str, target: &str) -> (Tree, PathBuf) {
+        let tree = Tree::new(label);
         tree.write(
             "CMakeLists.txt",
             concat!(
@@ -1169,20 +1166,22 @@ names = ["One"]
         let src = tree.write("a.cpp", "int main() { return 1; }\n");
         tree.write(
             ".hookah.toml",
-            r#"
-[cpp]
-build_dir = "build"
-tests = "ctest"
-[[cpp.test]]
-sources = ["a.cpp"]
-target = "cmake_tests"
-executable = "build/cmake_tests"
-names = ["Valid"]
-"#,
+            &format!(
+                "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\"]\ntarget = \"{target}\"\nexecutable = \"build/cmake_tests\"\nnames = [\"Valid\"]\n"
+            ),
         );
         run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        (tree, src)
+    }
 
-        let valid_run = run_strict_test_session(&tree, vec![src.clone()], true);
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_cmake_accepts_user_target_cmake_tests() {
+        require_cmake_toolchain();
+        let (tree, src) = setup_cmake_prefix_project("r3-m12-cmake-tests-ok", "cmake_tests");
+
+        let valid_run = run_strict_test_session(&tree, vec![src], true);
+
         assert!(
             matches!(
                 valid_run.outcome.verdict,
@@ -1190,25 +1189,40 @@ names = ["Valid"]
             ),
             "legitimate target cmake_tests must build and expose ctest/Valid: {valid_run:?}"
         );
+    }
 
-        tree.write(
-            ".hookah.toml",
-            r#"
-[cpp]
-build_dir = "build"
-tests = "ctest"
-[[cpp.test]]
-sources = ["a.cpp"]
-target = "cmake_check_build_system"
-executable = "build/cmake_tests"
-names = ["Valid"]
-"#,
-        );
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_cmake_rejects_cmake_check_build_system() {
+        require_cmake_toolchain();
+        let (tree, src) =
+            setup_cmake_prefix_project("r3-m12-cmake-housekeeping", "cmake_check_build_system");
+
         let housekeeping_run = run_strict_test_session(&tree, vec![src], false);
+
         assert!(
             matches!(housekeeping_run.outcome.verdict, Verdict::Fail(_)),
             "cmake_check_build_system must remain rejected: {housekeeping_run:?}"
         );
+    }
+
+    fn setup_stale_prebuilt_unit(label: &str, generator: &str) -> (Tree, PathBuf) {
+        let tree = Tree::new(label);
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(stale_phony LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let src = tree.write("a.cpp", "int main() { return 0; }\n");
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", generator]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+        assert!(tree.0.join("build/unit").is_file());
+        (tree, src)
     }
 
     #[test]
@@ -1216,23 +1230,7 @@ names = ["Valid"]
     fn real_ninja_rejects_phony_dependency_pointing_to_input_only_stale_file() {
         require_cmake_toolchain();
         require_ninja();
-        // Negative control: stale build/unit with alias DEPENDS "${CMAKE_BINARY_DIR}/unit" and no producer.
-        let stale = Tree::new("r4-b1-ninja-stale-phony");
-        stale.write(
-            "CMakeLists.txt",
-            concat!(
-                "cmake_minimum_required(VERSION 3.21)\n",
-                "project(ninja_phony LANGUAGES CXX)\n",
-                "enable_testing()\n",
-                "add_executable(unit a.cpp)\n",
-                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
-            ),
-        );
-        let src = stale.write("a.cpp", "int main() { return 0; }\n");
-        run_checked_cmake(&stale.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
-        run_checked_cmake(&stale.0, &["--build", "build", "--target", "unit"]);
-        assert!(stale.0.join("build/unit").is_file());
-
+        let (stale, src) = setup_stale_prebuilt_unit("r4-b1-ninja-stale-phony", "Ninja");
         stale.write(
             "CMakeLists.txt",
             concat!(
@@ -1259,7 +1257,9 @@ executable = "build/unit"
 names = ["One"]
 "#,
         );
+
         let stale_run = run_strict_test_session(&stale, vec![src], true);
+
         assert!(
             matches!(stale_run.outcome.verdict, Verdict::Fail(_)),
             "R4-B1: phony alias depending on input-only stale unit must fail closed: {stale_run:?}"
@@ -1274,8 +1274,13 @@ names = ["One"]
             "R4-B1: expected concrete producing rule rejection, got: {:?}",
             stale_run.checks
         );
+    }
 
-        // Positive control: genuine alias depending on concrete linker target unit still rebuilds and runs.
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_accepts_genuine_alias_depending_on_concrete_linker_target() {
+        require_cmake_toolchain();
+        require_ninja();
         let genuine = Tree::new("r4-b1-ninja-genuine-alias");
         genuine.write(
             "CMakeLists.txt",
@@ -1303,7 +1308,9 @@ names = ["One"]
 "#,
         );
         run_checked_cmake(&genuine.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+
         let genuine_run = run_strict_test_session(&genuine, vec![g_src], true);
+
         assert!(
             matches!(
                 genuine_run.outcome.verdict,
@@ -1317,22 +1324,7 @@ names = ["One"]
     #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_rejects_phony_utility_target_masquerading_as_executable() {
         require_cmake_toolchain();
-        let tree = Tree::new("r4-b2-make-phony");
-        tree.write(
-            "CMakeLists.txt",
-            concat!(
-                "cmake_minimum_required(VERSION 3.21)\n",
-                "project(make_phony LANGUAGES CXX)\n",
-                "enable_testing()\n",
-                "add_executable(unit a.cpp)\n",
-                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
-            ),
-        );
-        let src = tree.write("a.cpp", "int main() { return 0; }\n");
-        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
-        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
-        assert!(tree.0.join("build/unit").is_file());
-
+        let (tree, src) = setup_stale_prebuilt_unit("r4-b2-make-phony", "Unix Makefiles");
         tree.write(
             "CMakeLists.txt",
             concat!(
@@ -2620,12 +2612,10 @@ names = ["One"]
     }
 
     #[cfg(unix)]
-    #[test]
-    #[ignore = "requires live C/C++ host tools"]
-    fn real_ninja_runtime_module_dependency_runs_ctest_without_relinking_harness() {
+    fn setup_ninja_module_plugin_project(label: &str) -> (Tree, PathBuf) {
         require_cmake_toolchain();
         require_ninja();
-        let tree = Tree::new("r7-m1-ninja-module-dep");
+        let tree = Tree::new(label);
         tree.write(
             "CMakeLists.txt",
             concat!(
@@ -2661,24 +2651,37 @@ names = ["One"]
             ".hookah.toml",
             "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"plugin.cpp\"]\ntarget = \"unit\"\nnames = [\"One\"]\n",
         );
-
         run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
         run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+        (tree, plugin_src)
+    }
 
-        // 1. Initial passing run.
-        let initial = run_strict_test_session(&tree, vec![plugin_src.clone()], true);
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_runtime_module_dependency_initial_build_passes() {
+        let (tree, plugin_src) = setup_ninja_module_plugin_project("r7-m1-ninja-module-init");
+
+        let initial = run_strict_test_session(&tree, vec![plugin_src], true);
+
         assert_eq!(
             initial.outcome.verdict,
             Verdict::Pass,
             "R7-M1: initial Ninja MODULE dependency run must pass: {initial:?}"
         );
+    }
 
-        // Ensure plugin.cpp mtime is strictly newer than the un-relinked `unit` binary.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_runtime_module_dependency_failing_edit_reports_ctest_one_without_relinking_harness()
+     {
+        let (tree, plugin_src) = setup_ninja_module_plugin_project("r7-m1-ninja-module-fail");
         std::thread::sleep(std::time::Duration::from_millis(50));
-
-        // 2. Failing plugin edit: Ninja rebuilds plugin.so without relinking `unit`; CTest fails One.
         fs::write(&plugin_src, "extern \"C\" int get() { return 1; }\n").unwrap();
-        let failing = run_strict_test_session(&tree, vec![plugin_src.clone()], true);
+
+        let failing = run_strict_test_session(&tree, vec![plugin_src], true);
+
         assert!(
             matches!(
                 failing.outcome.verdict,
@@ -2686,11 +2689,18 @@ names = ["One"]
             ),
             "R7-M1: failing MODULE plugin must run CTest and report ctest/One (not predates): {failing:?}"
         );
+    }
 
-        // 3. Reverting plugin back to 0: Ninja rebuilds plugin.so without relinking `unit`; CTest passes.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_runtime_module_dependency_passing_edit_passes_without_relinking_harness() {
+        let (tree, plugin_src) = setup_ninja_module_plugin_project("r7-m1-ninja-module-pass");
         std::thread::sleep(std::time::Duration::from_millis(50));
         fs::write(&plugin_src, "extern \"C\" int get() { return 0; }\n").unwrap();
+
         let passing = run_strict_test_session(&tree, vec![plugin_src], true);
+
         assert_eq!(
             passing.outcome.verdict,
             Verdict::Pass,
@@ -3600,7 +3610,6 @@ names = ["One"]
             ),
         );
         run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
-        run_checked_cmake(&tree.0, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
 
         let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
         let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
@@ -3900,6 +3909,23 @@ names = ["One"]
     }
 
     #[cfg(unix)]
+    fn tamper_child_obj_makefile2(root: &Path, nbsp_dir: &str) {
+        let mf2_path = root.join("build/CMakeFiles/Makefile2");
+        let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
+        let needle_depend = format!(
+            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/depend"
+        );
+        let needle_build = format!(
+            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/build"
+        );
+        let broken_mf2 = original_mf2
+            .replace(&needle_depend, "\t@true")
+            .replace(&needle_build, "\t@true");
+        assert_ne!(broken_mf2, original_mf2);
+        fs::write(&mf2_path, &broken_mf2).unwrap();
+    }
+
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b3_makefile2_fails_closed_on_unverifiable_reachable_child() {
@@ -3925,21 +3951,10 @@ names = ["One"]
             ExeMapping::Explicit,
             &["b.cpp"],
         );
-        let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
-        let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
-        let needle_depend = format!(
-            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/depend"
-        );
-        let needle_build = format!(
-            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/build"
-        );
-        let broken_mf2 = original_mf2
-            .replace(&needle_depend, "\t@true")
-            .replace(&needle_build, "\t@true");
-        assert_ne!(broken_mf2, original_mf2);
-        fs::write(&mf2_path, &broken_mf2).unwrap();
+        tamper_child_obj_makefile2(&tree.0, nbsp_dir);
 
         let broken_run = run_strict_test_session(&tree, vec![b_src], true);
+
         assert!(
             broken_run.checks.iter().any(|c| {
                 c.status == hookah_domain::verdict::CheckStatus::Error
@@ -3959,7 +3974,8 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-c-explicit",
             ExeMapping::Explicit,
-            |_, mf2| {
+            |root, mf2| {
+                run_checked_cmake(root, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
@@ -3977,7 +3993,8 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-c-omitted",
             ExeMapping::Omitted,
-            |_, mf2| {
+            |root, mf2| {
+                run_checked_cmake(root, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",

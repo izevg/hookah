@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 mod r14;
+mod r15;
 
 use std::fs;
 
@@ -16,12 +17,12 @@ use super::cmake_barrier::real_cmake::{
     write_unit_hookah_toml,
 };
 
-fn run_deep_moved_dir_case(
+fn setup_deep_moved_dir_fixture(
     label: &str,
     generator: GeneratorSpec,
     mapping: ExeMapping,
     depth: usize,
-) {
+) -> (Tree, std::path::PathBuf) {
     ensure_cmake_prereqs(label, generator.needs_ninja());
     let tree = Tree::new(label);
     let nested = "e/".repeat(depth);
@@ -57,12 +58,33 @@ fn run_deep_moved_dir_case(
     fs::rename(tree.0.join("incoming"), tree.0.join("sub")).unwrap();
     let moved_hdr = tree.0.join(&future_hdr);
     write_unit_hookah_toml(&tree.0, generator, mapping, &[future_hdr.as_str()]);
+    (tree, moved_hdr)
+}
 
-    let stale_run = run_strict_test_session(&tree, vec![moved_hdr.clone()], true);
+fn run_deep_moved_dir_stale_case(
+    label: &str,
+    generator: GeneratorSpec,
+    mapping: ExeMapping,
+    depth: usize,
+) {
+    let (tree, moved_hdr) = setup_deep_moved_dir_fixture(label, generator, mapping, depth);
+
+    let stale_run = run_strict_test_session(&tree, vec![moved_hdr], true);
+
     assert_stale_freshness_error(&stale_run, label);
+}
 
+fn run_deep_moved_dir_clean_rebuild_case(
+    label: &str,
+    generator: GeneratorSpec,
+    mapping: ExeMapping,
+    depth: usize,
+) {
+    let (tree, moved_hdr) = setup_deep_moved_dir_fixture(label, generator, mapping, depth);
     configure_and_build(&tree.0, generator, true);
+
     let clean_run = run_strict_test_session(&tree, vec![moved_hdr], true);
+
     assert_ctest_one_failure(&clean_run, label);
 }
 
@@ -107,7 +129,7 @@ fn run_ignored_sibling_clean_control(label: &str, generator: GeneratorSpec, scan
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r13_b1_moved_31_level_dir_ninja_explicit_rejects_stale() {
-    run_deep_moved_dir_case(
+    run_deep_moved_dir_stale_case(
         "r13-b1-31-ninja-explicit",
         GeneratorSpec::Ninja,
         ExeMapping::Explicit,
@@ -118,7 +140,7 @@ fn real_r13_b1_moved_31_level_dir_ninja_explicit_rejects_stale() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r13_b1_moved_33_level_dir_ninja_explicit_rejects_stale() {
-    run_deep_moved_dir_case(
+    run_deep_moved_dir_stale_case(
         "r13-b1-33-ninja-explicit",
         GeneratorSpec::Ninja,
         ExeMapping::Explicit,
@@ -128,8 +150,19 @@ fn real_r13_b1_moved_33_level_dir_ninja_explicit_rejects_stale() {
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
+fn real_r13_b1_moved_33_level_dir_ninja_explicit_clean_rebuild_fails_ctest() {
+    run_deep_moved_dir_clean_rebuild_case(
+        "r13-b1-33-ninja-clean",
+        GeneratorSpec::Ninja,
+        ExeMapping::Explicit,
+        33,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r13_b1_moved_33_level_dir_multiconfig_omitted_rejects_stale() {
-    run_deep_moved_dir_case(
+    run_deep_moved_dir_stale_case(
         "r13-b1-33-mc-omitted",
         GeneratorSpec::NinjaMultiConfigDebug,
         ExeMapping::Omitted,
@@ -140,7 +173,7 @@ fn real_r13_b1_moved_33_level_dir_multiconfig_omitted_rejects_stale() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r13_b1_moved_33_level_dir_make_explicit_rejects_stale() {
-    run_deep_moved_dir_case(
+    run_deep_moved_dir_stale_case(
         "r13-b1-33-make-explicit",
         GeneratorSpec::UnixMakefiles,
         ExeMapping::Explicit,

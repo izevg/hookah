@@ -2032,37 +2032,60 @@ mod tests {
     }
 
     #[test]
-    fn read_project_header_filter_parses_yaml_comments_quotes_and_inherit_parent() {
-        let dir = Dir::new("tidy-yaml");
+    fn read_project_header_filter_reads_root_yaml_with_comment() {
+        let dir = Dir::new("tidy-yaml-root");
         dir.write(
             ".clang-tidy",
             "Checks: 'modernize-*'\nHeaderFilterRegex: '.*' # include project headers\n",
         );
         let root_tu = dir.write("a.cpp", "int a();\n");
-        assert_eq!(
-            read_project_header_filter(&dir.0, &root_tu).as_deref(),
-            Some(".*")
-        );
 
+        let filter = read_project_header_filter(&dir.0, &root_tu);
+
+        assert_eq!(filter.as_deref(), Some(".*"));
+    }
+
+    #[test]
+    fn read_project_header_filter_inherits_parent_config_when_enabled() {
+        let dir = Dir::new("tidy-yaml-inherit");
+        dir.write(
+            ".clang-tidy",
+            "Checks: 'modernize-*'\nHeaderFilterRegex: '.*' # include project headers\n",
+        );
         dir.write(
             "sub_inherit/.clang-tidy",
             "InheritParentConfig: true # yes\n",
         );
         let inherited_tu = dir.write("sub_inherit/b.cpp", "int b();\n");
-        assert_eq!(
-            read_project_header_filter(&dir.0, &inherited_tu).as_deref(),
-            Some(".*")
-        );
 
+        let filter = read_project_header_filter(&dir.0, &inherited_tu);
+
+        assert_eq!(filter.as_deref(), Some(".*"));
+    }
+
+    #[test]
+    fn read_project_header_filter_isolates_child_without_inherit_parent() {
+        let dir = Dir::new("tidy-yaml-isolated");
+        dir.write(
+            ".clang-tidy",
+            "Checks: 'modernize-*'\nHeaderFilterRegex: '.*' # include project headers\n",
+        );
         dir.write("sub_isolated/.clang-tidy", "Checks: '-*'\n");
         let isolated_tu = dir.write("sub_isolated/c.cpp", "int c();\n");
-        assert_eq!(read_project_header_filter(&dir.0, &isolated_tu), None);
 
+        let filter = read_project_header_filter(&dir.0, &isolated_tu);
+
+        assert_eq!(filter, None);
+    }
+
+    #[test]
+    fn parse_clang_tidy_meta_unescapes_double_single_and_plain_yaml_values() {
         let double_quoted =
             parse_clang_tidy_meta("HeaderFilterRegex: \"include/.*\\\\.hpp\" # double quoted\n");
         let single_escaped =
             parse_clang_tidy_meta("HeaderFilterRegex: 'a''b/.*' # single escaped\n");
         let plain_comment = parse_clang_tidy_meta("HeaderFilterRegex: src/.* # plain\n");
+
         assert_eq!(
             double_quoted.header_filter.as_deref(),
             Some(r"include/.*\.hpp")
@@ -2079,12 +2102,20 @@ mod tests {
             "*.cpp\n!f[o]o.cpp\n!./bar.cpp\n![!z]az.cpp\n",
         );
 
-        assert!(!is_format_ignored(&dir.0, "foo.cpp"));
-        assert!(!is_format_ignored(&dir.0, "bar.cpp"));
-        assert!(!is_format_ignored(&dir.0, "baz.cpp"));
-        assert!(is_format_ignored(&dir.0, "zaz.cpp"));
-        assert!(is_format_ignored(&dir.0, "other.cpp"));
-        assert!(glob_match_segment("[a-c][!0-9].cpp", "bx.cpp"));
-        assert!(!glob_match_segment("[a-c][!0-9].cpp", "b5.cpp"));
+        let foo = is_format_ignored(&dir.0, "foo.cpp");
+        let bar = is_format_ignored(&dir.0, "bar.cpp");
+        let baz = is_format_ignored(&dir.0, "baz.cpp");
+        let zaz = is_format_ignored(&dir.0, "zaz.cpp");
+        let other = is_format_ignored(&dir.0, "other.cpp");
+        let bx = glob_match_segment("[a-c][!0-9].cpp", "bx.cpp");
+        let b5 = glob_match_segment("[a-c][!0-9].cpp", "b5.cpp");
+
+        assert!(!foo);
+        assert!(!bar);
+        assert!(!baz);
+        assert!(zaz);
+        assert!(other);
+        assert!(bx);
+        assert!(!b5);
     }
 }

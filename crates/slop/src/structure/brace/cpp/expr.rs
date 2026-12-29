@@ -5,7 +5,9 @@
 //! explicit distinction between valid macro guards and unsupported expressions.
 
 use super::super::super::Token;
-use super::literals::{eval_mul, eval_rel, eval_shift, parse_cpp_literal};
+use super::literals::{
+    CharSignedness, CharUsage, eval_mul, eval_rel, eval_shift, parse_cpp_literal,
+};
 
 /// Evaluation outcome of a C++ `#if` / `#elif` conditional expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,27 +57,49 @@ pub(super) enum ExprVal {
     Macro,
 }
 
-/// Evaluates a C++ `#if` / `#elif` token sequence.
+/// Evaluates a C++ `#if` / `#elif` token sequence, verifying invariance across target `char` and
+/// `wchar_t` signedness when character literals appear.
 pub(super) fn eval_cpp_cond(tokens: &[Token<'_>]) -> CondEval {
     if tokens.is_empty() {
         return CondEval::Unsupported;
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let (first, usage) = eval_cpp_cond_with(tokens, CharSignedness::default());
+    if first == CondEval::Unsupported {
+        return first;
+    }
+    for alt_mode in usage.alt_signedness() {
+        if eval_cpp_cond_with(tokens, alt_mode).0 != first {
+            return CondEval::Unsupported;
+        }
+    }
+    first
+}
+
+fn eval_cpp_cond_with(tokens: &[Token<'_>], signedness: CharSignedness) -> (CondEval, CharUsage) {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        signedness,
+        char_usage: CharUsage::default(),
+    };
     let Some(val) = parser.parse_ternary(true) else {
-        return CondEval::Unsupported;
+        return (CondEval::Unsupported, parser.char_usage);
     };
     if parser.pos != tokens.len() {
-        return CondEval::Unsupported;
+        return (CondEval::Unsupported, parser.char_usage);
     }
-    match val {
+    let eval = match val {
         ExprVal::Known(v) => CondEval::Known(v.is_nonzero()),
         ExprVal::Macro => CondEval::MacroGuard,
-    }
+    };
+    (eval, parser.char_usage)
 }
 
 struct Parser<'a, 't> {
     tokens: &'a [Token<'t>],
     pos: usize,
+    signedness: CharSignedness,
+    char_usage: CharUsage,
 }
 
 impl<'a, 't> Parser<'a, 't> {
@@ -265,7 +289,7 @@ impl<'a, 't> Parser<'a, 't> {
         if matches!(op, "!" | "not" | "+" | "-" | "~" | "compl") {
             self.pos += 1;
             let inner = self.parse_unary(eval)?;
-            return Some(apply_unary(op, inner));
+            return apply_unary(op, inner);
         }
         self.parse_primary(eval)
     }
@@ -288,7 +312,7 @@ impl<'a, 't> Parser<'a, 't> {
         let tok = self.peek()?;
         if tok.literal() {
             self.pos += 1;
-            return parse_cpp_literal(tok.spelling());
+            return parse_cpp_literal(tok.spelling(), self.signedness, &mut self.char_usage);
         }
         let spelling = tok.spelling();
         if spelling == "(" {
@@ -331,24 +355,15 @@ fn branch_eval(parent_eval: bool, cond: ExprVal, need_truthy: bool) -> bool {
 }
 
 fn select_ternary(cond: ExprVal, then_val: ExprVal, else_val: ExprVal) -> Option<ExprVal> {
-    match cond {
-        ExprVal::Known(v) => {
-            let (selected, other) = if v.is_nonzero() {
-                (then_val, else_val)
-            } else {
-                (else_val, then_val)
-            };
-            match (selected, other) {
-                (ExprVal::Known(s), ExprVal::Known(o)) => Some(ExprVal::Known(CppVal {
-                    bits: s.bits,
-                    unsigned: s.unsigned || o.unsigned,
-                })),
-                (ExprVal::Known(_), ExprVal::Macro) => None,
-                (ExprVal::Macro, _) => Some(ExprVal::Macro),
-            }
-        }
-        ExprVal::Macro => Some(ExprVal::Macro),
-    }
+    let (ExprVal::Known(v), ExprVal::Known(t), ExprVal::Known(e)) = (cond, then_val, else_val)
+    else {
+        return None;
+    };
+    let (selected, other) = if v.is_nonzero() { (t, e) } else { (e, t) };
+    Some(ExprVal::Known(CppVal {
+        bits: selected.bits,
+        unsigned: selected.unsigned || other.unsigned,
+    }))
 }
 
 fn eval_short_circuit(left: ExprVal, right: ExprVal, decisive: bool) -> ExprVal {
@@ -364,9 +379,9 @@ fn eval_short_circuit(left: ExprVal, right: ExprVal, decisive: bool) -> ExprVal 
     }
 }
 
-fn apply_unary(op: &str, inner: ExprVal) -> ExprVal {
+fn apply_unary(op: &str, inner: ExprVal) -> Option<ExprVal> {
     let ExprVal::Known(v) = inner else {
-        return ExprVal::Macro;
+        return matches!(op, "!" | "not").then_some(ExprVal::Macro);
     };
     let result = match op {
         "!" | "not" => CppVal::from_bool(!v.is_nonzero()),
@@ -380,7 +395,7 @@ fn apply_unary(op: &str, inner: ExprVal) -> ExprVal {
             unsigned: v.unsigned,
         },
     };
-    ExprVal::Known(result)
+    Some(ExprVal::Known(result))
 }
 
 fn apply_bin(
@@ -390,7 +405,7 @@ fn apply_bin(
 ) -> Option<ExprVal> {
     match (left, right) {
         (ExprVal::Known(a), ExprVal::Known(b)) => op(a, b).map(ExprVal::Known),
-        _ => Some(ExprVal::Macro),
+        _ => None,
     }
 }
 

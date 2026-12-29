@@ -18,12 +18,55 @@ const SIMPLE_ESCAPES: &[(u8, u64)] = &[
     (b'v', 0x0b),
 ];
 
-pub(super) fn parse_cpp_literal(raw: &str) -> Option<ExprVal> {
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CharSignedness {
+    pub(super) ordinary_unsigned: bool,
+    pub(super) wide_unsigned: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CharUsage {
+    pub(super) ordinary: bool,
+    pub(super) wide: bool,
+}
+
+impl CharUsage {
+    pub(super) fn alt_signedness(self) -> Vec<CharSignedness> {
+        let mut out = Vec::new();
+        if self.ordinary {
+            out.push(CharSignedness {
+                ordinary_unsigned: true,
+                wide_unsigned: false,
+            });
+        }
+        if self.wide {
+            out.push(CharSignedness {
+                ordinary_unsigned: false,
+                wide_unsigned: true,
+            });
+        }
+        if self.ordinary && self.wide {
+            out.push(CharSignedness {
+                ordinary_unsigned: true,
+                wide_unsigned: true,
+            });
+        }
+        out
+    }
+}
+
+pub(super) fn parse_cpp_literal(
+    raw: &str,
+    signedness: CharSignedness,
+    usage: &mut CharUsage,
+) -> Option<ExprVal> {
     match raw {
         "true" => Some(ExprVal::Known(CppVal::signed(1))),
         "false" => Some(ExprVal::Known(CppVal::signed(0))),
         "nullptr" | "NULL" => Some(ExprVal::Macro),
-        _ if raw.ends_with('\'') => parse_cpp_char_literal(raw).map(ExprVal::Known),
+        _ if raw.ends_with('\'') => {
+            parse_cpp_char_literal(raw, signedness, usage).map(ExprVal::Known)
+        }
         _ => parse_cpp_int_literal(raw).map(ExprVal::Known),
     }
 }
@@ -34,21 +77,39 @@ enum CharKind {
     Unsigned,
 }
 
-fn parse_cpp_char_literal(raw: &str) -> Option<CppVal> {
+fn parse_cpp_char_literal(
+    raw: &str,
+    signedness: CharSignedness,
+    usage: &mut CharUsage,
+) -> Option<CppVal> {
     let unspliced = unsplice_cpp(raw);
     let (kind, rest) = strip_char_prefix(&unspliced)?;
     let body = rest.strip_suffix('\'')?;
     let bits = parse_char_body(body)?;
     match kind {
-        // Signedness of ordinary `char` (`-fsigned-char` vs `-funsigned-char`) is target-dependent
-        // for values >= 0x80; abstain cleanly so `#if` evidence is marked incomplete.
-        CharKind::Ordinary if bits >= 0x80 => None,
-        // `wchar_t` width and signedness are target-dependent above 15-bit range.
-        CharKind::Wide if bits >= 0x8000 => None,
-        CharKind::Ordinary | CharKind::Wide => Some(CppVal {
-            bits,
-            unsigned: false,
-        }),
+        CharKind::Ordinary => {
+            usage.ordinary = true;
+            // Signedness of ordinary `char` (`-fsigned-char` vs `-funsigned-char`) changes the
+            // integer value itself for values >= 0x80; abstain cleanly.
+            if bits >= 0x80 {
+                return None;
+            }
+            Some(CppVal {
+                bits,
+                unsigned: signedness.ordinary_unsigned,
+            })
+        }
+        CharKind::Wide => {
+            usage.wide = true;
+            // `wchar_t` width and signedness are target-dependent above 15-bit range.
+            if bits >= 0x8000 {
+                return None;
+            }
+            Some(CppVal {
+                bits,
+                unsigned: signedness.wide_unsigned,
+            })
+        }
         CharKind::Unsigned => Some(CppVal {
             bits,
             unsigned: true,

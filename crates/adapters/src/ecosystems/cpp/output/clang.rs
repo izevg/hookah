@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_compdb_error_phrase_in_source_gutter_and_preserves_findings_with_anchored_skip() {
+    fn ignores_compdb_error_phrase_in_source_gutter() {
         let proj = cpp_project(abs("/ws/proj"));
         let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
         let gutter_out = ProcessOutput {
@@ -712,13 +712,19 @@ mod tests {
 
         let parsed =
             parse_clang_diagnostics_with_coverage(&proj, &tidy, &gutter_out, None).unwrap();
+
         assert_eq!(parsed.findings.len(), 1);
         assert_eq!(parsed.incomplete, None);
         assert_eq!(
             parsed.findings[0].rule.as_deref(),
             Some("modernize-use-nullptr")
         );
+    }
 
+    #[test]
+    fn preserves_findings_while_marking_anchored_skip_incomplete() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
         let mixed_out = ProcessOutput {
             exit_code: Some(0),
             stdout: rooted("/ws/proj/a.cpp:1:10: warning: use nullptr [modernize-use-nullptr]\n"),
@@ -726,7 +732,9 @@ mod tests {
             timed_out: false,
             output_incomplete: false,
         };
+
         let mixed = parse_clang_diagnostics_with_coverage(&proj, &tidy, &mixed_out, None).unwrap();
+
         assert_eq!(mixed.findings.len(), 1);
         assert!(
             mixed
@@ -736,8 +744,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_covered_keeps_compiler_errors_excludes_promoted_warnings_and_validates_nonzero_exit() {
+    fn setup_only_covered_tidy_fixture() -> (Project, Tool, TargetAliasCache) {
         let proj = cpp_project(abs("/ws/proj"));
         let tu = abs("/ws/proj/a.cpp");
         let tidy = Tool {
@@ -758,8 +765,12 @@ mod tests {
             TidyHeaderFilterMode::OnlyCoveredAndTu,
             Vec::new(),
         );
+        (proj, tidy, aliases)
+    }
 
-        // 1. Genuine compiler error in other.hpp MUST survive OnlyCoveredAndTu.
+    #[test]
+    fn only_covered_keeps_genuine_compiler_errors_in_other_headers() {
+        let (proj, tidy, aliases) = setup_only_covered_tidy_fixture();
         let compiler_err = ProcessOutput {
             exit_code: Some(1),
             stdout: rooted(concat!(
@@ -770,17 +781,22 @@ mod tests {
             timed_out: false,
             output_incomplete: false,
         };
+
         let res_err =
             parse_clang_diagnostics_with_coverage(&proj, &tidy, &compiler_err, Some(&aliases))
                 .unwrap();
+
         assert_eq!(res_err.incomplete, None);
         assert!(res_err.findings.iter().any(|f| {
             f.location == Location::at("other.hpp", 1, 19)
                 && f.severity == Severity::Error
                 && f.rule.as_deref() == Some("clang-diagnostic-error")
         }));
+    }
 
-        // 2. Unrelated promoted warning (-warnings-as-errors) is excluded and explains exit 1.
+    #[test]
+    fn only_covered_excludes_unrelated_promoted_warnings_and_explains_exit_one() {
+        let (proj, tidy, aliases) = setup_only_covered_tidy_fixture();
         let promoted_only = ProcessOutput {
             exit_code: Some(1),
             stdout: rooted(
@@ -790,14 +806,18 @@ mod tests {
             timed_out: false,
             output_incomplete: false,
         };
+
         let res_promoted =
             parse_clang_diagnostics_with_coverage(&proj, &tidy, &promoted_only, Some(&aliases))
                 .unwrap();
+
         assert!(res_promoted.findings.is_empty());
         assert_eq!(res_promoted.incomplete, None);
+    }
 
-        // 3. Non-zero exit with only a retained warning and no error or excluded promoted warning
-        //    must flag incomplete coverage rather than silently passing.
+    #[test]
+    fn only_covered_flags_unexplained_nonzero_exit_as_incomplete() {
+        let (proj, tidy, aliases) = setup_only_covered_tidy_fixture();
         let unexplained_nonzero = ProcessOutput {
             exit_code: Some(1),
             stdout: rooted("/ws/proj/a.hpp:1:19: warning: use nullptr [modernize-use-nullptr]\n"),
@@ -805,6 +825,7 @@ mod tests {
             timed_out: false,
             output_incomplete: false,
         };
+
         let res_unexplained = parse_clang_diagnostics_with_coverage(
             &proj,
             &tidy,
@@ -812,6 +833,7 @@ mod tests {
             Some(&aliases),
         )
         .unwrap();
+
         assert_eq!(res_unexplained.findings.len(), 1);
         assert!(res_unexplained.incomplete.is_some());
     }

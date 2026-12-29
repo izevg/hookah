@@ -17,9 +17,10 @@ use crate::process::ProcessRunner;
 
 use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
 use super::{
-    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, effective_recorded_dep_time,
-    has_drive_prefix, input_modified_time, is_make_ascii_whitespace, parse_cmake_cache_value,
-    resolve_build_artifact, resolve_existing_executable, same_target_token,
+    FreshnessCheck, FreshnessOutcome, INSPECT_TIMEOUT, RecordedDepTime, artifact_matches_abs,
+    effective_recorded_dep_time, has_drive_prefix, input_modified_time, is_make_ascii_whitespace,
+    is_safe_removable_object, parse_cmake_cache_value, resolve_build_artifact,
+    resolve_existing_executable, same_target_token,
 };
 
 pub(super) struct NinjaBuildEdge {
@@ -480,7 +481,7 @@ pub(super) fn verify_ninja_freshness(
     resolved_exe: &Path,
     snap: &mut NinjaSnapshot,
     probe_cache: &mut ObjectDepProbeCache,
-) -> Result<(), PortError> {
+) -> Result<FreshnessOutcome, PortError> {
     let exe_mtime = fs::metadata(resolved_exe)
         .and_then(|meta| meta.modified())
         .map_err(|err| {
@@ -522,10 +523,11 @@ pub(super) fn verify_ninja_freshness(
         exe_mtime,
     };
 
+    let mut outcome = FreshnessOutcome::default();
     for input in req.matched_inputs {
-        verify_ninja_input_freshness(req, snap, &graph, input, probe_cache)?;
+        verify_ninja_input_freshness(req, snap, &graph, input, probe_cache, &mut outcome)?;
     }
-    Ok(())
+    Ok(outcome)
 }
 
 fn collect_active_ninja_edges(
@@ -692,6 +694,7 @@ fn verify_ninja_input_freshness(
     graph: &NinjaFreshnessGraph<'_>,
     input: &Path,
     probe_cache: &mut ObjectDepProbeCache,
+    outcome: &mut FreshnessOutcome,
 ) -> Result<(), PortError> {
     let Some(input_mtime) = input_modified_time(input) else {
         return Ok(());
@@ -716,9 +719,9 @@ fn verify_ninja_input_freshness(
                 continue;
             };
             matched_any_edge = true;
-            let effective_time =
-                effective_recorded_dep_time(req.project_root, input, input_mtime, raw_paths);
-            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, effective_time)?;
+            let dep_time =
+                effective_recorded_dep_time(req.project_root, input, input_mtime, raw_paths)?;
+            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, dep_time, outcome)?;
         }
     }
     matched_any_edge |= verify_unmatched_ninja_objects(
@@ -884,13 +887,30 @@ fn verify_ninja_edge_and_consumers_fresh(
     ctx: &NinjaFreshnessCtx<'_>,
     ei: usize,
     input: &Path,
-    input_mtime: SystemTime,
+    dep_time: RecordedDepTime,
+    outcome: &mut FreshnessOutcome,
 ) -> Result<(), PortError> {
     let edge = &ctx.edges[ei];
     let mut latest_out_mtime: Option<SystemTime> = None;
     for out in &edge.outputs {
-        let out_mtime =
-            verify_ninja_artifact_mtime(ctx.abs_build, ctx.name, out, input, input_mtime)?;
+        let (existing, out_mtime) = verify_ninja_artifact_mtime_with_path(
+            ctx.abs_build,
+            ctx.name,
+            out,
+            input,
+            dep_time.definite_time,
+        )?;
+        if dep_time.ancestor_ctime.is_some_and(|ct| ct > out_mtime) {
+            if !is_safe_removable_object(ctx.abs_build, &existing) {
+                return Err(PortError::new(format!(
+                    "built artifact {} for ctest {:?} has ambiguous ancestor change for {} and cannot be safely refreshed",
+                    existing.display(),
+                    ctx.name,
+                    input.display()
+                )));
+            }
+            outcome.ambiguous_objects.insert(existing);
+        }
         latest_out_mtime = Some(latest_out_mtime.map_or(out_mtime, |prev| prev.max(out_mtime)));
     }
     if let Some(out_mtime) = latest_out_mtime {
@@ -906,6 +926,17 @@ fn verify_ninja_artifact_mtime(
     input: &Path,
     min_mtime: SystemTime,
 ) -> Result<SystemTime, PortError> {
+    verify_ninja_artifact_mtime_with_path(abs_build, name, rel_out, input, min_mtime)
+        .map(|(_, mtime)| mtime)
+}
+
+fn verify_ninja_artifact_mtime_with_path(
+    abs_build: &Path,
+    name: &str,
+    rel_out: &str,
+    input: &Path,
+    min_mtime: SystemTime,
+) -> Result<(PathBuf, SystemTime), PortError> {
     let out_path = resolve_build_artifact(abs_build, rel_out);
     let existing = resolve_existing_executable(&out_path).ok_or_else(|| {
         PortError::new(format!(
@@ -932,7 +963,7 @@ fn verify_ninja_artifact_mtime(
             input.display()
         )));
     }
-    Ok(out_mtime)
+    Ok((existing, out_mtime))
 }
 
 fn verify_ninja_downstream_fresh(

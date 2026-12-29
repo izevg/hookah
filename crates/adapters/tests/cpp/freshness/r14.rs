@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::path::PathBuf;
 
 use super::super::Tree;
 use super::super::cmake_barrier::real_cmake::{
@@ -19,13 +20,12 @@ enum HeaderSwapMode {
     SymlinkRetarget,
 }
 
-fn run_recorded_dep_swap_case(
+fn setup_recorded_dep_swap_fixture(
     label: &str,
     generator: GeneratorSpec,
     scanner_only: bool,
     mode: HeaderSwapMode,
-    verify_clean_rebuild: bool,
-) {
+) -> (Tree, PathBuf) {
     ensure_cmake_prereqs(label, generator.needs_ninja());
     let tree = Tree::new(label);
     let scanner_line = if scanner_only {
@@ -76,158 +76,182 @@ fn run_recorded_dep_swap_case(
     };
     let selected_abs = tree.0.join(selected_rel);
     write_unit_hookah_toml(&tree.0, generator, ExeMapping::Omitted, &[selected_rel]);
+    (tree, selected_abs)
+}
 
-    let stale_run = run_strict_test_session(&tree, vec![selected_abs.clone()], true);
+fn run_swap_stale_case(
+    label: &str,
+    generator: GeneratorSpec,
+    scanner_only: bool,
+    mode: HeaderSwapMode,
+) {
+    let (tree, selected_abs) =
+        setup_recorded_dep_swap_fixture(label, generator, scanner_only, mode);
+
+    let stale_run = run_strict_test_session(&tree, vec![selected_abs], true);
+
     assert_stale_freshness_error(&stale_run, label);
+}
 
-    if verify_clean_rebuild {
-        configure_and_build(&tree.0, generator, true);
-        let clean_run = run_strict_test_session(&tree, vec![selected_abs], true);
-        assert_ctest_one_failure(&clean_run, label);
-    }
+fn run_swap_clean_rebuild_case(
+    label: &str,
+    generator: GeneratorSpec,
+    scanner_only: bool,
+    mode: HeaderSwapMode,
+) {
+    let (tree, selected_abs) =
+        setup_recorded_dep_swap_fixture(label, generator, scanner_only, mode);
+    configure_and_build(&tree.0, generator, true);
+
+    let clean_run = run_strict_test_session(&tree, vec![selected_abs], true);
+
+    assert_ctest_one_failure(&clean_run, label);
+}
+
+fn run_dir_swap_targeted_rebuild_case(label: &str, generator: GeneratorSpec, scanner_only: bool) {
+    let (tree, selected_abs) =
+        setup_recorded_dep_swap_fixture(label, generator, scanner_only, HeaderSwapMode::DirSwap);
+
+    let run = run_strict_test_session(&tree, vec![selected_abs], true);
+
+    assert_ctest_one_failure(&run, label);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b1_leaf_replace_ninja_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b1-leaf-ninja",
         GeneratorSpec::Ninja,
         false,
         HeaderSwapMode::LeafReplace,
-        true,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r14_b1_leaf_replace_ninja_clean_rebuild_fails_ctest() {
+    run_swap_clean_rebuild_case(
+        "r14-b1-leaf-ninja-clean",
+        GeneratorSpec::Ninja,
+        false,
+        HeaderSwapMode::LeafReplace,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b1_leaf_replace_multiconfig_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b1-leaf-mc",
         GeneratorSpec::NinjaMultiConfigDebug,
         false,
         HeaderSwapMode::LeafReplace,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b1_leaf_replace_default_make_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b1-leaf-make",
         GeneratorSpec::UnixMakefiles,
         false,
         HeaderSwapMode::LeafReplace,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b1_leaf_replace_scanner_make_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b1-leaf-scan-make",
         GeneratorSpec::UnixMakefiles,
         true,
         HeaderSwapMode::LeafReplace,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r14_b1_dir_swap_ninja_rejects_stale() {
-    run_recorded_dep_swap_case(
-        "r14-b1-dir-ninja",
-        GeneratorSpec::Ninja,
-        false,
-        HeaderSwapMode::DirSwap,
-        false,
-    );
+fn real_r14_b1_dir_swap_ninja_rebuilds_and_fails_ctest() {
+    run_dir_swap_targeted_rebuild_case("r14-b1-dir-ninja", GeneratorSpec::Ninja, false);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r14_b1_dir_swap_multiconfig_rejects_stale() {
-    run_recorded_dep_swap_case(
+fn real_r14_b1_dir_swap_multiconfig_rebuilds_and_fails_ctest() {
+    run_dir_swap_targeted_rebuild_case(
         "r14-b1-dir-mc",
         GeneratorSpec::NinjaMultiConfigDebug,
         false,
-        HeaderSwapMode::DirSwap,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r14_b1_dir_swap_default_make_rejects_stale() {
-    run_recorded_dep_swap_case(
-        "r14-b1-dir-make",
-        GeneratorSpec::UnixMakefiles,
-        false,
-        HeaderSwapMode::DirSwap,
-        true,
-    );
+fn real_r14_b1_dir_swap_default_make_rebuilds_and_fails_ctest() {
+    run_dir_swap_targeted_rebuild_case("r14-b1-dir-make", GeneratorSpec::UnixMakefiles, false);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r14_b1_dir_swap_scanner_make_rejects_stale() {
-    run_recorded_dep_swap_case(
-        "r14-b1-dir-scan-make",
-        GeneratorSpec::UnixMakefiles,
-        true,
-        HeaderSwapMode::DirSwap,
-        false,
-    );
+fn real_r14_b1_dir_swap_scanner_make_rebuilds_and_fails_ctest() {
+    run_dir_swap_targeted_rebuild_case("r14-b1-dir-scan-make", GeneratorSpec::UnixMakefiles, true);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b2_symlink_retarget_ninja_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b2-sym-ninja",
         GeneratorSpec::Ninja,
         false,
         HeaderSwapMode::SymlinkRetarget,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b2_symlink_retarget_multiconfig_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b2-sym-mc",
         GeneratorSpec::NinjaMultiConfigDebug,
         false,
         HeaderSwapMode::SymlinkRetarget,
-        true,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r14_b2_symlink_retarget_multiconfig_clean_rebuild_fails_ctest() {
+    run_swap_clean_rebuild_case(
+        "r14-b2-sym-mc-clean",
+        GeneratorSpec::NinjaMultiConfigDebug,
+        false,
+        HeaderSwapMode::SymlinkRetarget,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b2_symlink_retarget_default_make_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b2-sym-make",
         GeneratorSpec::UnixMakefiles,
         false,
         HeaderSwapMode::SymlinkRetarget,
-        false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r14_b2_symlink_retarget_scanner_make_rejects_stale() {
-    run_recorded_dep_swap_case(
+    run_swap_stale_case(
         "r14-b2-sym-scan-make",
         GeneratorSpec::UnixMakefiles,
         true,
         HeaderSwapMode::SymlinkRetarget,
-        false,
     );
 }
 

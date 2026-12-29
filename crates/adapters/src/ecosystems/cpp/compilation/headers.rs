@@ -2100,8 +2100,11 @@ mod tests {
 
         assert_eq!(resolved.tu_path, a);
         let filter = resolved.header_filter.as_deref().unwrap();
-        let sep = if cfg!(windows) { r"[/\\]" } else { "/" };
-        let expected_rel = format!(r"\.\.{sep}include{sep}a\.hpp");
+        #[cfg(windows)]
+        const SEP: &str = r"[/\\]";
+        #[cfg(not(windows))]
+        const SEP: &str = "/";
+        let expected_rel = format!(r"\.\.{SEP}include{SEP}a\.hpp");
         assert!(filter.contains(r"a\.hpp"));
         assert!(filter.contains(&expected_rel));
     }

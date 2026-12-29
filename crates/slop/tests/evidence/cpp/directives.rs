@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use hookah_domain::slop::{AnalysisState, SlopConfig};
+use hookah_domain::slop::{AnalysisState, EvidenceVector, SlopConfig};
 use hookah_slop::analyze_sources;
 use hookah_slop::evidence::{BodyShape, HandlerBreadth, Language, SuppressionBreadth};
 
@@ -210,7 +210,7 @@ fn cpp_line_spliced_logical_operators_preserve_decisions_for_lf_and_crlf() {
     assert_eq!(project.files[2].functions[0].cc, 5);
 }
 
-fn analyze_guarded_cpp(cond: &str) -> (hookah_domain::slop::FileSlop, Option<u64>) {
+fn analyze_guarded_cpp_full(cond: &str) -> (hookah_domain::slop::FileSlop, Option<u64>, u32) {
     let config = SlopConfig::default();
     let d16 = cpp_decisions("x", 16);
     let src = format!("int score(int x) {{\n#if {cond}\n{d16}#endif\n  return x;\n}}\n");
@@ -220,7 +220,15 @@ fn analyze_guarded_cpp(cond: &str) -> (hookah_domain::slop::FileSlop, Option<u64
         .decisions
         .first()
         .and_then(|d| d.load);
-    (project.files.into_iter().next().unwrap(), load)
+    let excess = EvidenceVector::from_project(&project, &Default::default(), &config, None)
+        .summary()
+        .structural_excess;
+    (project.files.into_iter().next().unwrap(), load, excess)
+}
+
+fn analyze_guarded_cpp(cond: &str) -> (hookah_domain::slop::FileSlop, Option<u64>) {
+    let (file, load, _) = analyze_guarded_cpp_full(cond);
+    (file, load)
 }
 
 #[test]
@@ -588,4 +596,165 @@ fn cpp_if_unknown_guard_exhausted_by_elif_one_drops_dead_else_arm() {
     assert_eq!(file.functions[0].cc, 1);
     assert_eq!(load, Some(0));
     assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_ternary_macro_condition_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(defined(X) ? -1 : 0U) < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_ternary_selected_macro_then_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(1 ? defined(X) : 0U) < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_ternary_selected_macro_else_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(0 ? 0U : UNKNOWN_MACRO) < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_negated_and_compound_macro_guards_stay_complete() {
+    let (file, load) = analyze_guarded_cpp("!defined(X) && defined(Y)");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_signed_lt_wide_hex_char_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("-1 < L'\\xff'");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_signed_gt_wide_octal_char_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("-1 > L'\\377'");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_ternary_wide_char_common_type_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(1 ? -1 : L'\\xff') < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_ternary_ordinary_char_common_type_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(1 ? -1 : '0') < 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_signed_gt_ordinary_char_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("-1 > '0'");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_mixed_ordinary_and_wide_char_signedness_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("(-1 < '0') == (-1 < L'\\xff')");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_ordinary_char_ascii_equality_stays_complete() {
+    let (file, load) = analyze_guarded_cpp("'0' == 48");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ordinary_char_nul_equality_stays_complete() {
+    let (file, load) = analyze_guarded_cpp("'\\0' == 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ordinary_char_ascii_ordering_stays_complete() {
+    let (file, load) = analyze_guarded_cpp("'a' < 'z'");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_wide_char_ascii_equality_stays_complete() {
+    let (file, load) = analyze_guarded_cpp("L'A' == 65");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ternary_unevaluated_left_shift_unsigned_lt_zero_drops_inactive_branch() {
+    let (file, load, excess) = analyze_guarded_cpp_full("(1 ? -1 : 0U << 1) < 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert_eq!(excess, 0);
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_ternary_unevaluated_left_shift_unsigned_gt_zero_keeps_active_branch() {
+    let (file, load, excess) = analyze_guarded_cpp_full("(1 ? -1 : 0U << 1) > 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(excess, 7);
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_unevaluated_right_shift_unsigned_gt_zero_keeps_active_branch() {
+    let (file, load, excess) = analyze_guarded_cpp_full("(0 ? 1U >> 1 : -1) > 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(excess, 7);
+    assert_eq!(file.findings.len(), 1);
+}
+
+#[test]
+fn cpp_if_ternary_unevaluated_signed_shift_unsigned_count_stays_signed() {
+    let (file, load, excess) = analyze_guarded_cpp_full("(1 ? -1 : 1 << 1U) < 0");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert_eq!(excess, 7);
+    assert_eq!(file.findings.len(), 1);
 }

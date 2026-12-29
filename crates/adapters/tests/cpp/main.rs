@@ -759,96 +759,83 @@ impl ChangeSource for SingleLineChanges {
     }
 }
 
-#[test]
-fn missing_then_restored_database_marks_lint_uncovered_until_complete_baseline() {
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_application::usecases::baseline::ComputeBaseline;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::request::EditRequest;
-    use hookah_domain::session::LineRange;
+struct LineThreeChanges {
+    file: PathBuf,
+}
 
-    struct LineThreeChanges {
-        file: PathBuf,
+impl ChangeSource for LineThreeChanges {
+    fn changed_lines(&self, _: &Path, _: &Path) -> Result<ChangedLines, PortError> {
+        use hookah_domain::session::LineRange;
+        Ok(ChangedLines::Ranges(vec![LineRange::new(3, 3).unwrap()]))
     }
-    impl ChangeSource for LineThreeChanges {
-        fn changed_lines(&self, _: &Path, _: &Path) -> Result<ChangedLines, PortError> {
-            Ok(ChangedLines::Ranges(vec![LineRange::new(3, 3).unwrap()]))
-        }
-        fn line_count(&self, _: &Path) -> Result<usize, PortError> {
-            Ok(10)
-        }
-        fn changed_files(&self, _: &Path) -> Result<Vec<PathBuf>, PortError> {
-            Ok(vec![self.file.clone()])
-        }
+    fn line_count(&self, _: &Path) -> Result<usize, PortError> {
+        Ok(10)
     }
+    fn changed_files(&self, _: &Path) -> Result<Vec<PathBuf>, PortError> {
+        Ok(vec![self.file.clone()])
+    }
+}
 
-    struct PreexistingWarnRunner;
-    impl CheckRunner for PreexistingWarnRunner {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            let args = spec.expand_args(targets);
-            let tu = args.last().cloned().unwrap_or_default();
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout: format!("{tu}:2:5: warning: use nullptr [modernize-use-nullptr]\n"),
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
+struct PreexistingWarnRunner;
 
-    let tree = Tree::new("missing-then-restored-db");
+impl CheckRunner for PreexistingWarnRunner {
+    fn run(
+        &self,
+        spec: &CommandSpec,
+        targets: &[String],
+    ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+        let args = spec.expand_args(targets);
+        let tu = args.last().cloned().unwrap_or_default();
+        Ok(hookah_application::ports::ProcessOutput {
+            exit_code: Some(0),
+            stdout: format!("{tu}:2:5: warning: use nullptr [modernize-use-nullptr]\n"),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        })
+    }
+}
+
+fn setup_missing_db_baseline_fixture(label: &str) -> (Tree, PathBuf, baseline::BaselineEnv) {
+    let tree = Tree::new(label);
     tree.write("CMakeLists.txt", "project(restore)\n");
     tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
     tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
     let _ = tree.bin("clang-tidy");
     let a = tree.write("src/a.cpp", "// 1\nint* p = 0;\n// 3\n");
     let bin = tree.0.join("bin").to_string_lossy().into_owned();
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| bin.clone())),
-            windows: cfg!(windows),
-        },
-    );
-    let slop = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(|_| None),
-        windows: cfg!(windows),
-    });
-    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-    let locator = FsLocator::with_home(None);
-    let changes = LineThreeChanges { file: a.clone() };
-    let noop = NoopPorts;
-    let runner = PreexistingWarnRunner;
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &runner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
+    let env = baseline::BaselineEnv::new(&tree, bin);
+    (tree, a, env)
+}
 
-    // SessionStart baseline runs WITHOUT compile_commands.json: slop saves a ready baseline,
-    // and detection-time skipped clang-tidy MUST mark Lint uncovered.
+#[test]
+fn missing_database_at_baseline_marks_lint_uncovered() {
+    use hookah_application::usecases::baseline::ComputeBaseline;
+
+    let (tree, a, env) = setup_missing_db_baseline_fixture("missing-db-uncovered");
+    let changes = LineThreeChanges { file: a };
+    let runner = PreexistingWarnRunner;
+    let ports = env.ports(&runner, &changes);
+
     ComputeBaseline::new(ports).run(&tree.0, "sess-m4").unwrap();
-    let BaselineState::Ready(base) = baselines.state(&tree.0, "sess-m4") else {
+
+    let BaselineState::Ready(base) = env.baselines.state(&tree.0, "sess-m4") else {
         panic!("expected ready baseline with uncovered Lint");
     };
     assert!(!base.covers_kind(CheckKind::Lint));
+}
 
-    // Restore valid compile_commands.json and edit only comment on line 3: must NOT block on
-    // pre-existing line 2 warning because Lint falls back to changed-line filtering.
+#[test]
+fn restored_database_after_uncovered_baseline_uses_changed_line_filtering() {
+    use hookah_application::usecases::baseline::ComputeBaseline;
+    use hookah_application::usecases::check_edit::CheckEdit;
+    use hookah_application::usecases::request::EditRequest;
+
+    let (tree, a, env) = setup_missing_db_baseline_fixture("restored-db-edit");
+    let changes = LineThreeChanges { file: a.clone() };
+    let runner = PreexistingWarnRunner;
+    let ports = env.ports(&runner, &changes);
+    ComputeBaseline::new(ports).run(&tree.0, "sess-m4").unwrap();
     tree.write(
         "build/compile_commands.json",
         &serde_json::json!([{
@@ -858,8 +845,10 @@ fn missing_then_restored_database_marks_lint_uncovered_until_complete_baseline()
         }])
         .to_string(),
     );
+
     let edit = CheckEdit::new(ports, 20)
         .run(&EditRequest::new(&a, &tree.0).with_session(Some("sess-m4".into())));
+
     assert_eq!(edit.verdict, Verdict::Pass);
 }
 

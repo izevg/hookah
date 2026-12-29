@@ -304,15 +304,18 @@ pub(crate) fn finalize_tests_with_host(
         .ok_or_else(|| PortError::new("missing ctest --show-only=json-v1 output"))?;
     let planned = decode_show_only_json(&inspect.stdout)?;
     let matched_inputs = snapshots.matched_inputs_snapshot(&project.root);
-    let verified = cmake::verify_registrations(
-        &project.root,
-        &abs_build,
-        &cfg,
-        config,
+    let cmake_program = resolve_cmake_program(&tool.command.program, host);
+    let verified = cmake::verify_registrations_checked(&cmake::RegistrationCheck {
+        project_root: &project.root,
+        abs_build: &abs_build,
+        build_dir: Some(&build_dir),
+        cmake_program: Some(&cmake_program),
+        cfg: &cfg,
+        configuration: config,
         targets,
-        &planned,
-        &matched_inputs,
-    )?;
+        planned: &planned,
+        matched_inputs: &matched_inputs,
+    })?;
     let regex = cmake::anchored_exact_regex(&verified);
     let junit_path = cmake::allocate_junit_path(&project.root)?;
     let finalized = cmake::run_command(
@@ -420,14 +423,17 @@ mod unit_tests {
         assert!(fin_unconf.is_err());
     }
 
-    #[test]
-    fn config_removed_or_mutated_between_selection_and_preparation_is_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("hookah-cpp-tests-drift-{}", std::process::id()));
+    fn setup_selected_config_drift_dir(
+        label: &str,
+    ) -> (PathBuf, Project, Tool, TestConfigSnapshots, Host) {
+        let dir = std::env::temp_dir().join(format!(
+            "hookah-cpp-tests-drift-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("build")).unwrap();
-        let cfg_path = dir.join(".hookah.toml");
         std::fs::write(
-            &cfg_path,
+            dir.join(".hookah.toml"),
             "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"src/a.cpp\"]\ntarget = \"a_unit\"\nnames = [\"A.Case\"]\n",
         )
         .unwrap();
@@ -443,25 +449,35 @@ mod unit_tests {
         };
         let snapshots = TestConfigSnapshots::default();
         let host = empty_host();
-
         let selected =
             select_tests_with_host(&proj, &[dir.join("src/a.cpp")], &host, &snapshots).unwrap();
         assert_eq!(selected, TestSelection::Targets(vec!["A.Case".into()]));
+        (dir, proj, ctest, snapshots, host)
+    }
 
-        // Mutate target ownership after selection.
+    #[test]
+    fn config_mutated_between_selection_and_preparation_is_rejected() {
+        let (dir, proj, ctest, snapshots, host) = setup_selected_config_drift_dir("mutated");
         std::fs::write(
-            &cfg_path,
+            dir.join(".hookah.toml"),
             "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"src/a.cpp\"]\ntarget = \"other_unit\"\nnames = [\"A.Case\"]\n",
         )
         .unwrap();
-        let drifted = prepare_tests_with_host(&proj, &ctest, &["A.Case".into()], &host, &snapshots);
 
-        // Remove config file entirely.
-        let _ = std::fs::remove_file(&cfg_path);
-        let removed = prepare_tests_with_host(&proj, &ctest, &["A.Case".into()], &host, &snapshots);
+        let drifted = prepare_tests_with_host(&proj, &ctest, &["A.Case".into()], &host, &snapshots);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(drifted.unwrap_err().message().contains("changed"));
+    }
+
+    #[test]
+    fn config_removed_between_selection_and_preparation_is_rejected() {
+        let (dir, proj, ctest, snapshots, host) = setup_selected_config_drift_dir("removed");
+        let _ = std::fs::remove_file(dir.join(".hookah.toml"));
+
+        let removed = prepare_tests_with_host(&proj, &ctest, &["A.Case".into()], &host, &snapshots);
+        let _ = std::fs::remove_dir_all(&dir);
+
         assert!(removed.is_err());
     }
 

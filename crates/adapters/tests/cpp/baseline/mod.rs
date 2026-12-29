@@ -122,14 +122,57 @@ pub(crate) fn require_live_clangxx() -> PathBuf {
         .expect("requires live C/C++ host tool clang++ on PATH")
 }
 
+pub(crate) struct BaselineEnv {
+    pub(crate) detector: Ecosystems,
+    pub(crate) slop: ConfiguredSlopAnalyzer,
+    pub(crate) baselines: FileBaselineStore,
+    pub(crate) locator: FsLocator,
+    pub(crate) noop: NoopPorts,
+}
+
+impl BaselineEnv {
+    pub(crate) fn new(tree: &Tree, path_env: String) -> Self {
+        Self {
+            detector: Ecosystems::with_cache_and_host(
+                CacheConfig::from_lookup(|_| Some("1".into())),
+                Host {
+                    var: Box::new(move |k| (k == "PATH").then(|| path_env.clone())),
+                    windows: cfg!(windows),
+                },
+            ),
+            slop: ConfiguredSlopAnalyzer::new(Host {
+                var: Box::new(|_| None),
+                windows: cfg!(windows),
+            }),
+            baselines: FileBaselineStore::in_dir(tree.0.join(".cache")),
+            locator: FsLocator::with_home(None),
+            noop: NoopPorts,
+        }
+    }
+
+    pub(crate) fn ports<'a>(
+        &'a self,
+        runner: &'a dyn CheckRunner,
+        changes: &'a dyn hookah_application::ports::ChangeSource,
+    ) -> Ports<'a> {
+        Ports {
+            locator: &self.locator,
+            detector: &self.detector,
+            runner,
+            changes,
+            hasher: &self.noop,
+            baselines: &self.baselines,
+            spawner: &self.noop,
+            statuses: &self.noop,
+            slop: &self.slop,
+        }
+    }
+}
+
 struct TuBaselineFixture {
     tree: Tree,
     tu_count: usize,
-    detector: Ecosystems,
-    slop: ConfiguredSlopAnalyzer,
-    baselines: FileBaselineStore,
-    locator: FsLocator,
-    noop: NoopPorts,
+    env: BaselineEnv,
     f0: PathBuf,
     h0: PathBuf,
 }
@@ -151,28 +194,13 @@ impl TuBaselineFixture {
                 .into_owned(),
             None => tree.0.join("bin").to_string_lossy().into_owned(),
         };
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            Host {
-                var: Box::new(move |k| (k == "PATH").then(|| joined_path.clone())),
-                windows: cfg!(windows),
-            },
-        );
-        let slop = ConfiguredSlopAnalyzer::new(Host {
-            var: Box::new(|_| None),
-            windows: cfg!(windows),
-        });
-        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+        let env = BaselineEnv::new(&tree, joined_path);
         let f0 = tree.0.join("src/f0.cpp");
         let h0 = tree.0.join("include/f0.hpp");
         Self {
             tree,
             tu_count,
-            detector,
-            slop,
-            baselines,
-            locator: FsLocator::with_home(None),
-            noop: NoopPorts,
+            env,
             f0,
             h0,
         }
@@ -182,37 +210,20 @@ impl TuBaselineFixture {
         KeyedTidyRunner::for_tu_range(&self.tree, self.tu_count, &self.h0, extra_header_line)
     }
 
-    fn ports<'a>(
-        &'a self,
-        runner: &'a KeyedTidyRunner,
-        changes: &'a SingleLineChanges,
-    ) -> Ports<'a> {
-        Ports {
-            locator: &self.locator,
-            detector: &self.detector,
-            runner,
-            changes,
-            hasher: &self.noop,
-            baselines: &self.baselines,
-            spawner: &self.noop,
-            statuses: &self.noop,
-            slop: &self.slop,
-        }
-    }
-
     fn compute_claimed_baseline(&self, session: &str) {
         let runner = self.runner(None);
         let changes = SingleLineChanges {
             files: vec![self.f0.clone()],
             line: 1,
         };
-        self.baselines.begin(&self.tree.0, session).unwrap();
+        self.env.baselines.begin(&self.tree.0, session).unwrap();
         let claim = self
+            .env
             .baselines
             .claim(&self.tree.0, session)
             .unwrap()
             .unwrap();
-        ComputeBaseline::new(self.ports(&runner, &changes))
+        ComputeBaseline::new(self.env.ports(&runner, &changes))
             .run_claimed(&self.tree.0, session, Some(&claim.generation))
             .unwrap();
     }
@@ -223,7 +234,7 @@ impl TuBaselineFixture {
             files: vec![self.f0.clone(), self.h0.clone()],
             line: 1,
         };
-        ComputeBaseline::new(self.ports(&runner, &changes))
+        ComputeBaseline::new(self.env.ports(&runner, &changes))
             .run(&self.tree.0, session)
             .unwrap();
     }
@@ -234,7 +245,7 @@ impl TuBaselineFixture {
             files: vec![self.f0.clone()],
             line: 1,
         };
-        CheckEdit::new(self.ports(&runner, &changes), 20)
+        CheckEdit::new(self.env.ports(&runner, &changes), 20)
             .run(&EditRequest::new(&self.f0, &self.tree.0).with_session(Some(session.into())))
     }
 
@@ -244,7 +255,7 @@ impl TuBaselineFixture {
             files: vec![self.f0.clone(), self.h0.clone()],
             line: 1,
         };
-        let outcome = CheckSession::new(self.ports(&runner, &changes), 20)
+        let outcome = CheckSession::new(self.env.ports(&runner, &changes), 20)
             .run(&StopRequest::new(&self.tree.0).with_session(Some(session.into())));
         let calls = runner.calls.borrow().len();
         (outcome, calls)
@@ -257,7 +268,7 @@ fn baseline_at_33_tus_skips_clang_tidy_and_keeps_slop_snapshot() {
 
     fx.compute_claimed_baseline("s33");
 
-    let BaselineState::Ready(base) = fx.baselines.state(&fx.tree.0, "s33") else {
+    let BaselineState::Ready(base) = fx.env.baselines.state(&fx.tree.0, "s33") else {
         panic!("expected ready baseline with slop snapshot at 33 TUs");
     };
     assert!(!base.covers_kind(CheckKind::Lint));
@@ -281,7 +292,7 @@ fn real_baseline_at_32_tus_covers_lint() {
 
     fx.compute_baseline("s32");
 
-    let BaselineState::Ready(base) = fx.baselines.state(&fx.tree.0, "s32") else {
+    let BaselineState::Ready(base) = fx.env.baselines.state(&fx.tree.0, "s32") else {
         panic!("expected ready baseline at 32 TUs");
     };
     assert!(base.covers_kind(CheckKind::Lint));

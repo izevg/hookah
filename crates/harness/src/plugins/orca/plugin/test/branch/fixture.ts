@@ -108,8 +108,9 @@ export async function mountBranch(
 
 export function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((finish) => { resolve = finish })
-  return { promise, resolve }
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((finish, fail) => { resolve = finish; reject = fail })
+  return { promise, resolve, reject }
 }
 
 export async function verifyRender(view: View): Promise<void> {

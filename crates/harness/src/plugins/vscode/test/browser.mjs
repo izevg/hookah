@@ -1,10 +1,10 @@
-import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { after } from 'node:test';
+import { text } from 'node:stream/consumers';
+import { collectRollbacks, combineErrors, disconnectSharedBrowser, getBrowser, withRollbacks } from './cdp.mjs';
+
+export { disconnectSharedBrowser };
 
 const asset = name => readFileSync(
   new URL('../../../../../cli/src/ui/assets/' + name, import.meta.url), 'utf8'
@@ -12,170 +12,6 @@ const asset = name => readFileSync(
 const indexHtml = asset('index.html');
 const styleCss = asset('style.css');
 const appJs = ['branch/picker.js', 'branch/metrics.js', 'slop/evidence.js', 'branch.js', 'app.js'].map(asset).join('\n');
-
-function findChrome() {
-  const explicit = process.env.CHROME_BIN;
-  if (explicit && existsSync(explicit)) return explicit;
-  const fixed = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/google-chrome-stable',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ];
-  const direct = fixed.find(path => existsSync(path));
-  if (direct) return direct;
-  for (const name of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
-    const probe = spawnSync('which', [name], { encoding: 'utf8' });
-    const resolved = probe.status === 0 ? probe.stdout.trim() : '';
-    if (resolved && existsSync(resolved)) return resolved;
-  }
-  throw new Error('No Chrome or Chromium executable found; set CHROME_BIN to run real browser tests.');
-}
-
-function waitForDevToolsUrl(child) {
-  return new Promise((resolve, reject) => {
-    let buffer = '';
-    const timer = setTimeout(() => reject(new Error('Timed out waiting for headless Chrome DevTools URL.')), 15_000);
-    const onData = chunk => {
-      buffer += chunk.toString('utf8');
-      const match = /DevTools listening on (ws:\/\/\S+)/.exec(buffer);
-      if (!match) return;
-      clearTimeout(timer);
-      child.stderr.off('data', onData);
-      resolve(match[1]);
-    };
-    child.stderr.on('data', onData);
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Headless Chrome exited early (${code}): ${buffer}`)); });
-  });
-}
-
-async function openCdpSocket(wsUrl) {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error(`Could not connect to Chrome DevTools at ${wsUrl}`)), { once: true });
-  });
-  let nextId = 0;
-  const pending = new Map();
-  const listeners = new Map();
-  ws.addEventListener('message', event => {
-    const msg = JSON.parse(String(event.data));
-    if (msg.id !== undefined) {
-      const waiter = pending.get(msg.id);
-      if (!waiter) return;
-      pending.delete(msg.id);
-      if (msg.error) waiter.reject(new Error(`${msg.error.message} (${msg.error.code})`));
-      else waiter.resolve(msg.result);
-      return;
-    }
-    if (msg.sessionId) listeners.get(msg.sessionId)?.(msg.method, msg.params);
-  });
-  ws.addEventListener('close', () => {
-    for (const waiter of pending.values()) waiter.reject(new Error('Chrome DevTools WebSocket closed.'));
-    pending.clear();
-  });
-  return {
-    send(method, params = {}, sessionId = undefined) {
-      const id = ++nextId;
-      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        ws.send(JSON.stringify(payload));
-      });
-    },
-    subscribe: (sessionId, fn) => listeners.set(sessionId, fn),
-    unsubscribe: sessionId => listeners.delete(sessionId),
-    close: () => ws.close(),
-  };
-}
-
-let sharedBrowser = null;
-let exitHookRegistered = false;
-
-async function runRollbacks(rollbacks) {
-  let firstError = null;
-  while (rollbacks.length > 0) {
-    try {
-      await rollbacks.pop()();
-    } catch (error) {
-      firstError ??= error;
-    }
-  }
-  if (firstError !== null) throw firstError;
-}
-
-async function withRollbacks(rollbacks, work, onFailure = () => {}) {
-  try {
-    return await work();
-  } catch (error) {
-    onFailure();
-    await runRollbacks(rollbacks);
-    throw error;
-  }
-}
-
-async function stopChild(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2000);
-  await exited;
-  clearTimeout(timeout);
-}
-
-async function startBrowser() {
-  const chromeBin = findChrome();
-  const userDataDir = mkdtempSync(join(tmpdir(), 'hookah-chrome-'));
-  const removeProfile = () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  const rollbacks = [removeProfile];
-  let closed = false;
-  let child = null;
-  const forceCleanup = () => {
-    if (closed) return;
-    closed = true;
-    if (child && child.exitCode === null) child.kill('SIGKILL');
-    removeProfile();
-  };
-  if (!exitHookRegistered) {
-    exitHookRegistered = true;
-    process.once('exit', forceCleanup);
-  }
-  return withRollbacks(rollbacks, async () => {
-    child = spawn(chromeBin, [
-      '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-      '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
-      `--user-data-dir=${userDataDir}`, 'about:blank',
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
-    rollbacks.push(() => stopChild(child));
-    const wsUrl = await waitForDevToolsUrl(child);
-    const cdp = await openCdpSocket(wsUrl);
-    rollbacks.push(() => cdp.close());
-    const shutdown = async () => {
-      if (closed) return;
-      closed = true;
-      await runRollbacks(rollbacks);
-    };
-    return { ...cdp, shutdown };
-  }, () => { closed = true; });
-}
-
-function getBrowser() {
-  if (!sharedBrowser) {
-    sharedBrowser = startBrowser().catch(error => {
-      sharedBrowser = null;
-      throw error;
-    });
-  }
-  return sharedBrowser;
-}
-
-after(async () => {
-  const active = sharedBrowser;
-  sharedBrowser = null;
-  if (active) await (await active).shutdown();
-});
 
 function editorPage(storage, bodyClass = '') {
   const seed = JSON.stringify(Object.fromEntries(storage));
@@ -208,12 +44,6 @@ function editorPage(storage, bodyClass = '') {
     .replace('<script src="/app.js" defer></script>', `${script}\n  <script src="/app.js" defer></script>`);
 }
 
-async function readBody(req) {
-  let text = '';
-  for await (const chunk of req) text += chunk;
-  return text;
-}
-
 const METHOD_NOT_ALLOWED = { ok: false, status: 405, body: { error: 'Method not allowed' } };
 
 async function lookupRoute(routes, requests, method, path) {
@@ -235,7 +65,7 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
     ['GET /app.js', (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200)],
     ['GET /favicon.ico', (_req, res) => sendStatic(res, 'image/x-icon', '', 204)],
     ['POST /__bridge', async (req, res) => {
-      const msg = JSON.parse(await readBody(req));
+      const msg = JSON.parse(await text(req));
       const reply = await lookupRoute(routes, requests, msg.method, msg.path);
       onEditorStatus(msg.method, msg.path, reply.status);
       sendStatic(res, 'application/json', JSON.stringify({
@@ -356,12 +186,18 @@ export async function mountDashboard(t, {
   const close = async () => {
     if (closed) return;
     closed = true;
-    await runRollbacks(rollbacks);
-    if (errors.length > 0) throw new Error(`Unexpected browser errors:\n${errors.join('\n')}`);
+    const cleanupErrors = await collectRollbacks(rollbacks);
+    const diagnosticError = errors.length > 0
+      ? new Error(`Unexpected browser errors:\n${errors.join('\n')}`)
+      : null;
+    const allErrors = diagnosticError ? [diagnosticError, ...cleanupErrors] : cleanupErrors;
+    const failure = combineErrors(allErrors, 'Dashboard close failed');
+    if (failure !== null) throw failure;
   };
 
   return withRollbacks(rollbacks, async () => {
     const browser = await getBrowser();
+    rollbacks.push(() => browser.waitReclaimed());
     const { server, port } = await startFixtureServer({
       routes, storage, requests, bodyClass,
       onEditorStatus: (method, path, status) => {

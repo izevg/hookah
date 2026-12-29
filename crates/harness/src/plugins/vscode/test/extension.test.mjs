@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
+import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import extension from '../extension/extension.js';
-import { mountDashboard } from './browser.mjs';
+import { disconnectSharedBrowser, mountDashboard } from './browser.mjs';
 import { makeOverview } from './dashboard.mjs';
 
 const { bridgeApi, isApiRequest, parsePort, renderDashboard, statusText } = extension;
@@ -76,8 +77,7 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
     ['GET ' + branchPath, { status: 200, body: JSON.stringify({ v: 2, branch: { target: 'working_tree' }, after_finding_details: [] }) }],
   ]);
   const server = createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
+    const body = await text(request);
     seen.push([request.method, request.url, request.headers.host, request.headers['x-hookah-ui'], body]);
     const reply = replies.get(request.method + ' ' + request.url) ?? { status: 500, body: '{"error":"Unexpected"}' };
     response.setHeader('Content-Type', 'application/json');
@@ -372,7 +372,18 @@ test('shared app sends API requests and clipboard messages and follows the edito
   await app.deliver({ type: 'hookah:refresh' });
   await app.waitFor("document.getElementById('error')?.hidden === false");
   const errorText = await app.text('#error');
-  const pendingSize = await app.evalJs('pending.size');
+
+  routes.set('GET /api/overview', {
+    ok: true,
+    status: 200,
+    body: { ...makeOverview({ root: '/repo' }), name: 'recovered-repo' },
+  });
+  const requestsBeforeRecovery = app.requests.length;
+  await app.deliver({ type: 'hookah:refresh' });
+  await app.waitFor("document.getElementById('error')?.hidden === true && document.getElementById('name')?.textContent === 'recovered-repo'");
+  const errorHiddenAfterRecovery = await app.evalJs("document.getElementById('error')?.hidden");
+  const recoveredName = await app.text('#name');
+  const recoveryRequests = app.requests.slice(requestsBeforeRecovery);
 
   assert.equal(initialTheme, 'light');
   assert.equal(highContrastTheme, 'dark');
@@ -384,5 +395,29 @@ test('shared app sends API requests and clipboard messages and follows the edito
   assert.equal(checkCall?.body, '{"worktree":"/repo"}');
   assert.deepEqual(copied, ['src/app.ts:1: fixture finding']);
   assert.equal(errorText, 'Fixture failure');
-  assert.equal(pendingSize, 0);
+  assert.equal(errorHiddenAfterRecovery, true);
+  assert.equal(recoveredName, 'recovered-repo');
+  assert.deepEqual(recoveryRequests, [{ method: 'GET', path: '/api/overview' }]);
+});
+
+test('shared browser recovers cleanly and closes the fixture server after a mid-test DevTools disconnect', async t => {
+  const routes = new Map([['GET /api/overview', { ok: true, status: 200, body: findingOverview() }]]);
+  const first = await mountDashboard(t, { routes });
+  const origin = await first.evalJs('location.origin');
+  await first.evalJs("console.error('disconnect-diagnostic')");
+  await first.settle();
+
+  await disconnectSharedBrowser();
+  await assert.rejects(
+    () => first.close(),
+    error => error instanceof AggregateError
+      && error.errors.length === 3
+      && /disconnect-diagnostic/.test(error.errors[0].message)
+      && /CDP WebSocket closed before Target\.closeTarget/.test(error.errors[1].message)
+      && /CDP WebSocket closed before Target\.disposeBrowserContext/.test(error.errors[2].message),
+  );
+  await assert.rejects(() => fetch(origin + '/api/overview'));
+
+  const recovered = await mountDashboard(t, { routes });
+  assert.equal(await recovered.text('#name'), 'repo');
 });

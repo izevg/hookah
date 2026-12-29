@@ -63,14 +63,10 @@ function createPending(seq: number): PendingResolution {
   return { seq, settled, finish }
 }
 
-async function awaitNewer(
+function newerPending(
   pending: Map<string, Set<PendingResolution>>, workspaceId: string, seq: number
-): Promise<void> {
-  while (true) {
-    const newer = [...(pending.get(workspaceId) ?? [])].filter((entry) => entry.seq > seq)
-    if (newer.length === 0) return
-    await Promise.all(newer.map((entry) => entry.settled))
-  }
+): Promise<void>[] {
+  return [...(pending.get(workspaceId) ?? [])].filter((entry) => entry.seq > seq).map((entry) => entry.settled)
 }
 
 function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (message: string) => void) {
@@ -106,10 +102,14 @@ function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (messag
   function commit(workspaceId: string, key: string, seq: number, value: string | null): Promise<string | null> {
     const previous = writeChain.get(key) ?? Promise.resolve()
     const next = previous.then(async () => {
-      await awaitNewer(pendingByWorkspace, workspaceId, seq)
+      for (;;) {
+        const newer = newerPending(pendingByWorkspace, workspaceId, seq)
+        if (newer.length === 0) break
+        await Promise.all(newer)
+      }
       if (latestByKey.get(key) !== seq) return readStored(key)
-      if (value === null) await storage.delete(key)
-      else await storage.set(key, value)
+      const write = value === null ? storage.delete(key) : storage.set(key, value)
+      await write
       return value
     })
     const tail = next.then(() => undefined, (error: unknown) => {

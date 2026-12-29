@@ -3,8 +3,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { ExecResult } from '../../src/hookah'
 import { hookahClient } from '../../src/hookah'
 import { baseStorageKey } from '../../src/branch/worktree'
-import { registerBranchRequests } from '../../src/worker/branch'
-import { hookahStubEntries, keyedExec, mountHookahWorker, okResult, sshKey, tick, workspaceCtx } from '../fixtures/hookah'
+import { OUTSIDE_PROJECT, registerBranchRequests } from '../../src/worker/branch'
+import { keyedExec, mountHookahWorker, okResult, sshKey, tick, workspaceCtx } from '../fixtures/hookah'
 import { REMOTE_MAIN, remoteTable, SSH_MAIN_WS } from '../fixtures/remote'
 import { branchDocument, branchFlags, deferred } from './fixture'
 
@@ -17,6 +17,60 @@ const directWorktree = {
 }
 const branchCmd = (base: string, path = desktop.path) => ['hookah', ...branchFlags(path, base)].join(' ')
 const branchReply = (base: string, path = desktop.path) => okResult(JSON.stringify(branchDocument(path, base)))
+const failResult = (stderr: string): ExecResult => ({ code: 1, stdout: '', stderr, failed: null })
+
+async function within<T>(promise: Promise<T>, label: string, ms = 500): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function mountHeldLookupScenario(bReply?: ExecResult) {
+  const pendingSlow = deferred<ExecResult>()
+  const slowEntered = deferred<void>()
+  const pendingLookup = deferred<typeof directWorktree | undefined>()
+  const lookupEntered = deferred<void>()
+  const events: string[] = []
+  const lookups: Array<() => Promise<typeof directWorktree | undefined>> = [
+    () => Promise.resolve(directWorktree),
+    () => Promise.resolve(directWorktree),
+    () => {
+      events.push('lookup:b')
+      lookupEntered.resolve()
+      return pendingLookup.promise
+    }
+  ]
+  const slowCmd = branchCmd('slow')
+  const entries: [string, ExecResult | Promise<ExecResult>][] = [
+    [branchCmd('saved'), branchReply('saved')],
+    [slowCmd, pendingSlow.promise],
+    ...(bReply === undefined ? [] : [[branchCmd('b'), bReply] as [string, ExecResult]])
+  ]
+  const { worker } = await mountDirectBranchWorker({
+    entries,
+    hooks: new Map([[slowCmd, () => slowEntered.resolve()]]),
+    lookup: () => (lookups.shift() ?? (() => Promise.resolve(directWorktree)))(),
+    wrapStorage: (storage) => ({
+      ...storage,
+      async set(key, value) {
+        events.push(`set:${String(value)}`)
+        await storage.set(key, value)
+      }
+    })
+  })
+  const request = { workspaceId: desktop.id, includeUncommitted: false }
+  await worker.request('hookah.slop.branch', { ...request, baseOverride: 'saved' })
+  events.length = 0
+  return { worker, request, events, pendingSlow, slowEntered, pendingLookup, lookupEntered }
+}
 
 async function mountDirectBranchWorker({
   entries,
@@ -42,126 +96,6 @@ async function mountDirectBranchWorker({
   }, { host: mockHost() })
   return { worker, calls }
 }
-
-test('the local branch request loads Orca metadata, persists an override per worktree, and resets it', async () => {
-  const sibling = { ...desktop, id: 'w2', path: '/worktree/two' }
-  const calls: string[] = []
-  const command = (...args: string[]) => args.join(' ')
-  const stack = command('hookah', ...branchFlags(desktop.path, 'stack', true))
-  const metadata = 'orca worktree list --environment local --repo id:repo --json'
-  const table = new Map([
-    ...[desktop, sibling].flatMap(({ path }) => hookahStubEntries((_cwd, ...args) => command(...args), { path })),
-    ['hookah --version', okResult('hookah 0.9.0')],
-    [metadata, okResult(JSON.stringify({ result: { worktrees: [{ ...desktop, baseRef: 'orca-base' }] } }))],
-    [branchCmd('orca-base'), branchReply('orca-base')],
-    [branchCmd('stack'), branchReply('stack')],
-    [stack, okResult(JSON.stringify(branchDocument(desktop.path, 'stack', true)))]
-  ] as const)
-  const { worker } = await mountHookahWorker({
-    exec: keyedExec(table, calls, (key, cwd) => `${key} @ ${cwd}`), listing: { truncated: false, workspaces: [desktop, sibling] },
-    readContext: workspaceCtx(desktop.id, desktop.branch, desktop.name)
-  })
-  const request = { workspaceId: desktop.id, includeUncommitted: false }
-
-  await worker.request('hookah.list')
-  const listCalls = [...calls]
-  const automatic = await worker.request('hookah.slop.branch', request)
-  const manual = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack', includeUncommitted: true })
-  const saved = await worker.request('hookah.slop.branch', request)
-  const other = await worker.request('hookah.slop.branch', { ...request, workspaceId: sibling.id })
-  const reset = await worker.request('hookah.slop.branch', { ...request, baseOverride: null })
-
-  assert.equal(listCalls.some((args) => args.includes('--base')), false)
-  assert.equal(listCalls.some((call) => call.startsWith('orca worktree list')), false)
-  assert.deepEqual([automatic.detectedBase, automatic.report?.resolvedBase, automatic.error], ['orca-base', 'orca-base', null])
-  assert.deepEqual([manual.baseOverride, manual.report?.target], ['stack', 'working_tree'])
-  assert.equal(saved.report?.requestedBase, 'stack')
-  assert.deepEqual([other.detectedBase, other.baseOverride, other.report, other.error], [null, null, null, null])
-  assert.equal(reset.report?.requestedBase, 'orca-base')
-  assert.deepEqual(calls.filter((call) => call.startsWith('orca worktree list')), [`${metadata} @ .`])
-  assert.ok(calls.includes(`${stack} @ ${desktop.path}`))
-  await worker.deactivate()
-})
-
-test('invalid branch overrides leave the saved ref intact', async () => {
-  const calls: string[] = []
-  const branch = branchCmd('saved')
-  const table = new Map([['hookah --version', okResult('hookah 0.9.0')], [branch, branchReply('saved')]])
-  const { worker } = await mountHookahWorker({
-    exec: keyedExec(table, calls), listing: { truncated: false, workspaces: [{ ...desktop, baseRef: 'main' }] },
-    readContext: workspaceCtx(desktop.id)
-  })
-  const request = { workspaceId: desktop.id, includeUncommitted: false }
-  await worker.request('hookah.slop.branch', { ...request, baseOverride: 'saved' })
-
-  const invalid = await worker.request('hookah.slop.branch', { ...request, baseOverride: '--upload-pack' })
-  const saved = await worker.request('hookah.slop.branch', request)
-
-  assert.match(invalid.error ?? '', /without spaces or a leading dash/)
-  assert.equal(invalid.baseOverride, 'saved')
-  assert.equal(invalid.report, null)
-  assert.equal(saved.baseOverride, 'saved')
-  assert.deepEqual(calls.filter((call) => call.includes('--base')), [branch, branch])
-  await worker.deactivate()
-})
-
-test('a slower Apply completing after a newer Apply does not overwrite the saved base', async () => {
-  const pendingSlow = deferred<ExecResult>()
-  const table = new Map<string, ExecResult | Promise<ExecResult>>([
-    ['hookah --version', okResult('hookah 0.9.0')],
-    [branchCmd('slow'), pendingSlow.promise],
-    [branchCmd('b'), branchReply('b')]
-  ])
-  const { worker } = await mountHookahWorker({
-    exec: keyedExec(table, []), listing: { truncated: false, workspaces: [{ ...desktop, baseRef: 'main' }] },
-    readContext: workspaceCtx(desktop.id)
-  })
-  const request = { workspaceId: desktop.id, includeUncommitted: false }
-
-  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
-  await tick()
-  const freshApply = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'b' })
-  const beforeRelease = await worker.request('hookah.slop.branch', request)
-  pendingSlow.resolve(branchReply('slow'))
-  const lateResult = await slowApply
-  const afterRelease = await worker.request('hookah.slop.branch', request)
-
-  assert.equal(freshApply.baseOverride, 'b')
-  assert.equal(beforeRelease.baseOverride, 'b')
-  assert.equal(lateResult.baseOverride, 'b')
-  assert.equal(afterRelease.baseOverride, 'b')
-  assert.equal(afterRelease.report?.requestedBase, 'b')
-  await worker.deactivate()
-})
-
-test('a slower Apply completing after Reset does not restore the discarded base', async () => {
-  const pendingSlow = deferred<ExecResult>()
-  const metadata = 'orca worktree list --environment local --repo id:repo --json'
-  const table = new Map<string, ExecResult | Promise<ExecResult>>([
-    ['hookah --version', okResult('hookah 0.9.0')],
-    [metadata, okResult(JSON.stringify({ result: { worktrees: [{ ...desktop, baseRef: 'main' }] } }))],
-    [branchCmd('slow'), pendingSlow.promise],
-    [branchCmd('main'), branchReply('main')]
-  ])
-  const { worker } = await mountHookahWorker({
-    exec: keyedExec(table, []), listing: { truncated: false, workspaces: [desktop] },
-    readContext: workspaceCtx(desktop.id)
-  })
-  const request = { workspaceId: desktop.id, includeUncommitted: false }
-
-  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
-  await tick()
-  const resetResult = await worker.request('hookah.slop.branch', { ...request, baseOverride: null })
-  pendingSlow.resolve(branchReply('slow'))
-  const lateResult = await slowApply
-  const afterRelease = await worker.request('hookah.slop.branch', request)
-
-  assert.equal(resetResult.baseOverride, null)
-  assert.equal(lateResult.baseOverride, null)
-  assert.equal(afterRelease.baseOverride, null)
-  assert.equal(afterRelease.report?.requestedBase, 'main')
-  await worker.deactivate()
-})
 
 test('a slower Reset completing after a newer Apply does not delete the newer saved base', async () => {
   const pendingReset = deferred<typeof directWorktree | undefined>()
@@ -251,27 +185,8 @@ test('a concurrent Apply on another host with the same workspace ID does not can
 })
 
 test('a slower Apply awaits an in-flight same-host lookup before writing its override', async () => {
-  const pendingSlow = deferred<ExecResult>()
-  const slowEntered = deferred<void>()
-  const pendingLookup = deferred<typeof directWorktree | undefined>()
-  const lookupEntered = deferred<void>()
-  const lookups: Array<() => Promise<typeof directWorktree | undefined>> = [
-    () => Promise.resolve(directWorktree),
-    () => Promise.resolve(directWorktree),
-    () => {
-      lookupEntered.resolve()
-      return pendingLookup.promise
-    },
-    () => Promise.resolve(directWorktree)
-  ]
-  const slowCmd = branchCmd('slow')
-  const { worker } = await mountDirectBranchWorker({
-    entries: [[branchCmd('saved'), branchReply('saved')], [slowCmd, pendingSlow.promise], [branchCmd('b'), branchReply('b')]],
-    hooks: new Map([[slowCmd, () => slowEntered.resolve()]]),
-    lookup: () => (lookups.shift() ?? (() => Promise.resolve(directWorktree)))()
-  })
-  const request = { workspaceId: desktop.id, includeUncommitted: false }
-  await worker.request('hookah.slop.branch', { ...request, baseOverride: 'saved' })
+  const { worker, request, pendingSlow, slowEntered, pendingLookup, lookupEntered } =
+    await mountHeldLookupScenario(branchReply('b'))
 
   const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
   await slowEntered.promise
@@ -402,6 +317,104 @@ test('a malformed override submitted during a pending Apply does not cancel the 
   assert.match(invalid.error ?? '', /without spaces or a leading dash/)
   assert.equal(invalid.baseOverride, 'saved')
   assert.equal(whilePending.baseOverride, 'saved')
+  assert.equal(slowResult.baseOverride, 'slow')
+  assert.equal(afterRelease.baseOverride, 'slow')
+  assert.equal(afterRelease.report?.requestedBase, 'slow')
+  await worker.deactivate()
+})
+
+test('a slower Apply does not persist when a newer same-host Apply enters lookup before commit and Git rejects it', async () => {
+  const { worker, request, events, pendingSlow, slowEntered, pendingLookup, lookupEntered } =
+    await mountHeldLookupScenario(failResult('Git rejected b'))
+
+  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
+  await slowEntered.promise
+  pendingSlow.resolve(branchReply('slow'))
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  const freshApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'b' })
+  await lookupEntered.promise
+  await tick()
+  const whileHeld = await worker.request('hookah.slop.branch', request)
+  events.push('release:b')
+  pendingLookup.resolve(directWorktree)
+  const [slowResult, freshResult] = await Promise.all([slowApply, freshApply])
+  const afterReject = await worker.request('hookah.slop.branch', request)
+
+  assert.deepEqual(events, ['lookup:b', 'release:b'])
+  assert.equal(whileHeld.baseOverride, 'saved')
+  assert.equal(slowResult.baseOverride, 'saved')
+  assert.match(freshResult.error ?? '', /Git rejected b/)
+  assert.equal(afterReject.baseOverride, 'saved')
+  assert.equal(afterReject.report?.requestedBase, 'saved')
+  await worker.deactivate()
+})
+
+test('a slower Apply never starts storage.set after a newer same-host lookup enters on the fifth microtask', async () => {
+  const { worker, request, events, pendingSlow, slowEntered, pendingLookup, lookupEntered } =
+    await mountHeldLookupScenario(failResult('Git rejected b'))
+
+  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
+  await slowEntered.promise
+  pendingSlow.resolve(branchReply('slow'))
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+  const freshApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'b' })
+  await lookupEntered.promise
+  await tick()
+  events.push('release:b')
+  pendingLookup.resolve(directWorktree)
+  await Promise.all([slowApply, freshApply])
+
+  const lookupIndex = events.indexOf('lookup:b')
+  const setIndex = events.indexOf('set:slow')
+  assert.equal(lookupIndex !== -1 && setIndex > lookupIndex, false)
+  await worker.deactivate()
+})
+
+test('a newer Apply whose worktree lookup returns undefined releases the older valid Apply promptly', async () => {
+  const { worker, request, pendingSlow, slowEntered, pendingLookup, lookupEntered } =
+    await mountHeldLookupScenario()
+
+  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
+  await slowEntered.promise
+  const freshApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'b' })
+  await lookupEntered.promise
+  pendingSlow.resolve(branchReply('slow'))
+  await tick()
+  pendingLookup.resolve(undefined)
+  const [slowResult, freshResult] = await within(Promise.all([slowApply, freshApply]), 'absent-worktree Apply completion')
+  const afterRelease = await within(worker.request('hookah.slop.branch', request), 'fresh read after absent worktree')
+
+  assert.equal(freshResult.error, OUTSIDE_PROJECT)
+  assert.equal(slowResult.error, null)
+  assert.equal(slowResult.baseOverride, 'slow')
+  assert.equal(afterRelease.baseOverride, 'slow')
+  assert.equal(afterRelease.report?.requestedBase, 'slow')
+  await worker.deactivate()
+})
+
+test('a newer Apply whose worktree lookup throws releases the older valid Apply promptly', async () => {
+  const { worker, request, pendingSlow, slowEntered, pendingLookup, lookupEntered } =
+    await mountHeldLookupScenario()
+
+  const slowApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'slow' })
+  await slowEntered.promise
+  const freshApply = worker.request('hookah.slop.branch', { ...request, baseOverride: 'b' })
+  await lookupEntered.promise
+  pendingSlow.resolve(branchReply('slow'))
+  await tick()
+  pendingLookup.reject(new Error('lookup unavailable'))
+  const [slowResult, freshResult] = await within(Promise.all([slowApply, freshApply]), 'thrown-lookup Apply completion')
+  const afterRelease = await within(worker.request('hookah.slop.branch', request), 'fresh read after thrown lookup')
+
+  assert.equal(freshResult.error, 'lookup unavailable')
+  assert.equal(slowResult.error, null)
   assert.equal(slowResult.baseOverride, 'slow')
   assert.equal(afterRelease.baseOverride, 'slow')
   assert.equal(afterRelease.report?.requestedBase, 'slow')

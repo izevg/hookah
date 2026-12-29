@@ -95,9 +95,11 @@ fn standard_spelling(tokens: &[Token<'_>], at: usize) -> bool {
     }
     prior.checked_sub(1).is_some_and(|prefix| {
         matches!(tokens[prefix].text, "std" | "core")
-            && prefix
-                .checked_sub(2)
-                .is_none_or(|before| !tokens[before].ident() || !is(tokens, before + 1, "::"))
+            && prefix.checked_sub(2).is_none_or(|before| {
+                let root = tokens[before];
+                let path = root.ident() || matches!(root.text, "crate" | "self" | "super" | "Self");
+                !path || !is(tokens, before + 1, "::")
+            })
     })
 }
 

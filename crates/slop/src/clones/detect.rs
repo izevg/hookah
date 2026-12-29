@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::baker::{Encoded, powers};
 use super::{Budget, Input};
@@ -62,22 +62,32 @@ pub(super) fn matches(
                             .checked_ilog2()
                             .map_or(1, |log| log as usize + 1),
                     )?;
-                    // Charge the worst-case index node and vector capacity before insertion.
-                    budget.storage(1, 128 + 2 * size_of::<Window>())?;
-                    let posting = index.entry(hash).or_default();
+                    let posting = match index.entry(hash) {
+                        Entry::Vacant(entry) => {
+                            budget.tree_entry::<u64, Vec<Window>>()?;
+                            entry.insert(Vec::new())
+                        }
+                        Entry::Occupied(entry) => entry.into_mut(),
+                    };
                     if posting.len() >= MAX_POSTINGS {
                         return Err(CloneTruncation::PostingList);
                     }
-                    for &prior in posting.iter() {
+                    budget.work(search_cost(posting.len()))?;
+                    let eligible = posting.partition_point(|prior| {
+                        prior.occurrence.peer != peer
+                            || start_token - prior.occurrence.start_token >= width
+                    });
+                    for &prior in &posting[..eligible] {
                         budget.pair()?;
                         if let Some(pair) = matcher.maximal(prior, current, budget)? {
-                            budget.storage(2, size_of::<Verified>())?;
+                            budget.reserve_next(&mut matches)?;
                             matches.push(Verified {
                                 pair,
                                 seed_hash: hash,
                             });
                         }
                     }
+                    budget.reserve_next(posting)?;
                     posting.push(current);
                     if start_token < last {
                         hash = encoding.slide(hash, start_token, width, &powers, base);

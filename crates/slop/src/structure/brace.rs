@@ -127,10 +127,14 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
             let in_header = active.last().is_some_and(|frame| index < frame.body);
             if !(member || in_header) {
                 trailing_while = keyword == "while" && skip_while[index];
+                let catch = kind == Control::Catch;
+                let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
                 {
-                    if let Some(frame) = active.last().filter(|frame| body <= frame.end) {
+                    if (!catch || handler)
+                        && let Some(frame) = active.last().filter(|frame| body <= frame.end)
+                    {
                         depth_events
                             .entry(body)
                             .or_default()
@@ -140,8 +144,6 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                             .or_default()
                             .push((frame.function, false));
                     }
-                    let catch = kind == Control::Catch;
-                    let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
                     if handler {
                         let (breadth, binding) = brace_handler(&tokens[index + 1..body], language);
                         let shape = if crosses_cut(lexed, body, end) {
@@ -166,9 +168,7 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     {
                         nested_until = Some(end);
                     }
-                } else if kind == Control::Catch
-                    && handler_context(tokens, pairs, &brace_controls, index)
-                {
+                } else if handler {
                     let first = index + 1;
                     let breadth = if is(tokens, first, "(") {
                         pairs

@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use hookah_domain::session::FileRole::{Source, Test};
@@ -20,6 +21,80 @@ fn input<'a>(path: &'a str, language: Language, text: &'a str) -> SourceInput<'a
         language,
         text,
     }
+}
+
+#[test]
+fn posting_limit_truncates_a_repeated_seed_without_charging_overlapping_pairs() {
+    let mut config = SlopConfig::default();
+    config.thresholds.min_clone_tokens = 2_049;
+    let at_limit = "value ".repeat(4_096);
+    let over_limit = "value ".repeat(4_097);
+    let exact = [input("index.rs", Language::Rust, &at_limit)];
+    let excess = [input("index.rs", Language::Rust, &over_limit)];
+
+    let (_, completed) = analyze_sources(&exact, &config).unwrap();
+    let (_, truncated) = analyze_sources(&excess, &config).unwrap();
+
+    let completed = &completed.clone_buckets[0];
+    let truncated = &truncated.clone_buckets[0];
+    assert_eq!(completed.status, CloneBucketStatus::Complete);
+    assert!(completed.pairs.is_empty());
+    assert_eq!(
+        truncated.status,
+        CloneBucketStatus::Truncated(CloneTruncation::PostingList)
+    );
+    assert!(truncated.clone_search_truncated);
+    assert!(truncated.coverage.is_none());
+    assert!(truncated.pairs.is_empty());
+}
+
+#[test]
+fn verified_pairs_refer_to_original_peers_when_an_earlier_peer_is_unavailable() {
+    let mut config = SlopConfig::default();
+    config.thresholds.min_clone_tokens = 10;
+    config.thresholds.min_clone_lines = 2;
+    let source = "fn calculate(value: i32) -> i32 {\n    value * 2 + 5\n}\n";
+    let files = [
+        input("c.rs", Language::Rust, source),
+        input("a.rs", Language::Rust, "/* unterminated"),
+        input("b.rs", Language::Rust, source),
+    ];
+
+    let (_, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let bucket = &evidence.clone_buckets[0];
+    assert_eq!(bucket.status, CloneBucketStatus::IncompletePeer);
+    assert_eq!(bucket.unavailable_peers, [0]);
+    assert_eq!(bucket.pairs.len(), 1);
+    assert_eq!(
+        (bucket.pairs[0].left.peer, bucket.pairs[0].right.peer),
+        (1, 2)
+    );
+    assert_eq!(bucket.peers[1], Path::new("b.rs"));
+    assert_eq!(bucket.peers[2], Path::new("c.rs"));
+}
+
+fn large_rust_source() -> String {
+    let mut source = String::from("fn total() {\n");
+    for number in 0..50_000 {
+        writeln!(source, "    total += {number};").unwrap();
+    }
+    source.push_str("}\n");
+    source
+}
+
+#[test]
+fn default_clone_limits_cover_a_large_bucket_with_distinct_postings() {
+    let text = large_rust_source();
+    let files = [input("total.rs", Language::Rust, &text)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    let bucket = &evidence.clone_buckets[0];
+    assert_eq!(bucket.status, CloneBucketStatus::Complete);
+    assert!(!bucket.clone_search_truncated);
+    let coverage = bucket.coverage.as_ref().unwrap()[0].as_ref().unwrap();
+    assert_eq!(coverage.eligible.tokens, 200_006);
 }
 
 #[test]

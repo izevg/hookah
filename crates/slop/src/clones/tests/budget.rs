@@ -1,4 +1,5 @@
 use super::*;
+use crate::lexer::{Language, lex};
 
 #[test]
 fn candidate_budget_aborts_before_expanding_the_next_pair() {
@@ -20,7 +21,7 @@ fn candidate_budget_aborts_before_expanding_the_next_pair() {
 #[test]
 fn a_bucket_cannot_use_the_byte_allowance_reserved_for_later_buckets() {
     let mut resources = Resources::new(&Default::default());
-    let allowance = 64 * 1024 * 1024;
+    let allowance = 384 * 1024 * 1024;
 
     let mut first = resources.bucket();
     let limit = first.storage(allowance, 1);
@@ -98,7 +99,7 @@ fn posting_index_work_is_metered_even_without_any_candidate_pairs() {
     let mut setup = Resources::new(&Default::default());
     let encoded = [Encoded::new(&a, &mut setup.bucket()).unwrap()];
     let thresholds = SlopThresholds {
-        max_match_work_budget: 7,
+        max_match_work_budget: 11,
         ..Default::default()
     };
     let mut resources = Resources::new(&thresholds);
@@ -117,7 +118,7 @@ fn posting_index_reserves_memory_before_allocating_its_first_entry() {
     let mut constrained = Resources::new(&Default::default());
     let mut sufficient = Resources::new(&Default::default());
     let window_bytes = size_of::<CloneOccurrence>() + 2 * size_of::<usize>();
-    let allowance = size_of::<u64>() + 128 + 2 * window_bytes;
+    let allowance = size_of::<u64>() + 2 * size_of::<(u64, Vec<()>)>() + 48 + window_bytes;
     constrained.bytes = allowance - 1;
     sufficient.bytes = allowance;
 
@@ -126,4 +127,28 @@ fn posting_index_reserves_memory_before_allocating_its_first_entry() {
 
     assert_eq!(limited.err(), Some(CloneTruncation::Memory));
     assert!(complete.unwrap().is_empty());
+}
+
+#[test]
+fn source_links_and_distinct_postings_fit_their_actual_byte_allowance() {
+    let code = (0..2_048)
+        .map(|number| format!("total += {number};\n"))
+        .collect::<String>();
+    let lexed = lex(&code, Language::Rust);
+    let thresholds = SlopThresholds::default();
+    let mut resources = Resources::new(&thresholds);
+    resources.bytes = 2 * 1024 * 1024;
+    let mut budget = resources.bucket();
+    let mut interner = super::super::Interner::default();
+
+    let source = Source::new(&lexed, Language::Rust, &mut interner, &mut budget).unwrap();
+    let files = [Input {
+        path: Path::new("a.rs"),
+        source: &source,
+    }];
+    let result = find(&files, &thresholds, &mut budget).unwrap();
+
+    assert!(result.display_truncation.is_none());
+    assert_eq!(result.coverage[0].eligible.tokens, 8_192);
+    assert_eq!(result.coverage[0].eligible.code_lines, 2_048);
 }

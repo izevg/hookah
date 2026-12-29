@@ -138,3 +138,91 @@ fn fixed_symbols_and_identifier_distances_use_disjoint_seed_codes() {
 
     assert_ne!(fixed, identifier);
 }
+
+#[test]
+fn hash_matches_the_certified_fixed_and_mixed_vectors_at_base_31() {
+    use Symbol::{Fixed as F, Identifier as I};
+    let fixed = source(&[F(3)]);
+    let mut word = [I(0), F(3), I(0), F(4), I(1), I(1)].repeat(4);
+    word.push(I(0));
+    let mixed = source(&word);
+    let mut resources = Resources::new(&Default::default());
+    let mut budget = resources.bucket();
+    let fixed = Encoded::new(&fixed, &mut budget).unwrap();
+    let mixed = Encoded::new(&mixed, &mut budget).unwrap();
+    let base = 31;
+    let width = 24;
+    let powers = powers(width, base, &mut budget).unwrap();
+
+    let fixed_hash = fixed.hash(0, 1, base);
+    let first = mixed.hash(0, width, base);
+    let next = mixed.hash(1, width, base);
+    let rolled = mixed.slide(first, 0, width, &powers, base);
+
+    assert_eq!(fixed_hash, 4_294_967_299);
+    assert_eq!(first, 637_459_092_457_193_373);
+    assert_eq!(next, 15_472_079_738_653_884_805);
+    assert_eq!(rolled, next);
+}
+
+fn same_file_oracle(word: &[Symbol], width: usize) -> Vec<MatchSite> {
+    let mut pairs = Vec::new();
+    for x in 0..word.len() {
+        for y in x + width..word.len() {
+            let separation = y - x;
+            let cap = separation.min(word.len() - y);
+            let length = (width..=cap)
+                .rev()
+                .find(|&len| oracle(&word[x..x + len], &word[y..y + len]));
+            if let Some(len) = length
+                && (x == 0
+                    || len == separation
+                    || !oracle(&word[x - 1..x + len], &word[y - 1..y + len]))
+            {
+                pairs.push((x, y, len));
+            }
+        }
+    }
+    pairs
+}
+
+fn compare_same_file_search() -> Vec<(Vec<MatchSite>, Vec<MatchSite>)> {
+    let mut comparisons = Vec::new();
+    for word in words(7) {
+        let files = [Input {
+            path: Path::new("a"),
+            source: &word,
+        }];
+        let mut resources = Resources::new(&Default::default());
+        let mut budget = resources.bucket();
+        let encoded = [Encoded::new(&word, &mut budget).unwrap()];
+        for width in [1, 2, 3] {
+            let mut measured: Vec<_> =
+                detect::matches(&files, &encoded, width, 1, &mut budget, BASE)
+                    .unwrap()
+                    .into_iter()
+                    .map(|item| {
+                        (
+                            item.pair.left.start_token,
+                            item.pair.right.start_token,
+                            item.pair.token_count,
+                        )
+                    })
+                    .collect();
+            measured.sort_unstable();
+            comparisons.push((measured, same_file_oracle(&word.symbols, width)));
+        }
+    }
+    comparisons
+}
+
+#[test]
+fn same_file_search_matches_the_permutation_oracle_with_nonoverlap() {
+    let comparisons = compare_same_file_search();
+
+    assert!(
+        comparisons
+            .iter()
+            .all(|(measured, expected)| measured == expected)
+    );
+}

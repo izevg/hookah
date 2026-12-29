@@ -7,6 +7,90 @@ fn suppressions(path: &str, language: Language, text: &str) -> SuppressionReport
     evidence.files.remove(Path::new(path)).unwrap().suppressions
 }
 
+#[test]
+fn block_suppressions_keep_directive_lines_and_next_code_scope() {
+    let php = "<?php\n/**\n * @psalm-suppress MixedAssignment\n * @mago-expect analysis:unused-variable\n * @mago-ignore format:line-length\n */\nrun();";
+    let node = "/*\n * @ts-ignore\n */\nrun();";
+
+    let php = suppressions("a.php", Language::Php, php);
+    let node = suppressions("a.ts", Language::Node, node);
+
+    assert_eq!(
+        php.sites
+            .iter()
+            .map(|site| (site.directive, site.line))
+            .collect::<Vec<_>>(),
+        [
+            ("@psalm-suppress", 3),
+            ("@mago-expect", 4),
+            ("@mago-ignore", 5),
+        ]
+    );
+    assert_eq!(node.sites[0].line, 2);
+    assert_eq!(node.sites[0].scope, SuppressionScope::Line(4));
+    assert_eq!(node.affected_code_lines, [4]);
+}
+
+#[test]
+fn a_same_line_eslint_region_covers_the_code_between_directives() {
+    let text = "/* eslint-disable no-alert */ alert(); /* eslint-enable no-alert */\nfinish();";
+
+    let report = suppressions("a.ts", Language::Node, text);
+
+    assert_eq!(report.sites[0].scope, SuppressionScope::Line(1));
+    assert_eq!(report.affected_code_lines, [1]);
+}
+
+#[test]
+fn an_eslint_region_includes_code_before_a_trailing_enable() {
+    let text = "/* eslint-disable no-alert */\nalert(); /* eslint-enable no-alert */\nfinish();";
+
+    let report = suppressions("a.ts", Language::Node, text);
+
+    assert_eq!(
+        report.sites[0].scope,
+        SuppressionScope::Region {
+            start_line: 1,
+            end_line: 2
+        }
+    );
+    assert_eq!(report.affected_code_lines, [2]);
+}
+
+#[test]
+fn an_eslint_disable_after_the_last_code_has_a_valid_empty_coverage_region() {
+    let text = "finish();\n/* eslint-disable no-alert */";
+
+    let report = suppressions("a.ts", Language::Node, text);
+
+    assert_eq!(
+        report.sites[0].scope,
+        SuppressionScope::Region {
+            start_line: 2,
+            end_line: 2
+        }
+    );
+    assert!(report.affected_code_lines.is_empty());
+}
+
+#[test]
+fn blanket_spellings_ignore_case_and_rust_reasons_do_not_consume_lints() {
+    let python = "run()  # noqa: ALL";
+    let java = "@SuppressWarnings(\"ALL\") class A {}";
+    let rust = "#[allow(reason = \"why\", dead_code)]\nfn retained() {}";
+
+    let python = suppressions("a.py", Language::Python, python);
+    let java = suppressions("A.java", Language::Java, java);
+    let rust = suppressions("a.rs", Language::Rust, rust);
+
+    assert_eq!(python.sites[0].breadth, SuppressionBreadth::Blanket);
+    assert_eq!(java.sites[0].breadth, SuppressionBreadth::Blanket);
+    assert_eq!(
+        rust.sites[0].breadth,
+        SuppressionBreadth::Named(vec!["dead_code".into()])
+    );
+}
+
 fn breadth_by_scope(report: &SuppressionReport) -> Vec<(SuppressionScope, SuppressionBreadth)> {
     report
         .sites

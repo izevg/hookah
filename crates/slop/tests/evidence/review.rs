@@ -5,6 +5,47 @@ use hookah_slop::evidence::{
 };
 
 #[test]
+fn a_method_named_catch_does_not_enter_an_exception_handler_body() {
+    let text = "function inspect() { return { catch(error) { if (error) repair(); } }; }";
+    let files = [input("a.ts", Language::Node, text)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+    let file = &evidence.files[Path::new("a.ts")];
+    let profile = &file.decisions[0];
+
+    assert!(file.handlers.is_empty());
+    assert_eq!(
+        profile.histogram.get(&(0, DecisionKind::Conditional)),
+        Some(&1)
+    );
+    assert!(
+        !profile
+            .histogram
+            .contains_key(&(1, DecisionKind::Conditional))
+    );
+}
+
+#[test]
+fn final_does_not_change_the_breadth_of_a_java_handler() {
+    let text = concat!(
+        "class Worker { void run() {",
+        "try {} catch (final Exception e) { recover(); }",
+        "try {} catch (final IOException | TimeoutException e) { retry(); }",
+        "} }",
+    );
+    let files = [input("Worker.java", Language::Java, text)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+    let breadth: Vec<_> = evidence.files[Path::new("Worker.java")]
+        .handlers
+        .iter()
+        .map(|site| site.breadth)
+        .collect();
+
+    assert_eq!(breadth, [HandlerBreadth::Broad, HandlerBreadth::Specific]);
+}
+
+#[test]
 fn empty_finally_does_not_create_a_handler_in_javascript_typescript_or_java() {
     let files = [
         input(

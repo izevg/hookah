@@ -143,6 +143,10 @@ pub(crate) fn brace_handler<'a>(
             if binding.ident() && (language != Language::Php || binding.text.starts_with('$')) =>
         {
             let types = &inner[..inner.len() - 1];
+            let types = match types {
+                [modifier, rest @ ..] if language == Language::Java && modifier.is("final") => rest,
+                _ => types,
+            };
             (typed_breadth(types, language), Some(binding.text))
         }
         (Language::Php, _) => (typed_breadth(inner, language), None),

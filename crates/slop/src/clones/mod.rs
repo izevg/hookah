@@ -12,6 +12,9 @@ use crate::lexer::{Language, Lexed, Token};
 
 use baker::Symbol;
 
+const BUCKET_BYTES: usize = 384 * 1024 * 1024;
+const PROJECT_BYTES: usize = 2 * BUCKET_BYTES;
+
 pub(super) struct Source {
     symbols: Vec<Symbol>,
     lines: Vec<(u32, u32)>,
@@ -36,11 +39,6 @@ impl Source {
                 .checked_add(token.text.len())
                 .ok_or(CloneTruncation::Arithmetic)
         })?;
-        // Charge retained symbols and lines, worst-case interned strings and tree nodes.
-        budget.storage(tokens.len(), 96)?;
-        budget.storage(lexed.code_lines.len(), size_of::<u32>())?;
-        budget.storage(lexed.clone_cuts.len(), size_of::<usize>())?;
-        budget.storage(spelling, 1)?;
         let total_symbols = interner
             .0
             .len()
@@ -58,14 +56,13 @@ impl Source {
             }
         }
         let skipped = lexed.tokens.len() - tokens.len();
-        let mut cuts: Vec<_> = lexed
-            .clone_cuts
-            .iter()
-            .filter_map(|cut| {
-                cut.checked_sub(skipped)
-                    .filter(|&offset| offset > 0 && offset < tokens.len())
-            })
-            .collect();
+        budget.storage(tokens.len(), size_of::<Symbol>() + size_of::<(u32, u32)>())?;
+        budget.storage(lexed.clone_cuts.len(), size_of::<usize>())?;
+        let mut cuts = Vec::with_capacity(lexed.clone_cuts.len());
+        cuts.extend(lexed.clone_cuts.iter().filter_map(|cut| {
+            cut.checked_sub(skipped)
+                .filter(|&offset| offset > 0 && offset < tokens.len())
+        }));
         cuts.sort_unstable();
         cuts.dedup();
         let mut symbols = Vec::with_capacity(tokens.len());
@@ -76,6 +73,8 @@ impl Source {
             } else {
                 let code =
                     u32::try_from(interner.0.len()).map_err(|_| CloneTruncation::Arithmetic)?;
+                budget.tree_entry::<Box<str>, u32>()?;
+                budget.storage(token.text.len(), 1)?;
                 interner.0.insert(token.text.into(), code);
                 code
             };
@@ -89,6 +88,7 @@ impl Source {
         let first = lines.first().map_or(lexed.code_lines.len(), |&(line, _)| {
             lexed.code_lines.partition_point(|&id| id < line)
         });
+        budget.storage(lexed.code_lines.len() - first, size_of::<u32>())?;
         Ok(Self {
             symbols,
             lines,
@@ -177,7 +177,7 @@ impl Resources {
             work: thresholds.max_match_work_budget,
             pairs: 500_000,
             extensions: 10_000_000,
-            bytes: 192 * 1024 * 1024,
+            bytes: PROJECT_BYTES,
         }
     }
 
@@ -187,7 +187,7 @@ impl Resources {
             work: self.work,
             pairs: 200_000,
             extensions: 4_000_000,
-            bytes: 64 * 1024 * 1024,
+            bytes: BUCKET_BYTES,
         };
         Budget {
             local,
@@ -265,6 +265,35 @@ impl Budget<'_> {
             count.checked_mul(unit).ok_or(CloneTruncation::Arithmetic)?,
             CloneTruncation::Memory,
         )
+    }
+
+    fn tree_entry<K, V>(&mut self) -> Result<(), CloneTruncation> {
+        // Allow for partially filled tree nodes, child pointers and allocator overhead.
+        self.storage(1, 2 * size_of::<(K, V)>() + 48)
+    }
+
+    fn reserve_next<T>(&mut self, entries: &mut Vec<T>) -> Result<(), CloneTruncation> {
+        let capacity = entries.capacity();
+        if entries.len() == capacity {
+            let growth = capacity.max(1);
+            self.storage(growth, size_of::<T>())?;
+            entries
+                .try_reserve_exact(growth)
+                .map_err(|_| CloneTruncation::Memory)?;
+        }
+        Ok(())
+    }
+
+    fn with_scratch(
+        &mut self,
+        use_scratch: impl FnOnce(&mut Self) -> Result<(), CloneTruncation>,
+    ) -> Result<(), CloneTruncation> {
+        let local = self.local.bytes;
+        let shared = self.shared.bytes;
+        let result = use_scratch(self);
+        self.local.bytes = local;
+        self.shared.bytes = shared;
+        result
     }
 }
 

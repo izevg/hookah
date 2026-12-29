@@ -61,6 +61,10 @@ fn rust_placeholders_exclude_attribute_and_macro_definition_token_trees() {
         "  std::todo!();\n",
         "  ::core::unimplemented!();\n",
         "  nested::core::todo!();\n",
+        "  crate::std::todo!();\n",
+        "  self::core::unimplemented!();\n",
+        "  super::std::todo!();\n",
+        "  Self::std::todo!();\n",
         "}\n",
     );
     let files = [input("a.rs", Language::Rust, rust)];

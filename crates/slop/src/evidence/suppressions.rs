@@ -1,5 +1,5 @@
 use crate::comments::content;
-use crate::lexer::{Language, Lexed, Token};
+use crate::lexer::{Comment, Language, Lexed, Token};
 use crate::structure::{Delimiters, rust};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,12 +73,12 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
     let mut sites = Vec::<SuppressionSite>::new();
     let mut disables = Vec::<EslintDisable>::new();
     let last_line = lexed.code_lines.last().copied().unwrap_or(0);
-    for comment in &lexed.comments {
-        if comment.doc {
-            continue;
-        }
-        let text = content(comment.text);
-        let line = comment.line;
+    for (line, text, comment) in lexed
+        .comments
+        .iter()
+        .filter(|comment| !comment.doc || language == Language::Php)
+        .flat_map(directive_lines)
+    {
         let next = SuppressionScope::Line(comment.end_line.saturating_add(1));
         let here = SuppressionScope::Line(line);
         let site = match language {
@@ -88,7 +88,13 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
                     disables.retain_mut(|disable| {
                         let closed = disable.enable(&enabled);
                         if closed {
-                            close_region(&mut sites[disable.site], line, last_line);
+                            let code_before_enable = line == comment.line && comment.trailing;
+                            close_region(
+                                &mut sites[disable.site],
+                                line,
+                                last_line,
+                                code_before_enable,
+                            );
                         }
                         !closed
                     });
@@ -114,7 +120,7 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
                         {
                             SuppressionScope::Region {
                                 start_line: line,
-                                end_line: last_line,
+                                end_line: last_line.max(line),
                             }
                         } else {
                             scope
@@ -142,6 +148,7 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
                 ("phpcs:ignore", here),
                 ("@psalm-suppress", SuppressionScope::Unknown),
                 ("@mago-expect", SuppressionScope::Unknown),
+                ("@mago-ignore", SuppressionScope::Unknown),
             ]
             .into_iter()
             .find_map(|(prefix, scope)| {
@@ -167,11 +174,32 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
     sites
 }
 
-fn close_region(site: &mut SuppressionSite, line: u32, last_line: u32) {
-    if line <= last_line {
+fn directive_lines<'a>(
+    comment: &'a Comment<'a>,
+) -> impl Iterator<Item = (u32, &'a str, &'a Comment<'a>)> {
+    let body = comment.text.strip_prefix("/*").map_or_else(
+        || content(comment.text),
+        |block| block.strip_suffix("*/").unwrap_or(block),
+    );
+    body.lines().enumerate().map(move |(offset, text)| {
+        let line = comment
+            .line
+            .saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
+        (
+            line,
+            text.trim_start().trim_start_matches('*').trim_start(),
+            comment,
+        )
+    })
+}
+
+fn close_region(site: &mut SuppressionSite, line: u32, last_line: u32, code_before_enable: bool) {
+    if line <= site.line {
+        site.scope = SuppressionScope::Line(site.line);
+    } else if line <= last_line {
         site.scope = SuppressionScope::Region {
             start_line: site.line,
-            end_line: line.saturating_sub(1),
+            end_line: line - u32::from(!code_before_enable),
         };
     }
 }
@@ -253,9 +281,11 @@ fn named(text: &str) -> SuppressionBreadth {
     rules.sort_unstable();
     rules.dedup();
     if rules.is_empty()
-        || rules
-            .iter()
-            .any(|rule| matches!(rule.as_str(), "all" | "*" | "warnings" | "clippy::all"))
+        || rules.iter().any(|rule| {
+            ["all", "*", "warnings", "clippy::all"]
+                .iter()
+                .any(|name| rule.eq_ignore_ascii_case(name))
+        })
     {
         SuppressionBreadth::Blanket
     } else {
@@ -318,15 +348,21 @@ fn rust_allow(
     bracket: usize,
 ) -> Option<(usize, SuppressionBreadth)> {
     let end = pairs.partner(bracket)?;
-    let [open, allow, paren, rules @ .., close, bracket] = tokens.get(bracket..=end)? else {
+    let [open, allow, paren, rules @ .., close, close_bracket] = tokens.get(bracket..=end)? else {
         return None;
     };
-    if !(open.is("[") && allow.is("allow") && paren.is("(") && close.is(")") && bracket.is("]")) {
+    if !(open.is("[")
+        && allow.is("allow")
+        && paren.is("(")
+        && close.is(")")
+        && close_bracket.is("]"))
+        || pairs.partner(bracket + 2) != Some(end - 1)
+    {
         return None;
     }
     let rule_names = rules
         .split(|token| token.is(","))
-        .take_while(|rule| !rule.iter().any(|token| token.is("=")))
+        .filter(|rule| !rule.iter().any(|token| token.is("=")))
         .map(|rule| rule.iter().map(|token| token.text).collect::<String>())
         .collect::<Vec<_>>()
         .join(",");

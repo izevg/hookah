@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::ops::Range;
 
 use super::{Budget, Source};
@@ -15,15 +15,15 @@ pub(super) enum Symbol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tag {
     Fixed(u32),
-    Distance(usize),
+    Distance(u32),
 }
 
 impl Tag {
     fn hash_code(self) -> u64 {
         // Fixed tags and allocated distance values occupy disjoint ranges.
         match self {
-            Self::Fixed(id) => (1 << 63) | u64::from(id),
-            Self::Distance(distance) => distance as u64,
+            Self::Fixed(id) => (1u64 << 32) + u64::from(id),
+            Self::Distance(distance) => u64::from(distance),
         }
     }
 }
@@ -36,8 +36,8 @@ pub(super) enum Predecessor {
 
 #[derive(Default)]
 struct Links {
-    previous: usize,
-    next: usize,
+    previous: u32,
+    next: u32,
 }
 
 pub(super) struct Encoded<'a> {
@@ -48,22 +48,10 @@ pub(super) struct Encoded<'a> {
 impl<'a> Encoded<'a> {
     pub fn new(source: &'a Source, budget: &mut Budget<'_>) -> Result<Self, CloneTruncation> {
         let n = source.len();
-        budget.storage(n, size_of::<Links>() + 64)?;
+        budget.storage(n, size_of::<Links>())?;
         budget.sort(n)?;
         let mut links: Vec<_> = (0..n).map(|_| Links::default()).collect();
-        let mut recent = BTreeMap::new();
-        let mut cuts = source.cuts.iter().copied().peekable();
-        for (at, &symbol) in source.symbols.iter().enumerate() {
-            if cuts.next_if_eq(&at).is_some() {
-                recent.clear();
-            }
-            if let Symbol::Identifier(name) = symbol
-                && let Some(prior) = recent.insert(name, at)
-            {
-                links[at].previous = at - prior;
-                links[prior].next = at - prior;
-            }
-        }
+        budget.with_scratch(|budget| build_links(source, &mut links, budget))?;
         Ok(Self {
             symbols: &source.symbols,
             links,
@@ -76,7 +64,11 @@ impl<'a> Encoded<'a> {
             Symbol::Fixed(id) => Tag::Fixed(id),
             Symbol::Identifier(_) => {
                 let distance = self.links[index].previous;
-                Tag::Distance(if distance <= offset { distance } else { 0 })
+                Tag::Distance(if distance as usize <= offset {
+                    distance
+                } else {
+                    0
+                })
             }
         }
     }
@@ -85,7 +77,7 @@ impl<'a> Encoded<'a> {
         match self.symbols[start - 1] {
             Symbol::Fixed(id) => Predecessor::Fixed(id),
             Symbol::Identifier(_) => {
-                let first = self.links[start - 1].next;
+                let first = self.links[start - 1].next as usize;
                 Predecessor::FirstOffset(if first <= length { first } else { 0 })
             }
         }
@@ -105,7 +97,7 @@ impl<'a> Encoded<'a> {
     pub fn slide(&self, hash: u64, start: usize, width: usize, powers: &[u64], base: u64) -> u64 {
         let out = self.tag(start, 0).hash_code();
         let incoming = self.tag(start + 1, width - 1).hash_code();
-        let k = self.links[start].next;
+        let k = self.links[start].next as usize;
         let correction = if k != 0 && k < width {
             (k as u64).wrapping_mul(powers[width - k])
         } else {
@@ -131,6 +123,40 @@ impl<'a> Encoded<'a> {
         }
         Ok(false)
     }
+}
+
+fn build_links(
+    source: &Source,
+    links: &mut [Links],
+    budget: &mut Budget<'_>,
+) -> Result<(), CloneTruncation> {
+    let mut recent = BTreeMap::new();
+    let mut cuts = source.cuts.iter().copied().peekable();
+    let mut segment_start = 0;
+    for (at, &symbol) in source.symbols.iter().enumerate() {
+        if cuts.next_if_eq(&at).is_some() {
+            segment_start = at;
+        }
+        let Symbol::Identifier(name) = symbol else {
+            continue;
+        };
+        match recent.entry(name) {
+            Entry::Vacant(entry) => {
+                budget.tree_entry::<u32, usize>()?;
+                entry.insert(at);
+            }
+            Entry::Occupied(mut entry) => {
+                let prior = entry.insert(at);
+                if prior >= segment_start {
+                    let distance =
+                        u32::try_from(at - prior).map_err(|_| CloneTruncation::Arithmetic)?;
+                    links[at].previous = distance;
+                    links[prior].next = distance;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn powers(

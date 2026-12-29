@@ -380,4 +380,131 @@ names = ["A.Works"]
         assert_eq!(tool_names, vec!["clang-format", "clang-tidy", "clang"]);
         assert_eq!(missing_names, vec!["ctest"]);
     }
+
+    #[test]
+    fn missing_format_tidy_typecheck_and_cmake_binaries_report_missing_tools() {
+        let dir = Dir::new("missing-bins");
+        dir.write(".clang-format", "BasedOnStyle: LLVM\n");
+        dir.write("build/compile_commands.json", "[]");
+        dir.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+lint = "clang-tidy"
+typecheck = "clang"
+tests = "ctest"
+[[cpp.test]]
+sources = ["src/a.cpp"]
+target = "a_test"
+names = ["A.Works"]
+"#,
+        );
+        dir.bin("ctest");
+
+        let chain = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
+
+        let missing: Vec<&str> = chain.missing().iter().map(|m| m.name.as_str()).collect();
+        assert!(chain.tools().is_empty());
+        assert_eq!(
+            missing,
+            vec!["clang-format", "clang-tidy", "clang", "cmake"]
+        );
+    }
+
+    #[test]
+    fn typecheck_prefers_clangxx_for_cxx_db_and_falls_back_to_available_driver() {
+        let dir = Dir::new("clang-driver");
+        dir.write(
+            "build/compile_commands.json",
+            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/usr/bin/clang++","/b/a.cpp"]}]"#,
+        );
+        dir.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+        dir.bin("clang++");
+        dir.bin("clang");
+
+        let both = detect_with_path(&dir.project(), &[dir.0.join("bin")]);
+
+        let dir_fb = Dir::new("clang-fallback");
+        dir_fb.write(
+            "build/compile_commands.json",
+            r#"[{"directory":"/b","file":"/b/a.cpp","arguments":["/usr/bin/clang++","/b/a.cpp"]}]"#,
+        );
+        dir_fb.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+        dir_fb.bin("clang");
+
+        let fallback = detect_with_path(&dir_fb.project(), &[dir_fb.0.join("bin")]);
+
+        assert!(both.tools()[0].command.program.ends_with("clang++"));
+        assert!(fallback.tools()[0].command.program.ends_with("clang"));
+        assert!(!fallback.tools()[0].command.program.ends_with("clang++"));
+    }
+
+    #[test]
+    fn invalid_explicit_and_ambiguous_databases_emit_semantic_notes() {
+        let invalid_dir = Dir::new("invalid-db");
+        invalid_dir.write("build/compile_commands.json", "not json");
+        invalid_dir.write(".hookah.toml", "[cpp]\ntypecheck = \"clang\"\n");
+        let explicit_dir = Dir::new("explicit-db");
+        explicit_dir.write(
+            ".hookah.toml",
+            "[cpp]\nbuild_dir = \"out\"\nlint = \"clang-tidy\"\n",
+        );
+        let ambig_dir = Dir::new("ambig-db");
+        ambig_dir.write("compile_commands.json", "[]");
+        ambig_dir.write("build/compile_commands.json", "[]");
+        ambig_dir.write(".clang-tidy", "Checks: '*'\n");
+
+        let invalid = detect_with_path(&invalid_dir.project(), &[]);
+        let explicit = detect_with_path(&explicit_dir.project(), &[]);
+        let ambig = detect_with_path(&ambig_dir.project(), &[]);
+
+        assert!(invalid.notes()[0].text.contains("is invalid"));
+        assert_eq!(invalid.notes()[0].kind, CheckKind::Typecheck);
+        assert!(
+            explicit.notes()[0]
+                .text
+                .contains("out/compile_commands.json")
+        );
+        assert!(
+            ambig.notes()[0]
+                .text
+                .contains("multiple compile_commands.json")
+        );
+    }
+
+    #[test]
+    fn ctest_is_detected_when_both_cmake_and_ctest_exist_and_skipped_without_mappings() {
+        let ready = Dir::new("ctest-ready");
+        ready.write(
+            ".hookah.toml",
+            "[cpp]\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"src/a.cpp\"]\ntarget = \"a\"\nnames = [\"A\"]\n",
+        );
+        ready.bin("cmake");
+        ready.bin("ctest");
+        let empty = Dir::new("ctest-empty");
+        empty.write(".hookah.toml", "[cpp]\ntests = \"ctest\"\n");
+        empty.bin("cmake");
+        empty.bin("ctest");
+
+        let ready_chain = detect_with_path(&ready.project(), &[ready.0.join("bin")]);
+        let empty_chain = detect_with_path(&empty.project(), &[empty.0.join("bin")]);
+
+        assert_eq!(ready_chain.tools().len(), 1);
+        assert_eq!(ready_chain.tools()[0].name, "ctest");
+        assert!(empty_chain.tools().is_empty());
+        assert!(empty_chain.missing().is_empty());
+    }
+
+    #[test]
+    fn detect_delegates_to_process_path_dirs() {
+        let dir = Dir::new("detect-env");
+        dir.write(".clang-tidy", "Checks: '*'\n");
+
+        let chain = detect(&dir.project());
+        let dirs = process_path_dirs();
+
+        assert_eq!(chain.notes().len(), 1);
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().any(|p| !p.as_os_str().is_empty()));
+    }
 }

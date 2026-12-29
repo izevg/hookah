@@ -155,12 +155,8 @@ impl ArgFilter {
         self.consume_positional(arg, idx)
     }
 
-    fn consume_double_dash(&mut self, remaining: &[String], end: usize) -> Option<usize> {
-        if remaining.len() != 1 || self.inputs > 0 {
-            return None;
-        }
-        self.inputs += 1;
-        Some(end)
+    fn consume_double_dash(&self, remaining: &[String], end: usize) -> Option<usize> {
+        (remaining.len() == 1 && self.inputs == 0).then_some(end)
     }
 
     fn consume_two_token(&mut self, flag: &str, value: &str, idx: usize) -> Option<usize> {
@@ -465,5 +461,101 @@ mod tests {
         );
 
         assert_eq!(results, (None, None, None, None));
+    }
+
+    #[test]
+    fn is_clang_driver_validates_version_segments_and_uppercase_exe() {
+        let valid = (
+            is_clang_driver("CLANG.EXE".to_ascii_lowercase().as_str()),
+            is_clang_driver("clang.EXE"),
+            is_clang_driver("clang++-18.1.2"),
+        );
+        let invalid = (
+            is_clang_driver("clang-"),
+            is_clang_driver("clang-18."),
+            is_clang_driver("clang-.18"),
+            is_clang_driver("clang-18..1"),
+            is_clang_driver("clang-18a"),
+        );
+
+        assert_eq!(valid, (true, true, true));
+        assert_eq!(invalid, (false, false, false, false, false));
+    }
+
+    #[test]
+    fn sanitize_handles_double_dash_joined_flags_language_arch_and_misc_allowlist() {
+        let tu = abs("/ws/proj/src/a.cpp");
+        let args = vec_s(&[
+            "clang++",
+            "-xc++",
+            "-x",
+            "c++",
+            "-march=native",
+            "-O2",
+            "-gdwarf-4",
+            "-fvisibility=hidden",
+            "-fdiagnostics-color=always",
+            "-oout.o",
+            "-MFdep.d",
+            "--",
+            "src/a.cpp",
+        ]);
+
+        let (_, kept) = sanitize_syntax_args(&args, &tu).unwrap();
+
+        assert_eq!(
+            kept,
+            vec![
+                "-xc++".to_owned(),
+                "-x".to_owned(),
+                "c++".to_owned(),
+                "-march=native".to_owned(),
+                "-O2".to_owned(),
+                "-gdwarf-4".to_owned(),
+                "-fvisibility=hidden".to_owned(),
+                "-fsyntax-only".to_owned(),
+                "-fno-color-diagnostics".to_owned(),
+                "-fno-caret-diagnostics".to_owned(),
+                tu.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_rejects_empty_args_bad_double_dash_bad_language_and_bare_prefixes() {
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let rejected = (
+            sanitize_syntax_args(&[], &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "--"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "--", "a.cpp", "b.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "a.cpp", "--", "b.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-x", "fortran", "a.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-xfortran", "a.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-m", "a.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-mllvm", "a.cpp"]), &tu),
+            sanitize_syntax_args(&vec_s(&["clang++", "-fvisibility=", "a.cpp"]), &tu),
+        );
+
+        assert_eq!(
+            rejected,
+            (None, None, None, None, None, None, None, None, None)
+        );
+    }
+
+    #[test]
+    fn build_syntax_command_sets_directory_and_timeout() {
+        let tu = abs("/ws/proj/src/a.cpp");
+        let entry = CompileEntry {
+            directory: abs("/ws/proj/build"),
+            file: tu.clone(),
+            arguments: vec_s(&["clang++", "-std=c++20", "src/a.cpp"]),
+        };
+
+        let spec = build_syntax_command(&entry, &tu, Duration::from_secs(45)).unwrap();
+
+        assert_eq!(spec.program, "clang++");
+        assert_eq!(spec.cwd, abs("/ws/proj/build"));
+        assert_eq!(spec.timeout, Duration::from_secs(45));
     }
 }

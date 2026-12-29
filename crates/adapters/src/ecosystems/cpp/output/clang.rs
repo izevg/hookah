@@ -105,21 +105,16 @@ fn parse_diagnostic_line(
 }
 
 fn split_severity(line: &str) -> Option<(&str, DiagSeverity, &str)> {
-    let mut best: Option<(usize, &str, DiagSeverity, &str)> = None;
-    for &(marker, severity) in SEVERITY_MARKERS {
-        let Some(pos) = line.find(marker) else {
-            continue;
-        };
-        let prefix = &line[..pos];
-        if split_location(prefix).is_none() {
-            continue;
-        }
-        let rest = &line[pos + marker.len()..];
-        if best.is_none_or(|(best_pos, _, _, _)| pos < best_pos) {
-            best = Some((pos, prefix, severity, rest));
-        }
-    }
-    best.map(|(_, prefix, sev, rest)| (prefix, sev, rest))
+    SEVERITY_MARKERS
+        .iter()
+        .filter_map(|&(marker, severity)| {
+            let pos = line.find(marker)?;
+            let prefix = &line[..pos];
+            split_location(prefix)?;
+            Some((pos, prefix, severity, &line[pos + marker.len()..]))
+        })
+        .min_by_key(|(pos, ..)| *pos)
+        .map(|(_, prefix, sev, rest)| (prefix, sev, rest))
 }
 
 fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
@@ -138,7 +133,7 @@ fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
 }
 
 fn parse_positive_u32(raw: &str) -> Option<u32> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     raw.parse::<u32>().ok().filter(|&n| n > 0)
@@ -350,5 +345,53 @@ mod tests {
         assert!(ok_findings.is_empty());
         assert_eq!(bad_findings.len(), 1);
         assert!(crash_err.message().contains("Configuration file"));
+    }
+
+    #[test]
+    fn split_severity_picks_earliest_marker_and_rejects_zero_or_empty_locations_and_messages() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stderr: concat!(
+                "src/a.cpp:5:2: warning: see other.cpp:9: error: detail [rule-1]\n",
+                "src/a.cpp:0: error: zero line\n",
+                "src/a.cpp:+5: error: plus sign\n",
+                ":5: error: empty path\n",
+                "src/a.cpp:5: error:    \n",
+                "src/a.cpp:6: warning: has [not a rule]\n",
+                "src/a.cpp:7: warning: has []\n",
+                "src/a.cpp:8: warning: has bracket]\n",
+            )
+            .into(),
+            stdout: String::new(),
+            timed_out: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+
+        assert_eq!(findings.len(), 4);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].location, Location::at("src/a.cpp", 5, 2));
+        assert_eq!(findings[0].rule.as_deref(), Some("rule-1"));
+        assert_eq!(findings[1].rule, None);
+        assert_eq!(findings[1].message, "has [not a rule]");
+        assert_eq!(findings[2].rule, None);
+        assert_eq!(findings[3].rule, None);
+    }
+
+    #[test]
+    fn windows_drive_path_outside_project_root_and_short_non_drive_path_stay_normalized() {
+        let outside = relative_windows_paths(r"C:\proj", r"D:\other\a.cpp");
+        let sibling_prefix = relative_windows_paths(r"C:\proj", r"C:\proj2\a.cpp");
+        let not_drive = (
+            is_windows_drive_path("C:"),
+            is_windows_drive_path("1:/a"),
+            is_windows_drive_path("C:a"),
+        );
+
+        assert_eq!(outside, PathBuf::from("D:/other/a.cpp"));
+        assert_eq!(sibling_prefix, PathBuf::from("C:/proj2/a.cpp"));
+        assert_eq!(not_drive, (false, false, false));
     }
 }

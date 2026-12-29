@@ -476,4 +476,152 @@ mod tests {
 
         assert_eq!(verified, vec!["Unit.A"]);
     }
+
+    #[test]
+    fn validated_build_dir_checks_default_unsafe_missing_and_matching_cache() {
+        let proj = scratch_dir("val");
+        let missing = validated_build_dir(&proj, &CppConfig::default());
+        let unsafe_dir = validated_build_dir(
+            &proj,
+            &CppConfig {
+                build_dir: Some(PathBuf::from("../escape")),
+                ..CppConfig::default()
+            },
+        );
+        let build = proj.join("build");
+        fs::create_dir_all(&build).unwrap();
+        let no_cache = validated_build_dir(&proj, &CppConfig::default());
+        fs::write(build.join("CMakeCache.txt"), "OTHER:STRING=1\n").unwrap();
+        let cache_no_home = validated_build_dir(&proj, &CppConfig::default());
+        fs::write(
+            build.join("CMakeCache.txt"),
+            format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", proj.display()),
+        )
+        .unwrap();
+        let cache_match = validated_build_dir(&proj, &CppConfig::default());
+        let _ = fs::remove_dir_all(&proj);
+
+        assert!(missing.is_err());
+        assert!(unsafe_dir.is_err());
+        assert_eq!(no_cache.unwrap(), PathBuf::from("build"));
+        assert_eq!(cache_no_home.unwrap(), PathBuf::from("build"));
+        assert_eq!(cache_match.unwrap(), PathBuf::from("build"));
+    }
+
+    #[test]
+    fn command_builders_include_optional_configuration_flags() {
+        let root = Path::new("/proj");
+        let build = Path::new("build");
+        let junit = Path::new("/tmp/j.xml");
+
+        let b_no_cfg = build_command("cmake", root, build, None, "t")
+            .command
+            .expand_args(&[]);
+        let b_cfg = build_command("cmake", root, build, Some("Rel"), "t")
+            .command
+            .expand_args(&[]);
+        let i_no_cfg = inspect_command("ctest", root, build, None)
+            .command
+            .expand_args(&[]);
+        let i_cfg = inspect_command("ctest", root, build, Some("Rel"))
+            .command
+            .expand_args(&[]);
+        let r_no_cfg = run_command("ctest", root, build, None, "^(A)$", junit)
+            .command
+            .expand_args(&[]);
+        let r_cfg = run_command("ctest", root, build, Some("Rel"), "^(A)$", junit)
+            .command
+            .expand_args(&[]);
+
+        assert_eq!(b_no_cfg, vec!["--build", "build", "--target", "t"]);
+        assert_eq!(
+            b_cfg,
+            vec!["--build", "build", "--config", "Rel", "--target", "t"]
+        );
+        assert_eq!(i_no_cfg, vec!["--test-dir", "build", "--show-only=json-v1"]);
+        assert_eq!(
+            i_cfg,
+            vec!["--test-dir", "build", "-C", "Rel", "--show-only=json-v1"]
+        );
+        assert!(!r_no_cfg.contains(&"-C".to_owned()));
+        assert!(r_cfg.contains(&"-C".to_owned()));
+    }
+
+    #[test]
+    fn verify_registrations_handles_duplicates_missing_escaped_names_and_relative_exe() {
+        let proj = scratch_dir("reg-edge");
+        fs::create_dir_all(proj.join("build")).unwrap();
+        fs::write(proj.join("build/t_bin"), "").unwrap();
+        let cfg = CppConfig {
+            test: vec![CppTestMapping {
+                target: "t".into(),
+                executable: Some(PathBuf::from("build/t_bin")),
+                names: vec!["A|B\\C".into(), "D".into()],
+                ..CppTestMapping::default()
+            }],
+            ..CppConfig::default()
+        };
+        let registered = vec![
+            RegisteredTest {
+                name: "A|B\\C".into(),
+                command: vec!["build/t_bin".into()],
+            },
+            RegisteredTest {
+                name: "D".into(),
+                command: vec!["build/t_bin".into()],
+            },
+        ];
+        let dup_registered = vec![
+            RegisteredTest {
+                name: "D".into(),
+                command: vec!["build/t_bin".into()],
+            },
+            RegisteredTest {
+                name: "D".into(),
+                command: vec!["build/t_bin".into()],
+            },
+        ];
+
+        let empty_err = verify_registrations(&proj, &cfg, &[], &registered);
+        let missing_err = verify_registrations(&proj, &cfg, &["Z".into()], &registered);
+        let dup_err = verify_registrations(&proj, &cfg, &["D".into()], &dup_registered);
+        let ok = verify_registrations(
+            &proj,
+            &cfg,
+            &["A|B\\C".into(), "A|B\\C".into(), "D".into()],
+            &registered,
+        )
+        .unwrap();
+        let p1 = allocate_junit_path(&proj);
+        let p2 = allocate_junit_path(&proj);
+        let _ = fs::remove_dir_all(&proj);
+
+        assert!(empty_err.is_err());
+        assert!(missing_err.is_err());
+        assert!(dup_err.is_err());
+        assert_eq!(ok, vec!["A|B\\C", "D"]);
+        assert_ne!(p1, p2);
+        assert_eq!(p1.extension().and_then(|e| e.to_str()), Some("xml"));
+    }
+
+    #[test]
+    fn verify_no_overselection_rejects_unintended_and_missing_matches() {
+        let registered = vec![
+            RegisteredTest {
+                name: "Unit.A".into(),
+                command: vec!["bin".into()],
+            },
+            RegisteredTest {
+                name: "Unit.AB".into(),
+                command: vec!["bin".into()],
+            },
+        ];
+
+        let over =
+            verify_no_overselection("^(Unit\\.A|Unit\\.AB)$", &["Unit.A".into()], &registered);
+        let under = verify_no_overselection("^(Other)$", &["Unit.A".into()], &registered);
+
+        assert!(over.unwrap_err().message().contains("overselect"));
+        assert!(under.unwrap_err().message().contains("matched 0"));
+    }
 }

@@ -201,7 +201,7 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
     let Some(raw) = path.to_str() else {
         return false;
     };
-    if has_unsafe_prefix(raw, path) {
+    if has_windows_drive_prefix(raw) {
         return false;
     }
     let mut has_normal = false;
@@ -215,13 +215,6 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
         }
     }
     has_normal
-}
-
-fn has_unsafe_prefix(raw: &str, path: &Path) -> bool {
-    raw.is_empty()
-        || raw.starts_with(['/', '\\'])
-        || has_windows_drive_prefix(raw)
-        || path.is_absolute()
 }
 
 /// Returns `true` when `target` is a concrete single build target name (non-empty, not starting
@@ -714,5 +707,79 @@ lint = "clang-tidy"
         assert!(warnings.is_empty());
         assert_eq!(loaded.build_dir, Some(PathBuf::from("build")));
         assert_eq!(loaded.lint, Some(CppLintTool::ClangTidy));
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_interior_backslash_and_forward_slash_drive_prefix() {
+        let single_char_ok = is_safe_relative_path(Path::new("a"));
+        let interior_backslash = is_safe_relative_path(Path::new(r"out\debug"));
+        let drive_forward_slash = is_safe_relative_path(Path::new("C:/build"));
+        let drive_relative = is_safe_relative_path(Path::new("C:build"));
+
+        assert!(single_char_ok);
+        assert!(!interior_backslash);
+        assert!(!drive_forward_slash);
+        assert!(!drive_relative);
+    }
+
+    #[test]
+    fn cpp_setting_apply_records_source_only_when_section_applies_valid_field() {
+        let mut setting = CppSetting::default();
+        let mut warnings = Vec::new();
+
+        setting.apply(CppSection::default(), "empty.toml", &mut warnings);
+        assert_eq!(setting.source, None);
+
+        setting.apply(
+            CppSection {
+                build_dir: Some("build".into()),
+                ..CppSection::default()
+            },
+            ".hookah.toml",
+            &mut warnings,
+        );
+
+        assert!(warnings.is_empty());
+        assert_eq!(setting.source.as_deref(), Some(".hookah.toml"));
+        assert_eq!(setting.config.build_dir, Some(PathBuf::from("build")));
+    }
+
+    #[test]
+    fn cpp_section_apply_returns_true_for_each_individual_scalar_field() {
+        let mut warnings = Vec::new();
+        let mut cfg_conf = CppConfig::default();
+        let mut cfg_lint = CppConfig::default();
+        let mut cfg_typecheck = CppConfig::default();
+        let mut cfg_tests = CppConfig::default();
+
+        let applied = (
+            CppSection {
+                configuration: Some("Release".into()),
+                ..CppSection::default()
+            }
+            .apply(&mut cfg_conf, "a", &mut warnings),
+            CppSection {
+                lint: Some("clang-tidy".into()),
+                ..CppSection::default()
+            }
+            .apply(&mut cfg_lint, "a", &mut warnings),
+            CppSection {
+                typecheck: Some("clang".into()),
+                ..CppSection::default()
+            }
+            .apply(&mut cfg_typecheck, "a", &mut warnings),
+            CppSection {
+                tests: Some("ctest".into()),
+                ..CppSection::default()
+            }
+            .apply(&mut cfg_tests, "a", &mut warnings),
+        );
+
+        assert!(warnings.is_empty());
+        assert_eq!(applied, (true, true, true, true));
+        assert_eq!(cfg_conf.configuration.as_deref(), Some("Release"));
+        assert_eq!(cfg_lint.lint, Some(CppLintTool::ClangTidy));
+        assert_eq!(cfg_typecheck.typecheck, Some(CppTypecheckTool::Clang));
+        assert_eq!(cfg_tests.tests, Some(CppTestRunner::Ctest));
     }
 }

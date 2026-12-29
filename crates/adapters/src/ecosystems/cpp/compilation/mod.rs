@@ -258,4 +258,42 @@ mod tests {
 
         assert!(result.is_err());
     }
+
+    #[test]
+    fn parse_command_string_dispatches_windows_drive_exe_and_backslash_commands() {
+        let by_drive = parse_command_string(r#"C:/LLVM/clang++ C:\proj\src\a.cpp"#).unwrap();
+        let by_exe = parse_command_string(r#"clang++.exe C:\proj\src\b.cpp"#).unwrap();
+        let by_slash = parse_command_string(r#"tools\clang++ C:\proj\src\c.cpp"#).unwrap();
+
+        assert_eq!(by_drive, vec!["C:/LLVM/clang++", r"C:\proj\src\a.cpp"]);
+        assert_eq!(by_exe, vec!["clang++.exe", r"C:\proj\src\b.cpp"]);
+        assert_eq!(by_slash, vec![r"tools\clang++", r"C:\proj\src\c.cpp"]);
+    }
+
+    #[test]
+    fn parse_command_string_uses_posix_rules_for_unix_and_short_commands() {
+        let unix = parse_command_string(r#"clang++ src/a\ b.cpp"#).unwrap();
+        let short = parse_command_string(r#"a src/x\ y.cpp"#).unwrap();
+        let digit_colon = parse_command_string(r#"1:cc src/z\ w.cpp"#).unwrap();
+
+        assert_eq!(unix, vec!["clang++", "src/a b.cpp"]);
+        assert_eq!(short, vec!["a", "src/x y.cpp"]);
+        assert_eq!(digit_colon, vec!["1:cc", "src/z w.cpp"]);
+    }
+
+    #[test]
+    fn parse_posix_command_decodes_double_quoted_escapes_and_preserves_other_backslashes() {
+        let cmd = concat!(
+            r#"clang++ -DMSG="a\"b\\c\$d\`e" "#,
+            "\"line1\\\nline2\" ",
+            r#"-DLIT="\n""#,
+        );
+
+        let args = parse_posix_command(cmd).unwrap();
+
+        assert_eq!(
+            args,
+            vec!["clang++", r#"-DMSG=a"b\c$d`e"#, "line1line2", r"-DLIT=\n"]
+        );
+    }
 }

@@ -184,4 +184,56 @@ mod unit_tests {
             (FileRole::Source, FileRole::Source, FileRole::Source)
         );
     }
+
+    #[test]
+    fn baseline_targets_returns_tus_only_for_semantic_cpp_tools_with_valid_db() {
+        let dir = std::env::temp_dir().join(format!("hookah-cpp-mod-{}", std::process::id()));
+        let build = dir.join("build");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(&build).unwrap();
+        let src = dir.join("src/a.cpp");
+        std::fs::write(&src, "int a() { return 0; }\n").unwrap();
+        std::fs::write(
+            build.join("compile_commands.json"),
+            serde_json::json!([{
+                "directory": build.to_string_lossy(),
+                "file": src.to_string_lossy(),
+                "arguments": ["clang++", src.to_string_lossy()],
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let fmt = Tool {
+            name: "clang-format".into(),
+            kind: hookah_domain::toolchain::CheckKind::Format,
+            command: hookah_domain::toolchain::CommandSpec::new(
+                "clang-format",
+                vec![],
+                &dir,
+                std::time::Duration::from_secs(10),
+            ),
+        };
+        let tidy = Tool {
+            name: CLANG_TIDY.into(),
+            kind: hookah_domain::toolchain::CheckKind::Lint,
+            command: hookah_domain::toolchain::CommandSpec::new(
+                "clang-tidy",
+                vec![],
+                &dir,
+                std::time::Duration::from_secs(10),
+            ),
+        };
+
+        let fmt_targets = CppEcosystem::baseline_targets(&proj, &fmt);
+        let tidy_targets = CppEcosystem::baseline_targets(&proj, &tidy);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(fmt_targets.is_empty());
+        assert_eq!(tidy_targets, vec!["src/a.cpp"]);
+    }
 }

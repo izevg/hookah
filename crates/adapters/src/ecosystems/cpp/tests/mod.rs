@@ -134,3 +134,46 @@ fn resolve_cmake_program(ctest_program: &str) -> String {
     }
     "cmake".into()
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod unit_tests {
+    use std::time::Duration;
+
+    use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::{CheckKind, CommandSpec};
+
+    use super::*;
+
+    #[test]
+    fn prepare_and_finalize_pass_through_non_ctest_or_unconfigured_tools() {
+        let dir = std::env::temp_dir().join(format!("hookah-cpp-tests-mod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let other = Tool {
+            name: "other".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("other", vec![], &dir, Duration::from_secs(10)),
+        };
+        let ctest = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], &dir, Duration::from_secs(10)),
+        };
+
+        let prep_other = prepare_tests(&proj, &other, &["T".into()]).unwrap();
+        let prep_unconf = prepare_tests(&proj, &ctest, &["T".into()]).unwrap();
+        let fin_other = finalize_tests(&proj, &other, &["T".into()], &[]).unwrap();
+        let fin_unconf = finalize_tests(&proj, &ctest, &["T".into()], &[]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(prep_other, TestPreparation::Direct);
+        assert_eq!(prep_unconf, TestPreparation::Direct);
+        assert_eq!(fin_other, vec![other]);
+        assert_eq!(fin_unconf, vec![ctest]);
+    }
+}

@@ -542,8 +542,9 @@ mod tests {
             "cmake".into(),
             ProcessOutput {
                 exit_code: Some(1),
-                stdout: "[1/3] Building CXX object math.cpp.o\nsrc/math.cpp:5:37: error: expected ';'"
-                    .into(),
+                stdout:
+                    "[1/3] Building CXX object math.cpp.o\nsrc/math.cpp:5:37: error: expected ';'"
+                        .into(),
                 stderr: String::new(),
                 timed_out: false,
             },

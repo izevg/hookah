@@ -43,3 +43,81 @@ pub(crate) fn compact_tool_error(tool_name: &str, output: &ProcessOutput) -> Str
         None => format!("{tool_name} terminated by signal"),
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::{CheckKind, CommandSpec};
+
+    use super::*;
+
+    #[test]
+    fn parse_rejects_unsupported_cpp_tool_name() {
+        let project = Project {
+            root: PathBuf::from("/proj"),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = Tool {
+            name: "unknown-tool".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new("unknown-tool", vec![], "/proj", Duration::from_secs(5)),
+        };
+
+        let err = parse(&project, &tool, &ProcessOutput::default()).unwrap_err();
+
+        assert!(
+            err.message()
+                .contains("unsupported C/C++ tool: unknown-tool")
+        );
+    }
+
+    #[test]
+    fn compact_tool_error_prefers_stderr_then_stdout_then_exit_code_or_signal() {
+        let from_stderr = compact_tool_error(
+            "clang",
+            &ProcessOutput {
+                exit_code: Some(1),
+                stderr: "\u{1b}[31merr line\u{1b}[0m\r\nsecond".into(),
+                stdout: "out line".into(),
+                timed_out: false,
+            },
+        );
+        let from_stdout = compact_tool_error(
+            "clang",
+            &ProcessOutput {
+                exit_code: Some(1),
+                stderr: "   \n".into(),
+                stdout: "out line\r\nmore".into(),
+                timed_out: false,
+            },
+        );
+        let from_code = compact_tool_error(
+            "clang",
+            &ProcessOutput {
+                exit_code: Some(2),
+                stderr: String::new(),
+                stdout: String::new(),
+                timed_out: false,
+            },
+        );
+        let from_signal = compact_tool_error(
+            "clang",
+            &ProcessOutput {
+                exit_code: None,
+                stderr: String::new(),
+                stdout: String::new(),
+                timed_out: false,
+            },
+        );
+
+        assert_eq!(from_stderr, "clang: err line");
+        assert_eq!(from_stdout, "clang: out line");
+        assert_eq!(from_code, "clang failed with exit code 2");
+        assert_eq!(from_signal, "clang terminated by signal");
+    }
+}

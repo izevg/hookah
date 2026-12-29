@@ -401,7 +401,7 @@ impl<'a> CheckSession<'a> {
             if kind == CheckKind::Test {
                 ran |= run_prepared_test_tool(&self.ports, project, tool, targets, log);
             } else {
-                ran |= log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+                log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
             }
         }
         let degraded = log.failure_count() > failed_before;

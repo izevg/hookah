@@ -246,8 +246,8 @@ fn decode_entry(item: RawEntry) -> Result<Option<CompileEntry>, PortError> {
     let arguments = match item.arguments {
         Some(args) if !args.is_empty() => args,
         _ => match item.command {
-            Some(cmd) if !cmd.trim().is_empty() => parse_command_string(&cmd)?,
-            _ => return Ok(None),
+            Some(cmd) => parse_command_string(&cmd)?,
+            None => return Ok(None),
         },
     };
     if arguments.is_empty() || contains_shell_operator(&arguments) {
@@ -402,5 +402,115 @@ mod tests {
 
         assert_eq!(bounded, vec!["src/a.c", "src/b.cpp"]);
         assert!(over_limit.is_empty());
+    }
+
+    #[test]
+    fn parse_handles_identical_duplicates_command_fallback_empty_fields_and_generated_paths() {
+        let json = rooted(
+            r#"[
+              {"directory":"","file":"/ws/proj/src/skip.cpp","arguments":["clang++","a.cpp"]},
+              {"directory":"/ws/proj/build","file":"","arguments":["clang++","a.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/no_cmd.cpp"},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/blank_cmd.cpp","command":"   "},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/cmd_only.cpp","arguments":[],"command":"clang++ -std=c++20 /ws/proj/src/cmd_only.cpp"},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/cmd.cpp","command":"clang++ -std=c++20 /ws/proj/src/cmd.cpp"},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/cmd.cpp","arguments":["clang++","-std=c++20","/ws/proj/src/cmd.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/CMakeFiles/x.cpp","arguments":["clang++","x.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/_deps/y.cpp","arguments":["clang++","y.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/cmake-build-debug/z.cpp","arguments":["clang++","z.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/sub.cpp","command":"clang++ $(echo x) /ws/proj/src/sub.cpp"},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/bt.cpp","command":"clang++ `id` /ws/proj/src/bt.cpp"}
+            ]"#,
+        );
+        let loc = DatabaseLocation {
+            db_path: abs("/ws/proj/compile_commands.json"),
+            build_dir: abs("/ws/proj"),
+        };
+
+        let db = CompilationDatabase::parse(&json, loc).unwrap();
+
+        assert!(matches!(
+            db.lookup(&abs("/ws/proj/src/cmd.cpp")),
+            LookupResult::Unique(_)
+        ));
+        assert!(matches!(
+            db.lookup(&abs("/ws/proj/src/cmd_only.cpp")),
+            LookupResult::Unique(_)
+        ));
+        assert_eq!(
+            db.lookup(&abs("/ws/proj/src/blank_cmd.cpp")),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            db.lookup(&abs("/ws/proj/src/sub.cpp")),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            db.lookup(&abs("/ws/proj/src/bt.cpp")),
+            LookupResult::NotFound
+        );
+        assert_eq!(
+            db.project_tus(&abs("/ws/proj"), 32),
+            vec!["src/cmd.cpp", "src/cmd_only.cpp"]
+        );
+    }
+
+    #[test]
+    fn parse_marks_same_file_in_different_directories_as_ambiguous_and_rejects_bad_json() {
+        let json = rooted(
+            r#"[
+              {"directory":"/ws/proj/b1","file":"/ws/proj/src/a.cpp","arguments":["clang++","a.cpp"]},
+              {"directory":"/ws/proj/b2","file":"/ws/proj/src/a.cpp","arguments":["clang++","a.cpp"]}
+            ]"#,
+        );
+        let loc = DatabaseLocation {
+            db_path: abs("/ws/proj/build/compile_commands.json"),
+            build_dir: abs("/ws/proj/build"),
+        };
+
+        let db = CompilationDatabase::parse(&json, loc.clone()).unwrap();
+        let bad = CompilationDatabase::parse("not json", loc);
+
+        assert_eq!(
+            db.lookup(&abs("/ws/proj/src/a.cpp")),
+            LookupResult::Ambiguous
+        );
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn locate_database_covers_explicit_unsafe_default_and_ambiguous_cases() {
+        let dir = std::env::temp_dir().join(format!("hookah-cpp-db-loc-{}", std::process::id()));
+        fs::create_dir_all(dir.join("build")).unwrap();
+        let missing_default = locate_database(&dir, &CppConfig::default());
+        let unsafe_cfg = CppConfig {
+            build_dir: Some(PathBuf::from("../outside")),
+            ..CppConfig::default()
+        };
+        let missing_unsafe = locate_database(&dir, &unsafe_cfg);
+        fs::write(dir.join("compile_commands.json"), "[]").unwrap();
+        let root_found = locate_database(&dir, &CppConfig::default());
+        fs::write(dir.join("build/compile_commands.json"), "[]").unwrap();
+        let ambig = locate_database(&dir, &CppConfig::default());
+        let explicit_cfg = CppConfig {
+            build_dir: Some(PathBuf::from("build")),
+            ..CppConfig::default()
+        };
+        let explicit_found = locate_database(&dir, &explicit_cfg);
+        let load_missing = CompilationDatabase::load(&DatabaseLocation {
+            db_path: dir.join("nope/compile_commands.json"),
+            build_dir: dir.join("nope"),
+        });
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(missing_default, DatabaseDiscovery::MissingDefault);
+        assert!(matches!(
+            missing_unsafe,
+            DatabaseDiscovery::MissingExplicit(_)
+        ));
+        assert!(matches!(root_found, DatabaseDiscovery::Found(_)));
+        assert!(matches!(ambig, DatabaseDiscovery::Ambiguous(paths) if paths.len() == 2));
+        assert!(matches!(explicit_found, DatabaseDiscovery::Found(_)));
+        assert!(load_missing.is_err());
     }
 }

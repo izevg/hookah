@@ -80,7 +80,7 @@ fn skip_cmake_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     match bytes[i] {
         b'#' => Some(skip_cmake_comment(bytes, i)),
         b'"' => Some(skip_double_quoted(bytes, i)),
-        b'[' if cmake_bracket_open_len(bytes, i).is_some() => Some(skip_cmake_bracket(bytes, i)),
+        b'[' => cmake_bracket_open_len(bytes, i).map(|eq| skip_cmake_bracket(bytes, i, eq)),
         _ => None,
     }
 }
@@ -129,18 +129,17 @@ fn is_ident_byte(byte: u8) -> bool {
 }
 
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    i
+    bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |offset| start + offset)
 }
 
 fn skip_cmake_comment(bytes: &[u8], start: usize) -> usize {
-    if cmake_bracket_open_len(bytes, start + 1).is_some() {
-        skip_cmake_bracket(bytes, start + 1)
-    } else {
-        skip_line_comment(bytes, start)
+    let bracket_start = start + 1;
+    match cmake_bracket_open_len(bytes, bracket_start) {
+        Some(eq) => skip_cmake_bracket(bytes, bracket_start, eq),
+        None => skip_line_comment(bytes, start),
     }
 }
 
@@ -155,10 +154,7 @@ fn cmake_bracket_open_len(bytes: &[u8], start: usize) -> Option<usize> {
     (bytes.get(i) == Some(&b'[')).then_some(i - start - 1)
 }
 
-fn skip_cmake_bracket(bytes: &[u8], start: usize) -> usize {
-    let Some(eq_count) = cmake_bracket_open_len(bytes, start) else {
-        return start + 1;
-    };
+fn skip_cmake_bracket(bytes: &[u8], start: usize, eq_count: usize) -> usize {
     let mut i = start + eq_count + 2;
     while i < bytes.len() {
         if bytes[i] == b']' && matches_cmake_bracket_close(bytes, i, eq_count) {
@@ -189,15 +185,12 @@ fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
 }
 
 fn skip_meson_string(bytes: &[u8], start: usize) -> usize {
-    if bytes.get(start..start + 3) == Some(b"'''") {
-        let mut i = start + 3;
-        while i + 2 < bytes.len() {
-            if bytes.get(i..i + 3) == Some(b"'''") {
-                return i + 3;
-            }
-            i += 1;
-        }
-        return bytes.len();
+    if bytes[start..].starts_with(b"'''") {
+        let body_start = start + 3;
+        return bytes[body_start..]
+            .windows(3)
+            .position(|window| window == b"'''")
+            .map_or(bytes.len(), |offset| body_start + offset + 3);
     }
     let mut i = start + 1;
     while i < bytes.len() {
@@ -252,5 +245,110 @@ mod tests {
 
         assert_eq!(valid, (true, true));
         assert_eq!(invalid, (false, false, false, false, false, false));
+    }
+
+    #[test]
+    fn cmake_ignores_nested_parens_and_top_level_quoted_or_bracketed_text() {
+        let nested = cmake_has_project("set(X project(fake))\n");
+        let top_quoted = cmake_has_project("      \"project(fake)\"\n");
+        let escaped_quote = cmake_has_project("\"\\\"project(fake)\"");
+        let unclosed_quote = cmake_has_project("      \"unclosed");
+        let paren_in_quote = cmake_has_project("set(A \") project(fake)\")");
+        let top_bracket_zero = cmake_has_project("[[project(fake)]]");
+        let top_bracket_eq = cmake_has_project("[=[project(fake)]=]");
+        let mismatched_close = cmake_has_project("[==[ ]=] project(fake) ]==]");
+        let partial_close_eq = cmake_has_project("[=[ ]=x project(fake) ]=]");
+        let partial_close_end = cmake_has_project("[=[ ]x] project(fake) ]=]");
+        let unclosed_bracket = cmake_has_project("      [=[unclosed");
+        let line_comment_eof = cmake_has_project("      # trailing");
+
+        assert_eq!(
+            (
+                nested,
+                top_quoted,
+                escaped_quote,
+                unclosed_quote,
+                paren_in_quote,
+                top_bracket_zero,
+                top_bracket_eq,
+                mismatched_close,
+                partial_close_eq,
+                partial_close_end,
+                unclosed_bracket,
+                line_comment_eof,
+            ),
+            (
+                false, false, false, false, false, false, false, false, false, false, false, false
+            )
+        );
+    }
+
+    #[test]
+    fn cmake_finds_project_after_quotes_brackets_single_bracket_and_comments() {
+        let after_escaped_quote = cmake_has_project("set(a \"x\\\"y\")\nproject(demo)");
+        let after_offset_bracket = cmake_has_project("set(a 1) [==[x]==] project(demo)");
+        let after_empty_eq3_bracket = cmake_has_project("[===[]===]project(demo)");
+        let after_paren_eq3_bracket = cmake_has_project("[===[(]===]project(demo)");
+        let after_paren_eq0_bracket = cmake_has_project("[[(]]project(demo)");
+        let after_single_bracket = cmake_has_project("set(a [b]) project(demo)");
+        let after_line_comment = cmake_has_project("set(a 1) # note\nproject(demo)");
+        let after_not_bracket_comment = cmake_has_project("set(a 1) #[=not_bracket\nproject(demo)");
+        let after_eq_comment = cmake_has_project("set(a 1) #[==[x]=]y]==] project(demo)");
+        let multi_space_call = cmake_has_project("project  \t (demo)");
+
+        assert_eq!(
+            (
+                after_escaped_quote,
+                after_offset_bracket,
+                after_empty_eq3_bracket,
+                after_paren_eq3_bracket,
+                after_paren_eq0_bracket,
+                after_single_bracket,
+                after_line_comment,
+                after_not_bracket_comment,
+                after_eq_comment,
+                multi_space_call,
+            ),
+            (true, true, true, true, true, true, true, true, true, true)
+        );
+    }
+
+    #[test]
+    fn meson_handles_escaped_single_quotes_triple_quotes_and_eof_comments() {
+        let escaped_hide = meson_has_project("msg = 'ab\\'project(\"fake\")'");
+        let unclosed_single = meson_has_project("msg = 'unclosed");
+        let trailing_backslash = meson_has_project("msg = 'ab\\");
+        let unclosed_triple = meson_has_project("msg = '''unclosed\nproject('fake')");
+        let single_quote_in_triple = meson_has_project("'''a' project('fake') '''");
+        let inner_double_quote_triple = meson_has_project("msg = '''a''project('fake')'''");
+        let comment_at_eof = meson_has_project("x = 1 # trailing");
+        let after_escaped_single = meson_has_project("msg = 'ab\\'c'\nproject('demo')");
+        let after_empty_single = meson_has_project("msg = ''\nproject('demo')");
+        let after_triple_start = meson_has_project("'''a'''project('demo')");
+        let after_triple_tight = meson_has_project("msg = '''xy'''project('demo')");
+        let after_comment = meson_has_project("x = 1 # note\nproject('demo')");
+
+        assert_eq!(
+            (
+                escaped_hide,
+                unclosed_single,
+                trailing_backslash,
+                unclosed_triple,
+                single_quote_in_triple,
+                inner_double_quote_triple,
+                comment_at_eof,
+            ),
+            (false, false, false, false, false, false, false)
+        );
+        assert_eq!(
+            (
+                after_escaped_single,
+                after_empty_single,
+                after_triple_start,
+                after_triple_tight,
+                after_comment,
+            ),
+            (true, true, true, true, true)
+        );
     }
 }

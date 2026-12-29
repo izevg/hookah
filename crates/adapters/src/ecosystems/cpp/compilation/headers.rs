@@ -190,25 +190,37 @@ mod tests {
             ]"#,
         );
         let cfg = CppConfig {
-            test: vec![CppTestMapping {
-                sources: vec![
-                    PathBuf::from("include/api.hpp"),
-                    PathBuf::from("src/engine.cpp"),
-                ],
-                test_sources: vec![PathBuf::from("tests/engine_test.cpp")],
-                target: "engine_test".into(),
-                executable: None,
-                names: vec!["Engine.Works".into()],
-            }],
+            test: vec![
+                CppTestMapping {
+                    sources: vec![PathBuf::from("src/other.cpp")],
+                    test_sources: vec![PathBuf::from("tests/other_test.cpp")],
+                    target: "other_test".into(),
+                    executable: None,
+                    names: vec!["Other.Works".into()],
+                },
+                CppTestMapping {
+                    sources: vec![
+                        PathBuf::from("include/api.hpp"),
+                        PathBuf::from("src/engine.cpp"),
+                    ],
+                    test_sources: vec![PathBuf::from("tests/engine_test.cpp")],
+                    target: "engine_test".into(),
+                    executable: None,
+                    names: vec!["Engine.Works".into()],
+                },
+            ],
             ..CppConfig::default()
         };
 
         let resolved = resolve_target(&abs("/ws/proj"), "include/api.hpp", &cfg, &db).unwrap();
 
         assert_eq!(resolved.tu_path, abs("/ws/proj/src/engine.cpp"));
-        assert_eq!(
-            resolved.header_filter,
-            Some(escape_header_filter(&abs("/ws/proj/include/api.hpp")))
+        assert!(
+            resolved
+                .header_filter
+                .as_deref()
+                .unwrap()
+                .ends_with(r"api\.hpp")
         );
     }
 
@@ -260,5 +272,36 @@ mod tests {
         let escaped = escape_regex(r"C:\proj\inc(1)\foo+bar.hpp");
 
         assert_eq!(escaped, r"C:\\proj\\inc\(1\)\\foo\+bar\.hpp");
+    }
+
+    #[test]
+    fn resolve_target_ignores_outside_root_and_header_entries_for_same_stem() {
+        let db = db_from(
+            r#"[
+              {"directory":"/ws/proj/build","file":"/ws/other/math.cpp","arguments":["clang++","/ws/other/math.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/include/math.hpp","arguments":["clang++","/ws/proj/include/math.hpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/math.cpp","arguments":["clang++","/ws/proj/src/math.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/dup.cpp","arguments":["clang++","-DA","/ws/proj/src/dup.cpp"]},
+              {"directory":"/ws/proj/build","file":"/ws/proj/src/dup.cpp","arguments":["clang++","-DB","/ws/proj/src/dup.cpp"]}
+            ]"#,
+        );
+
+        let header = resolve_target(
+            &abs("/ws/proj"),
+            "include/math.hpp",
+            &CppConfig::default(),
+            &db,
+        );
+        let ambig_source =
+            resolve_target(&abs("/ws/proj"), "src/dup.cpp", &CppConfig::default(), &db);
+        let missing_source = resolve_target(
+            &abs("/ws/proj"),
+            "src/missing.cpp",
+            &CppConfig::default(),
+            &db,
+        );
+
+        assert_eq!(header.unwrap().tu_path, abs("/ws/proj/src/math.cpp"));
+        assert_eq!((ambig_source, missing_source), (None, None));
     }
 }

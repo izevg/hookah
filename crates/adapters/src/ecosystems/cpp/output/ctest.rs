@@ -487,4 +487,142 @@ names = ["Math.Adds"]
 
         assert_eq!(err.message(), "ctest ran zero tests");
     }
+
+    #[test]
+    fn decode_show_only_json_rejects_missing_or_invalid_schema_json() {
+        let no_json = decode_show_only_json("plain text");
+        let wrong_schema = decode_show_only_json(r#"{"other":1}"#);
+
+        assert!(no_json.is_err());
+        assert!(wrong_schema.is_err());
+    }
+
+    #[test]
+    fn parse_ctest_handles_missing_arg_missing_file_malformed_xml_and_nonzero_empty_findings() {
+        let dir = scratch_dir("errors");
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let no_flag_tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], &dir, Duration::from_secs(10)),
+        };
+        let ok = ProcessOutput {
+            exit_code: Some(0),
+            ..ProcessOutput::default()
+        };
+        let fail = ProcessOutput {
+            exit_code: Some(8),
+            stderr: "ctest crashed\n".into(),
+            ..ProcessOutput::default()
+        };
+        let bad_xml = dir.join("bad.xml");
+        fs::write(&bad_xml, "<other/>").unwrap();
+        let pass_xml = dir.join("pass.xml");
+        fs::write(
+            &pass_xml,
+            r#"<testsuites><testsuite><testcase name="A"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+
+        let no_flag_ok = parse_ctest(&proj, &no_flag_tool, &ok).unwrap_err();
+        let no_flag_fail = parse_ctest(&proj, &no_flag_tool, &fail).unwrap_err();
+        let missing_file =
+            parse_ctest(&proj, &ctest_tool(&dir, &dir.join("none.xml")), &ok).unwrap_err();
+        let malformed = parse_ctest(&proj, &ctest_tool(&dir, &bad_xml), &ok).unwrap_err();
+        let nonzero_pass = parse_ctest(&proj, &ctest_tool(&dir, &pass_xml), &fail).unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(no_flag_ok.message().contains("missing --output-junit"));
+        assert!(no_flag_fail.message().contains("ctest crashed"));
+        assert!(missing_file.message().contains("no JUnit XML"));
+        assert!(malformed.message().contains("missing testsuite"));
+        assert!(nonzero_pass.message().contains("ctest crashed"));
+    }
+
+    #[test]
+    fn parse_junit_xml_handles_skipped_system_out_attr_fallback_cdata_and_entities() {
+        let dir = scratch_dir("rich");
+        let junit = dir.join("rich.xml");
+        fs::write(
+            &junit,
+            concat!(
+                r#"<testsuites><testsuite>"#,
+                r#"<testcase name="Skip.Attr" status="notrun"/>"#,
+                r#"<testcase name="Skip.Tag"><skipped/></testcase>"#,
+                r#"<testcase name="Fail.SysOut" status="fail"><system-out><![CDATA[sys ]]>&#65;&amp;&lt;&gt;&quot;&apos;</system-out></testcase>"#,
+                r#"<testcase name="Fail.Attr"><error message="attr msg"/></testcase>"#,
+                r#"<testcase name="Fail.Bare" status="fail"></testcase>"#,
+                r#"</testsuite></testsuites>"#,
+            ),
+        )
+        .unwrap();
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let out = ProcessOutput {
+            exit_code: Some(8),
+            ..ProcessOutput::default()
+        };
+
+        let findings = parse_ctest(&proj, &ctest_tool(&dir, &junit), &out).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].location, Location::file("."));
+        assert_eq!(findings[0].message, "sys A&<>\"'");
+        assert_eq!(findings[1].message, "attr msg");
+        assert_eq!(findings[2].message, "test Fail.Bare failed");
+    }
+
+    #[test]
+    fn parse_ctest_excludes_skipped_only_suites_and_ignores_empty_system_out_tag() {
+        let dir = scratch_dir("skip-only");
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let status_skip = dir.join("status_skip.xml");
+        fs::write(
+            &status_skip,
+            r#"<testsuite><testcase name="A" status="notrun"/></testsuite>"#,
+        )
+        .unwrap();
+        let elem_skip = dir.join("elem_skip.xml");
+        fs::write(
+            &elem_skip,
+            r#"<testsuite><testcase name="B"><skipped/></testcase></testsuite>"#,
+        )
+        .unwrap();
+        let empty_sysout = dir.join("empty_sysout.xml");
+        fs::write(
+            &empty_sysout,
+            r#"<testsuite><testcase name="C" status="fail"><system-out/>trailing text</testcase></testsuite>"#,
+        )
+        .unwrap();
+        let ok = ProcessOutput {
+            exit_code: Some(0),
+            ..ProcessOutput::default()
+        };
+        let fail = ProcessOutput {
+            exit_code: Some(8),
+            ..ProcessOutput::default()
+        };
+
+        let status_err = parse_ctest(&proj, &ctest_tool(&dir, &status_skip), &ok).unwrap_err();
+        let elem_err = parse_ctest(&proj, &ctest_tool(&dir, &elem_skip), &ok).unwrap_err();
+        let findings = parse_ctest(&proj, &ctest_tool(&dir, &empty_sysout), &fail).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(status_err.message(), "ctest ran zero tests");
+        assert_eq!(elem_err.message(), "ctest ran zero tests");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].message, "test C failed");
+    }
 }

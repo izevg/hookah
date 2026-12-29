@@ -57,27 +57,15 @@ fn literal_prefix_len(input: &str) -> usize {
 }
 
 fn scan_raw_string(after_open_quote: &str) -> (usize, bool) {
-    let bytes = after_open_quote.as_bytes();
-    let mut delim_len = 0;
-    while delim_len < bytes.len() && delim_len <= 16 {
-        let b = bytes[delim_len];
-        if b == b'(' {
-            break;
-        }
-        if !is_raw_delim_char(b) {
-            return (after_open_quote.len(), false);
-        }
-        delim_len += 1;
-    }
-    if bytes.get(delim_len) != Some(&b'(') || delim_len > 16 {
+    let Some((delim, body)) = after_open_quote.split_once('(') else {
+        return (after_open_quote.len(), false);
+    };
+    if delim.len() > 16 || !delim.bytes().all(is_raw_delim_char) {
         return (after_open_quote.len(), false);
     }
-    let delim = &after_open_quote[..delim_len];
-    let body_start = delim_len + 1;
-    let body = &after_open_quote[body_start..];
     let closing = format!("){delim}\"");
     match body.find(&closing) {
-        Some(offset) => (body_start + offset + closing.len(), true),
+        Some(offset) => (delim.len() + 1 + offset + closing.len(), true),
         None => (after_open_quote.len(), false),
     }
 }
@@ -85,7 +73,7 @@ fn scan_raw_string(after_open_quote: &str) -> (usize, bool) {
 fn is_raw_delim_char(byte: u8) -> bool {
     !matches!(
         byte,
-        b'(' | b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c
+        b')' | b'\\' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c
     )
 }
 

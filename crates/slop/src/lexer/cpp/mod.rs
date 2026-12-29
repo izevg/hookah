@@ -86,12 +86,8 @@ fn line_comment_end(input: &str) -> usize {
     let mut i = 2;
     while i < bytes.len() {
         if bytes[i] == b'\n' {
-            let before_nl = if i > 0 && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            if before_nl > 0 && bytes[before_nl - 1] == b'\\' {
+            let before_nl = if bytes[i - 1] == b'\r' { i - 1 } else { i };
+            if bytes[before_nl - 1] == b'\\' {
                 i += 1;
                 continue;
             }
@@ -362,5 +358,232 @@ mod tests {
                 .any(|t| t.literal() && t.text == "<sys/stat.h>")
         );
         assert!(lexed.tokens.iter().any(|t| t.literal() && t.text == ".5f"));
+    }
+
+    #[test]
+    fn lf_line_splice_joins_directive_without_emitting_backslash() {
+        let source = "#include \\\n<vector>\n";
+
+        let lexed = lex(source);
+
+        assert!(!lexed.incomplete);
+        assert_eq!(
+            token_pairs(&lexed),
+            [("#", false), ("include", false), ("<vector>", true)]
+        );
+    }
+
+    #[test]
+    fn crlf_line_splice_joins_code_without_emitting_backslash() {
+        let source = "int \\\r\nx = 1;";
+
+        let lexed = lex(source);
+
+        assert!(!lexed.incomplete);
+        assert_eq!(
+            token_pairs(&lexed),
+            [
+                ("int", false),
+                ("x", false),
+                ("=", false),
+                ("1", true),
+                (";", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn backslash_cr_without_lf_is_not_a_line_splice() {
+        let source = "a\\\rb";
+
+        let lexed = lex(source);
+
+        assert_eq!(
+            token_pairs(&lexed),
+            [("a", false), ("\\", false), ("b", false)]
+        );
+    }
+
+    #[test]
+    fn line_comment_doc_classification_distinguishes_bang_triple_and_quad_slashes() {
+        let source = "//! bang\n/// triple\n//// banner\n// regular\n";
+
+        let lexed = lex(source);
+
+        let flags: Vec<bool> = lexed.comments.iter().map(|c| c.doc).collect();
+        assert_eq!(flags, [true, true, false, false]);
+    }
+
+    #[test]
+    fn unclosed_block_comment_ending_with_star_marks_incomplete() {
+        let lexed = lex("/* unclosed*");
+
+        assert!(lexed.incomplete);
+        assert_eq!(lexed.comments.len(), 1);
+    }
+
+    #[test]
+    fn directive_unclosed_block_comment_marks_incomplete() {
+        let lexed = lex("#define X /* unclosed");
+
+        assert!(lexed.incomplete);
+    }
+
+    #[test]
+    fn directive_quoted_include_and_non_include_less_than_stay_complete() {
+        let source = "#include \"local.h\"\n#if a < b\n#error <tag\n";
+
+        let lexed = lex(source);
+
+        assert!(!lexed.incomplete);
+        assert_eq!(
+            token_pairs(&lexed),
+            [
+                ("#", false),
+                ("include", false),
+                ("\"local.h\"", true),
+                ("#", false),
+                ("if", false),
+                ("a", false),
+                ("<", false),
+                ("b", false),
+                ("#", false),
+                ("error", false),
+                ("<", false),
+                ("tag", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn directive_unclosed_angle_header_marks_incomplete() {
+        let lexed = lex("#include <vector\n");
+
+        assert!(lexed.incomplete);
+    }
+
+    #[test]
+    fn directive_closed_and_unclosed_string_literals_update_incomplete_flag() {
+        let closed = lex("#define MSG \"ok\"\n");
+        let unclosed = lex("#define MSG \"unclosed\n");
+
+        assert!(!closed.incomplete);
+        assert!(unclosed.incomplete);
+    }
+
+    #[test]
+    fn directive_numbers_distinguish_leading_dot_float_from_member_dot() {
+        let source = "#define A 42\n#define B .5f\n#define C a.b\n";
+
+        let lexed = lex(source);
+
+        assert_eq!(
+            token_pairs(&lexed),
+            [
+                ("#", false),
+                ("define", false),
+                ("A", false),
+                ("42", true),
+                ("#", false),
+                ("define", false),
+                ("B", false),
+                (".5f", true),
+                ("#", false),
+                ("define", false),
+                ("C", false),
+                ("a", false),
+                (".", false),
+                ("b", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn numeric_literals_handle_eof_exponents_dots_and_adjacent_operators() {
+        let eof_num = lex("42");
+        let expr = lex("1.5 + 1.5e+2 + 0x1p-3 + 1+2 + 1+a + 1.foo");
+
+        assert_eq!(token_pairs(&eof_num), [("42", true)]);
+        assert_eq!(
+            token_pairs(&expr),
+            [
+                ("1.5", true),
+                ("+", false),
+                ("1.5e+2", true),
+                ("+", false),
+                ("0x1p-3", true),
+                ("+", false),
+                ("1", true),
+                ("+", false),
+                ("2", true),
+                ("+", false),
+                ("1", true),
+                ("+", false),
+                ("a", false),
+                ("+", false),
+                ("1", true),
+                (".", false),
+                ("foo", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_quote_after_digit_does_not_extend_numeric_literal() {
+        let len = literals::number_len("1'+2");
+
+        assert_eq!(len, 1);
+    }
+
+    #[test]
+    fn raw_string_accepts_sixteen_char_delimiter_and_rejects_seventeen_or_invalid() {
+        let max_valid = lex("auto a = R\"1234567890123456(ok)1234567890123456\";");
+        let too_long = lex("auto b = R\"12345678901234567(no)12345678901234567\";");
+        let bad_char = lex("auto c = R\"bad space(no)bad space\";");
+        let no_paren = lex("auto d = R\"abc");
+
+        assert!(!max_valid.incomplete);
+        assert_eq!(
+            token_pairs(&max_valid),
+            [
+                ("auto", false),
+                ("a", false),
+                ("=", false),
+                ("R\"1234567890123456(ok)1234567890123456\"", true),
+                (";", false),
+            ]
+        );
+        assert!(too_long.incomplete);
+        assert!(bad_char.incomplete);
+        assert!(no_paren.incomplete);
+    }
+
+    #[test]
+    fn quoted_string_handles_eof_newline_termination_and_crlf_escape() {
+        let at_eof = lex("\"unclosed");
+        let newline_cut = lex("\"unclosed\nauto ok = \"yes\";");
+        let crlf_escaped = lex("auto s = \"ab\\\r\nc\";");
+        let cr_only_escape = lex("auto t = \"ab\\\r\";");
+
+        assert!(at_eof.incomplete);
+        assert!(newline_cut.incomplete);
+        assert!(
+            newline_cut
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "\"yes\"")
+        );
+        assert!(!crlf_escaped.incomplete);
+        assert!(!cr_only_escape.incomplete);
+        assert_eq!(
+            token_pairs(&cr_only_escape),
+            [
+                ("auto", false),
+                ("t", false),
+                ("=", false),
+                ("\"ab\\\r\"", true),
+                (";", false),
+            ]
+        );
     }
 }

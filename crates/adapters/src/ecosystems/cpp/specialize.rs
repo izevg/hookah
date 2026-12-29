@@ -171,17 +171,17 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_p, mut star_t) = (None, 0usize);
+    let (mut star_next, mut star_t) = (None, 0usize);
     while ti < t.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
             pi += 1;
+            star_next = Some(pi);
             star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
+        } else if let Some(next_p) = star_next {
+            pi = next_p;
             star_t += 1;
             ti = star_t;
         } else {
@@ -291,5 +291,126 @@ mod tests {
         let out = specialize(&dir.project(), &polyscan, &["src/a.cpp".into()]);
 
         assert_eq!(out, vec![polyscan]);
+    }
+
+    #[test]
+    fn format_ignore_handles_path_wildcards_question_mark_dir_exact_and_dedup() {
+        let dir = Dir::new("fmt-wild");
+        dir.write(
+            ".clang-format-ignore",
+            "vendor/\nsrc/gen_?.cpp\nsrc/a*b*c.cpp\ntrail*\n",
+        );
+        let tool = Tool {
+            name: CLANG_FORMAT.into(),
+            kind: CheckKind::Format,
+            command: CommandSpec::new(
+                "clang-format",
+                vec![Arg::Targets],
+                &dir.0,
+                Duration::from_secs(30),
+            ),
+        };
+
+        let out = specialize(
+            &dir.project(),
+            &tool,
+            &[
+                "".into(),
+                "vendor".into(),
+                "src/gen_1.cpp".into(),
+                "src/axbxxbc.cpp".into(),
+                "src/trail_me.cpp".into(),
+                "src/keep.cpp".into(),
+                "src/keep.cpp".into(),
+                "src/axbxxbd.cpp".into(),
+            ],
+        );
+
+        assert_eq!(out.len(), 2);
+        assert!(out[0].command.expand_args(&[])[3].ends_with("src/keep.cpp"));
+        assert!(out[1].command.expand_args(&[])[3].ends_with("src/axbxxbd.cpp"));
+    }
+
+    #[test]
+    fn specialize_tidy_and_clang_deduplicate_targets_and_skip_missing_db_or_unsafe_flags() {
+        let no_db = Dir::new("no-db");
+        let tidy = Tool {
+            name: CLANG_TIDY.into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new(
+                "clang-tidy",
+                vec![Arg::Targets],
+                &no_db.0,
+                Duration::from_secs(30),
+            ),
+        };
+        let clang = Tool {
+            name: CLANG.into(),
+            kind: CheckKind::Typecheck,
+            command: CommandSpec::new(
+                "clang++",
+                vec![Arg::Targets],
+                &no_db.0,
+                Duration::from_secs(30),
+            ),
+        };
+
+        assert!(specialize(&no_db.project(), &tidy, &["src/a.cpp".into()]).is_empty());
+        assert!(specialize(&no_db.project(), &clang, &["src/a.cpp".into()]).is_empty());
+
+        let dir = Dir::new("with-db");
+        let a = dir.write("src/a.cpp", "int a() { return 1; }\n");
+        let bad = dir.write("src/bad.cpp", "int b() { return 2; }\n");
+        dir.write("include/a.hpp", "int a();\n");
+        dir.write(
+            "build/compile_commands.json",
+            &serde_json::json!([
+                {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-std=c++20", a.to_string_lossy()]},
+                {"directory": dir.0.join("build").to_string_lossy(), "file": bad.to_string_lossy(), "arguments": ["clang++", "-fplugin=x.so", bad.to_string_lossy()]},
+            ])
+            .to_string(),
+        );
+        let tidy2 = Tool {
+            command: CommandSpec::new(
+                "clang-tidy",
+                vec![Arg::Targets],
+                &dir.0,
+                Duration::from_secs(30),
+            ),
+            ..tidy
+        };
+        let clang2 = Tool {
+            command: CommandSpec::new(
+                "clang++",
+                vec![Arg::Targets],
+                &dir.0,
+                Duration::from_secs(30),
+            ),
+            ..clang
+        };
+
+        let tidy_out = specialize(
+            &dir.project(),
+            &tidy2,
+            &[
+                "src/a.cpp".into(),
+                "src/a.cpp".into(),
+                "include/a.hpp".into(),
+                "src/bad.cpp".into(),
+            ],
+        );
+        let clang_out = specialize(
+            &dir.project(),
+            &clang2,
+            &[
+                "src/a.cpp".into(),
+                "include/a.hpp".into(),
+                "src/bad.cpp".into(),
+            ],
+        );
+
+        assert_eq!(tidy_out.len(), 2);
+        assert!(tidy_out[1].command.expand_args(&[])[2].starts_with("--header-filter="));
+        assert_eq!(clang_out.len(), 1);
     }
 }

@@ -37,21 +37,16 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
             continue;
         }
         expect_header_name = false;
-        let consumed = scan_directive_token(scanner, input, byte, expect_directive_name);
+        let is_include = scan_directive_token(scanner, input, byte);
         if expect_directive_name {
             expect_directive_name = false;
-            expect_header_name = consumed;
+            expect_header_name = is_include;
         }
         debug_assert!(scanner.rest().len() < input.len());
     }
 }
 
-fn scan_directive_token(
-    scanner: &mut Scanner<'_>,
-    input: &str,
-    byte: u8,
-    checking_name: bool,
-) -> bool {
+fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> bool {
     if let Some((end, closed)) = literals::scan_literal(input) {
         scanner.lexed.incomplete |= !closed;
         scanner.token(end, TokenClass::LITERAL);
@@ -66,7 +61,7 @@ fn scan_directive_token(
     if let n @ 1.. = word_len(input) {
         let word = &input[..n];
         scanner.token(n, word_class(Language::Cpp, word));
-        return checking_name && matches!(word, "include" | "include_next");
+        return matches!(word, "include" | "include_next");
     }
     let text = cpp_symbol(input);
     scanner.token(text.len(), symbol_class(text));

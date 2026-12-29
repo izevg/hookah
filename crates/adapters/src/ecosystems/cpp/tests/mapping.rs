@@ -267,4 +267,63 @@ mod tests {
 
         assert!(err.message().contains("max 16"));
     }
+
+    #[test]
+    fn mapping_helpers_handle_boundaries_dedup_unsafe_targets_and_expected_executable() {
+        let cfg = sample_cfg();
+        let proj = Project {
+            root: abs("/ws/proj"),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let disabled_cfg = CppConfig {
+            tests: None,
+            ..sample_cfg()
+        };
+        let exact_cap: Vec<CppTestMapping> = (0..MAX_BUILD_TARGETS)
+            .map(|i| CppTestMapping {
+                target: format!("unit_{i}"),
+                names: vec![format!("T.{i}")],
+                ..CppTestMapping::default()
+            })
+            .collect();
+        let exact_refs: Vec<&CppTestMapping> = exact_cap.iter().collect();
+        let dup_refs = [&cfg.test[0], &cfg.test[0]];
+        let unsafe_mapping = CppTestMapping {
+            target: "all".into(),
+            names: vec!["X".into()],
+            ..CppTestMapping::default()
+        };
+
+        assert!(is_test_file(
+            Path::new("__tests__/a.cpp"),
+            &CppConfig::default()
+        ));
+        assert!(
+            select_test_names(&proj, &[abs("/ws/proj/src/math.cpp")], &disabled_cfg).is_empty()
+        );
+        assert_eq!(
+            select_test_names(&proj, &[abs("/ws/proj/specs/math_spec.cpp")], &cfg),
+            vec!["Math.Adds", "Math.Subs"]
+        );
+        assert!(mappings_for_targets(&cfg, &[]).is_err());
+        assert_eq!(
+            mappings_for_targets(&cfg, &["Math.Adds".into(), "Math.Adds".into()])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            unique_build_targets(&exact_refs).unwrap().len(),
+            MAX_BUILD_TARGETS
+        );
+        assert_eq!(unique_build_targets(&dup_refs).unwrap(), vec!["math_unit"]);
+        assert!(unique_build_targets(&[]).is_err());
+        assert!(unique_build_targets(&[&unsafe_mapping]).is_err());
+        assert_eq!(
+            expected_executable(&cfg, "Math.Adds"),
+            Some(Path::new("build/math_unit"))
+        );
+        assert_eq!(expected_executable(&cfg, "Extra.Runs"), None);
+    }
 }

@@ -1632,30 +1632,29 @@ fn antigravity_stop_allows_and_warns_when_continuation_active_is_true() {
     assert!(err.contains("answers"));
 }
 
-#[test]
-fn antigravity_warns_and_allows_progress_when_feedback_storage_fails() {
-    let fixture = Fixture::new("antigravity-cache-error", CLEAN_LIB);
+fn invoke_antigravity(fixture: &Fixture, fields: serde_json::Value) -> Output {
+    let mut payload = serde_json::json!({
+        "conversationId": "cache-test", "workspacePaths": [fixture.root]
+    });
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    fixture.hookah(&["hook", "antigravity"], &payload.to_string())
+}
+
+fn setup_antigravity_broken_feedback_cache(tag: &str) -> Fixture {
+    let fixture = Fixture::new(tag, CLEAN_LIB);
     fixture.write(".hookah.toml", "[slop]\nmode = \"off\"\n");
-    let invoke = |fields: serde_json::Value| {
-        let mut payload = serde_json::json!({
-            "conversationId": "cache-test", "workspacePaths": [fixture.root]
-        });
-        payload
-            .as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        fixture.hookah(&["hook", "antigravity"], &payload.to_string())
-    };
     let edit = serde_json::json!({
         "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
     });
     let before = serde_json::json!({"invocationNum": 1});
     fixture.write("src/lib.rs", "pub fn answer() -> i32 {\n    43\n}\n");
-    assert_eq!(stdout(&invoke(edit.clone())).trim(), "{}");
-    assert_eq!(stdout(&invoke(before.clone())).trim(), "{}");
-
+    let _ = invoke_antigravity(&fixture, edit.clone());
+    let _ = invoke_antigravity(&fixture, before);
     fixture.write("src/lib.rs", "pub fn answer()->i32{43}\n");
-    assert_eq!(stdout(&invoke(edit.clone())).trim(), "{}");
+    let _ = invoke_antigravity(&fixture, edit);
     let cache_file = fs::read_dir(fixture.cache())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1671,25 +1670,52 @@ fn antigravity_warns_and_allows_progress_when_feedback_storage_fails() {
         .unwrap();
     fs::remove_file(&cache_file).unwrap();
     fs::create_dir(&cache_file).unwrap();
+    fixture
+}
 
+#[test]
+fn antigravity_edit_hook_warns_and_allows_when_feedback_storage_fails() {
+    let fixture = setup_antigravity_broken_feedback_cache("antigravity-cache-error-edit");
     fixture.write("src/lib.rs", "pub fn answer()->i32{44}\n");
-    let edit_result = invoke(edit);
+
+    let edit_result = invoke_antigravity(
+        &fixture,
+        serde_json::json!({
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}
+        }),
+    );
+
     assert!(edit_result.status.success());
     assert_eq!(stdout(&edit_result).trim(), "{}");
     assert!(stderr(&edit_result).contains("antigravity could not relay feedback"));
+}
 
-    let before_result = invoke(before);
+#[test]
+fn antigravity_before_hook_warns_and_allows_when_feedback_storage_fails() {
+    let fixture = setup_antigravity_broken_feedback_cache("antigravity-cache-error-before");
+
+    let before_result = invoke_antigravity(&fixture, serde_json::json!({"invocationNum": 1}));
+
     assert!(before_result.status.success());
     assert_eq!(stdout(&before_result).trim(), "{}");
     assert!(stderr(&before_result).contains("antigravity could not relay feedback"));
+}
 
+#[test]
+fn antigravity_idle_hook_warns_and_allows_when_feedback_storage_fails() {
+    let fixture = setup_antigravity_broken_feedback_cache("antigravity-cache-error-idle");
     fixture.write("src/lib.rs", FAILING_TEST_LIB);
-    let result = invoke(serde_json::json!({
-        "fullyIdle": true, "executionNum": 0, "terminationReason": "NO_TOOL_CALL"
-    }));
-    assert!(result.status.success());
-    assert_eq!(stdout(&result).trim(), r#"{"decision":"allow"}"#);
-    assert!(stderr(&result).contains("antigravity could not relay feedback"));
+
+    let idle_result = invoke_antigravity(
+        &fixture,
+        serde_json::json!({
+            "fullyIdle": true, "executionNum": 0, "terminationReason": "NO_TOOL_CALL"
+        }),
+    );
+
+    assert!(idle_result.status.success());
+    assert_eq!(stdout(&idle_result).trim(), r#"{"decision":"allow"}"#);
+    assert!(stderr(&idle_result).contains("antigravity could not relay feedback"));
 }
 
 #[test]

@@ -203,6 +203,33 @@ pub(super) fn prune_stem(
     now: SystemTime,
     max_age: Duration,
 ) {
+    prune_stem_inner(dir, stem, files, now, max_age, |_| {});
+}
+
+#[cfg(test)]
+pub(super) fn prune_stem_with_hook<F>(
+    dir: &Path,
+    stem: &str,
+    files: &StemFiles,
+    now: SystemTime,
+    max_age: Duration,
+    on_expired: F,
+) where
+    F: FnMut(&Path),
+{
+    prune_stem_inner(dir, stem, files, now, max_age, on_expired);
+}
+
+fn prune_stem_inner<F>(
+    dir: &Path,
+    stem: &str,
+    files: &StemFiles,
+    now: SystemTime,
+    max_age: Duration,
+    mut on_expired: F,
+) where
+    F: FnMut(&Path),
+{
     let lock_path = dir.join(format!("{stem}.lock"));
     let Some(_held) = (if files.data.is_empty() {
         try_lock_existing(&lock_path)
@@ -213,6 +240,7 @@ pub(super) fn prune_stem(
     };
     for path in &files.data {
         if is_expired_file(path, now, max_age) {
+            on_expired(path);
             let _ = fs::remove_file(path);
         }
     }

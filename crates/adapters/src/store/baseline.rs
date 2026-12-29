@@ -364,9 +364,6 @@ fn active_claim(dir: &Path, owner_root: &Path, session: &str) -> Option<Baseline
     }
 }
 
-/// Serializes claim replacement and publication. An expired or publication-failed claim keeps its
-/// original pre-edit epoch and manifest. Lock contention returns an error rather than pretending a
-/// record exists.
 fn begin_in(
     dir: &Path,
     root: &Path,
@@ -376,37 +373,35 @@ fn begin_in(
 ) -> Result<bool, PortError> {
     let claim_time = SystemTime::now();
     let owner_root = canonical_root(root);
+    let capture = pre_edit.then(|| (claim_time, hookah_slop::directory_identity(&owner_root)));
     let Some(_lock) = lock(dir, session, attempts)? else {
         return Err(PortError::new("baseline lock is busy"));
     };
     let now = SystemTime::now();
     prune_in(dir, now, MAX_AGE, Some(session));
     let Some((pre_edit_ns, pre_edit_manifest)) =
-        next_pre_edit_payload(dir, &owner_root, session, now, claim_time, pre_edit)
+        next_pre_edit_payload(dir, &owner_root, session, now, capture)
     else {
         return Ok(false);
     };
     let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let generation = format!("{}-{}", std::process::id(), elapsed.as_nanos());
     let claim = StoredClaim {
         root: owner_root,
         session: session.into(),
-        generation,
+        generation: format!("{}-{}", std::process::id(), elapsed.as_nanos()),
         pre_edit_ns,
         pre_edit_manifest,
     };
+    let record = Record::InProgress {
+        v: CURRENT_VERSION,
+        claim: Some(claim),
+    };
+    write_record(dir, session, &record)?;
     clear_failure_markers(dir, session);
-    write_record(
-        dir,
-        session,
-        &Record::InProgress {
-            v: CURRENT_VERSION,
-            claim: Some(claim),
-        },
-    )?;
     Ok(true)
 }
 
+type PreEditAnchor = (SystemTime, Option<hookah_slop::DirectoryIdentity>);
 type PreEditPayload = (
     Option<u64>,
     Option<std::collections::BTreeMap<String, record::StoredFileDigest>>,
@@ -417,13 +412,12 @@ fn next_pre_edit_payload(
     owner_root: &Path,
     session: &str,
     now: SystemTime,
-    claim_time: SystemTime,
-    pre_edit: bool,
+    capture: Option<PreEditAnchor>,
 ) -> Option<PreEditPayload> {
     match read_record(&dir.join(file_name(session))) {
         Some(ReadRecord::Current(record, modified)) => {
             if !record.owns(owner_root, session) {
-                return Some(capture_pre_edit(owner_root, claim_time, pre_edit));
+                return Some(capture_pre_edit(owner_root, capture));
             }
             let Record::InProgress {
                 claim: Some(claim), ..
@@ -442,19 +436,20 @@ fn next_pre_edit_payload(
             (expired || failed).then_some((claim.pre_edit_ns, claim.pre_edit_manifest))
         }
         Some(ReadRecord::Schema) => None,
-        None => Some(capture_pre_edit(owner_root, claim_time, pre_edit)),
+        None => Some(capture_pre_edit(owner_root, capture)),
     }
 }
 
-fn capture_pre_edit(root: &Path, claim_time: SystemTime, pre_edit: bool) -> PreEditPayload {
-    if !pre_edit {
+fn capture_pre_edit(root: &Path, capture: Option<PreEditAnchor>) -> PreEditPayload {
+    let Some((at, root_identity)) = capture else {
         return (None, None);
-    }
-    let timestamp = claim_time
+    };
+    let timestamp = at
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
-    let manifest =
-        hookah_slop::capture_pre_edit_manifest_at(root, claim_time).map(|m| encode_manifest(&m));
+    let manifest = root_identity
+        .and_then(|id| hookah_slop::capture_pre_edit_manifest_with_identity(root, at, id))
+        .map(|m| encode_manifest(&m));
     (timestamp, manifest)
 }

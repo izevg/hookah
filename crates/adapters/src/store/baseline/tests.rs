@@ -5,7 +5,7 @@ use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::slop::{FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
 use hookah_domain::toolchain::CheckKind;
 
-use super::io::{collect_stems, prune_stem, write_failure_marker};
+use super::io::{collect_stems, prune_stem, prune_stem_with_hook, write_failure_marker};
 use super::record::{failed_name, file_name, file_stem, lock_name};
 use super::*;
 
@@ -89,6 +89,33 @@ fn publish_claimed(store: &FileBaselineStore, root: &Path, session: &str, baseli
     store
         .publish(root, session, Some(&claim), &Ok(baseline.clone()))
         .unwrap();
+}
+
+fn attempt_takeover(
+    store: &FileBaselineStore,
+    root: &Path,
+    session: &str,
+) -> Result<bool, PortError> {
+    let started = store.begin(root, session)?;
+    let claim = store.claim(root, session)?;
+    store.publish(root, session, claim.as_ref(), &Ok(sample()))?;
+    Ok(started)
+}
+
+fn setup_stale_takeover(
+    store: &FileBaselineStore,
+    dir: &Path,
+    session: &str,
+) -> (BaselineClaim, bool, BaselineClaim) {
+    store.begin(root(), session).unwrap();
+    let old_claim = store.claim(root(), session).unwrap().unwrap();
+    age(
+        &dir.join(file_name(session)),
+        STALE_AFTER + Duration::from_secs(60),
+    );
+    let took_over = store.begin(root(), session).unwrap();
+    let new_claim = store.claim(root(), session).unwrap().unwrap();
+    (old_claim, took_over, new_claim)
 }
 
 fn saved_record_json(store: &FileBaselineStore, dir: &Path, session: &str) -> serde_json::Value {
@@ -358,14 +385,7 @@ fn ready_record_copied_across_roots_or_missing_owner_is_rejected_as_absent() {
 fn stale_generation_cannot_publish_over_newer_claim() {
     let t = Temp::new("stale-pub");
     let store = FileBaselineStore::in_dir(&t.0);
-    store.begin(root(), "s1").unwrap();
-    let old_claim = store.claim(root(), "s1").unwrap().unwrap();
-    age(
-        &t.0.join(file_name("s1")),
-        STALE_AFTER + Duration::from_secs(60),
-    );
-    assert!(store.begin(root(), "s1").unwrap());
-    let new_claim = store.claim(root(), "s1").unwrap().unwrap();
+    let (old_claim, took_over, new_claim) = setup_stale_takeover(&store, &t.0, "s1");
 
     let stale_err = store
         .publish(root(), "s1", Some(&old_claim), &Ok(sample()))
@@ -374,6 +394,7 @@ fn stale_generation_cannot_publish_over_newer_claim() {
         .publish(root(), "s1", Some(&new_claim), &Ok(sample()))
         .unwrap();
 
+    assert!(took_over);
     assert_eq!(stale_err.message(), "baseline claim is no longer current");
     assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
 }
@@ -433,13 +454,7 @@ fn publication_contention_records_durable_failure_and_recovers_on_retry() {
 fn stale_worker_busy_marker_cannot_poison_newer_generation() {
     let t = Temp::new("stale-busy-marker");
     let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
-    store.begin(root(), "s1").unwrap();
-    let old_claim = store.claim(root(), "s1").unwrap().unwrap();
-    age(
-        &t.0.join(file_name("s1")),
-        STALE_AFTER + Duration::from_secs(60),
-    );
-    assert!(store.begin(root(), "s1").unwrap());
+    let (old_claim, took_over, _) = setup_stale_takeover(&store, &t.0, "s1");
     let held = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -452,6 +467,7 @@ fn stale_worker_busy_marker_cannot_poison_newer_generation() {
     drop(held);
     let state = store.state(root(), "s1");
 
+    assert!(took_over);
     assert!(stale_result.is_err());
     assert!(stale_result.unwrap_err().message().contains("busy"));
     assert_eq!(state, BaselineState::InProgress);
@@ -461,14 +477,7 @@ fn stale_worker_busy_marker_cannot_poison_newer_generation() {
 fn expired_worker_busy_marker_never_erases_newer_workers_failure_marker() {
     let t = Temp::new("gen-isolated-markers");
     let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
-    store.begin(root(), "s1").unwrap();
-    let claim_a = store.claim(root(), "s1").unwrap().unwrap();
-    age(
-        &t.0.join(file_name("s1")),
-        STALE_AFTER + Duration::from_secs(60),
-    );
-    assert!(store.begin(root(), "s1").unwrap());
-    let claim_b = store.claim(root(), "s1").unwrap().unwrap();
+    let (claim_a, started_b, claim_b) = setup_stale_takeover(&store, &t.0, "s1");
     let held = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -484,6 +493,7 @@ fn expired_worker_busy_marker_never_erases_newer_workers_failure_marker() {
     drop(held);
     let reclaimed = store.begin(root(), "s1").unwrap();
 
+    assert!(started_b);
     assert!(pub_b.is_err());
     assert!(pub_a.is_err());
     assert_eq!(
@@ -495,6 +505,44 @@ fn expired_worker_busy_marker_never_erases_newer_workers_failure_marker() {
         BaselineState::Failed("baseline publication is busy".into())
     );
     assert!(reclaimed);
+}
+
+#[test]
+fn failed_takeover_preserves_failure_marker_and_recovers_on_retry() {
+    let t = Temp::new("failed-takeover-marker");
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+    store.begin(root(), "s1").unwrap();
+    let claim_a = store.claim(root(), "s1").unwrap().unwrap();
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("s1")))
+        .unwrap();
+    held.try_lock().unwrap();
+    let _ = store.publish(root(), "s1", Some(&claim_a), &Ok(sample()));
+    drop(held);
+    let tmp_blocker =
+        t.0.join(format!("{}.{}.tmp", file_name("s1"), std::process::id()));
+    fs::create_dir(&tmp_blocker).unwrap();
+
+    let failed_takeover = store.begin(root(), "s1");
+    let state_after_failed_takeover = store.state(root(), "s1");
+    fs::remove_dir(&tmp_blocker).unwrap();
+    let retried = store.begin(root(), "s1").unwrap();
+    let claim_b = store.claim(root(), "s1").unwrap().unwrap();
+    store
+        .publish(root(), "s1", Some(&claim_b), &Ok(sample()))
+        .unwrap();
+    let state_after_retry = store.state(root(), "s1");
+
+    assert!(failed_takeover.is_err());
+    assert_eq!(
+        state_after_failed_takeover,
+        BaselineState::Failed("baseline publication is busy".into())
+    );
+    assert!(retried);
+    assert_eq!(state_after_retry, BaselineState::Ready(sample()));
 }
 
 #[test]
@@ -537,6 +585,39 @@ fn pruning_unlinks_released_aged_lock_without_live_record() {
 }
 
 #[test]
+fn pruning_holds_session_lock_before_checking_record_expiry() {
+    let t = Temp::new("prune-lock-order");
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(1);
+    store.begin(root(), "s1").unwrap();
+    age(
+        &t.0.join(file_name("s1")),
+        MAX_AGE + Duration::from_secs(24 * 3600),
+    );
+    let stems = collect_stems(&t.0, Some("other"));
+    let stem = file_stem("s1");
+    let mut takeover_results = Vec::new();
+
+    prune_stem_with_hook(
+        &t.0,
+        &stem,
+        &stems[&stem],
+        SystemTime::now(),
+        MAX_AGE,
+        |_| {
+            takeover_results.push(attempt_takeover(&store, root(), "s1"));
+        },
+    );
+    let state_after = store.state(root(), "s1");
+
+    assert_eq!(takeover_results.len(), 1);
+    assert_eq!(
+        takeover_results[0].as_ref().unwrap_err().message(),
+        "baseline lock is busy"
+    );
+    assert_eq!(state_after, BaselineState::Absent);
+}
+
+#[test]
 fn pruning_does_not_delete_aged_record_replaced_by_fresh_ready_record() {
     let t = Temp::new("prune-concurrent-replace-record");
     let store = FileBaselineStore::in_dir(&t.0);
@@ -548,16 +629,12 @@ fn pruning_does_not_delete_aged_record_replaced_by_fresh_ready_record() {
     let stems = collect_stems(&t.0, Some("other"));
     let stem = file_stem("s1");
 
-    // Concurrent takeover replaces the aged InProgress record with a fresh Ready record.
-    assert!(store.begin(root(), "s1").unwrap());
-    let claim = store.claim(root(), "s1").unwrap().unwrap();
-    store
-        .publish(root(), "s1", Some(&claim), &Ok(sample()))
-        .unwrap();
-
+    let replaced = attempt_takeover(&store, root(), "s1").unwrap();
     prune_stem(&t.0, &stem, &stems[&stem], SystemTime::now(), MAX_AGE);
+    let state_after = store.state(root(), "s1");
 
-    assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
+    assert!(replaced);
+    assert_eq!(state_after, BaselineState::Ready(sample()));
 }
 
 #[test]

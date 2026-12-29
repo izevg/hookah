@@ -1,12 +1,20 @@
 //! Round 2 regression tests covering R2-B1, R2-B2, R2-M1, R2-M2, R2-M4, and R2-M5.
 
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io::Write;
 use std::path::Path;
 use std::process::Output;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use hookah_adapters::store::baseline::FileBaselineStore;
 use serde_json::{Value, json};
 
 use super::{NodeProject, js_cc, json_out, stderr};
@@ -182,6 +190,161 @@ fn run_lock_wait_edit_scenario() -> (Output, CaptureRaceOutcomes) {
     (hook_out, gate_capture_outcomes(&project, "src/calc.js"))
 }
 
+#[cfg(unix)]
+fn spawn_nested_hookah(
+    cwd: &Path,
+    cache: &Path,
+    args: &[&str],
+    stdin: &str,
+) -> std::process::Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("HOOKAH_CACHE_DIR", cache)
+        .env("HOOKAH_CONFIG", cache.join("no-user-config.toml"))
+        .env("HOOKAH_BASELINE_FOREGROUND", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn hookah");
+    if !stdin.is_empty() {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+    }
+    child
+}
+
+#[cfg(unix)]
+fn run_nested_hookah(cwd: &Path, cache: &Path, args: &[&str], stdin: &str) -> Output {
+    spawn_nested_hookah(cwd, cache, args, stdin)
+        .wait_with_output()
+        .expect("wait hookah")
+}
+
+#[cfg(unix)]
+fn setup_nested_parent_swap_repo() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "slop-v2-r4-b1-parent-swap-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let cache = base.join("cache");
+    let current = repo.join("apps/current/backend");
+    let staged = repo.join("apps/.staged/backend");
+    fs::create_dir_all(current.join("src")).unwrap();
+    fs::create_dir_all(staged.join("src")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    for (dir, cc) in [(&current, 20usize), (&staged, 1usize)] {
+        fs::write(dir.join("package.json"), "{}\n").unwrap();
+        fs::write(dir.join(".hookah.toml"), "[slop]\nmode = \"block\"\n").unwrap();
+        fs::write(dir.join("src/calc.js"), js_cc("calc", cc)).unwrap();
+    }
+    let git_init = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .expect("git init");
+    assert!(git_init.success());
+    std::thread::sleep(Duration::from_millis(20));
+    (base, repo, cache)
+}
+
+#[cfg(unix)]
+fn gate_nested_outcomes(current: &Path, cache: &Path) -> CaptureRaceOutcomes {
+    let gate = |session: &str| {
+        run_nested_hookah(
+            current,
+            cache,
+            &[
+                "slop",
+                "--json",
+                "--fail-on-regression",
+                "--session",
+                session,
+            ],
+            "",
+        )
+    };
+    fs::write(current.join("src/calc.js"), js_cc("calc", 14)).unwrap();
+    let active_14 = gate("active");
+    let control_14 = gate("control");
+    fs::write(current.join("src/calc.js"), js_cc("calc", 21)).unwrap();
+    let control_21 = gate("control");
+    CaptureRaceOutcomes {
+        active_14,
+        control_14,
+        control_21,
+    }
+}
+
+#[cfg(unix)]
+fn run_parent_dir_swap_lock_wait_scenario() -> (Output, CaptureRaceOutcomes) {
+    let (base, repo, cache) = setup_nested_parent_swap_repo();
+    let current = repo.join("apps/current/backend");
+    let control_payload = session_start_payload(&current, "control");
+    require_ok(
+        &run_nested_hookah(&current, &cache, &["hook", "claude"], &control_payload),
+        "control",
+    );
+    let baselines_dir = fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("baselines"))
+        .find(|dir| dir.is_dir())
+        .expect("baselines dir");
+    let lock_path = baselines_dir.join(FileBaselineStore::lock_file_name("active"));
+    let record_path = baselines_dir.join(FileBaselineStore::record_file_name("active"));
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let active_payload = session_start_payload(&current, "active");
+    let mut child = spawn_nested_hookah(&current, &cache, &["hook", "claude"], &active_payload);
+    std::thread::sleep(Duration::from_millis(65));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "hook exited before lock was released"
+    );
+    assert!(
+        !record_path.exists(),
+        "active record appeared before parent directory swap"
+    );
+    fs::rename(repo.join("apps/current"), repo.join("apps/.old")).unwrap();
+    fs::rename(repo.join("apps/.staged"), repo.join("apps/current")).unwrap();
+    drop(held);
+
+    let hook_out = child.wait_with_output().unwrap();
+    require_ok(&hook_out, "active hook");
+    assert!(
+        record_path.is_file(),
+        "active baseline record was not published after lock release"
+    );
+    let outcomes = gate_nested_outcomes(&current, &cache);
+    let _ = fs::remove_dir_all(&base);
+    (hook_out, outcomes)
+}
+
 fn setup_case_distinct_project() -> NodeProject {
     let project = NodeProject::new("r2-b2-case");
     project.write("src.js", &js_cc("calc", 20));
@@ -315,6 +478,15 @@ fn r3_b1_directory_swap_during_capture_abstains_instead_of_false_blocking() {
 #[test]
 fn r3_b1_edit_during_lock_wait_retry_abstains_instead_of_false_blocking() {
     let (hook_out, outcomes) = run_lock_wait_edit_scenario();
+
+    assert!(!stderr(&hook_out).contains("busy"), "{}", stderr(&hook_out));
+    assert_race_abstained_and_control_stored_cc20(&outcomes);
+}
+
+#[cfg(unix)]
+#[test]
+fn r4_b1_parent_directory_swap_during_lock_wait_abstains_instead_of_false_blocking() {
+    let (hook_out, outcomes) = run_parent_dir_swap_lock_wait_scenario();
 
     assert!(!stderr(&hook_out).contains("busy"), "{}", stderr(&hook_out));
     assert_race_abstained_and_control_stored_cc20(&outcomes);

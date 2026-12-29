@@ -311,10 +311,12 @@ malformed_t3_config_tests!(
 );
 
 #[test]
-fn ui_t3_needs_a_fixed_port_and_server_rejects_a_busy_port_or_missing_root() {
+fn ui_t3_commands_require_a_fixed_port() {
     let fixture = Fixture::new();
+
     let print_zero = fixture.run(&["--print-t3-json", "--port", "0"]);
     let install_zero = fixture.run(&["--install-t3", "--port", "0"]);
+
     assert_eq!(print_zero.status.code(), Some(1));
     assert!(
         String::from_utf8(print_zero.stderr)
@@ -327,16 +329,30 @@ fn ui_t3_needs_a_fixed_port_and_server_rejects_a_busy_port_or_missing_root() {
             .unwrap()
             .contains("fixed port")
     );
+}
+
+#[test]
+fn ui_server_rejects_a_busy_port() {
+    let fixture = Fixture::new();
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
+
     let output = fixture.run(&["--port", &port]);
+
     assert_eq!(output.status.code(), Some(1));
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
             .contains(&format!("cannot bind 127.0.0.1:{port}"))
     );
+}
+
+#[test]
+fn ui_install_t3_rejects_a_missing_root() {
+    let fixture = Fixture::new();
+
     let output = fixture.run(&["--root", "absent", "--install-t3"]);
+
     assert_eq!(output.status.code(), Some(1));
     assert!(
         String::from_utf8(output.stderr)
@@ -383,8 +399,12 @@ fn ui_serves_assets_and_refuses_bad_requests() {
 fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
     let fixture = Fixture::new();
     let server = fixture.serve();
-    let overview = || server.json("GET", "/api/overview", "", "", "200 OK");
-    let data = overview();
+
+    let data = server.json("GET", "/api/overview", "", "", "200 OK");
+    let rows = server.json("GET", "/api/worktrees", "", "", "200 OK");
+    let started = server.json("POST", "/api/check", CSRF, "{}", "202 Accepted");
+    let completed = wait_for_ui_check(&server, Duration::from_secs(3)).expect("check completed");
+
     assert_eq!(data["name"], "project");
     assert!(data["root"].as_str().unwrap().ends_with("/project"));
     assert_json_null(&data, "branch");
@@ -408,16 +428,12 @@ fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
         serde_json::from_str::<Value>(data["t3_snippet"].as_str().unwrap()).unwrap(),
         snippet(server.port)
     );
-    let rows = server.json("GET", "/api/worktrees", "", "", "200 OK");
     assert_eq!(
         rows,
         json!([{"path":data["root"], "name":"project", "branch":null,
         "current":true,"overall":null,"problems":0,"at_ms":null,"changed_files":0,"diff_slop":null,"running":false}])
     );
-
-    let started = server.json("POST", "/api/check", CSRF, "{}", "202 Accepted");
     assert_eq!(started, json!({"started":true}));
-    let completed = wait_for_ui_check(&server, Duration::from_secs(3)).expect("check completed");
     let check = &completed["check"];
     assert_eq!(check["running"], false);
     assert!(check["last_output"].as_str().unwrap().contains("skipped"));

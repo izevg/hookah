@@ -87,7 +87,9 @@ macro_rules! unclosed_php_cases {
     ($(($name:ident, $source:expr)),* $(,)?) => {$(
         #[test]
         fn $name() {
-            assert!(lex($source).incomplete, "{}", $source);
+            let result = lex($source);
+
+            assert!(result.incomplete, "{}", $source);
         }
     )*};
 }
@@ -112,12 +114,10 @@ macro_rules! quoted_php_cases {
         #[test]
         fn $name() {
             let delimiter = $input.as_bytes()[0];
-            assert_eq!(
-                quoted($input, delimiter),
-                ($expected.len(), true),
-                "{}",
-                $input
-            );
+
+            let actual = quoted($input, delimiter);
+
+            assert_eq!(actual, ($expected.len(), true), "{}", $input);
         }
     )*};
 }
@@ -192,7 +192,9 @@ macro_rules! php_word_class_cases {
     ($(($name:ident, $word:expr, $is_ident:expr)),* $(,)?) => {$(
         #[test]
         fn $name() {
-            assert_eq!(word_class($word) == TokenClass::IDENT, $is_ident);
+            let actual = word_class($word);
+
+            assert_eq!(actual == TokenClass::IDENT, $is_ident);
         }
     )*};
 }

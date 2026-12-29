@@ -98,6 +98,16 @@ fn ctime_as_system_time(secs: i64, nsec: i64) -> Option<SystemTime> {
     }
 }
 
+/// Opaque filesystem identity for a project root directory, bound before acquiring a session lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryIdentity(EntryStamp);
+
+/// Captures the current directory identity of `root`, returning `None` if `root` is not a readable
+/// directory.
+pub fn directory_identity(root: &Path) -> Option<DirectoryIdentity> {
+    EntryStamp::dir(&dir_metadata(root, Path::new(""))?).map(DirectoryIdentity)
+}
+
 /// Captures exact pre-edit byte lengths and SHA-256 digests for all eligible non-UI files under
 /// `root` as of `SystemTime::now()`.
 pub fn capture_pre_edit_manifest(root: &Path) -> Option<PreEditManifest> {
@@ -112,22 +122,44 @@ pub fn capture_pre_edit_manifest_at(
     root: &Path,
     claim_time: SystemTime,
 ) -> Option<PreEditManifest> {
-    capture_with_limits(root, claim_time, MAX_MANIFEST_FILES, MAX_MANIFEST_BYTES)
+    let root_identity = directory_identity(root)?;
+    capture_pre_edit_manifest_with_identity(root, claim_time, root_identity)
+}
+
+/// Captures exact pre-edit byte lengths and SHA-256 digests for all eligible non-UI files under
+/// `root`, additionally verifying that `root` retains the exact `root_identity` observed before
+/// waiting for the session lock, both before and after capture.
+pub fn capture_pre_edit_manifest_with_identity(
+    root: &Path,
+    claim_time: SystemTime,
+    root_identity: DirectoryIdentity,
+) -> Option<PreEditManifest> {
+    capture_with_limits(
+        root,
+        claim_time,
+        root_identity,
+        MAX_MANIFEST_FILES,
+        MAX_MANIFEST_BYTES,
+    )
 }
 
 fn capture_with_limits(
     root: &Path,
     claim_time: SystemTime,
+    expected_root: DirectoryIdentity,
     max_files: usize,
     max_bytes: u64,
 ) -> Option<PreEditManifest> {
+    if !expected_root.0.not_after(claim_time) {
+        return None;
+    }
     let root_stamp = EntryStamp::dir(&dir_metadata(root, Path::new(""))?)?;
-    if !root_stamp.not_after(claim_time) {
+    if root_stamp != expected_root.0 || !root_stamp.not_after(claim_time) {
         return None;
     }
     let config = SlopConfig::default();
     let discovery = discover_bounded(root, &config, max_files).ok()??;
-    let dir_stamps = stamp_directories(root, &discovery.dirs, root_stamp, claim_time)?;
+    let dir_stamps = stamp_directories(root, &discovery.dirs, expected_root.0, claim_time)?;
     let mut files = BTreeMap::new();
     let mut stamps = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -144,6 +176,10 @@ fn capture_with_limits(
         stamps.insert(entry.path, stamp);
     }
     verify_capture_window(root, &config, claim_time, max_files, &dir_stamps, &stamps)?;
+    let final_root = EntryStamp::dir(&dir_metadata(root, Path::new(""))?)?;
+    if final_root != expected_root.0 || !final_root.not_after(claim_time) {
+        return None;
+    }
     Some(PreEditManifest { files })
 }
 
@@ -439,10 +475,13 @@ mod tests {
         fs::write(dir.0.join("a.js"), "const a = 1;\n").unwrap();
         fs::write(dir.0.join("b.js"), "const b = 2;\n").unwrap();
         fs::write(dir.0.join("c.js"), "const c = 3;\n").unwrap();
+        let root_identity = directory_identity(&dir.0).unwrap();
         let claim_time = SystemTime::now();
 
-        let rejected = capture_with_limits(&dir.0, claim_time, 2, MAX_MANIFEST_BYTES);
-        let accepted = capture_with_limits(&dir.0, claim_time, 3, MAX_MANIFEST_BYTES);
+        let rejected =
+            capture_with_limits(&dir.0, claim_time, root_identity, 2, MAX_MANIFEST_BYTES);
+        let accepted =
+            capture_with_limits(&dir.0, claim_time, root_identity, 3, MAX_MANIFEST_BYTES);
 
         assert_eq!(rejected, None);
         assert_eq!(accepted.map(|m| m.files.len()), Some(3));
@@ -463,12 +502,53 @@ mod tests {
             "export function calc() { return 1; }\n",
         )
         .unwrap();
-        let claim_time = SystemTime::now() - Duration::from_secs(1);
+        let staged_file_stamp =
+            EntryStamp::file(&fs::symlink_metadata(dir.0.join(".staged/calc.js")).unwrap())
+                .unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let claim_time = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
         fs::rename(dir.0.join("src"), dir.0.join(".old")).unwrap();
         fs::rename(dir.0.join(".staged"), dir.0.join("src")).unwrap();
 
         let manifest = capture_pre_edit_manifest_at(&dir.0, claim_time);
 
+        assert!(staged_file_stamp.not_after(claim_time));
+        assert_eq!(manifest, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_directory_swap_after_root_identity_capture_omits_manifest() {
+        let dir = TempDir::new("parent-dir-swap");
+        let current = dir.0.join("apps/current/backend");
+        let staged = dir.0.join("apps/.staged/backend");
+        fs::create_dir_all(current.join("src")).unwrap();
+        fs::create_dir_all(staged.join("src")).unwrap();
+        fs::write(
+            current.join("src/calc.js"),
+            "export function calc() { return 20; }\n",
+        )
+        .unwrap();
+        fs::write(
+            staged.join("src/calc.js"),
+            "export function calc() { return 1; }\n",
+        )
+        .unwrap();
+        let staged_root_stamp = EntryStamp::dir(&fs::metadata(&staged).unwrap()).unwrap();
+        let staged_file_stamp =
+            EntryStamp::file(&fs::symlink_metadata(staged.join("src/calc.js")).unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let root_identity = directory_identity(&current).unwrap();
+        let claim_time = SystemTime::now();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::rename(dir.0.join("apps/current"), dir.0.join("apps/.old")).unwrap();
+        fs::rename(dir.0.join("apps/.staged"), dir.0.join("apps/current")).unwrap();
+
+        let manifest = capture_pre_edit_manifest_with_identity(&current, claim_time, root_identity);
+
+        assert!(staged_root_stamp.not_after(claim_time));
+        assert!(staged_file_stamp.not_after(claim_time));
         assert_eq!(manifest, None);
     }
 }

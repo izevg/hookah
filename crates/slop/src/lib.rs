@@ -21,7 +21,10 @@ use hookah_domain::slop::{
     AnalysisState, FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode,
 };
 
-pub use analyze::manifest::{capture_pre_edit_manifest, capture_pre_edit_manifest_at};
+pub use analyze::manifest::{
+    DirectoryIdentity, capture_pre_edit_manifest, capture_pre_edit_manifest_at,
+    capture_pre_edit_manifest_with_identity, directory_identity,
+};
 #[doc(hidden)]
 pub use clones::probe as budget_probe;
 use evidence::{Language, SlopEvidence};

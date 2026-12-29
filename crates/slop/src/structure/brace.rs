@@ -379,27 +379,46 @@ fn unbraced_line_continues(
     if language == Language::Java || continues_after_close(tokens, pairs, close, language) {
         return true;
     }
-    if is_restricted_break(tokens, end, language) {
+    let after_member_access = is_member_property(tokens, close, language);
+    if is_restricted_break(prev, after_member_access) {
         return false;
     }
     let next = tokens[end];
     (!prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)))
         || (!next.literal() && is_infix_continuation(next.text))
-        || postfix_line_continues(prev, next, language)
+        || postfix_line_continues(prev, next, after_member_access, language)
 }
 
-fn postfix_line_continues(prev: Token<'_>, next: Token<'_>, language: Language) -> bool {
-    let callee =
-        prev.ident() || prev.literal() || matches!(prev.text, ")" | "]" | "this" | "super");
+fn is_member_property(tokens: &[Token<'_>], index: usize, language: Language) -> bool {
+    index.checked_sub(1).is_some_and(|prior| {
+        member_access(tokens[prior].text, language)
+            || (language == Language::Node
+                && tokens[prior].is("#")
+                && prior
+                    .checked_sub(1)
+                    .is_some_and(|before| member_access(tokens[before].text, language)))
+    })
+}
+
+fn postfix_line_continues(
+    prev: Token<'_>,
+    next: Token<'_>,
+    after_member_access: bool,
+    language: Language,
+) -> bool {
+    let callee = prev.ident()
+        || prev.literal()
+        || (after_member_access && word(&prev))
+        || matches!(prev.text, ")" | "]" | "this" | "super");
     let opener = (!next.literal() && matches!(next.text, "(" | "["))
         || (language == Language::Node && next.literal() && next.text.starts_with('`'));
     callee && opener
 }
 
-fn is_restricted_break(tokens: &[Token<'_>], end: usize, language: Language) -> bool {
-    let prev = tokens[end - 1];
-    let member = end >= 2 && member_access(tokens[end - 2].text, language);
-    !prev.literal() && !member && matches!(prev.text, "return" | "throw" | "break" | "continue")
+fn is_restricted_break(prev: Token<'_>, after_member_access: bool) -> bool {
+    !prev.literal()
+        && !after_member_access
+        && matches!(prev.text, "return" | "throw" | "break" | "continue")
 }
 
 fn continues_after_close(
@@ -1671,6 +1690,42 @@ mod tests {
     fn unbraced_js_tagged_template_continuation_preserves_depth_across_newline() {
         let inline = js_decision_load("return check`y` && flag;");
         let wrapped = js_decision_load("return check\n`y` && flag;");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_call_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.get(ready && flag);");
+        let wrapped = js_decision_load("return arr.get\n(ready && flag);");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_subscript_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.default[ready && flag];");
+        let wrapped = js_decision_load("return arr.default\n[ready && flag];");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_optional_keyword_member_call_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr?.default(ready && flag);");
+        let wrapped = js_decision_load("return arr?.default\n(ready && flag);");
+
+        assert_eq!(inline, (5, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_keyword_member_tagged_template_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr.default`y` && flag;");
+        let wrapped = js_decision_load("return arr.default\n`y` && flag;");
 
         assert_eq!(inline, (3, 0, 1));
         assert_eq!(wrapped, inline);

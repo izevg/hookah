@@ -32,11 +32,13 @@ state spaces with abstract scanner steps, budget charges, and atomic publication
 without a corpus size bound.
 
 The Rust implementation has a separate obligation to match these specifications. Rust unit
-and integration tests cover scanner identities and token and line fidelity, malformed input,
-resource accounting, schema and disk compatibility, and asynchronous baseline publication.
-Mutation testing checks the tests' sensitivity to implementation changes. Cold-start
-benchmarks and live runs check latency. The formal results do not establish those runtime
-properties.
+and integration tests cover scanner identities and token and line fidelity, unified source
+and test role classification across phases, malformed input, bounded interval allocation and
+prefix retention under bucket caps, schema disjointness and session ownership, claim-bound
+pre-edit content-digest coherence, asynchronous baseline publication, and live producer-to-editor
+wire compatibility (including nullable `max_cc` and `language` fields). Mutation testing checks
+the tests' sensitivity to implementation changes. Cold-start benchmarks and live runs check
+latency. The formal results do not establish those runtime properties.
 
 ## Reproduce locally
 

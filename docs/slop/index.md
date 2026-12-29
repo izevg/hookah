@@ -12,9 +12,9 @@ incomplete test evidence can still mark the report partial.
 
 | Family | `extensive` fields | `context` fields |
 | --- | --- | --- |
-| `structural` | `cc_excess`, `nesting_excess`, `arity_excess`, `function_sloc_excess`, `file_sloc_excess`, `over_limit_entities`, `decision_load` | `functions`, `files`, `sloc`, `cc_p50`, `cc_p90`, `cc_max`, `over_limit_fraction`, `excess_per_ksloc` |
-| `duplication` | `duplicated_lines`, `duplicated_tokens`, `exact_lines`, `parameterized_lines`, `clone_groups` | `eligible_lines`, `eligible_tokens`, `duplicated_fraction`, `clone_search_truncated` |
-| `review` | `review_sites`, `handlers`, `placeholders`, `suppressions`, `comment_spans` | `sloc`, `sites_per_ksloc`, `advisory_comments` |
+| `structural` | `cc_excess`, `nesting_excess`, `arity_excess`, `function_sloc_excess`, `file_sloc_excess`, `over_limit_entities`, `decision_load`, `decision_events` | `functions`, `files`, `sloc`, `cc_p50`, `cc_p90`, `cc_max`, `over_limit_fraction`, `excess_per_ksloc`, `metrics` (`cc`, `nesting`, `arity`, `function_sloc`, `file_sloc` populations), `decision_histogram` |
+| `duplication` | `duplicated_lines`, `duplicated_tokens`, `exact_lines`, `exact_tokens`, `parameterized_lines`, `parameterized_tokens`, `clone_groups` | `eligible_lines`, `eligible_tokens`, `duplicated_fraction`, `clone_search_truncated` |
+| `review` | `review_sites`, `handlers`, `placeholders`, `suppressions`, `comment_spans`, `suppression_affected_lines` | `sloc`, `sites_per_ksloc`, `advisory_comments`, `sites` (`handlers`, `placeholders`, `suppressions`, `comment_spans`, `comment_regions`, `omitted`) |
 
 Extensive measurements are absolute counts or loads. Only per-entity structural excess feeds
 the native regression gate. Decision load, duplication, and review counts are for inspection.
@@ -46,22 +46,31 @@ The same audit with `--json` emits one object. Its `families` array is shown bel
 
 ```json
 [
-  {"family":"structural","status":"complete","reasons":[],"extensive":{"cc_excess":0,"nesting_excess":0,"arity_excess":0,"function_sloc_excess":0,"file_sloc_excess":0,"over_limit_entities":0,"decision_load":0},"context":{"functions":1,"files":1,"sloc":3,"cc_p50":1,"cc_p90":1,"cc_max":1,"over_limit_fraction":0.0,"excess_per_ksloc":0.0},"summary":"0 excess across 0 entities"},
-  {"family":"duplication","status":"complete","reasons":[],"extensive":{"duplicated_lines":0,"duplicated_tokens":0,"exact_lines":0,"parameterized_lines":0,"clone_groups":0},"context":{"eligible_lines":3,"eligible_tokens":22,"duplicated_fraction":0.0,"clone_search_truncated":false},"summary":"0 duplicated lines in 0 clone groups"},
-  {"family":"review","status":"complete","reasons":[],"extensive":{"review_sites":0,"handlers":0,"placeholders":0,"suppressions":0,"comment_spans":0},"context":{"sloc":3,"sites_per_ksloc":0.0,"advisory_comments":0},"summary":"0 review sites"}
+  {"family":"structural","status":"complete","reasons":[],"extensive":{"cc_excess":0,"nesting_excess":0,"arity_excess":0,"function_sloc_excess":0,"file_sloc_excess":0,"over_limit_entities":0,"decision_load":0,"decision_events":0},"context":{"functions":1,"files":1,"sloc":3,"cc_p50":1,"cc_p90":1,"cc_max":1,"over_limit_fraction":0.0,"excess_per_ksloc":0.0,"metrics":{"cc":{"excess":0,"over_limit":0,"n":1,"p50":1,"p90":1,"max":1},"nesting":{"excess":0,"over_limit":0,"n":1,"p50":0,"p90":0,"max":0},"arity":{"excess":0,"over_limit":0,"n":1,"p50":0,"p90":0,"max":0},"function_sloc":{"excess":0,"over_limit":0,"n":1,"p50":3,"p90":3,"max":3},"file_sloc":{"excess":0,"over_limit":0,"n":1,"p50":3,"p90":3,"max":3}},"decision_histogram":[]},"summary":"0 excess across 0 entities"},
+  {"family":"duplication","status":"complete","reasons":[],"extensive":{"duplicated_lines":0,"duplicated_tokens":0,"exact_lines":0,"exact_tokens":0,"parameterized_lines":0,"parameterized_tokens":0,"clone_groups":0},"context":{"eligible_lines":3,"eligible_tokens":22,"duplicated_fraction":0.0,"clone_search_truncated":false},"summary":"0 duplicated lines in 0 clone groups"},
+  {"family":"review","status":"complete","reasons":[],"extensive":{"review_sites":0,"handlers":0,"placeholders":0,"suppressions":0,"comment_spans":0,"suppression_affected_lines":0},"context":{"sloc":3,"sites_per_ksloc":0.0,"advisory_comments":0,"sites":{"handlers":[],"placeholders":[],"suppressions":[],"comment_spans":[],"comment_regions":[],"omitted":0}},"summary":"0 review sites"}
 ]
 ```
 
 | Top-level JSON field | Meaning |
 | --- | --- |
-| `v`, `schema_version`, `analyzer_version`, `rule_version` | Report envelope, evidence schema, analyzer (`0.9.0`), and rule versions |
+| `v`, `schema_version`, `analyzer_version`, `rule_version` | Report envelope (`2`), evidence schema (`2.0.0-evidence`), analyzer (`0.9.0`), and rule (`2.0.0`) versions |
 | `root`, `scope`, `changed_only` | Canonical audit root, scope (`project`, `changed`, or `path`), and whether `--changed` was used |
-| `partial`, `reasons` | Incomplete evidence flag and deduplicated explanation strings |
-| `summary` | `structural_excess`, `over_limit_entities`, `duplicated_lines`, `review_sites`, `findings_count`, and `partial` |
-| `families` | The three family entries in structural, duplication, review order |
-| `files` | Rows with `path`, `is_test`, `language`, `status`, `sloc`, `max_cc`, `decision_load`, `structural_excess`, `duplicated_lines`, `review_sites`, and `findings` |
-| `findings` | Capped array of formatted finding lines |
+| `selection` | Selection metadata: `mode`, `selected_paths`, `peer_universe` (`"local"` or `"project"`), `total_files`, and `displayed_files` |
+| `partial`, `reasons` | Incomplete evidence flag (across families, test files, and clone buckets) and deduplicated sorted explanation strings |
+| `summary` | Role-separated `SlopSummary`: top-level `structural_excess`, `over_limit_entities`, `duplicated_lines`, `review_sites`, `findings_count` (mirroring `production`), plus `total_findings`, `measured_production_files`, `measured_test_files`, `production` and `test` role objects (`files`, `measured_files`, and the five counters), and `partial` |
+| `buckets` | Per-`(role, language)` clone buckets with `role`, `language`, `status` (`complete`, `disabled`, `incomplete_peer`, `truncated`), `clone_search_truncated`, `truncation_reason`, `peers`, `unavailable_peers`, and `eligible_*`, `exact_*`, `parameterized_*`, `union_*` token and line counts |
+| `families` | The three family entries in structural, duplication, review order; review `sites` caps each category at 256 items and reports any omitted count in `sites.omitted` |
+| `files` | Rows with `path`, `is_test`, `language` (`string \| null`, `null` for unsupported files), `status`, `sloc`, `max_cc` (`number \| null`, `null` when a file has zero functions), `decision_load`, `structural_excess`, `duplicated_lines`, `review_sites`, and `findings` |
+| `total_findings`, `findings_truncated`, `findings` | Uncapped finding count across both roles, whether display output was truncated by `--report-limit`, and the capped array of formatted finding lines (ending in `"+N more"` when truncated) |
 | `external` | Optional reports with `engine`, `status`, `health_score`, `findings_count`, `findings`, and `detail` |
+
+In `files`, `max_cc` is `null` for files with zero functions (such as empty or type-only files), and
+`language` is `null` for unsupported files. Consumers render missing values as `N/A`.
+For role-separated status display, a scope is clean only when `partial` is false,
+`measured_production_files > 0`, all production counters are zero, and `total_findings == 0`.
+Test-only scopes and unmeasured scopes are labeled separately rather than reported as clean
+production evidence.
 
 ### Native scanner observations
 
@@ -110,9 +119,12 @@ periodic pairs from group construction.
 Searches are isolated by language and source or test role. The engine processes source buckets
 first and orders each bucket deterministically. Token and match-work limits share a project
 budget. Candidate pairs, extension steps, and accounted memory have both bucket and project
-limits, and posting lists are capped. Truncation sets `clone_search_truncated` on the affected
-evidence and supplies a reason. Coverage already computed before display truncation can still
-be reported.
+limits, and posting lists are capped. Truncation records `status: "truncated"`,
+`clone_search_truncated: true`, and `truncation_reason` on the affected entry in `buckets`
+(for both production and test buckets), sets `clone_search_truncated` on the production
+duplication family when a production bucket truncates, and marks the report `partial`.
+Qualifying pairs already verified before a bucket hits a budget cap are retained as partial
+coverage rather than discarded.
 
 ## Standalone regression gating
 
@@ -132,13 +144,27 @@ At a CC limit of 10, with other metrics unchanged or within limits:
 Repeated and anonymous function names yield an `Ambiguous` diagnostic for the file. The affected
 keys abstain and other comparable keys and file size can still be checked.
 
-Hook comparison precedence is `Off` (silent), then baseline availability (`Absent`,
-`InProgress`, or `Failed`), then `Schema`, `Scope`, `Policy`, and evidence checks
-(`Partial` before `Ambiguous`), then comparison of eligible entities. The baseline store
-rejects an incompatible envelope or snapshot as `Schema`. The domain also checks snapshot
-schema and rule versions, production scope, and the rules and thresholds used to capture it.
-Failed comparisons are visible and leave the affected evidence out of the structural verdict.
-An expired in-progress claim appears as `Failed` in the Rust store.
+Hook comparison precedence distinguishes global checks from per-file checks:
+
+1. `Off` (silent) and baseline availability (`Absent`, `InProgress`, or `Failed`).
+2. `Schema` (envelope version, snapshot schema and rule version, and snapshot set disjointness)
+   and global `Scope` (project population scope).
+3. Per-file role `Scope`: any currently production file recorded under `test_files` in the
+   baseline reports a per-file `Scope` diagnostic before `Policy` is checked, so a policy
+   change does not mask a role-scope mismatch while independent valid files remain eligible.
+4. Global `Policy` (rules and thresholds fingerprint) and population completeness (`Partial`
+   when pre-edit coherence or manifest verification failed).
+5. Per-file evidence checks (`Partial` before `Ambiguous`), then per-entity excess comparison
+   for eligible entities.
+
+Baseline records bind ownership to the canonical project root and exact session ID, keeping
+hashed fallback filenames separate from literal session IDs. At session start, Hookah captures
+a claim-bound pre-edit content manifest (file membership, lengths, and SHA-256 digests) and
+verifies analyzed bytes against it during baseline computation; an absent pre-edit claim or
+unverifiable epoch produces an incomplete snapshot (`Partial`) instead of comparing against
+post-edit code. Failed or incomparable comparisons are visible and leave the affected evidence
+out of the structural verdict. An expired in-progress claim appears as `Failed` in the Rust
+store.
 
 In hooks, verified structural regressions are advisory in `warn` mode and can block in
 `block` mode or under strict policy. Finding waivers can suppress them. Native duplication
@@ -172,12 +198,12 @@ and overrides.
 | Option | Behavior |
 | --- | --- |
 | `--root DIR` | Audit root, defaulting to the current directory |
-| `PATHS...` | Existing paths within the root. One file uses local analysis. Directories or multiple paths select rows and findings from a project scan, so clones may refer to peers outside the selection. |
-| `--changed` | Report Git-changed files under the root, including staged, unstaged, and untracked files. Conflicts with explicit paths. |
+| `PATHS...` | Existing paths within the root. One file uses local analysis (`selection.peer_universe = "local"`). Directories or multiple paths select rows and findings from a project scan (`selection.peer_universe = "project"`), so clones may refer to peers outside the selection. |
+| `--changed` | Report Git-changed files under the root, including staged, unstaged, and untracked files (`selection.peer_universe = "project"`). Conflicts with explicit paths. |
 | `--json` | Emit a versioned report object on stdout |
 | `--fail-on-regression` | Exit 1 for unwaived, verified structural regressions against the selected session baseline |
 | `--session SESSION` | Select the project session baseline. Requires `--fail-on-regression`. With no session or no baseline, the comparison reports `Absent`. Explicit paths use a different population scope from a project baseline. |
-| `--top N` | Cap file rows. Defaults to 10 in text and unlimited in JSON. Rows sort by descending sum of structural excess, duplicate lines, and review sites, then descending findings and SLOC, then path. |
+| `--top N` | Cap file rows (`selection.displayed_files`, while `selection.total_files` keeps the full count). Defaults to 10 in text and unlimited in JSON. Rows sort lexicographically by descending `(structural_excess, duplicated_lines, review_sites, findings, sloc)`, then ascending `path`, presenting individual units without any composite sum. |
 | `--include-tests` | Include test rows in text. Text also shows them if all selected files are tests. JSON includes them regardless of this flag. |
 | `--report-limit N` | Cap finding lines per report, default 20 |
 

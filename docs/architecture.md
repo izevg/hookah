@@ -195,10 +195,12 @@ a `Status` (phase, `Standing` of `Pass`/`Degraded`/`Fail`, problem count, the fi
 the `StatusStore` port, keyed by project root; the `FileStatusStore` adapter keeps one
 `status.json` per project in the cache directory and stamps it with the time. The domain owns the
 rules: a status is derived from a `Verdict`, and the worst of several standings is their maximum.
-A failing store never changes a verdict. A stop run that measures native sloppiness also
-records a `SlopSummary` in `Status.slop`. It contains structural excess, over-limit entity
-count, duplicated lines, review sites, finding count, and a partial flag. The status envelope
-stays at `v: 1` and discards legacy score data when loading older records.
+A failing store never changes a verdict. A stop run that measures native sloppiness also records a role-separated `SlopSummary` in
+`Status.slop`. It contains top-level production mirror counters (`structural_excess`,
+`over_limit_entities`, `duplicated_lines`, `review_sites`, `findings_count`), uncapped
+`total_findings`, `measured_production_files`, `measured_test_files`, dedicated `production`
+and `test` role summaries, and a `partial` flag. The status envelope stays at `v: 1` and
+discards legacy score data when loading older records.
 
 - **Latest run wins.** The record is replaced on every run, so it is not a history. A stop-phase
   run in a project with no changed files records a `Pass`: a fixed problem stops showing once the
@@ -267,13 +269,25 @@ make a tool cover the whole project (`ToolchainDetector::baseline_targets`): the
 tools such as eslint, biome, and ruff; none for tools whose command is already project-wide
 (clippy, `tsc`, mypy, import-linter); `src` for dependency-cruiser when the package has one.
 
-When native sloppiness analysis is enabled, `ComputeBaseline` stores discrete advisory
-fingerprints and a v2 `SlopSnapshot`. The snapshot records schema and rule versions, production
-scope, a rules and thresholds fingerprint, file SLOC by path, and CC, nesting, SLOC, and parameter
-count by unique `(file, name)`. It records ambiguous keys and incomplete files separately.
-`FileBaselineStore` rejects legacy envelopes, incompatible snapshot schemas, and records with
-duplicate entity keys. The domain verifies snapshot compatibility before comparing excess for
-each eligible entity.
+When native sloppiness analysis is enabled, session start captures a claim-bound pre-edit
+content manifest (eligible file membership, byte lengths, and SHA-256 digests, bounded by file
+and byte limits) on the baseline claim. During `ComputeBaseline`, native analysis verifies that
+the discovered file set and the actual bytes read match that manifest, then stores discrete
+advisory fingerprints and a v2 `SlopSnapshot`. The nominal snapshot records schema and rule
+versions, production scope, a rules and thresholds fingerprint, file SLOC by path, and CC,
+nesting, SLOC, and parameter count by unique `(file, name)`, with ambiguous keys, incomplete
+files, and test files tracked in disjoint sets.
+
+If a baseline runs without a pre-edit claim (such as a lazy first-edit claim), if pre-edit
+manifest capture could not complete within bounds, or if file membership or content changed
+before analysis finished, `ComputeBaseline` records an incomplete snapshot
+(`population_complete = false`) so structural regression gating visibly abstains (`Partial`)
+rather than comparing against post-edit bytes. `FileBaselineStore` isolates hashed fallback
+filenames from literal session IDs, verifies `(root, session)` ownership on `InProgress`,
+`Ready`, and `Failed` records, and rejects legacy envelopes, incompatible snapshot schemas,
+duplicate entity keys, or contradictory measured/incomplete/test sets as `Schema`. The domain
+checks global envelope compatibility, per-file role scope, policy, and completeness before
+comparing excess for each eligible entity.
 
 Spawning: on Unix the child leads its own process group and its three standard streams are the null
 device, so a harness waiting for the hook's pipes never waits for it. On Windows the same code

@@ -105,8 +105,8 @@ test('the status bar shows the focused worktree', async () => {
   const last = updates[updates.length - 1]
   assert.equal(last.text, 'hookah: 2 problems')
   assert.equal(last.tone, 'danger')
-  assert.match(String(last.tooltip), /^\* feat: 2 prob, diff 1f 18 debt/)
-  assert.match(String(last.tooltip), /other: unchecked, diff 1f 18 debt/)
+  assert.match(String(last.tooltip), /^\* feat: 2 prob, diff 1f 18 excess/)
+  assert.match(String(last.tooltip), /other: unchecked, diff 1f 18 excess/)
   assert.equal(String(last.tooltip).includes('far:'), false)
   assert.ok(String(last.tooltip).length <= 256)
   assert.deepEqual(worker.refusals, [])
@@ -334,8 +334,8 @@ test('a panel check that cannot launch exposes its error alongside the saved res
 test('the status command reports local worktrees across projects', async () => {
   const { worker } = await setupWorker()
   const text = String(await worker.command('hookah.status'))
-  assert.match(text, /^\* feat \(feat\): 2 problems, diff 1f, 18 debt\n  a\.rs:1: x/)
-  assert.match(text, /other \(main\): Unchecked, diff 1f, 18 debt/)
+  assert.match(text, /^\* feat \(feat\): 2 problems, diff 1f, 18 excess\n  a\.rs:1: x/)
+  assert.match(text, /other \(main\): Unchecked, diff 1f, 18 excess/)
   assert.equal(text.includes('far ('), false)
   await worker.deactivate()
 })

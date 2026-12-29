@@ -14,8 +14,9 @@ test('focused SSH worktree loads status, slop, siblings, SSH badge, and real sta
   assert.deepEqual(answer.worktrees.map((w) => [w.workspaceId, w.hostLabel, w.overall, w.problems]),
     [['rem-1', 'SSH: strana-immers', 'fail', 2], ['rem-2', 'SSH: strana-immers', 'pass', 0]])
   assert.deepEqual([lastBar?.text, lastBar?.tone], ['hookah: 2 problems', 'danger'])
-  assert.match(String(lastBar?.tooltip), /diff 1f 14 debt/)
+  assert.match(String(lastBar?.tooltip), /diff 1f 14 excess/)
   assert.equal(String(lastBar?.tooltip).includes('/100'), false)
+  assert.equal(String(lastBar?.tooltip).includes('debt'), false)
 })
 
 test('an older SSH binary keeps its labeled v1 index in the status tooltip and command', async () => {

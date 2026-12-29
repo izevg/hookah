@@ -14,16 +14,34 @@ export type TestContext = {
 
 export type SlopFileStub = {
   path: string
-  language: string
+  language: string | null
   status: string
   sloc: number
-  max_cc: number
+  max_cc: number | null
   decision_load: number
   structural_excess: number
   duplicated_lines: number
   review_sites: number
   findings: number
   is_test: boolean
+}
+
+export type BucketStub = {
+  role: 'production' | 'test'
+  language: string
+  status: 'complete' | 'disabled' | 'incomplete_peer' | 'truncated'
+  clone_search_truncated: boolean
+  truncation_reason: string | null
+  peers: string[]
+  unavailable_peers: number[]
+  eligible_tokens: number
+  eligible_lines: number
+  exact_tokens: number
+  exact_lines: number
+  parameterized_tokens: number
+  parameterized_lines: number
+  union_tokens: number
+  union_lines: number
 }
 
 export type WorktreeStub = {
@@ -89,62 +107,119 @@ export function slopFile(path: string, structuralExcess: number, extra: Partial<
   }
 }
 
-export function slopDocument(root: string, debt: number, {
-  files = [slopFile('src/app.rs', debt)], changedOnly = false, partial = false, findings = [],
-  findingsCount = findings.length, reasons = partial ? ['Clone search budget exhausted'] : []
+function roleSummaryStub(rows: SlopFileStub[], findingsOverride?: number) {
+  const measured = rows.filter((row) => row.status === 'complete')
+  const findingsCount = findingsOverride ?? rows.reduce((sum, row) => sum + row.findings, 0)
+  return {
+    files: rows.length,
+    measured_files: measured.length,
+    structural_excess: rows.reduce((sum, row) => sum + row.structural_excess, 0),
+    over_limit_entities: rows.filter((row) => row.structural_excess > 0).length,
+    duplicated_lines: rows.reduce((sum, row) => sum + row.duplicated_lines, 0),
+    review_sites: rows.reduce((sum, row) => sum + row.review_sites, 0),
+    findings_count: findingsCount
+  }
+}
+
+function emptyMetric(excess = 0, overLimit = 0, n = 0) {
+  return { excess, over_limit: overLimit, n, p50: null, p90: null, max: null }
+}
+
+export function slopDocument(root: string, structuralExcess: number, {
+  files = [slopFile('src/app.rs', structuralExcess)], changedOnly = false, partial = false, findings = [],
+  findingsCount, totalFindings, findingsTruncated, scope, peerUniverse = 'project', selectedPaths = [],
+  buckets = [], reasons = partial ? ['Clone search budget exhausted'] : []
 }: {
   files?: SlopFileStub[]
   changedOnly?: boolean
   partial?: boolean
   findings?: string[]
   findingsCount?: number
+  totalFindings?: number
+  findingsTruncated?: boolean
+  scope?: 'project' | 'changed' | 'path'
+  peerUniverse?: 'project' | 'local'
+  selectedPaths?: string[]
+  buckets?: BucketStub[]
   reasons?: string[]
 } = {}) {
-  const structuralExcess = files.reduce((sum, row) => sum + row.structural_excess, 0)
-  const overLimit = files.filter((row) => row.structural_excess > 0).length
-  const duplicatedLines = files.reduce((sum, row) => sum + row.duplicated_lines, 0)
-  const reviewSites = files.reduce((sum, row) => sum + row.review_sites, 0)
-  const sloc = files.reduce((sum, row) => sum + row.sloc, 0)
-  const complete = files.length === 0 ? 'empty' : 'complete'
+  const prodRows = files.filter((row) => !row.is_test)
+  const testRows = files.filter((row) => row.is_test)
+  const production = roleSummaryStub(prodRows, findingsCount)
+  const test = roleSummaryStub(testRows)
+  const total = totalFindings ?? (production.findings_count + test.findings_count)
+  const sloc = prodRows.reduce((sum, row) => sum + row.sloc, 0)
+  const complete = prodRows.length === 0 ? 'empty' : 'complete'
+  const mode = scope ?? (changedOnly ? 'changed' : 'project')
   return {
     v: 2, schema_version: '2.0.0-evidence', analyzer_version: '0.9.0', rule_version: '2.0.0',
-    root, scope: changedOnly ? 'changed' : 'project', changed_only: changedOnly, partial, reasons, files, findings,
-    summary: {
-      structural_excess: structuralExcess, over_limit_entities: overLimit, duplicated_lines: duplicatedLines,
-      review_sites: reviewSites, findings_count: findingsCount, partial
+    root, scope: mode, changed_only: changedOnly,
+    selection: {
+      mode, selected_paths: selectedPaths, peer_universe: peerUniverse,
+      total_files: files.length, displayed_files: files.length
     },
+    partial, reasons,
+    summary: {
+      structural_excess: production.structural_excess, over_limit_entities: production.over_limit_entities,
+      duplicated_lines: production.duplicated_lines, review_sites: production.review_sites,
+      findings_count: production.findings_count, total_findings: total,
+      measured_production_files: production.measured_files, measured_test_files: test.measured_files,
+      production, test, partial
+    },
+    buckets,
     families: [
       {
         family: 'structural', status: complete, reasons: [],
         extensive: {
-          cc_excess: structuralExcess, nesting_excess: 0, arity_excess: 0, function_sloc_excess: 0,
-          file_sloc_excess: 0, over_limit_entities: overLimit, decision_load: files.length * 4
+          cc_excess: production.structural_excess, nesting_excess: 0, arity_excess: 0, function_sloc_excess: 0,
+          file_sloc_excess: 0, over_limit_entities: production.over_limit_entities,
+          decision_load: prodRows.length * 4, decision_events: prodRows.length * 2
         },
         context: {
-          functions: files.length, files: files.length, sloc, cc_p50: null, cc_p90: null, cc_max: null,
-          over_limit_fraction: null, excess_per_ksloc: null
+          functions: prodRows.length, files: prodRows.length, sloc, cc_p50: null, cc_p90: null, cc_max: null,
+          over_limit_fraction: null, excess_per_ksloc: null,
+          metrics: {
+            cc: emptyMetric(production.structural_excess, production.over_limit_entities, prodRows.length),
+            nesting: emptyMetric(0, 0, prodRows.length),
+            arity: emptyMetric(0, 0, prodRows.length),
+            function_sloc: emptyMetric(0, 0, prodRows.length),
+            file_sloc: emptyMetric(0, 0, prodRows.length)
+          },
+          decision_histogram: []
         },
-        summary: `${structuralExcess} excess across ${overLimit} entities`
+        summary: `${production.structural_excess} excess across ${production.over_limit_entities} entities`
       },
       {
         family: 'duplication', status: partial ? 'incomplete' : complete, reasons,
         extensive: {
-          duplicated_lines: duplicatedLines, duplicated_tokens: duplicatedLines * 4, exact_lines: duplicatedLines,
-          parameterized_lines: 0, clone_groups: Number(duplicatedLines > 0)
+          duplicated_lines: production.duplicated_lines, duplicated_tokens: production.duplicated_lines * 4,
+          exact_lines: production.duplicated_lines, exact_tokens: production.duplicated_lines * 4,
+          parameterized_lines: 0, parameterized_tokens: 0, clone_groups: Number(production.duplicated_lines > 0)
         },
         context: {
-          eligible_lines: sloc, eligible_tokens: sloc * 4, duplicated_fraction: sloc === 0 ? null : duplicatedLines / sloc,
+          eligible_lines: sloc, eligible_tokens: sloc * 4,
+          duplicated_fraction: sloc === 0 ? null : production.duplicated_lines / sloc,
           clone_search_truncated: partial
         },
-        summary: `${duplicatedLines} duplicated lines`
+        summary: `${production.duplicated_lines} duplicated lines`
       },
       {
         family: 'review', status: complete, reasons: [],
-        extensive: { review_sites: reviewSites, handlers: reviewSites, placeholders: 0, suppressions: 0, comment_spans: 0 },
-        context: { sloc, sites_per_ksloc: sloc === 0 ? null : reviewSites * 1000 / sloc, advisory_comments: 0 },
-        summary: `${reviewSites} review sites`
+        extensive: {
+          review_sites: production.review_sites, handlers: production.review_sites, placeholders: 0,
+          suppressions: 0, comment_spans: 0, suppression_affected_lines: 0
+        },
+        context: {
+          sloc, sites_per_ksloc: sloc === 0 ? null : production.review_sites * 1000 / sloc, advisory_comments: 0,
+          sites: { handlers: [], placeholders: [], suppressions: [], comment_spans: [], comment_regions: [], omitted: 0 }
+        },
+        summary: `${production.review_sites} review sites`
       }
-    ]
+    ],
+    files,
+    total_findings: total,
+    findings_truncated: findingsTruncated ?? (total > findings.length),
+    findings
   }
 }
 

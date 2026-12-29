@@ -377,6 +377,10 @@ list and the `minimal`, `default`, and `strict` profiles.
 If a config layer still contains `slop.thresholds.max_index_delta`, Hookah ignores that
 setting and keeps the rest of the layer. The warning, prefixed by the config source, reads
 `slop.thresholds.max_index_delta was retired with the composite score in v2 and is ignored`.
+The retired CLI flag `--max-score` exits 2 with the corresponding diagnostic. Native `hookah slop
+--json` reports use Evidence Vector v2 with role-separated summaries, per-bucket clone status,
+lexicographic row ordering, and nullable `max_cc` and `language` file fields; see
+[Evidence Vector v2](slop/index.md#evidence-vector-v2).
 
 Use `[project.slop]` in a matching `[[project]]` user-config section for directory-specific
 settings. The nested `[project.slop.thresholds]` and `[project.slop.rules]` also work there.

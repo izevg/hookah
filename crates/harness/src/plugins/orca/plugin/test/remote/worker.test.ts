@@ -242,7 +242,7 @@ test('host discovery failure surfaces discovery error in hookah.list and hookah.
 
   assert.match(String(list.unsupportedWorkspace?.reason), /Could not query Orca hosts: daemon offline/)
   assert.match(report, /^\* main \(main\): Status unavailable \(Could not query Orca hosts: daemon offline\)/m)
-  assert.match(report, /^local-app \(main\): Passed, diff 1f, 2 debt/m)
+  assert.match(report, /^local-app \(main\): Passed, diff 1f, 2 excess/m)
   await worker.deactivate()
 })
 
@@ -343,7 +343,7 @@ test('hookah.status reports healthy local worktree even when remote SSH probe fa
   const report = String(await worker.command('hookah.status'))
 
   assert.match(report, /^\* main \(main\): Status unavailable \(cannot reach SSH host strana-immers: Connection timed out/m)
-  assert.match(report, /^local-app \(main\): Passed, diff 1f, 2 debt/m)
+  assert.match(report, /^local-app \(main\): Passed, diff 1f, 2 excess/m)
   await worker.deactivate()
 })
 

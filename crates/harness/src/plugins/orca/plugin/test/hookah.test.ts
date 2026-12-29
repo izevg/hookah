@@ -127,28 +127,33 @@ test('reads v2 compact summary, family evidence, reasons and capped findings', (
 
   assert.equal(report.schemaVersion, '2.0.0-evidence')
   assert.deepEqual(report.summary, {
-    structuralExcess: 27, overLimitEntities: 1, duplicatedLines: 12, reviewSites: 3, findingsCount: 5, partial: true
+    structuralExcess: 27, overLimitEntities: 1, duplicatedLines: 12, reviewSites: 3, findingsCount: 5,
+    totalFindings: 5, measuredProductionFiles: 1, measuredTestFiles: 0,
+    production: { files: 1, measuredFiles: 1, structuralExcess: 27, overLimitEntities: 1, duplicatedLines: 12, reviewSites: 3, findingsCount: 5 },
+    test: { files: 0, measuredFiles: 0, structuralExcess: 0, overLimitEntities: 0, duplicatedLines: 0, reviewSites: 0, findingsCount: 0 },
+    partial: true
   })
   assert.deepEqual(report.families, SLOP.families)
   assert.deepEqual(report.reasons, ['Clone search budget exhausted'])
-  assert.deepEqual([report.filesCount, report.findingsCount, report.findings, report.partial], [1, 5, SLOP.findings, true])
+  assert.deepEqual([report.filesCount, report.totalFindings, report.findingsTruncated, report.findings, report.partial], [1, 5, true, SLOP.findings, true])
   assert.deepEqual(report.topFiles[0], {
     path: 'src/a.rs', language: 'rust', status: 'complete', sloc: 30, maxCc: 4, decisionLoad: 4, isTest: false,
     structuralExcess: 27, duplicatedLines: 12, reviewSites: 3, findings: 5
   })
 })
 
-test('reads a clean changed-only report with empty evidence families', () => {
+test('reads an empty changed-only report with empty evidence families', () => {
   const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { changedOnly: true, files: [] }))))
 
   assert.deepEqual(report.topFiles, [])
   assert.equal(report.filesCount, 0)
   assert.equal(report.partial, false)
   assert.equal(report.summary.findingsCount, 0)
+  assert.equal(report.totalFindings, 0)
   assert.deepEqual(report.families.map((family) => family.status), ['empty', 'empty', 'empty'])
 })
 
-test('v2 hotspots prefer production, then order by debt, findings, source lines and path', () => {
+test('v2 hotspots prefer production and sort lexicographically by excess, dup, review, findings, sloc, path', () => {
   const files = [
     slopFile('tests/large.rs', 99, { is_test: true }),
     slopFile('low.rs', 1),
@@ -156,16 +161,16 @@ test('v2 hotspots prefer production, then order by debt, findings, source lines 
     slopFile('z-long.rs', 5, { sloc: 40 }),
     slopFile('a-long.rs', 5, { sloc: 40 }),
     slopFile('notes.rs', 5, { sloc: 15, findings: 1 }),
-    slopFile('debt.rs', 1, { duplicated_lines: 3, review_sites: 2 })
+    slopFile('dup-heavy.rs', 1, { duplicated_lines: 30, review_sites: 20 })
   ]
   const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files }))))
 
   assert.equal(report.filesCount, 7)
-  assert.deepEqual(report.topFiles.map((file) => file.path), ['debt.rs', 'notes.rs', 'a-long.rs', 'z-long.rs', 'short.rs'])
+  assert.deepEqual(report.topFiles.map((file) => file.path), ['notes.rs', 'a-long.rs', 'z-long.rs', 'short.rs', 'dup-heavy.rs'])
 })
 
 for (const [kind, hotspot] of [
-  ['debt', slopFile('tests/debt.rs', 12, { is_test: true })],
+  ['excess', slopFile('tests/hot.rs', 12, { is_test: true })],
   ['findings', slopFile('tests/notes.rs', 0, { is_test: true, findings: 1 })]
 ] as const) {
   test(`v2 keeps test hotspots with ${kind} when production files are clean`, () => {
@@ -178,7 +183,7 @@ for (const [kind, hotspot] of [
 }
 
 test('reads evidence scoped to a path', () => {
-  const document = { ...SLOP, scope: 'path' }
+  const document = { ...SLOP, scope: 'path', selection: { ...SLOP.selection, mode: 'path' } }
 
   const report = parseSlop(JSON.stringify(document))
 
@@ -194,9 +199,21 @@ test('reads legacy v1 as display data even if v2 counters are also present', () 
 })
 
 function diff(filesCount: number, structuralExcess: number, findingsCount = 0, partial = false): SlopDisplay {
+  const production = {
+    files: filesCount, measuredFiles: filesCount, structuralExcess, overLimitEntities: Number(structuralExcess > 0),
+    duplicatedLines: 0, reviewSites: 0, findingsCount
+  }
+  const test = {
+    files: 0, measuredFiles: 0, structuralExcess: 0, overLimitEntities: 0,
+    duplicatedLines: 0, reviewSites: 0, findingsCount: 0
+  }
   return {
     legacy: false, filesCount, partial,
-    summary: { structuralExcess, overLimitEntities: 0, duplicatedLines: 0, reviewSites: 0, findingsCount, partial }
+    summary: {
+      structuralExcess, overLimitEntities: production.overLimitEntities, duplicatedLines: 0, reviewSites: 0,
+      findingsCount, totalFindings: findingsCount, measuredProductionFiles: filesCount, measuredTestFiles: 0,
+      production, test, partial
+    }
   }
 }
 
@@ -213,12 +230,12 @@ test('tooltip orders focused, failing and dirty worktrees and summarizes clean w
   const dirty = worktree('feat-ui', { diff: diff(2, 8) })
   const clean = worktree('main')
   assert.equal(formatStatusTooltip([dirty, clean, fail, focus]),
-    '* hookah: ok, diff 3f 18 debt\nfeat-auth: 2 prob, diff 4f 35 debt\nfeat-ui: ok, diff 2f 8 debt\n+1 clean')
+    '* hookah: ok, diff 3f 18 excess\nfeat-auth: 2 prob, diff 4f 35 excess\nfeat-ui: ok, diff 2f 8 excess\n+1 clean')
   assert.equal(formatStatusTooltip([clean, worktree('other'), focus]),
-    '* hookah: ok, diff 3f 18 debt\n2 other worktrees clean')
+    '* hookah: ok, diff 3f 18 excess\n2 other worktrees clean')
 })
 
-test('tooltip ranks failures ahead of debt and uses project and name to break ties', () => {
+test('tooltip ranks failures ahead of excess and uses project and name to break ties', () => {
   const focus = worktree('hookah', { focused: true })
   const fail = worktree('fail', { overall: 'fail', problems: 1 })
   const dirty = { diff: diff(3, 90) }
@@ -236,15 +253,16 @@ test('tooltip ranks failures ahead of debt and uses project and name to break ti
   assert.match(tooltip, /legacy-z: ok, diff 2f 99\/100 \(v1\)/)
 })
 
-test('tooltip keeps partial and findings-only reports visible with zero debt', () => {
+test('tooltip keeps partial and findings-only reports visible with individual units', () => {
   const tooltip = formatStatusTooltip([
     worktree('clean', { focused: true }), worktree('partial', { diff: diff(0, 0, 0, true) }),
     worktree('finding', { diff: diff(1, 0, 1) })
   ])
 
   assert.match(tooltip, /finding: ok, diff 1f 1 finding/)
-  assert.match(tooltip, /partial: ok, diff 0f 0 debt \(partial\)/)
+  assert.match(tooltip, /partial: ok, diff 0f partial/)
   assert.equal(tooltip.includes('/100'), false)
+  assert.equal(tooltip.includes('debt'), false)
 })
 
 test('a short tooltip keeps the legacy label attached to the score', () => {
@@ -261,7 +279,7 @@ test('tooltip fits long worktree names and error messages in the host limit', ()
   const many = Array.from({ length: 20 }, (_, i) => worktree(i + long, { diff: diff(1, i) }))
   const tooltip = formatStatusTooltip([...many, worktree('focused', { focused: true })], 1000)
   assert.ok(tooltip.length <= 256)
-  assert.match(tooltip, /^\* focused: ok, clean/)
+  assert.match(tooltip, /^\* focused: ok, no changes/)
   assert.match(tooltip, /\+20 more$/)
   assert.ok(formatStatusTooltip([worktree(long, { focused: true })]).length <= 256)
   assert.equal(truncateTooltip('some error text', 10), 'some er...')
@@ -270,7 +288,7 @@ test('tooltip fits long worktree names and error messages in the host limit', ()
   assert.equal(truncateTooltip('x'.repeat(300), 500).length, 256)
 })
 
-test('status report includes branches, debt and two active findings for each failure', () => {
+test('status report includes branches, individual units and two active findings for each failure', () => {
   const report = formatStatusReport([
     worktree('main'),
     worktree('feat-auth', { branch: 'feature/auth', overall: 'fail', problems: 2,
@@ -278,9 +296,9 @@ test('status report includes branches, debt and two active findings for each fai
     worktree('hookah', { focused: true, diff: diff(3, 18) })
   ])
   assert.equal(report, [
-    '* hookah (main): Passed, diff 3f, 18 debt',
-    'feat-auth (feature/auth): 2 problems, diff 4f, 35 debt',
-    '  auth.rs:2: first', '  auth.rs:8: second', 'main (main): Passed, clean'
+    '* hookah (main): Passed, diff 3f, 18 excess',
+    'feat-auth (feature/auth): 2 problems, diff 4f, 35 excess',
+    '  auth.rs:2: first', '  auth.rs:8: second', 'main (main): Passed, no changes'
   ].join('\n'))
 })
 

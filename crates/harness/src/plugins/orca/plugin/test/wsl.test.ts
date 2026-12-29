@@ -388,8 +388,9 @@ test('hookah.status reports both passing WSL focus and unavailable local worktre
 
   const report = String(await worker.command('hookah.status'))
 
-  assert.match(report, /^\* main \(main\): Passed, diff 1f, 3 debt/m)
+  assert.match(report, /^\* main \(main\): Passed, diff 1f, 3 excess/m)
   assert.equal(report.includes('/100'), false)
+  assert.equal(report.includes('debt'), false)
   assert.match(report, /^local-app \(dev\): Status unavailable \(cannot run `hookah`/m)
   await worker.deactivate()
 })
@@ -404,7 +405,7 @@ test('hookah.status reports both unavailable WSL focus and passing local worktre
   const report = String(await worker.command('hookah.status'))
 
   assert.match(report, /^\* main \(main\): Status unavailable \(cannot run `hookah` in WSL distribution Ubuntu/m)
-  assert.match(report, /^local-app \(dev\): Passed, diff 1f, 5 debt/m)
+  assert.match(report, /^local-app \(dev\): Passed, diff 1f, 5 excess/m)
   await worker.deactivate()
 })
 
@@ -418,7 +419,7 @@ test('hookah.status reports both WSL discovery error and passing local worktree'
   const report = String(await worker.command('hookah.status'))
 
   assert.match(report, /^\* main \(main\): Status unavailable \(Could not query WSL distribution Ubuntu: orca: not found\)/m)
-  assert.match(report, /^local-app \(main\): Passed, clean$/m)
+  assert.match(report, /^local-app \(main\): Passed, no changes$/m)
   await worker.deactivate()
 })
 

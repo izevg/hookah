@@ -37,6 +37,7 @@ pub const PLUGIN_FILES: &[PluginFile] = &[
     plugin_file!("src/panel.tsx"),
     plugin_file!("src/protocol.ts"),
     plugin_file!("src/slop/evidence.ts"),
+    plugin_file!("src/slop/parse.ts"),
     plugin_file!("src/worker.ts"),
     plugin_file!("src/remote/cache.ts"),
     plugin_file!("src/remote/router.ts"),

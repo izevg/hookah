@@ -86,37 +86,34 @@ function renderDashboard(html, css, js, nonce) {
     .replace('</body>', () => '<script nonce="' + nonce + '">' + js + '</script>\n</body>');
 }
 
-const SLOP_COUNTERS = [
-  'structural_excess', 'over_limit_entities', 'duplicated_lines', 'review_sites', 'findings_count',
-];
-
-function validSlopSummary(slop) {
-  if (typeof slop !== 'object' || slop === null) return false;
-  const prototype = Object.getPrototypeOf(slop);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  return typeof slop.partial === 'boolean' && SLOP_COUNTERS.every(field => {
-    const count = slop[field];
-    return Number.isInteger(count) && count >= 0 && count <= 0xffffffff;
-  });
-}
-
+const SHARED_COUNTERS = ['structural_excess', 'over_limit_entities', 'duplicated_lines', 'review_sites', 'findings_count'];
+const SUMMARY_COUNTERS = [...SHARED_COUNTERS, 'total_findings', 'measured_production_files', 'measured_test_files'];
+const ROLE_COUNTERS = [...SHARED_COUNTERS, 'files', 'measured_files'];
+const STATUS_LABELS = { pass: '$(pass) Hookah', degraded: '$(warning) Hookah' };
+const isU32 = v => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+const validRole = (v, fields = ROLE_COUNTERS) => typeof v === 'object' && v !== null && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null) && fields.every(f => isU32(v[f]));
+const validSlopSummary = s => validRole(s, SUMMARY_COUNTERS) && typeof s.partial === 'boolean' && validRole(s.production) && validRole(s.test);
+const roleEvidence = (role, fallback) => {
+  const parts = [role.structural_excess && role.structural_excess + ' excess', role.duplicated_lines && role.duplicated_lines + ' dup lines', role.review_sites && role.review_sites + ' review'].filter(Boolean);
+  if (parts.length) return parts.join(', ');
+  const count = role.findings_count || fallback;
+  return count ? count + (count === 1 ? ' finding' : ' findings') : null;
+};
+const unmeasuredEvidence = (slop, suffix) => {
+  const test = slop.measured_test_files > 0;
+  const detail = roleEvidence(test ? slop.test : slop.production, slop.total_findings);
+  return detail ? (test ? 'test: ' : '') + detail + suffix : slop.partial ? (test ? 'test (partial)' : 'partial') : (test ? 'tests clean' : 'unmeasured');
+};
 function evidenceText(slop) {
-  const debt = slop.structural_excess + slop.duplicated_lines + slop.review_sites;
-  const findings = slop.findings_count;
-  if (debt === 0 && findings === 0 && !slop.partial) return 'clean';
-  const unit = findings === 1 ? ' finding' : ' findings';
-  const evidence = debt === 0 && findings > 0 ? findings + unit : debt + ' debt';
-  return evidence + (slop.partial ? ' (partial)' : '');
+  const suffix = slop.partial ? ' (partial)' : '';
+  if (slop.measured_production_files === 0) return unmeasuredEvidence(slop, suffix);
+  const prod = roleEvidence(slop.production, 0);
+  if (prod) return prod + suffix;
+  return slop.total_findings > 0 ? 'test: ' + (roleEvidence(slop.test, slop.total_findings) ?? slop.total_findings + ' findings') + suffix : slop.partial ? 'partial' : 'clean';
 }
-
 function statusText({ status, slop, slop_index: score, check }) {
   if (check?.running) return '$(sync~spin) Hookah';
-  const labels = {
-    pass: '$(pass) Hookah',
-    fail: '$(error) Hookah: ' + status.problems,
-    degraded: '$(warning) Hookah',
-  };
-  const label = labels[status.overall] ?? '$(circle-outline) Hookah';
+  const label = status.overall === 'fail' ? '$(error) Hookah: ' + status.problems : STATUS_LABELS[status.overall] ?? '$(circle-outline) Hookah';
   if (slop != null) return validSlopSummary(slop) ? label + ' · ' + evidenceText(slop) : label;
   return typeof score === 'number' && Number.isFinite(score) ? label + ' · ' + score + '/100 (v1)' : label;
 }

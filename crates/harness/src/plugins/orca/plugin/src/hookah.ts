@@ -3,7 +3,7 @@
 import type {
   ProjectRow, SlopDisplay, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
 } from './protocol'
-import { debt, EVIDENCE_SCHEMA, formatChangedEvidence, isCleanEvidence, readEvidence } from './slop/evidence'
+import { compareSummaries, EVIDENCE_SCHEMA, formatChangedEvidence, isEmptyScope, readEvidence } from './slop/evidence'
 import { normalizePosixRoot, verifyRootMatch } from './wsl/bridge'
 
 export type ExecResult = { code: number | null; stdout: string; stderr: string; failed: string | null }
@@ -363,14 +363,14 @@ function attention(entry: WorktreeDiffSummary): number {
   if (entry.overall === 'fail') return 2
   if (entry.statusError !== null || entry.overall === 'degraded') return 1
   const { diff } = entry
-  return diff !== null && (diff.filesCount !== 0 || !isCleanEvidence(diff)) ? 1 : 0
+  return diff !== null && !isEmptyScope(diff) ? 1 : 0
 }
 
 function compareEvidence(a: SlopDisplay | null, b: SlopDisplay | null): number {
   const ae = a !== null && !a.legacy ? a.summary : null
   const be = b !== null && !b.legacy ? b.summary : null
   if (ae === null || be === null) return Number(be !== null) - Number(ae !== null)
-  return debt(be) - debt(ae) || be.findingsCount - ae.findingsCount
+  return compareSummaries(ae, be)
 }
 
 function ordered(entries: WorktreeDiffSummary[]): WorktreeDiffSummary[] {

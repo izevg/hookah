@@ -86,16 +86,21 @@ In CI checks, never treat `skipped`, `timeout`, or `error` as equivalent to `pas
 
 ## Native sloppiness gate
 
-Use `hookah slop --changed --json` to collect the v2 Evidence Vector in CI. Add the
-standalone structural gate when a pre-edit baseline exists for the same root and session.
-For a baseline captured under session ID `review`, run
+Use `hookah slop --changed --json` to collect the v2 Evidence Vector in CI, including
+role-separated `summary`, `selection` (`peer_universe`), per-`(role, language)` clone `buckets`,
+`total_findings`, `findings_truncated`, and nullable `max_cc` and `language` file fields. Add
+the standalone structural gate when a verified pre-edit baseline exists for the same canonical
+root and session. For a baseline captured under session ID `review`, run
 `hookah slop --changed --json --fail-on-regression --session review`.
 
-The gate fails only when an unwaived, comparable production function or file gains
-structural excess. Display rates, clone counts, and review sites cannot trigger it.
-A missing or incompatible baseline produces a diagnostic and leaves the gate open.
-See [Sloppiness analysis](../slop/index.md#standalone-regression-gating) for the gate
-and [Formal verification](../slop/verification.md) for its checked properties and bounds.
+The gate fails only when an unwaived, comparable production function or file gains structural
+excess relative to a session-owned, disjoint snapshot whose analyzed bytes matched its
+claim-bound pre-edit manifest. Display rates, clone counts, and review sites cannot trigger it.
+An absent, unverified (`Partial`), cross-session, role-mismatched (`Scope`), or incompatible
+(`Schema` or `Policy`) baseline produces a diagnostic and leaves the gate open rather than
+issuing a false block. See [Sloppiness analysis](../slop/index.md#standalone-regression-gating)
+for the gate and [Formal verification](../slop/verification.md) for its checked properties and
+bounds.
 
 ## Limitations
 

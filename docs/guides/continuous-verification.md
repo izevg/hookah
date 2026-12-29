@@ -17,11 +17,15 @@ If a formatter rewrites the file during `edit`, Hookah includes a notice telling
 
 ## Session baselines
 
-At session start (`SessionStart`, `session.created`, or `on_session_start`), Hookah spawns a
-detached baseline job. It records multiset fingerprints of pre-existing static findings
-(`kind | path | rule | normalized message`) and a v2 `SlopSnapshot` when native analysis is
-enabled. For harnesses without a start event, the first edit can start a static baseline
-lazily. A claim made after the edit provides no comparable pre-edit structural snapshot.
+At session start (`SessionStart`, `session.created`, or `on_session_start`), Hookah records a
+claim-bound pre-edit content manifest (eligible file membership, byte lengths, and SHA-256
+digests) and spawns a detached baseline job bound to the canonical project root and session ID.
+It records multiset fingerprints of pre-existing static findings (`kind | path | rule |
+normalized message`) and, when the analyzed bytes match the pre-edit manifest, a complete v2
+`SlopSnapshot`. For harnesses without a start event, the first edit can start a static baseline
+lazily. When no pre-edit claim exists, when manifest capture exceeds its bounds, or when files
+change before analysis completes, Hookah records an incomplete snapshot so structural comparison
+visibly abstains (`Partial`) instead of treating post-edit code as pre-edit evidence.
 
 With a ready baseline:
 

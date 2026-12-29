@@ -146,6 +146,7 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
                 .comments
                 .extend(lexed.tokens[index..end].iter().map(|string| Comment {
                     text: string.text,
+                    start_byte: string.start_byte,
                     line: string.line,
                     end_line: string.end_line,
                     doc: true,

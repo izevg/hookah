@@ -10,6 +10,7 @@ use hookah_application::ports::SlopAnalyzer;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, score_project};
 use hookah_slop::NativeSlopAnalyzer;
+use hookah_slop::evidence::CommentTag;
 
 fn project(name: &str) -> Project {
     Project {
@@ -67,8 +68,8 @@ fn corpus_recall_and_precision() {
     let clean = analyzer
         .analyze_project(&project("clean"), &config)
         .unwrap();
-    let sloppy = analyzer
-        .analyze_project(&project("sloppy"), &config)
+    let (sloppy, evidence) = analyzer
+        .analyze_project_with_evidence(&project("sloppy"), &config)
         .unwrap();
 
     assert_eq!(clean.files.len(), 7);
@@ -85,17 +86,49 @@ fn corpus_recall_and_precision() {
     }
 
     let checkout = source(&sloppy, "node/checkout.ts");
+    let comments = &evidence.files[&checkout.path].comments;
+    let spans: BTreeSet<_> = comments
+        .spans
+        .iter()
+        .flat_map(|span| {
+            span.tags
+                .iter()
+                .map(|&tag| (tag, span.line, span.advisory_only))
+        })
+        .collect();
+    let regions: BTreeSet<_> = comments
+        .regions
+        .iter()
+        .map(|region| (region.tag, region.start_line, region.advisory_only))
+        .collect();
+    assert!(
+        BTreeSet::from([
+            (CommentTag::Banner, 1, true),
+            (CommentTag::Emoji, 2, true),
+            (CommentTag::EmptyLabel, 3, true),
+            (CommentTag::VagueTodo, 4, true),
+            (CommentTag::Narration, 8, true),
+            (CommentTag::Obvious, 15, true),
+            (CommentTag::EndMarker, 49, true),
+        ])
+        .is_subset(&spans)
+    );
+    assert!(
+        BTreeSet::from([
+            (CommentTag::LongBlock, 8, true),
+            (CommentTag::Density, 8, true),
+        ])
+        .is_subset(&regions)
+    );
+    assert_eq!(checkout.slop_comment_count, 0);
+    assert!(checkout.findings.iter().all(|finding| {
+        !finding
+            .rule
+            .as_deref()
+            .is_some_and(|rule| rule.starts_with("slop/comment-"))
+    }));
     for (rule, line) in [
-        ("comment-banner", 1),
-        ("comment-emoji", 2),
-        ("comment-empty-label", 3),
-        ("comment-vague-todo", 4),
         ("escape-hatch", 5),
-        ("comment-narration", 8),
-        ("comment-over-explained", 8),
-        ("comment-density", 8),
-        ("comment-obvious", 15),
-        ("comment-end-marker", 49),
         ("swallowed-error", 90),
         ("function-size", 7),
     ] {
@@ -116,7 +149,7 @@ fn corpus_recall_and_precision() {
     assert_rule(java, "escape-hatch", 12);
     assert_rule(java, "swallowed-error", 43);
 
-    let targets: BTreeSet<_> = ["node/history.ts", "node/outbox.ts", "node/replay.ts"]
+    let targets: BTreeSet<_> = ["node/history.ts", "node/outbox.ts"]
         .into_iter()
         .map(PathBuf::from)
         .collect();

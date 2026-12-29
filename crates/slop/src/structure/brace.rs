@@ -1,6 +1,11 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use hookah_domain::slop::FunctionMetrics;
+
+use crate::evidence::{
+    BodyShape, HandlerBreadth, HandlerSite, body_shape, brace_handler, placeholders,
+};
 
 use super::{
     Delimiters, FunctionBody, Language, Lexed, Structure, SwallowedError, Token, angle_end, is,
@@ -31,8 +36,19 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
     let mut braces = Vec::new();
     let mut brace_controls = vec![None; tokens.len()];
     let mut skip_while = vec![false; tokens.len()];
+    let mut depths = Vec::new();
+    let mut depth_events = BTreeMap::<usize, Vec<(usize, bool)>>::new();
 
     for (index, token) in tokens.iter().enumerate() {
+        if let Some(events) = depth_events.remove(&index) {
+            for (function, enter) in events {
+                if enter {
+                    depths[function] += 1;
+                } else {
+                    depths[function] -= 1;
+                }
+            }
+        }
         while let Some(frame) = active.last().filter(|frame| frame.end < index) {
             controls.truncate(frame.control_base);
             active.pop();
@@ -66,6 +82,15 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     max_nesting: 0,
                     param_count: span.params,
                 });
+                result.add_profile();
+                depths.push(0usize);
+                if is(tokens, span.body, "{")
+                    && !crosses_cut(lexed, span.body, span.end)
+                    && let Some(site) =
+                        placeholders::sole_body(&tokens[span.body + 1..span.end], language)
+                {
+                    result.placeholders.push(site);
+                }
                 result.bodies.push(FunctionBody {
                     start_line: tokens[span.body].line,
                     end_line,
@@ -88,20 +113,6 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         let member = index
             .checked_sub(1)
             .is_some_and(|prior| member_access(tokens[prior].text, language));
-        if kind == Some(Control::Catch) && !member {
-            let head = index + 1;
-            let body = if is(tokens, head, "(") {
-                pairs.after_group(head)
-            } else {
-                head
-            };
-            if is(tokens, body, "{") && is(tokens, body + 1, "}") {
-                result.swallowed.push(SwallowedError {
-                    line: token.line,
-                    message: "Catch body is empty",
-                });
-            }
-        }
         let arm =
             language == Language::Rust && token.is("=>") && current_control == Some(Control::Match);
         if arm && empty_err_arm(tokens, pairs, index) {
@@ -116,10 +127,33 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
             let in_header = active.last().is_some_and(|frame| index < frame.body);
             if !(member || in_header) {
                 trailing_while = keyword == "while" && skip_while[index];
+                let catch = kind == Control::Catch;
+                let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
                 if !trailing_while
                     && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
                 {
-                    if is(tokens, body, "{") {
+                    if (!catch || handler)
+                        && let Some(frame) = active.last().filter(|frame| body <= frame.end)
+                    {
+                        depth_events
+                            .entry(body)
+                            .or_default()
+                            .push((frame.function, true));
+                        depth_events
+                            .entry(end.min(frame.end) + 1)
+                            .or_default()
+                            .push((frame.function, false));
+                    }
+                    if handler {
+                        let (breadth, binding) = brace_handler(&tokens[index + 1..body], language);
+                        let shape = if crosses_cut(lexed, body, end) {
+                            BodyShape::Unknown
+                        } else {
+                            body_shape(&tokens[body + 1..end], language, binding)
+                        };
+                        record_handler(&mut result, token.line, breadth, shape);
+                    }
+                    if is(tokens, body, "{") && (!catch || handler) {
                         brace_controls[body] = Some(kind);
                     }
                     if kind == Control::Do
@@ -129,15 +163,28 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     {
                         skip_while[end + 1] = true;
                     }
-                    if kind != Control::Catch {
+                    if !matches!(kind, Control::Catch | Control::Finally)
+                        || (language == Language::Php && kind == Control::Finally)
+                    {
                         nested_until = Some(end);
                     }
+                } else if handler {
+                    let first = index + 1;
+                    let breadth = if is(tokens, first, "(") {
+                        pairs
+                            .partner(first)
+                            .map_or(HandlerBreadth::Unknown, |close| {
+                                brace_handler(&tokens[first..=close], language).0
+                            })
+                    } else {
+                        brace_handler(&[], language).0
+                    };
+                    record_handler(&mut result, token.line, breadth, BodyShape::Unknown);
                 }
             }
         }
 
         if let Some(frame) = active.last().filter(|frame| index >= frame.body) {
-            let function = &mut result.functions[frame.function];
             if !trailing_while
                 && decision(
                     tokens,
@@ -147,10 +194,11 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
                     arm || php_arms.get(index) == Some(&true),
                 )
             {
-                function.cc += 1;
+                result.record_decision(frame.function, depths[frame.function], &keyword);
             }
             if let Some(end) = nested_until {
                 controls.push(end.min(frame.end));
+                let function = &mut result.functions[frame.function];
                 function.max_nesting = function
                     .max_nesting
                     .max((controls.len() - frame.control_base) as u32);
@@ -158,6 +206,39 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters)
         }
     }
     result
+}
+
+fn crosses_cut(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
+    let cut = lexed.clone_cuts.partition_point(|&cut| cut <= start);
+    lexed.clone_cuts.get(cut).is_some_and(|&cut| cut <= end)
+}
+
+fn record_handler(result: &mut Structure, line: u32, breadth: HandlerBreadth, body: BodyShape) {
+    result.handlers.push(HandlerSite {
+        line,
+        breadth,
+        body,
+    });
+    if body == BodyShape::Empty {
+        result.swallowed.push(SwallowedError {
+            line,
+            message: "Catch body is empty",
+        });
+    }
+}
+
+fn handler_context(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    brace_controls: &[Option<Control>],
+    index: usize,
+) -> bool {
+    index.checked_sub(1).is_some_and(|close| {
+        is(tokens, close, "}")
+            && pairs.partner(close).is_some_and(|open| {
+                matches!(brace_controls[open], Some(Control::Try | Control::Catch))
+            })
+    })
 }
 
 struct Active {
@@ -176,6 +257,7 @@ enum Control {
     Match,
     Try,
     Catch,
+    Finally,
 }
 
 fn control(text: &str, language: Language) -> Option<Control> {
@@ -189,8 +271,8 @@ fn control(text: &str, language: Language) -> Option<Control> {
         "switch" if language != Language::Rust => Some(Control::Match),
         "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
         "try" => Some(Control::Try),
-        "finally" if language == Language::Php => Some(Control::Try),
-        "catch" | "finally" if language != Language::Rust => Some(Control::Catch),
+        "catch" if language != Language::Rust => Some(Control::Catch),
+        "finally" if language != Language::Rust => Some(Control::Finally),
         _ => None,
     }
 }
@@ -239,12 +321,15 @@ fn control_body(
             pairs.partner(head)? + 1
         }
         (_, Control::Try | Control::Catch) if is(tokens, next, "(") => pairs.partner(next)? + 1,
-        (_, Control::Try | Control::Catch) => next,
+        (_, Control::Try | Control::Catch | Control::Finally) => next,
     };
     if is(tokens, body, "{") {
         return Some((body, pairs.partner(body)?));
     }
-    if matches!(kind, Control::Match | Control::Try | Control::Catch) {
+    if matches!(
+        kind,
+        Control::Match | Control::Try | Control::Catch | Control::Finally
+    ) {
         return None;
     }
     let mut end = body;
@@ -1163,15 +1248,16 @@ mod tests {
             (Language::Node, "elseif", None),
             (Language::Node, "foreach", None),
             (Language::Node, "try", Some(Control::Try)),
-            (Language::Node, "finally", Some(Control::Catch)),
+            (Language::Node, "finally", Some(Control::Finally)),
             (Language::Node, "switch", Some(Control::Match)),
             (Language::Node, "match", None),
             (Language::Php, "elseif", Some(Control::Conditional)),
             (Language::Php, "foreach", Some(Control::Loop)),
-            (Language::Php, "finally", Some(Control::Try)),
+            (Language::Php, "finally", Some(Control::Finally)),
             (Language::Rust, "do", None),
             (Language::Rust, "switch", None),
             (Language::Rust, "catch", None),
+            (Language::Rust, "finally", None),
             (Language::Rust, "match", Some(Control::Match)),
         ] {
             assert!(

@@ -353,7 +353,7 @@ fn scope_item_start(tokens: &[Token<'_>], pairs: &Delimiters, open: usize) -> Op
     Some(start)
 }
 
-fn after_item(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> usize {
+pub(crate) fn after_item(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> usize {
     let mut angles = 0_usize;
     let head = if is(tokens, start, "pub") && is(tokens, start + 1, "(") {
         pairs.after_group(start + 1)

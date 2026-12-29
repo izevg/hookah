@@ -3,7 +3,8 @@ mod php;
 mod python;
 mod types;
 
-pub(super) use types::{Comment, Language, Lexed, Token};
+pub use types::Language;
+pub(super) use types::{Comment, Lexed, Token};
 use types::{Scanner, TokenClass, symbol_class, word_class};
 
 #[cfg(test)]

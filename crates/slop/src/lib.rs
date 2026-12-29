@@ -4,22 +4,100 @@ mod analyze;
 mod clones;
 mod comments;
 mod escapes;
+pub mod evidence;
 mod lexer;
 mod structure;
 
-use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::{collections::BTreeMap, fs};
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
+use hookah_domain::session::FileRole;
 use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, SlopMode};
 
-use lexer::Language;
+use evidence::{Language, SlopEvidence};
 
 /// Source analyzer that reads files directly and runs no external tools.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeSlopAnalyzer;
+
+/// In-memory input to the same native pipeline used by the filesystem analyzer.
+pub struct SourceInput<'a> {
+    pub path: &'a Path,
+    pub role: FileRole,
+    pub language: Language,
+    pub text: &'a str,
+}
+
+/// Measure a set of peer files without filesystem or process access.
+///
+/// Paths must be unique relative paths after removing current-directory components.
+pub fn analyze_sources(
+    sources: &[SourceInput<'_>],
+    config: &SlopConfig,
+) -> Result<(ProjectSlop, SlopEvidence), PortError> {
+    let mut contents = BTreeMap::new();
+    let mut entries = Vec::with_capacity(sources.len());
+    for source in sources {
+        let path = canonical_relative(source.path)?;
+        if contents.insert(path.clone(), source.text).is_some() {
+            return Err(PortError::new(format!(
+                "Duplicate source path: {}",
+                path.display()
+            )));
+        }
+        entries.push(SourceFile {
+            path,
+            language: source.language,
+            is_test: source.role == FileRole::Test,
+        });
+    }
+    Ok(analyze::scan(entries, config, |path| {
+        contents
+            .get(path)
+            .copied()
+            .ok_or_else(|| PortError::new("Source input unavailable"))
+    }))
+}
+
+fn canonical_relative(path: &Path) -> Result<PathBuf, PortError> {
+    let mut relative = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => relative.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(PortError::new(format!(
+                    "Expected a relative source path: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(PortError::new("Source path is empty"));
+    }
+    Ok(relative)
+}
+
+impl NativeSlopAnalyzer {
+    /// Scan the project and return both the port projection and native evidence.
+    pub fn analyze_project_with_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, SlopEvidence), PortError> {
+        if config.mode == SlopMode::Off {
+            return Ok((ProjectSlop::default(), SlopEvidence::default()));
+        }
+        let entries = discover(&project.root, config)?;
+        Ok(analyze::scan(entries, config, |path| {
+            read(&project.root.join(path))
+        }))
+    }
+}
 
 impl SlopAnalyzer for NativeSlopAnalyzer {
     fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
@@ -116,11 +194,8 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError> {
-        if config.mode == SlopMode::Off {
-            return Ok(ProjectSlop::default());
-        }
-        let entries = discover(&project.root, config)?;
-        analyze::project(entries, config, |path| read(&project.root.join(path)))
+        self.analyze_project_with_evidence(project, config)
+            .map(|(report, _)| report)
     }
 }
 
@@ -302,6 +377,37 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_test_peer_retains_its_path_role_and_missing_evidence() {
+        let fixture = Fixture::new("unreadable-peer");
+        let path = Path::new("bad.test.ts");
+        fs::write(fixture.path().join(path), [0xff]).unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Node,
+            manifests: Vec::new(),
+        };
+
+        let (legacy, evidence) = NativeSlopAnalyzer
+            .analyze_project_with_evidence(&project, &SlopConfig::default())
+            .unwrap();
+
+        assert_eq!(legacy.files[0].path, path);
+        assert!(legacy.files[0].is_test);
+        assert!(matches!(
+            legacy.files[0].state,
+            AnalysisState::Incomplete(_)
+        ));
+        assert!(evidence.files[path].structure_incomplete);
+        assert_eq!(evidence.clone_buckets[0].role, FileRole::Test);
+        assert_eq!(
+            evidence.clone_buckets[0].status,
+            evidence::CloneBucketStatus::IncompletePeer
+        );
+        assert_eq!(evidence.clone_buckets[0].unavailable_peers, [0]);
+        assert_eq!(evidence.clone_buckets[0].coverage, Some(vec![None]));
+    }
+
+    #[test]
     fn skipped_files_keep_the_requested_identity_and_status() {
         let fixture = Fixture::new("skipped");
         fs::create_dir(fixture.path().join("folder.rs")).unwrap();
@@ -434,7 +540,7 @@ mod tests {
             ("src/f.spec.ts", "let x = 1;\nlet y = 2;\nlet z = 3;\n"),
             (
                 "__tests__/second.jsx",
-                "let a = 4;\nlet b = 5;\nlet c = 6;\n",
+                "let a = 1;\nlet b = 2;\nlet c = 3;\n",
             ),
             ("src/generated.generated.ts", ""),
             ("src/types.d.ts", ""),

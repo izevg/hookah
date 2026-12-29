@@ -1680,34 +1680,26 @@ names = ["One"]
         );
     }
 
-    #[test]
-    #[ignore = "requires live C/C++ host tools"]
-    fn real_cmake_omitted_executable_verifies_registered_artifact_on_ninja_and_make() {
-        require_cmake_toolchain();
-        require_ninja();
-        let generators = [("Unix Makefiles", "make"), ("Ninja", "ninja")];
-
-        for (generator, slug) in generators {
-            // Part A: Stale custom utility target with omitted executable must fail closed.
-            let stale_tree = Tree::new(&format!("r5-b2-stale-{slug}"));
-            stale_tree.write(
-                "CMakeLists.txt",
-                concat!(
-                    "cmake_minimum_required(VERSION 3.16)\n",
-                    "project(r5_b2_stale CXX)\n",
-                    "add_executable(unit a.cpp)\n",
-                    "add_custom_target(alias)\n",
-                    "enable_testing()\n",
-                    "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
-                ),
-            );
-            let stale_src = stale_tree.write("a.cpp", "int main() { return 0; }\n");
-            run_checked_cmake(&stale_tree.0, &["-S", ".", "-B", "build", "-G", generator]);
-            run_checked_cmake(&stale_tree.0, &["--build", "build", "--target", "unit"]);
-            stale_tree.write("a.cpp", "int main() { return 1; }\n");
-            stale_tree.write(
-                ".hookah.toml",
-                r#"
+    fn run_omitted_exe_custom_utility_case(generator: &str, slug: &str) {
+        let stale_tree = Tree::new(&format!("r5-b2-stale-{slug}"));
+        stale_tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r5_b2_stale CXX)\n",
+                "add_executable(unit a.cpp)\n",
+                "add_custom_target(alias)\n",
+                "enable_testing()\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let stale_src = stale_tree.write("a.cpp", "int main() { return 0; }\n");
+        run_checked_cmake(&stale_tree.0, &["-S", ".", "-B", "build", "-G", generator]);
+        run_checked_cmake(&stale_tree.0, &["--build", "build", "--target", "unit"]);
+        stale_tree.write("a.cpp", "int main() { return 1; }\n");
+        stale_tree.write(
+            ".hookah.toml",
+            r#"
 [cpp]
 build_dir = "build"
 tests = "ctest"
@@ -1716,71 +1708,72 @@ sources = ["a.cpp"]
 target = "alias"
 names = ["One"]
 "#,
-            );
-            let stale_run = run_strict_test_session(&stale_tree, vec![stale_src], true);
-            assert!(
-                matches!(stale_run.outcome.verdict, Verdict::Fail(_)),
-                "R5-B2 ({generator}): omitted executable on custom utility target must fail closed: {stale_run:?}"
-            );
-            assert!(
-                stale_run
-                    .checks
-                    .iter()
-                    .any(|c| c.status == hookah_domain::verdict::CheckStatus::Error),
-                "R5-B2 ({generator}): expected incomplete/error status before CTest, got: {:?}",
-                stale_run.checks
-            );
+        );
 
-            // Part B: OUTPUT_NAME replacement drift without reconfiguring AND omitted executable
-            // must fail closed on the FIRST check.
-            let drift_tree = Tree::new(&format!("r5-b2-drift-{slug}"));
-            let cmake_path = drift_tree.write(
-                "CMakeLists.txt",
-                concat!(
-                    "cmake_minimum_required(VERSION 3.16)\n",
-                    "project(r5_b2_drift CXX)\n",
-                    "add_executable(unit a.cpp)\n",
-                    "enable_testing()\n",
-                    "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
-                ),
-            );
-            let drift_src = drift_tree.write("a.cpp", "int main() { return 0; }\n");
-            run_checked_cmake(&drift_tree.0, &["-S", ".", "-B", "build", "-G", generator]);
-            run_checked_cmake(&drift_tree.0, &["--build", "build", "--target", "unit"]);
+        let stale_run = run_strict_test_session(&stale_tree, vec![stale_src], true);
 
-            // Backdate generated build files so Make/Ninja always detect the CMakeLists.txt edit.
-            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
-            for rel in [
-                "build/unit",
-                "build/CMakeCache.txt",
-                "build/Makefile",
-                "build/build.ninja",
-                "build/CMakeFiles/unit.dir/build.make",
-                "build/CMakeFiles/unit.dir/a.cpp.o",
-            ] {
-                if let Ok(file) = fs::OpenOptions::new()
-                    .write(true)
-                    .open(drift_tree.0.join(rel))
-                {
-                    let _ = file.set_modified(past);
-                }
+        assert!(
+            matches!(stale_run.outcome.verdict, Verdict::Fail(_)),
+            "R5-B2 ({generator}): omitted executable on custom utility target must fail closed: {stale_run:?}"
+        );
+        assert!(
+            stale_run
+                .checks
+                .iter()
+                .any(|c| c.status == hookah_domain::verdict::CheckStatus::Error),
+            "R5-B2 ({generator}): expected incomplete/error status before CTest, got: {:?}",
+            stale_run.checks
+        );
+    }
+
+    fn run_omitted_exe_output_name_drift_case(generator: &str, slug: &str) {
+        let drift_tree = Tree::new(&format!("r5-b2-drift-{slug}"));
+        let cmake_path = drift_tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r5_b2_drift CXX)\n",
+                "add_executable(unit a.cpp)\n",
+                "enable_testing()\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        let drift_src = drift_tree.write("a.cpp", "int main() { return 0; }\n");
+        run_checked_cmake(&drift_tree.0, &["-S", ".", "-B", "build", "-G", generator]);
+        run_checked_cmake(&drift_tree.0, &["--build", "build", "--target", "unit"]);
+
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
+        for rel in [
+            "build/unit",
+            "build/CMakeCache.txt",
+            "build/Makefile",
+            "build/build.ninja",
+            "build/CMakeFiles/unit.dir/build.make",
+            "build/CMakeFiles/unit.dir/a.cpp.o",
+        ] {
+            if let Ok(file) = fs::OpenOptions::new()
+                .write(true)
+                .open(drift_tree.0.join(rel))
+            {
+                let _ = file.set_modified(past);
             }
-            fs::write(&drift_src, "int main() { return 1; }\n").unwrap();
-            fs::write(
-                &cmake_path,
-                concat!(
-                    "cmake_minimum_required(VERSION 3.16)\n",
-                    "project(r5_b2_drift CXX)\n",
-                    "add_executable(unit a.cpp)\n",
-                    "set_target_properties(unit PROPERTIES OUTPUT_NAME replacement)\n",
-                    "enable_testing()\n",
-                    "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
-                ),
-            )
-            .unwrap();
-            drift_tree.write(
-                ".hookah.toml",
-                r#"
+        }
+        fs::write(&drift_src, "int main() { return 1; }\n").unwrap();
+        fs::write(
+            &cmake_path,
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r5_b2_drift CXX)\n",
+                "add_executable(unit a.cpp)\n",
+                "set_target_properties(unit PROPERTIES OUTPUT_NAME replacement)\n",
+                "enable_testing()\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        )
+        .unwrap();
+        drift_tree.write(
+            ".hookah.toml",
+            r#"
 [cpp]
 build_dir = "build"
 tests = "ctest"
@@ -1789,23 +1782,54 @@ sources = ["a.cpp"]
 target = "unit"
 names = ["One"]
 "#,
-            );
-            let drift_run = run_strict_test_session(&drift_tree, vec![drift_src], true);
-            assert!(
-                matches!(drift_run.outcome.verdict, Verdict::Fail(_)),
-                "R5-B2 ({generator}): omitted executable with OUTPUT_NAME drift must fail closed: {drift_run:?}"
-            );
-            assert!(
-                drift_run.checks.iter().any(|c| {
-                    c.status == hookah_domain::verdict::CheckStatus::Error
-                        && c.reason
-                            .as_deref()
-                            .is_some_and(|r| r.contains("instead of mapped executable"))
-                }),
-                "R5-B2 ({generator}): expected artifact mismatch rejection, got: {:?}",
-                drift_run.checks
-            );
-        }
+        );
+
+        let drift_run = run_strict_test_session(&drift_tree, vec![drift_src], true);
+
+        assert!(
+            matches!(drift_run.outcome.verdict, Verdict::Fail(_)),
+            "R5-B2 ({generator}): omitted executable with OUTPUT_NAME drift must fail closed: {drift_run:?}"
+        );
+        assert!(
+            drift_run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("instead of mapped executable"))
+            }),
+            "R5-B2 ({generator}): expected artifact mismatch rejection, got: {:?}",
+            drift_run.checks
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_make_omitted_executable_rejects_custom_utility_target() {
+        require_cmake_toolchain();
+        run_omitted_exe_custom_utility_case("Unix Makefiles", "make");
+    }
+
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_omitted_executable_rejects_custom_utility_target() {
+        require_cmake_toolchain();
+        require_ninja();
+        run_omitted_exe_custom_utility_case("Ninja", "ninja");
+    }
+
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_make_omitted_executable_rejects_output_name_drift() {
+        require_cmake_toolchain();
+        run_omitted_exe_output_name_drift_case("Unix Makefiles", "make");
+    }
+
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_ninja_omitted_executable_rejects_output_name_drift() {
+        require_cmake_toolchain();
+        require_ninja();
+        run_omitted_exe_output_name_drift_case("Ninja", "ninja");
     }
 
     #[test]
@@ -3607,39 +3631,81 @@ names = ["One"]
     }
 
     #[cfg(unix)]
-    fn run_shadowed_header_second_consumer_case(
+    #[derive(Clone, Copy)]
+    enum SecondConsumerMode {
+        ShadowedHeader,
+        HasIncludeWritten,
+        HasIncludeMovedOlder { touch_peer: bool },
+    }
+
+    #[cfg(unix)]
+    fn run_second_consumer_header_case(
         label: &str,
         generator: GeneratorSpec,
         mapping: ExeMapping,
+        mode: SecondConsumerMode,
     ) {
         ensure_cmake_prereqs(label, generator.needs_ninja());
         let tree = Tree::new(label);
         fs::create_dir_all(tree.0.join("sub")).unwrap();
         tree.write("fallback/a.hpp", "const int answer = 0;\n");
+        let incoming = matches!(mode, SecondConsumerMode::HasIncludeMovedOlder { .. })
+            .then(|| tree.write("incoming.hpp", "const int answer = 1;\n"));
+        let include_block = match mode {
+            SecondConsumerMode::ShadowedHeader => "#include \"a.hpp\"\n",
+            SecondConsumerMode::HasIncludeWritten
+            | SecondConsumerMode::HasIncludeMovedOlder { .. } => concat!(
+                "#if __has_include(\"sub/a.hpp\")\n",
+                "#include \"sub/a.hpp\"\n",
+                "#else\n",
+                "const int answer = 0;\n",
+                "#endif\n",
+            ),
+        };
         tree.write(
             "a.cpp",
-            "#include \"a.hpp\"\nint main() { return answer; }\n",
+            &format!("{include_block}int main() {{ return answer; }}\n"),
         );
         let b_src = tree.write(
             "b.cpp",
-            "#include \"a.hpp\"\nint unused_fn() { return answer; }\n",
+            &format!("{include_block}int unused_fn() {{ return answer; }}\n"),
         );
         tree.write(
             "CMakeLists.txt",
             concat!(
                 "cmake_minimum_required(VERSION 3.20)\n",
-                "project(r10_b2 CXX)\n",
+                "project(second_consumer CXX)\n",
                 "enable_testing()\n",
                 "add_executable(unit a.cpp b.cpp)\n",
                 "target_include_directories(unit PRIVATE sub fallback)\n",
                 "add_test(NAME One COMMAND unit)\n",
             ),
         );
+        let delay_ms = match mode {
+            SecondConsumerMode::ShadowedHeader => 1_150,
+            SecondConsumerMode::HasIncludeWritten
+            | SecondConsumerMode::HasIncludeMovedOlder { .. } => generator.edit_delay_ms(),
+        };
+        if incoming.is_some() {
+            // Ensure incoming.hpp strictly predates the compiled objects before moving it.
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
         configure_and_build(&tree.0, generator, false);
-        std::thread::sleep(std::time::Duration::from_millis(1_150));
-        let new_hdr = tree.write("sub/a.hpp", "const int answer = 1;\n");
-        let b_bytes = fs::read(&b_src).unwrap();
-        fs::write(&b_src, b_bytes).unwrap();
+        let (new_hdr, touch_peer) = match mode {
+            SecondConsumerMode::HasIncludeMovedOlder { touch_peer } => {
+                let dst = tree.0.join("sub/a.hpp");
+                fs::rename(incoming.unwrap(), &dst).unwrap();
+                (dst, touch_peer)
+            }
+            SecondConsumerMode::ShadowedHeader | SecondConsumerMode::HasIncludeWritten => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                (tree.write("sub/a.hpp", "const int answer = 1;\n"), true)
+            }
+        };
+        if touch_peer {
+            let b_bytes = fs::read(&b_src).unwrap();
+            fs::write(&b_src, b_bytes).unwrap();
+        }
         write_unit_hookah_toml(&tree.0, generator, mapping, &["sub/a.hpp"]);
 
         let stale_run = run_strict_test_session(&tree, vec![new_hdr.clone()], true);
@@ -3651,10 +3717,24 @@ names = ["One"]
     }
 
     #[cfg(unix)]
+    fn run_shadowed_header_second_consumer_case(
+        label: &str,
+        generator: GeneratorSpec,
+        mapping: ExeMapping,
+    ) {
+        run_second_consumer_header_case(
+            label,
+            generator,
+            mapping,
+            SecondConsumerMode::ShadowedHeader,
+        );
+    }
+
+    #[cfg(unix)]
     fn run_makefile2_tamper_case(
         label: &str,
         mapping: ExeMapping,
-        tamper: impl FnOnce(&str) -> String,
+        tamper: impl FnOnce(&Path, &str) -> String,
         restore_and_verify: bool,
     ) {
         ensure_cmake_prereqs(label, false);
@@ -3687,7 +3767,7 @@ names = ["One"]
 
         let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
         let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
-        let tampered = tamper(&original_mf2);
+        let tampered = tamper(&tree.0, &original_mf2);
         assert_ne!(tampered, original_mf2);
         fs::write(&mf2_path, &tampered).unwrap();
         write_unit_hookah_toml(&tree.0, GeneratorSpec::UnixMakefiles, mapping, &["a.cpp"]);
@@ -4042,7 +4122,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-c-explicit",
             ExeMapping::Explicit,
-            |mf2| {
+            |_, mf2| {
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
@@ -4060,7 +4140,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-c-omitted",
             ExeMapping::Omitted,
-            |mf2| {
+            |_, mf2| {
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-C ../spare -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
@@ -4078,7 +4158,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-n",
             ExeMapping::Explicit,
-            |mf2| {
+            |_, mf2| {
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-n -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
@@ -4096,7 +4176,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r9-m1-dash-o",
             ExeMapping::Omitted,
-            |mf2| {
+            |_, mf2| {
                 mf2.replacen(
                     "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
                     "-o CMakeFiles/unit.dir/all -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all",
@@ -4332,7 +4412,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r10-m1-override-makesilent",
             ExeMapping::Explicit,
-            |mf2| format!("{mf2}\noverride MAKESILENT := -n\n"),
+            |_, mf2| format!("{mf2}\noverride MAKESILENT := -n\n"),
             true,
         );
     }
@@ -4344,7 +4424,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r10-m1-export-makesilent",
             ExeMapping::Omitted,
-            |mf2| format!("{mf2}\nexport MAKESILENT := -n\n"),
+            |_, mf2| format!("{mf2}\nexport MAKESILENT := -n\n"),
             false,
         );
     }
@@ -4356,7 +4436,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r10-m1-target-makesilent",
             ExeMapping::Explicit,
-            |mf2| format!("{mf2}\nCMakeFiles/unit.dir/rule: MAKESILENT := -n\n"),
+            |_, mf2| format!("{mf2}\nCMakeFiles/unit.dir/rule: MAKESILENT := -n\n"),
             false,
         );
     }
@@ -4425,49 +4505,12 @@ names = ["One"]
 
     #[cfg(unix)]
     fn run_has_include_new_header_case(label: &str, generator: GeneratorSpec, mapping: ExeMapping) {
-        ensure_cmake_prereqs(label, generator.needs_ninja());
-        let tree = Tree::new(label);
-        fs::create_dir_all(tree.0.join("sub")).unwrap();
-        tree.write("fallback/a.hpp", "const int answer = 0;\n");
-        let shared = concat!(
-            "#if __has_include(\"sub/a.hpp\")\n",
-            "#include \"sub/a.hpp\"\n",
-            "#else\n",
-            "const int answer = 0;\n",
-            "#endif\n",
+        run_second_consumer_header_case(
+            label,
+            generator,
+            mapping,
+            SecondConsumerMode::HasIncludeWritten,
         );
-        tree.write(
-            "a.cpp",
-            &format!("{shared}int main() {{ return answer; }}\n"),
-        );
-        let b_src = tree.write(
-            "b.cpp",
-            &format!("{shared}int unused_fn() {{ return answer; }}\n"),
-        );
-        tree.write(
-            "CMakeLists.txt",
-            concat!(
-                "cmake_minimum_required(VERSION 3.20)\n",
-                "project(r11_b1_has_include LANGUAGES CXX)\n",
-                "enable_testing()\n",
-                "add_executable(unit a.cpp b.cpp)\n",
-                "target_include_directories(unit PRIVATE sub fallback)\n",
-                "add_test(NAME One COMMAND unit)\n",
-            ),
-        );
-        configure_and_build(&tree.0, generator, false);
-        std::thread::sleep(std::time::Duration::from_millis(generator.edit_delay_ms()));
-        let new_hdr = tree.write("sub/a.hpp", "const int answer = 1;\n");
-        let b_bytes = fs::read(&b_src).unwrap();
-        fs::write(&b_src, b_bytes).unwrap();
-        write_unit_hookah_toml(&tree.0, generator, mapping, &["sub/a.hpp"]);
-
-        let stale = run_strict_test_session(&tree, vec![new_hdr.clone()], true);
-        assert_stale_freshness_error(&stale, label);
-
-        configure_and_build(&tree.0, generator, true);
-        let clean = run_strict_test_session(&tree, vec![new_hdr], true);
-        assert_ctest_one_failure(&clean, label);
     }
 
     #[cfg(unix)]
@@ -4653,7 +4696,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r11-b2-computed-var-explicit",
             ExeMapping::Explicit,
-            |mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
+            |_, mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
             true,
         );
     }
@@ -4665,7 +4708,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r11-b2-computed-var-omitted",
             ExeMapping::Omitted,
-            |mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
+            |_, mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
             false,
         );
     }
@@ -4677,7 +4720,7 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r11-b2-computed-concat-explicit",
             ExeMapping::Explicit,
-            |mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
+            |_, mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
             true,
         );
     }
@@ -4689,7 +4732,112 @@ names = ["One"]
         run_makefile2_tamper_case(
             "r11-b2-computed-concat-omitted",
             ExeMapping::Omitted,
-            |mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
+            |_, mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b1_moved_older_header_ninja_explicit_rejects_stale_consumer() {
+        run_second_consumer_header_case(
+            "r12-b1-move-ninja-explicit",
+            GeneratorSpec::Ninja,
+            ExeMapping::Explicit,
+            SecondConsumerMode::HasIncludeMovedOlder { touch_peer: false },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b1_moved_older_header_multiconfig_omitted_rejects_stale_consumer() {
+        run_second_consumer_header_case(
+            "r12-b1-move-mc-omitted",
+            GeneratorSpec::NinjaMultiConfigDebug,
+            ExeMapping::Omitted,
+            SecondConsumerMode::HasIncludeMovedOlder { touch_peer: true },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b1_moved_older_header_make_explicit_rejects_stale_consumer() {
+        run_second_consumer_header_case(
+            "r12-b1-move-make-explicit",
+            GeneratorSpec::UnixMakefiles,
+            ExeMapping::Explicit,
+            SecondConsumerMode::HasIncludeMovedOlder { touch_peer: false },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b2_makefile2_rejects_substitution_ref_explicit() {
+        run_makefile2_tamper_case(
+            "r12-b2-subst-ref-explicit",
+            ExeMapping::Explicit,
+            |_, mf2| format!("{mf2}\nV := MAKESILENX\n$(V:X=T) := -n\n"),
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b2_makefile2_rejects_substitution_ref_omitted() {
+        run_makefile2_tamper_case(
+            "r12-b2-subst-ref-omitted",
+            ExeMapping::Omitted,
+            |_, mf2| format!("{mf2}\nV := MAKESILENX\n$(V:X=T) := -n\n"),
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b3_makefile2_rejects_include_directive_explicit() {
+        run_makefile2_tamper_case(
+            "r12-b3-include-explicit",
+            ExeMapping::Explicit,
+            |root, mf2| {
+                fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
+                format!("{mf2}\ninclude dry.mk\n")
+            },
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b3_makefile2_rejects_dash_include_directive_omitted() {
+        run_makefile2_tamper_case(
+            "r12-b3-dash-include-omitted",
+            ExeMapping::Omitted,
+            |root, mf2| {
+                fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
+                format!("{mf2}\n-include dry.mk\n")
+            },
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r12_b3_makefile2_rejects_sinclude_directive_explicit() {
+        run_makefile2_tamper_case(
+            "r12-b3-sinclude-explicit",
+            ExeMapping::Explicit,
+            |root, mf2| {
+                fs::write(root.join("build/dry.mk"), "MAKESILENT := -n\n").unwrap();
+                format!("{mf2}\nsinclude dry.mk\n")
+            },
             false,
         );
     }

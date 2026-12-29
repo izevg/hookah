@@ -746,8 +746,65 @@ fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
     );
 }
 
+struct SingleLineChanges {
+    files: Vec<PathBuf>,
+    line: u32,
+}
+impl ChangeSource for SingleLineChanges {
+    fn changed_lines(&self, _: &Path, _: &Path) -> Result<ChangedLines, PortError> {
+        Ok(ChangedLines::Ranges(vec![
+            hookah_domain::session::LineRange::new(self.line, self.line).unwrap(),
+        ]))
+    }
+    fn line_count(&self, _: &Path) -> Result<usize, PortError> {
+        Ok(20)
+    }
+    fn changed_files(&self, _: &Path) -> Result<Vec<PathBuf>, PortError> {
+        Ok(self.files.clone())
+    }
+}
+
+struct FixedTidyRunner {
+    extra_new_warning: std::cell::RefCell<bool>,
+    calls: std::cell::RefCell<Vec<Vec<String>>>,
+    header: PathBuf,
+}
+impl CheckRunner for FixedTidyRunner {
+    fn run(
+        &self,
+        spec: &CommandSpec,
+        targets: &[String],
+    ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
+        let args = spec.expand_args(targets);
+        self.calls.borrow_mut().push(args.clone());
+        let mut stdout = String::new();
+        if let Some(tu) = args.last() {
+            stdout.push_str(&format!(
+                "{tu}:10:5: warning: use nullptr [modernize-use-nullptr]\n"
+            ));
+            stdout.push_str(&format!(
+                "{}:10:5: warning: use nullptr [modernize-use-nullptr]\n",
+                self.header.display()
+            ));
+            if *self.extra_new_warning.borrow() {
+                stdout.push_str(&format!(
+                    "{}:15:5: warning: use nullptr [modernize-use-nullptr]\n",
+                    self.header.display()
+                ));
+            }
+        }
+        Ok(hookah_application::ports::ProcessOutput {
+            exit_code: Some(0),
+            stdout,
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        })
+    }
+}
+
 #[test]
-fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
+fn baseline_at_33_tus_skips_clang_tidy_keeps_slop_snapshot_and_uses_changed_lines() {
     use std::cell::RefCell;
 
     use hookah_adapters::config::env::Host;
@@ -757,105 +814,8 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     use hookah_application::usecases::baseline::ComputeBaseline;
     use hookah_application::usecases::check_edit::CheckEdit;
     use hookah_application::usecases::request::EditRequest;
-    use hookah_domain::session::LineRange;
 
-    struct LineChanges {
-        files: Vec<PathBuf>,
-        line: u32,
-    }
-    impl ChangeSource for LineChanges {
-        fn changed_lines(&self, _: &Path, _: &Path) -> Result<ChangedLines, PortError> {
-            Ok(ChangedLines::Ranges(vec![
-                LineRange::new(self.line, self.line).unwrap(),
-            ]))
-        }
-        fn line_count(&self, _: &Path) -> Result<usize, PortError> {
-            Ok(20)
-        }
-        fn changed_files(&self, _: &Path) -> Result<Vec<PathBuf>, PortError> {
-            Ok(self.files.clone())
-        }
-    }
-
-    struct TidyMockRunner {
-        extra_new_warning: RefCell<bool>,
-        calls: RefCell<Vec<Vec<String>>>,
-    }
-    impl CheckRunner for TidyMockRunner {
-        fn run(
-            &self,
-            spec: &CommandSpec,
-            targets: &[String],
-        ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            let args = spec.expand_args(targets);
-            self.calls.borrow_mut().push(args.clone());
-            let mut stdout = String::new();
-            if let Some(tu) = args.last() {
-                stdout.push_str(&format!(
-                    "{tu}:10:5: warning: use nullptr [modernize-use-nullptr]\n"
-                ));
-                if args.iter().any(|a| a.starts_with("--header-filter=")) {
-                    let hdr = Path::new(tu)
-                        .parent()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .join("include/f0.hpp");
-                    stdout.push_str(&format!(
-                        "{}:10:5: warning: use nullptr [modernize-use-nullptr]\n",
-                        hdr.display()
-                    ));
-                    if *self.extra_new_warning.borrow() {
-                        stdout.push_str(&format!(
-                            "{}:15:5: warning: use nullptr [modernize-use-nullptr]\n",
-                            hdr.display()
-                        ));
-                    }
-                }
-            }
-            Ok(hookah_application::ports::ProcessOutput {
-                exit_code: Some(0),
-                stdout,
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
-
-    let build_project = |label: &str, tu_count: usize| {
-        let tree = Tree::new(label);
-        tree.write("CMakeLists.txt", "project(bench)\n");
-        tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
-        tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
-        let _ = tree.bin("clang-tidy");
-        tree.write("include/f0.hpp", "int* hp = 0;\n");
-        let inc = tree.0.join("include");
-        let build_dir = tree.0.join("build");
-        let mut entries = Vec::new();
-        for i in 0..tu_count {
-            let content = if i == 0 {
-                "#include \"f0.hpp\"\n// line2\nint* p = 0;\n"
-            } else {
-                "int* p = 0;\n"
-            };
-            let f = tree.write(&format!("src/f{i}.cpp"), content);
-            entries.push(serde_json::json!({
-                "directory": build_dir.to_string_lossy(),
-                "file": f.to_string_lossy(),
-                "arguments": ["clang++", "-I", inc.to_string_lossy(), f.to_string_lossy()]
-            }));
-        }
-        tree.write(
-            "build/compile_commands.json",
-            &serde_json::Value::Array(entries).to_string(),
-        );
-        tree
-    };
-
-    // Case A: 33 TUs -> clang-tidy omitted from baseline (marked uncovered), slop snapshot saved,
-    // comment-only edit on line 1 falls back to changed-lines filter and passes!
-    let tree33 = build_project("tu-33", 33);
+    let tree33 = build_tu_baseline_project("tu-33", 33, "clang++");
     let bin33 = tree33.0.join("bin").to_string_lossy().into_owned();
     let detector33 = Ecosystems::with_cache_and_host(
         CacheConfig::from_lookup(|_| Some("1".into())),
@@ -871,14 +831,15 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     let baselines33 = FileBaselineStore::in_dir(tree33.0.join(".cache"));
     let locator = FsLocator::with_home(None);
     let f0_33 = tree33.0.join("src/f0.cpp");
-    let changes33 = LineChanges {
+    let changes33 = SingleLineChanges {
         files: vec![f0_33.clone()],
         line: 1,
     };
     let noop = NoopPorts;
-    let runner33 = TidyMockRunner {
+    let runner33 = FixedTidyRunner {
         extra_new_warning: RefCell::new(false),
         calls: RefCell::new(Vec::new()),
+        header: tree33.0.join("include/f0.hpp"),
     };
     let ports33 = Ports {
         locator: &locator,
@@ -907,27 +868,73 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     let edit33 = CheckEdit::new(ports33, 20)
         .run(&EditRequest::new(&f0_33, &tree33.0).with_session(Some("s33".into())));
     assert_eq!(edit33.verdict, Verdict::Pass);
+}
 
-    // Case B: 32 TUs -> clang-tidy runs full baseline (including f0.hpp via equivalent coverage);
-    // stop checking both f0.cpp + f0.hpp runs clang-tidy ONCE (not twice!) and suppresses old
-    // warnings while reporting a second genuinely new warning.
-    let tree32 = build_project("tu-32", 32);
-    let mut dirs32 = vec![tree32.0.join("bin")];
-    if let Some(sys_path) = std::env::var_os("PATH") {
-        dirs32.extend(std::env::split_paths(&sys_path));
-    }
-    let has_real_clangxx = dirs32.iter().any(|dir| {
-        let exe = if cfg!(windows) {
-            "clang++.exe"
+fn build_tu_baseline_project(label: &str, tu_count: usize, compiler: &str) -> Tree {
+    let tree = Tree::new(label);
+    tree.write("CMakeLists.txt", "project(bench)\n");
+    tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
+    tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
+    let _ = tree.bin("clang-tidy");
+    tree.write("include/f0.hpp", "int* hp = 0;\n");
+    let inc = tree.0.join("include");
+    let build_dir = tree.0.join("build");
+    let mut entries = Vec::new();
+    for i in 0..tu_count {
+        let content = if i == 0 {
+            "#include \"f0.hpp\"\n// line2\nint* p = 0;\n"
         } else {
-            "clang++"
+            "int* p = 0;\n"
         };
-        dir.join(exe).is_file()
-    });
-    let joined_path32 = std::env::join_paths(&dirs32)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+        let f = tree.write(&format!("src/f{i}.cpp"), content);
+        entries.push(serde_json::json!({
+            "directory": build_dir.to_string_lossy(),
+            "file": f.to_string_lossy(),
+            "arguments": [compiler, "-I", inc.to_string_lossy(), f.to_string_lossy()]
+        }));
+    }
+    tree.write(
+        "build/compile_commands.json",
+        &serde_json::Value::Array(entries).to_string(),
+    );
+    tree
+}
+
+fn require_live_clangxx() -> PathBuf {
+    let exe = if cfg!(windows) {
+        "clang++.exe"
+    } else {
+        "clang++"
+    };
+    std::env::var_os("PATH")
+        .and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| d.join(exe))
+                .find(|p| p.is_file())
+        })
+        .expect("requires live C/C++ host tool clang++ on PATH")
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_baseline_at_32_tus_dedups_source_and_header_and_reports_new_header_warning() {
+    use std::cell::RefCell;
+
+    use hookah_adapters::config::env::Host;
+    use hookah_adapters::ecosystems::cache::CacheConfig;
+    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
+    use hookah_adapters::store::baseline::FileBaselineStore;
+    use hookah_application::usecases::baseline::ComputeBaseline;
+
+    let clangxx = require_live_clangxx();
+    let tree32 = build_tu_baseline_project("tu-32", 32, &clangxx.to_string_lossy());
+    let joined_path32 = std::env::join_paths([
+        tree32.0.join("bin"),
+        clangxx.parent().unwrap().to_path_buf(),
+    ])
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
     let detector32 = Ecosystems::with_cache_and_host(
         CacheConfig::from_lookup(|_| Some("1".into())),
         Host {
@@ -940,20 +947,18 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
         windows: cfg!(windows),
     });
     let baselines32 = FileBaselineStore::in_dir(tree32.0.join(".cache"));
+    let locator = FsLocator::with_home(None);
     let f0_32 = tree32.0.join("src/f0.cpp");
     let h0_32 = tree32.0.join("include/f0.hpp");
-    let changed_files32 = if has_real_clangxx {
-        vec![f0_32.clone(), h0_32.clone()]
-    } else {
-        vec![f0_32.clone()]
-    };
-    let changes32 = LineChanges {
-        files: changed_files32,
+    let changes32 = SingleLineChanges {
+        files: vec![f0_32, h0_32.clone()],
         line: 1,
     };
-    let runner32 = TidyMockRunner {
+    let noop = NoopPorts;
+    let runner32 = FixedTidyRunner {
         extra_new_warning: RefCell::new(false),
         calls: RefCell::new(Vec::new()),
+        header: h0_32,
     };
     let ports32 = Ports {
         locator: &locator,
@@ -966,6 +971,7 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
         statuses: &noop,
         slop: &slop32,
     };
+
     ComputeBaseline::new(ports32).run(&tree32.0, "s32").unwrap();
     let BaselineState::Ready(base32) = baselines32.state(&tree32.0, "s32") else {
         panic!("expected ready baseline at 32 TUs");
@@ -973,22 +979,18 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
     assert!(base32.covers_kind(CheckKind::Lint));
     runner32.calls.borrow_mut().clear();
 
-    // Stop with unchanged warnings across source + header -> runs ONCE and passes!
     let stop_clean = CheckSession::new(ports32, 20)
         .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
     assert_eq!(runner32.calls.borrow().len(), 1);
     assert_eq!(stop_clean.verdict, Verdict::Pass);
 
-    if has_real_clangxx {
-        // Stop with a second genuinely new warning in header -> reports exactly 1 new warning!
-        *runner32.extra_new_warning.borrow_mut() = true;
-        let stop_new = CheckSession::new(ports32, 20)
-            .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
-        assert!(matches!(
-            stop_new.verdict,
-            Verdict::Fail(ref report) if report.findings().len() == 1 && report.findings()[0].location.line == Some(15)
-        ));
-    }
+    *runner32.extra_new_warning.borrow_mut() = true;
+    let stop_new = CheckSession::new(ports32, 20)
+        .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
+    assert!(matches!(
+        stop_new.verdict,
+        Verdict::Fail(ref report) if report.findings().len() == 1 && report.findings()[0].location.line == Some(15)
+    ));
 }
 
 #[test]
@@ -1829,9 +1831,8 @@ fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_m
     }
 }
 
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() {
+#[cfg(unix)]
+fn run_colocated_node_and_cmake_stop(label: &str, js_name: &str) {
     use std::cell::RefCell;
 
     use hookah_adapters::config::env::Host;
@@ -1840,155 +1841,151 @@ fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() 
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_domain::light::CheckPolicy;
 
-    let clangxx = std::env::var_os("PATH")
-        .and_then(|pv| {
-            std::env::split_paths(&pv)
-                .map(|d| {
-                    d.join(if cfg!(windows) {
-                        "clang++.exe"
-                    } else {
-                        "clang++"
-                    })
-                })
-                .find(|p| p.is_file())
-        })
-        .expect("requires live C/C++ host tool clang++ on PATH");
+    let clangxx = require_live_clangxx();
 
-    struct DispatchRunner {
-        polyscan_calls: RefCell<Vec<Vec<String>>>,
-        clang_calls: RefCell<Vec<Vec<String>>>,
+    struct RecordingRunner {
+        calls: RefCell<Vec<(String, Vec<String>)>>,
     }
-    impl CheckRunner for DispatchRunner {
+    impl CheckRunner for RecordingRunner {
         fn run(
             &self,
             spec: &CommandSpec,
             targets: &[String],
         ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-            let args = spec.expand_args(targets);
-            if spec.program.contains("polyscan") {
-                self.polyscan_calls.borrow_mut().push(args);
-                return Ok(hookah_application::ports::ProcessOutput {
-                    exit_code: Some(0),
-                    stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
-                    stderr: String::new(),
-                    timed_out: false,
-                    output_incomplete: false,
-                });
-            }
-            self.clang_calls.borrow_mut().push(args);
+            self.calls
+                .borrow_mut()
+                .push((spec.program.clone(), spec.expand_args(targets)));
             ProcessRunner.run(spec, targets)
         }
     }
 
-    for (label, js_name) in [("first", "a.js"), ("last", "z.js")] {
-        let tree = Tree::new(&format!("r4-b4-{label}"));
-        tree.write("package.json", "{ \"name\": \"mixed\" }\n");
-        tree.write("CMakeLists.txt", "project(mixed LANGUAGES CXX)\n");
-        tree.write("polyscan.toml", "[thresholds]\n");
-        tree.write(
-            ".hookah.toml",
-            concat!(
-                "[cpp]\n",
-                "typecheck = \"clang\"\n",
-                "[slop]\n",
-                "mode = \"warn\"\n",
-                "[slop.external]\n",
-                "enabled = true\n",
-                "engines = [\"polyscan\"]\n",
-            ),
-        );
-        let js_file = tree.write(js_name, "export function ok() { return 1; }\n");
-        let cpp_file = tree.write("t.cpp", "int n = missing;\n");
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": cpp_file.to_string_lossy(),
-                "arguments": [clangxx.to_string_lossy(), "-c", cpp_file.to_string_lossy()]
-            }])
-            .to_string(),
-        );
-        let _ = tree.bin("polyscan");
-        let bin_dir = tree.0.join("bin");
-        let llvm_dir = clangxx.parent().unwrap().to_path_buf();
-        let combined_path = std::env::join_paths([bin_dir, llvm_dir])
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let make_host = || {
-            let p = combined_path.clone();
-            Host {
-                var: Box::new(move |k| (k == "PATH").then(|| p.clone())),
-                windows: cfg!(windows),
-            }
-        };
+    let tree = Tree::new(label);
+    tree.write("package.json", "{ \"name\": \"mixed\" }\n");
+    tree.write("CMakeLists.txt", "project(mixed LANGUAGES CXX)\n");
+    tree.write("polyscan.toml", "[thresholds]\n");
+    tree.write(
+        ".hookah.toml",
+        concat!(
+            "[cpp]\n",
+            "typecheck = \"clang\"\n",
+            "[slop]\n",
+            "mode = \"warn\"\n",
+            "[slop.external]\n",
+            "enabled = true\n",
+            "engines = [\"polyscan\"]\n",
+        ),
+    );
+    let js_file = tree.write(js_name, "export function ok() { return 1; }\n");
+    let cpp_file = tree.write("t.cpp", "int n = missing;\n");
+    tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": tree.0.to_string_lossy(),
+            "file": cpp_file.to_string_lossy(),
+            "arguments": [clangxx.to_string_lossy(), "-c", cpp_file.to_string_lossy()]
+        }])
+        .to_string(),
+    );
+    let poly_bin = tree.write(
+        "bin/polyscan",
+        "#!/bin/sh\nprintf '{\"summary\":{\"health_score\":100},\"files\":[]}\\n'\n",
+    );
+    mark_executable(&poly_bin);
+    let bin_dir = tree.0.join("bin");
+    let llvm_dir = clangxx.parent().unwrap().to_path_buf();
+    let combined_path = std::env::join_paths([bin_dir, llvm_dir])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let make_host = || {
+        let p = combined_path.clone();
+        Host {
+            var: Box::new(move |k| (k == "PATH").then(|| p.clone())),
+            windows: cfg!(windows),
+        }
+    };
 
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            make_host(),
-        );
-        let slop = ConfiguredSlopAnalyzer::new(make_host());
-        let locator = FsLocator::with_home(None);
-        let changes = StaticChanges {
-            files: vec![js_file, cpp_file],
-        };
-        let noop = NoopPorts;
-        let runner = DispatchRunner {
-            polyscan_calls: RefCell::new(Vec::new()),
-            clang_calls: RefCell::new(Vec::new()),
-        };
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &runner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &slop,
-        };
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        make_host(),
+    );
+    let slop = ConfiguredSlopAnalyzer::new(make_host());
+    let locator = FsLocator::with_home(None);
+    let changes = StaticChanges {
+        files: vec![js_file, cpp_file],
+    };
+    let noop = NoopPorts;
+    let runner = RecordingRunner {
+        calls: RefCell::new(Vec::new()),
+    };
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &runner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &slop,
+    };
 
-        let run = CheckSession::new(ports, 20)
-            .run_detailed(&StopRequest::new(&tree.0), &CheckPolicy::strict());
+    let run = CheckSession::new(ports, 20)
+        .run_detailed(&StopRequest::new(&tree.0), &CheckPolicy::strict());
 
-        assert!(
-            matches!(
-                run.outcome.verdict,
-                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
-                    f.location.path == Path::new("t.cpp")
-                        && f.location.line == Some(1)
-                        && f.message.contains("missing")
-                })
-            ),
-            "R4-B4 ({js_name}): expected t.cpp:1 missing finding in strict stop, got: {run:?}"
-        );
-        let clang_calls = runner.clang_calls.borrow();
-        assert_eq!(
-            clang_calls.len(),
-            1,
-            "R4-B4 ({js_name}): clang must run once for t.cpp only: {clang_calls:?}"
-        );
-        assert!(
-            !clang_calls[0].iter().any(|a| a.contains(js_name)),
-            "R4-B4 ({js_name}): clang must not inspect {js_name}: {clang_calls:?}"
-        );
-        let poly_args: Vec<String> = runner
-            .polyscan_calls
-            .borrow()
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
-        assert!(
-            poly_args.iter().any(|a| a == js_name),
-            "R4-B4 ({js_name}): Polyscan must cover {js_name}: {poly_args:?}"
-        );
-        assert!(
-            poly_args.iter().any(|a| a == "t.cpp"),
-            "R4-B4 ({js_name}): Polyscan must cover t.cpp: {poly_args:?}"
-        );
-    }
+    assert!(
+        matches!(
+            run.outcome.verdict,
+            Verdict::Fail(ref rep) if rep.findings().iter().any(|f| {
+                f.location.path == Path::new("t.cpp")
+                    && f.location.line == Some(1)
+                    && f.message.contains("missing")
+            })
+        ),
+        "R4-B4 ({js_name}): expected t.cpp:1 missing finding in strict stop, got: {run:?}"
+    );
+    let calls = runner.calls.borrow();
+    let clang_calls: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|(prog, _)| !prog.contains("polyscan"))
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        clang_calls.len(),
+        1,
+        "R4-B4 ({js_name}): clang must run once for t.cpp only: {clang_calls:?}"
+    );
+    assert!(
+        !clang_calls[0].iter().any(|a| a.contains(js_name)),
+        "R4-B4 ({js_name}): clang must not inspect {js_name}: {clang_calls:?}"
+    );
+    let poly_args: Vec<&String> = calls
+        .iter()
+        .filter(|(prog, _)| prog.contains("polyscan"))
+        .flat_map(|(_, args)| args.iter())
+        .collect();
+    assert!(
+        poly_args.iter().any(|a| a.as_str() == js_name),
+        "R4-B4 ({js_name}): Polyscan must cover {js_name}: {poly_args:?}"
+    );
+    assert!(
+        poly_args.iter().any(|a| a.as_str() == "t.cpp"),
+        "R4-B4 ({js_name}): Polyscan must cover t.cpp: {poly_args:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_colocated_node_and_cmake_stop_runs_both_ecosystems_when_js_sorts_first() {
+    run_colocated_node_and_cmake_stop("r4-b4-first", "a.js");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_colocated_node_and_cmake_stop_runs_both_ecosystems_when_js_sorts_last() {
+    run_colocated_node_and_cmake_stop("r4-b4-last", "z.js");
 }
 
 #[test]

@@ -71,6 +71,7 @@ fn ambiguous_root_and_build_databases_skip_specialization_and_baseline() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn clang_tidy_specializes_header_via_explicit_mapping_with_escaped_header_filter() {
     let clangxx = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -314,11 +315,11 @@ fn llvm_host_path(bin: &std::path::Path) -> hookah_adapters::config::env::Host {
     }
 }
 
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn real_clang_tidy_rejects_mismatched_input_handles_relative_dir_and_out_of_source_diags() {
-    let tidy_bin = require_llvm_bin("clang-tidy");
-    let clangxx_bin = require_llvm_bin("clang++");
+fn run_strict_tidy_session(
+    tidy_bin: &std::path::Path,
+    tree: &Tree,
+    changed: Vec<std::path::PathBuf>,
+) -> hookah_application::usecases::request::CheckRun {
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -326,114 +327,146 @@ fn real_clang_tidy_rejects_mismatched_input_handles_relative_dir_and_out_of_sour
     use hookah_application::usecases::check_session::CheckSession;
     use hookah_application::usecases::request::StopRequest;
     use hookah_domain::light::CheckPolicy;
+
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(tidy_bin),
+    );
+    let locator = FsLocator::with_home(None);
+    let changes = super::StaticChanges { files: changed };
+    let noop = super::NoopPorts;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &ProcessRunner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &noop,
+    };
+    let mut strict = CheckPolicy::strict();
+    strict.required_checks = vec![CheckKind::Lint];
+    CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_tidy_rejects_mismatched_compile_command_operand() {
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_domain::verdict::{CheckStatus, Verdict};
 
-    let run_strict_lint = |tree: &Tree, changed: Vec<std::path::PathBuf>| {
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges { files: changed };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint];
-        CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
-    };
-
-    // B3: mismatched operand in tidy row must NOT credit coverage and must fail strict lint.
-    let t_b3 = Tree::new("real-b3");
-    t_b3.write("CMakeLists.txt", "project(b3)\n");
-    t_b3.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
-    let a_b3 = t_b3.write("a.cpp", "int val = undeclared;\n");
-    t_b3.write("bogus.cpp", "int ok = 1;\n");
-    t_b3.write(
+    let tree = Tree::new("real-b3");
+    tree.write("CMakeLists.txt", "project(b3)\n");
+    tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
+    let src = tree.write("a.cpp", "int val = undeclared;\n");
+    tree.write("bogus.cpp", "int ok = 1;\n");
+    tree.write(
         "compile_commands.json",
         &serde_json::json!([{
-            "directory": t_b3.0.to_string_lossy(),
+            "directory": tree.0.to_string_lossy(),
             "file": "a.cpp",
             "arguments": [clangxx_bin.to_string_lossy(), "-c", "bogus.cpp"]
         }])
         .to_string(),
     );
-    let r_b3 = run_strict_lint(&t_b3, vec![a_b3.clone()]);
-    assert!(matches!(r_b3.outcome.verdict, Verdict::Fail(_)));
-    assert!(r_b3.checks.iter().any(|c| c.status == CheckStatus::Skipped));
 
-    // B4: relative directory "." in both root and build-tree databases must check the real file.
-    for (label, db_rel, dir_val, src_rel, arg_src) in [
-        (
-            "real-b4-root",
-            "compile_commands.json",
-            ".",
-            "a.cpp",
-            "a.cpp",
-        ),
-        (
-            "real-b4-build",
-            "build/compile_commands.json",
-            ".",
-            "src/a.cpp",
-            "../src/a.cpp",
-        ),
-    ] {
-        let t_b4 = Tree::new(label);
-        t_b4.write("CMakeLists.txt", "project(b4)\n");
-        t_b4.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
-        let src = t_b4.write(src_rel, "int x = bad_symbol;\n");
-        t_b4.write(
-            db_rel,
-            &serde_json::json!([{
-                "directory": dir_val,
-                "file": arg_src,
-                "arguments": [clangxx_bin.to_string_lossy(), "-c", arg_src]
-            }])
-            .to_string(),
-        );
-        let r_b4 = run_strict_lint(&t_b4, vec![src]);
-        assert!(
-            matches!(r_b4.outcome.verdict, Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.message.contains("bad_symbol"))),
-            "{label}: expected real error on bad_symbol, got: {r_b4:?}"
-        );
-    }
+    let run = run_strict_tidy_session(&tidy_bin, &tree, vec![src]);
 
-    // M3: out-of-source build with relative "../src/test.cpp" resolves diagnostic into project scope.
-    let t_m3 = Tree::new("real-m3");
-    t_m3.write("CMakeLists.txt", "project(m3)\n");
-    t_m3.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
-    let src_m3 = t_m3.write("src/test.cpp", "int* p = 0;\n");
-    let build_m3 = t_m3.0.join("build");
-    t_m3.write(
+    assert!(matches!(run.outcome.verdict, Verdict::Fail(_)));
+    assert!(run.checks.iter().any(|c| c.status == CheckStatus::Skipped));
+}
+
+fn assert_relative_dot_compdb_checks_real_file(
+    label: &str,
+    db_rel: &str,
+    src_rel: &str,
+    arg_src: &str,
+) {
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
+    use hookah_domain::verdict::Verdict;
+
+    let tree = Tree::new(label);
+    tree.write("CMakeLists.txt", "project(b4)\n");
+    tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
+    let src = tree.write(src_rel, "int x = bad_symbol;\n");
+    tree.write(
+        db_rel,
+        &serde_json::json!([{
+            "directory": ".",
+            "file": arg_src,
+            "arguments": [clangxx_bin.to_string_lossy(), "-c", arg_src]
+        }])
+        .to_string(),
+    );
+
+    let run = run_strict_tidy_session(&tidy_bin, &tree, vec![src]);
+
+    assert!(
+        matches!(run.outcome.verdict, Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.message.contains("bad_symbol"))),
+        "{label}: expected real error on bad_symbol, got: {run:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_tidy_handles_relative_dot_directory_in_root_compdb() {
+    assert_relative_dot_compdb_checks_real_file(
+        "real-b4-root",
+        "compile_commands.json",
+        "a.cpp",
+        "a.cpp",
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_tidy_handles_relative_dot_directory_in_build_compdb() {
+    assert_relative_dot_compdb_checks_real_file(
+        "real-b4-build",
+        "build/compile_commands.json",
+        "src/a.cpp",
+        "../src/a.cpp",
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_tidy_maps_out_of_source_relative_diagnostic_into_project_scope() {
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
+    use hookah_domain::verdict::Verdict;
+
+    let tree = Tree::new("real-m3");
+    tree.write("CMakeLists.txt", "project(m3)\n");
+    tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
+    let src = tree.write("src/test.cpp", "int* p = 0;\n");
+    let build = tree.0.join("build");
+    tree.write(
         "build/compile_commands.json",
         &serde_json::json!([{
-            "directory": build_m3.to_string_lossy(),
+            "directory": build.to_string_lossy(),
             "file": "../src/test.cpp",
             "arguments": [clangxx_bin.to_string_lossy(), "-c", "../src/test.cpp"]
         }])
         .to_string(),
     );
-    let r_m3 = run_strict_lint(&t_m3, vec![src_m3]);
+
+    let run = run_strict_tidy_session(&tidy_bin, &tree, vec![src]);
+
     assert!(
         matches!(
-            r_m3.outcome.verdict,
+            run.outcome.verdict,
             Verdict::Fail(ref rep)
                 if rep.findings().iter().any(|f| {
                     f.location.path == std::path::Path::new("src/test.cpp")
                         && f.rule.as_deref() == Some("modernize-use-nullptr")
                 })
         ),
-        "M3: expected out-of-source relative warning at src/test.cpp, got: {r_m3:?}"
+        "M3: expected out-of-source relative warning at src/test.cpp, got: {run:?}"
     );
 }
 
@@ -7396,4 +7429,25 @@ fn real_r11_m2_numbered_pipe_dir_preserves_clang_and_tidy_warnings() {
 #[ignore = "requires live C/C++ host tools"]
 fn real_r11_m3_repeated_severity_marker_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r11-m3-severity-dir", "test: warning: x");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r12_m1_numeric_warning_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r12-m1-num-warn", "test:1: warning: x");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r12_m1_line_col_warning_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r12-m1-line-col-warn", "test:42:2: warning: x");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r12_m1_numeric_note_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r12-m1-num-note", "test:1: note: x");
 }

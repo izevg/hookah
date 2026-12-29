@@ -1,0 +1,211 @@
+use std::path::Path;
+
+use hookah_domain::slop::{AnalysisState, SlopConfig};
+use hookah_slop::analyze_sources;
+use hookah_slop::evidence::{BodyShape, HandlerBreadth, Language, SuppressionBreadth};
+
+use super::super::input;
+use super::{cpp_decisions, file_slop};
+
+#[test]
+fn cpp_preprocessor_directives_never_count_as_decisions_or_phantom_functions() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "#define WRAP(x) \\\n",
+        "  int phantom(int a) { if (a) return x; return 0; }\n",
+        "int score(int x) {\n",
+        "#if defined(X) && defined(Y)\n",
+        "#elif defined(Z) || defined(W)\n",
+        "#endif\n",
+        "  return x;\n",
+        "}\n",
+    );
+    let files = [input("src/pp.cpp", Language::Cpp, source)];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    let summary: Vec<_> = project.files[0]
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(summary, [("score", 1)]);
+}
+
+#[test]
+fn cpp_line_spliced_keywords_and_continued_pragmas_retain_semantics() {
+    let config = SlopConfig::default();
+    let source = concat!(
+        "#pragma clang diagnostic \\\n",
+        "  ignored \"-Wunused-variable\"\n",
+        "void f() {\n",
+        "  tr\\\n",
+        "y {\n",
+        "    throw 42;\n",
+        "  } ca\\\n",
+        "tch (...) {}\n",
+        "}\n",
+    );
+    let files = [input("src/spliced.cpp", Language::Cpp, source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    assert_eq!(project.files[0].functions.len(), 1);
+    assert_eq!(project.files[0].functions[0].name, "f");
+    assert_eq!(project.files[0].swallowed_error_count, 1);
+    assert_eq!(project.files[0].escape_count, 1);
+    let file_ev = &evidence.files[Path::new("src/spliced.cpp")];
+    assert_eq!(file_ev.handlers.len(), 1);
+    assert_eq!(file_ev.handlers[0].breadth, HandlerBreadth::Broad);
+    assert_eq!(file_ev.handlers[0].body, BodyShape::Empty);
+    assert_eq!(file_ev.suppressions.sites.len(), 1);
+    assert_eq!(
+        file_ev.suppressions.sites[0].breadth,
+        SuppressionBreadth::Named(vec!["-Wunused-variable".into()])
+    );
+}
+
+#[test]
+fn cpp_directives_between_try_catch_and_signature_preserve_functions_and_handlers() {
+    let config = SlopConfig::default();
+    let catch_decisions = cpp_decisions("e", 16);
+    let fn_try_src = format!(
+        "int score(int x) try {{ throw x; }}\n#if 1\ncatch(int e) {{\n{catch_decisions}  return 0;\n}}\n#endif\n"
+    );
+    let guarded_catch_src = concat!(
+        "void f() {\n",
+        "  try { throw 1; }\n",
+        "#if 1\n",
+        "  catch (...) {}\n",
+        "#endif\n",
+        "}\n",
+    );
+    let sig_decisions = cpp_decisions("x", 16);
+    let split_sig_src =
+        format!("int score\n#if 1\n(int x)\n#endif\n{{\n{sig_decisions}  return x;\n}}\n");
+    let files = [
+        input("src/fn_try.cpp", Language::Cpp, &fn_try_src),
+        input("src/guarded_catch.cpp", Language::Cpp, guarded_catch_src),
+        input("src/split_sig.cpp", Language::Cpp, &split_sig_src),
+    ];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let fn_try = &project.files[0];
+    assert_eq!(fn_try.state, AnalysisState::Complete);
+    assert_eq!(fn_try.functions.len(), 1);
+    assert_eq!(fn_try.functions[0].name, "score");
+    assert_eq!(fn_try.functions[0].cc, 18);
+    assert_eq!(
+        evidence.files[Path::new("src/fn_try.cpp")].handlers.len(),
+        1
+    );
+
+    let guarded = &project.files[1];
+    assert_eq!(guarded.state, AnalysisState::Complete);
+    assert_eq!(guarded.swallowed_error_count, 1);
+    let g_handlers = &evidence.files[Path::new("src/guarded_catch.cpp")].handlers;
+    assert_eq!(g_handlers.len(), 1);
+    assert_eq!(g_handlers[0].breadth, HandlerBreadth::Broad);
+    assert_eq!(g_handlers[0].body, BodyShape::Empty);
+
+    let split_sig = &project.files[2];
+    assert_eq!(split_sig.state, AnalysisState::Complete);
+    assert_eq!(split_sig.functions.len(), 1);
+    assert_eq!(split_sig.functions[0].name, "score");
+    assert_eq!(split_sig.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_literal_conditional_branches_drop_inactive_signatures_and_decisions() {
+    let config = SlopConfig::default();
+    let d16 = cpp_decisions("x", 16);
+    let d8 = cpp_decisions("x", 8);
+    let sig_branch =
+        format!("int score\n#if 1\n(int x)\n#else\n(long x)\n#endif\n{{\n{d16}  return x;\n}}\n");
+    let dead_if_zero = format!("int score(int x) {{\n#if 0\n{d16}#endif\n  return x;\n}}\n");
+    let split_body =
+        format!("int score(int x) {{\n#if 1\n{d8}#else\n{d8}#endif\n  return x;\n}}\n");
+    let unknown_sig =
+        format!("int score\n#if FOO\n(int x)\n#else\n(long x)\n#endif\n{{\n{d8}  return x;\n}}\n");
+    let files = [
+        input("src/sig_branch.cpp", Language::Cpp, &sig_branch),
+        input("src/dead_zero.cpp", Language::Cpp, &dead_if_zero),
+        input("src/split_body.cpp", Language::Cpp, &split_body),
+        input("src/unknown_sig.cpp", Language::Cpp, &unknown_sig),
+    ];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    let sig_file = file_slop(&project, "src/sig_branch.cpp");
+    assert_eq!(sig_file.state, AnalysisState::Complete);
+    assert_eq!(sig_file.functions.len(), 1);
+    assert_eq!(sig_file.functions[0].name, "score");
+    assert_eq!(sig_file.functions[0].cc, 17);
+
+    let dead_file = file_slop(&project, "src/dead_zero.cpp");
+    assert_eq!(dead_file.state, AnalysisState::Complete);
+    assert_eq!(dead_file.functions.len(), 1);
+    assert_eq!(dead_file.functions[0].cc, 1);
+
+    let split_file = file_slop(&project, "src/split_body.cpp");
+    assert_eq!(split_file.state, AnalysisState::Complete);
+    assert_eq!(split_file.functions.len(), 1);
+    assert_eq!(split_file.functions[0].cc, 9);
+
+    assert!(matches!(
+        file_slop(&project, "src/unknown_sig.cpp").state,
+        AnalysisState::Incomplete(_)
+    ));
+}
+
+#[test]
+fn cpp_split_digraph_directives_inside_body_never_count_as_decisions() {
+    let config = SlopConfig::default();
+    let split_pairs: String = (0..16)
+        .map(|i| format!("%\\\n:if defined(P{i})\n%\\\r\n:endif\n"))
+        .collect();
+    let source = format!(
+        "%:define WRAP(x) \\\n  int phantom(int a) {{ if (a) return x; return 0; }}\nint score(int x) {{\n{split_pairs}  return 0;\n}}\n"
+    );
+    let files = [input("src/digraph.cpp", Language::Cpp, &source)];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    let file = &project.files[0];
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].name, "score");
+    assert_eq!(file.functions[0].cc, 1);
+    assert!(file.findings.is_empty());
+    let decisions = &evidence.files[Path::new("src/digraph.cpp")].decisions;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].load, Some(0));
+}
+
+#[test]
+fn cpp_line_spliced_logical_operators_preserve_decisions_for_lf_and_crlf() {
+    let config = SlopConfig::default();
+    let lf_expr = format!("x{}", " &\\\n& x".repeat(16));
+    let crlf_expr = format!("x{}", " &\\\r\n& x".repeat(16));
+    let or_expr = format!("x{}", " |\\\n| x".repeat(4));
+    let lf_src = format!("int score(int x) {{ return {lf_expr}; }}\n");
+    let crlf_src = format!("int score(int x) {{ return {crlf_expr}; }}\r\n");
+    let or_src = format!("int score_or(int x) {{ return {or_expr}; }}\n");
+    let files = [
+        input("src/lf.cpp", Language::Cpp, &lf_src),
+        input("src/crlf.cpp", Language::Cpp, &crlf_src),
+        input("src/or.cpp", Language::Cpp, &or_src),
+    ];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    assert_eq!(project.files[0].state, AnalysisState::Complete);
+    assert_eq!(project.files[0].functions[0].cc, 17);
+    assert_eq!(project.files[1].state, AnalysisState::Complete);
+    assert_eq!(project.files[1].functions[0].cc, 17);
+    assert_eq!(project.files[2].state, AnalysisState::Complete);
+    assert_eq!(project.files[2].functions[0].cc, 5);
+}

@@ -121,9 +121,13 @@ pub(super) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
     if bytes.first() != Some(&b'\\') {
         return None;
     }
-    match bytes.get(1) {
-        Some(b'\n') => Some(2),
-        Some(b'\r') if bytes.get(2) == Some(&b'\n') => Some(3),
+    let mut i = 1usize;
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'\n') => Some(i + 1),
+        Some(b'\r') if bytes.get(i + 1) == Some(&b'\n') => Some(i + 2),
         _ => None,
     }
 }
@@ -240,7 +244,26 @@ pub(super) fn scan_cpp_symbol(input: &str) -> (usize, Cow<'_, str>) {
         };
         return (phys_len, spelling);
     }
+    if let Some(normalized) = digraph_delimiter(logical_str) {
+        return (ends[1], Cow::Owned(normalized.to_owned()));
+    }
     (1, Cow::Borrowed(&input[..1]))
+}
+
+fn digraph_delimiter(logical: &str) -> Option<&'static str> {
+    if logical.starts_with("<%") {
+        Some("{")
+    } else if logical.starts_with("%>") {
+        Some("}")
+    } else if logical.starts_with(":>") {
+        Some("]")
+    } else if logical.starts_with("<:")
+        && !(logical.starts_with("<::") && !matches!(logical.as_bytes().get(3), Some(b':' | b'>')))
+    {
+        Some("[")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

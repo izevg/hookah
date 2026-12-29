@@ -14,9 +14,9 @@ use crate::ecosystems::output::normalize;
 
 use super::probe::{ObjectDepProbeCache, ProbeCommand};
 use super::{
-    artifact_matches_abs, has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
-    paths_match_executable, resolve_build_artifact, resolve_existing_executable, same_target_token,
-    split_make_dep_words,
+    artifact_matches_abs, effective_input_change_time, has_drive_prefix, is_make_ascii_whitespace,
+    join_make_continuations, paths_match_executable, resolve_build_artifact,
+    resolve_existing_executable, same_target_token, split_make_dep_words,
 };
 
 const MAKE_SPECIAL_TARGETS: &[&str] = &[
@@ -160,11 +160,15 @@ enum AssignmentDisposition {
     NotAssignment,
 }
 
-/// Inspects a non-recipe `Makefile2` line for any assignment, `define`, `eval`, qualifier-prefixed
-/// assignment (`override`, `export`, `private`), target-specific assignment, or computed variable
-/// name affecting `MAKESILENT`, `MAKE`, `MAKEFLAGS`, or `GNUMAKEFLAGS`.
+/// Inspects a non-recipe `Makefile2` line for any `include` directive, assignment, `define`,
+/// `eval`, qualifier-prefixed assignment (`override`, `export`, `private`), target-specific
+/// assignment, or computed variable name affecting `MAKESILENT`, `MAKE`, `MAKEFLAGS`, or
+/// `GNUMAKEFLAGS`.
 fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
-    if trimmed.contains("$(eval") || trimmed.contains("${eval") {
+    if is_make_include_directive(trimmed)
+        || trimmed.contains("$(eval")
+        || trimmed.contains("${eval")
+    {
         return AssignmentDisposition::UnsafeSensitive;
     }
     if let Some(defined_var) = parse_define_directive_var(trimmed) {
@@ -187,10 +191,24 @@ fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
         Some(rest) => (true, rest.trim_matches(is_make_ascii_whitespace)),
         None => (false, lhs_no_op),
     };
-    if var_part.contains('$') {
-        return classify_computed_makefile2_var(var_part, rhs, target_specific, is_shell_assign);
+    if lhs_no_op.contains('$') {
+        return classify_computed_makefile2_var(lhs_no_op, rhs, target_specific, is_shell_assign);
     }
     classify_plain_makefile2_var(var_part, rhs, target_specific, is_shell_assign)
+}
+
+fn is_make_include_directive(trimmed: &str) -> bool {
+    let Some(first) = trimmed
+        .split(is_make_ascii_whitespace)
+        .find(|w| !w.is_empty())
+    else {
+        return false;
+    };
+    if !matches!(first, "include" | "-include" | "sinclude") {
+        return false;
+    }
+    let rest = trimmed[first.len()..].trim_start_matches(is_make_ascii_whitespace);
+    !rest.is_empty() && !rest.starts_with([':', '='])
 }
 
 fn classify_computed_makefile2_var(
@@ -266,26 +284,38 @@ fn parse_define_directive_var(trimmed: &str) -> Option<&str> {
     None
 }
 
+fn advance_make_var_ref(bytes: &[u8], i: usize, stack: &mut Vec<u8>) -> Option<usize> {
+    if bytes[i] == b'\\' {
+        return Some(i + 2);
+    }
+    if bytes[i] == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+        stack.push(if bytes[i + 1] == b'(' { b')' } else { b'}' });
+        return Some(i + 2);
+    }
+    if stack.last() == Some(&bytes[i]) {
+        stack.pop();
+        return Some(i + 1);
+    }
+    None
+}
+
+fn is_win_drive_colon(bytes: &[u8], i: usize) -> bool {
+    i >= 1
+        && bytes[i - 1].is_ascii_alphabetic()
+        && (i == 1 || bytes[i - 2].is_ascii_whitespace())
+        && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'))
+}
+
 fn find_assignment_equals(trimmed: &str) -> Option<usize> {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
-    let mut depth = 0usize;
+    let mut stack = Vec::new();
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
+        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
+            i = next;
             continue;
         }
-        if bytes[i] == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if depth > 0 && matches!(bytes[i], b')' | b'}') {
-            depth -= 1;
-            i += 1;
-            continue;
-        }
-        if depth == 0 && bytes[i] == b'=' {
+        if stack.is_empty() && bytes[i] == b'=' {
             return Some(i);
         }
         i += 1;
@@ -295,21 +325,20 @@ fn find_assignment_equals(trimmed: &str) -> Option<usize> {
 
 fn split_target_specific_lhs(lhs: &str) -> Option<&str> {
     let bytes = lhs.as_bytes();
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        if bytes[i] == b':' {
-            let is_win_drive = i >= 1
-                && bytes[i - 1].is_ascii_alphabetic()
-                && (i == 1 || bytes[i - 2].is_ascii_whitespace())
-                && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'));
-            if is_win_drive {
-                continue;
-            }
-            return Some(&lhs[i + 1..]);
+    let mut i = 0usize;
+    let mut stack = Vec::new();
+    let mut last_colon = None;
+    while i < bytes.len() {
+        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
+            i = next;
+            continue;
         }
+        if stack.is_empty() && bytes[i] == b':' && !is_win_drive_colon(bytes, i) {
+            last_colon = Some(i);
+        }
+        i += 1;
     }
-    None
+    last_colon.map(|pos| &lhs[pos + 1..])
 }
 
 fn resolve_makefile2_target_dir(
@@ -677,23 +706,20 @@ fn build_make_marker(abs_build: &Path, target_dir: &Path, target: &str) -> Strin
 fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut stack = Vec::new();
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
+        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
+            i = next;
+            continue;
+        }
+        if !stack.is_empty() {
+            i += 1;
             continue;
         }
         if bytes[i] == b'=' {
             return None;
         }
-        if bytes[i] == b':' {
-            let is_win_drive = i >= 1
-                && bytes[i - 1].is_ascii_alphabetic()
-                && (i == 1 || bytes[i - 2].is_ascii_whitespace())
-                && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'));
-            if is_win_drive {
-                i += 1;
-                continue;
-            }
+        if bytes[i] == b':' && !is_win_drive_colon(bytes, i) {
             if bytes.get(i + 1) == Some(&b'=') {
                 return None;
             }
@@ -788,6 +814,7 @@ struct MakeTargetGraph {
 }
 
 struct MakeFreshnessCtx<'a> {
+    project_root: &'a Path,
     abs_build: &'a Path,
     graphs: &'a [MakeTargetGraph],
     resolved_exe: &'a Path,
@@ -823,6 +850,7 @@ pub(super) fn verify_unix_makefiles_freshness(
         )?);
     }
     let ctx = MakeFreshnessCtx {
+        project_root: req.project_root,
         abs_build: req.abs_build,
         graphs: &graphs,
         resolved_exe,
@@ -841,7 +869,7 @@ fn verify_make_input_freshness(
     input: &Path,
     probe_cache: &mut ObjectDepProbeCache,
 ) -> Result<(), PortError> {
-    let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
+    let Some(input_mtime) = effective_input_change_time(ctx.project_root, input) else {
         return Ok(());
     };
     let input_key = canonical_key(input);
@@ -855,7 +883,7 @@ fn verify_make_input_freshness(
         input,
         ctx.name,
     )?;
-    verify_older_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
+    verify_unmatched_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
     if !matched_any_object {
         verify_unmatched_make_artifacts(
             ctx.graphs,
@@ -934,7 +962,7 @@ fn verify_graph_outputs_after_object(
     Ok(())
 }
 
-fn verify_older_make_objects(
+fn verify_unmatched_make_objects(
     ctx: &MakeFreshnessCtx<'_>,
     input: &Path,
     input_key: &Path,

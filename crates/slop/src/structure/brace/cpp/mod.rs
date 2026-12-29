@@ -1,4 +1,9 @@
-//! C++-specific header tail, `requires`-clause, function-try-block, and `if consteval` helpers.
+//! C++-specific header tail, `requires`-clause, function-try-block, `if consteval`, and
+//! preprocessor conditional directive helpers.
+
+mod directives;
+
+pub(super) use directives::filter_cpp_directives;
 
 use super::super::{Delimiters, Language, Token, angle_end, is};
 use super::decisions::{Control, control_body};

@@ -539,6 +539,7 @@ pub(crate) fn verify_registrations(
     for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
         let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
         let req = FreshnessCheck {
+            project_root,
             abs_build,
             target: &target,
             configuration,
@@ -618,12 +619,69 @@ impl RegistrationVerifier<'_> {
 }
 
 pub(super) struct FreshnessCheck<'a> {
+    pub(super) project_root: &'a Path,
     pub(super) abs_build: &'a Path,
     pub(super) target: &'a str,
     pub(super) configuration: Option<&'a str>,
     pub(super) name: &'a str,
     pub(super) exe_path: &'a Path,
     pub(super) matched_inputs: &'a [PathBuf],
+}
+
+#[cfg(unix)]
+fn metadata_change_time(meta: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let mut best = meta.modified().ok();
+    let secs = meta.ctime();
+    let nsecs = u32::try_from(meta.ctime_nsec())
+        .ok()
+        .filter(|&n| n < 1_000_000_000)?;
+    if secs >= 0
+        && let Some(ct) = UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsecs))
+    {
+        best = Some(best.map_or(ct, |m| m.max(ct)));
+    }
+    best
+}
+
+#[cfg(not(unix))]
+fn metadata_change_time(meta: &fs::Metadata) -> Option<SystemTime> {
+    let mut best = meta.modified().ok();
+    if let Ok(created) = meta.created() {
+        best = Some(best.map_or(created, |m| m.max(created)));
+    }
+    best
+}
+
+/// Computes the latest filesystem visibility/modification time of `input`, taking the maximum of
+/// target `mtime`/`ctime`, symlink `lstat` `mtime`/`ctime`, and proper ancestor directory change
+/// times strictly inside `project_root`.
+pub(super) fn effective_input_change_time(project_root: &Path, input: &Path) -> Option<SystemTime> {
+    let meta = fs::metadata(input).ok()?;
+    let mut latest = metadata_change_time(&meta)?;
+    if let Ok(lmeta) = fs::symlink_metadata(input)
+        && let Some(lt) = metadata_change_time(&lmeta)
+    {
+        latest = latest.max(lt);
+    }
+    let root_key = canonical_key(project_root);
+    let mut cur = input.parent();
+    for _ in 0..32 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let dir_key = canonical_key(dir);
+        if dir_key == root_key || !dir_key.starts_with(&root_key) {
+            break;
+        }
+        if let Ok(dmeta) = fs::symlink_metadata(dir)
+            && let Some(dt) = metadata_change_time(&dmeta)
+        {
+            latest = latest.max(dt);
+        }
+        cur = dir.parent();
+    }
+    Some(latest)
 }
 
 fn verify_post_build_freshness_cached(

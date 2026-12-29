@@ -35,23 +35,23 @@ pub(super) struct Span<'a> {
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
-    if language == Language::Cpp && lexed.tokens.iter().any(|token| token.directive) {
-        let mut code_tokens = Vec::with_capacity(lexed.tokens.len());
-        let mut orig_indices = Vec::with_capacity(lexed.tokens.len());
-        for (orig_idx, token) in lexed.tokens.iter().enumerate() {
-            if !token.directive {
-                code_tokens.push(token.clone());
-                orig_indices.push(orig_idx);
-            }
+    if language == Language::Cpp {
+        if lexed.tokens.iter().any(|token| token.directive) {
+            let (code_tokens, orig_indices, cond_incomplete) = cpp::filter_cpp_directives(lexed);
+            let code_pairs = Delimiters::new(&code_tokens);
+            let mut result = extract_tokens(
+                lexed,
+                &code_tokens,
+                Some(&orig_indices),
+                language,
+                &code_pairs,
+            );
+            result.incomplete |= cond_incomplete || code_pairs.incomplete;
+            return result;
         }
-        let code_pairs = Delimiters::new(&code_tokens);
-        return extract_tokens(
-            lexed,
-            &code_tokens,
-            Some(&orig_indices),
-            language,
-            &code_pairs,
-        );
+        let mut result = extract_tokens(lexed, &lexed.tokens, None, language, pairs);
+        result.incomplete |= pairs.incomplete;
+        return result;
     }
     extract_tokens(lexed, &lexed.tokens, None, language, pairs)
 }

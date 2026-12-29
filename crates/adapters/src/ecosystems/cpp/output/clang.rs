@@ -240,6 +240,15 @@ struct DiagLineCtx<'a> {
     run_ctx: &'a TargetRunContext,
 }
 
+struct ParsedCandidate<'a> {
+    raw_path: &'a str,
+    line_num: u32,
+    col_num: Option<u32>,
+    diag_sev: DiagSeverity,
+    rest: &'a str,
+    verified: bool,
+}
+
 fn parse_diagnostic_line(
     line: &str,
     project_root: &Path,
@@ -256,18 +265,37 @@ fn parse_diagnostic_line(
         kind,
         run_ctx,
     };
+    let mut candidates = Vec::new();
     for (prefix, diag_sev, rest) in severity_candidates(line) {
         let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
             continue;
         };
-        if is_suspicious_excerpt_prefix(raw_path)
-            && !suspicious_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
-        {
+        let verified = candidate_path_is_verified(project_root, cwd, raw_path, &run_ctx.aliases);
+        if is_suspicious_excerpt_prefix(raw_path) && !verified {
             continue;
         }
-        return build_parsed_diagnostic(&ctx, (raw_path, line_num, col_num), diag_sev, rest);
+        candidates.push(ParsedCandidate {
+            raw_path,
+            line_num,
+            col_num,
+            diag_sev,
+            rest,
+            verified,
+        });
     }
-    ParsedDiagnostic::Ignored
+    let chosen = candidates
+        .iter()
+        .find(|cand| cand.verified)
+        .or_else(|| candidates.first());
+    let Some(cand) = chosen else {
+        return ParsedDiagnostic::Ignored;
+    };
+    build_parsed_diagnostic(
+        &ctx,
+        (cand.raw_path, cand.line_num, cand.col_num),
+        cand.diag_sev,
+        cand.rest,
+    )
 }
 
 fn build_parsed_diagnostic(
@@ -347,14 +375,14 @@ fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
         || raw_path.starts_with("In function ")
 }
 
-fn suspicious_path_is_real(
+fn candidate_path_is_verified(
     project_root: &Path,
     cwd: &Path,
     raw_path: &str,
     aliases: &[(PathBuf, PathBuf)],
 ) -> bool {
     let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
-    if dunce::canonicalize(&abs_diag).is_ok() || abs_diag.exists() {
+    if abs_diag.is_file() || dunce::canonicalize(&abs_diag).is_ok_and(|canon| canon.is_file()) {
         return true;
     }
     let key = canonical_key(&abs_diag);
@@ -930,5 +958,48 @@ mod tests {
         assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
         assert_eq!(findings[1].location, Location::at("a.hpp", 2, 2));
         assert_eq!(findings[1].rule.as_deref(), Some("-W#warnings"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prioritizes_verified_numeric_marker_dirs_over_unverified_prefixes_and_preserves_message_markers()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-clang-parser-r12-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("test:1: warning: x")).unwrap();
+        std::fs::create_dir_all(dir.join("test:42:2: warning: x")).unwrap();
+        std::fs::create_dir_all(dir.join("test:1: note: x")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("a.hpp"), "int *p = 0;\n#warning new_warning\n").unwrap();
+        std::fs::write(dir.join("src/real.cpp"), "int ok = 1;\n").unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let proj = cpp_project(root.clone());
+        let tidy = tool("clang-tidy", CheckKind::Lint, root.clone());
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: concat!(
+                "test:1: warning: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "test:42:2: warning: x/../a.hpp:2:2: warning: new_warning [-W#warnings]\n",
+                "test:1: note: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "src/real.cpp:1:5: warning: see fake:9: warning: detail [rule-msg]\n",
+            )
+            .into(),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].location, Location::at("a.hpp", 1, 10));
+        assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
+        assert_eq!(findings[1].location, Location::at("a.hpp", 2, 2));
+        assert_eq!(findings[1].rule.as_deref(), Some("-W#warnings"));
+        assert_eq!(findings[2].location, Location::at("src/real.cpp", 1, 5));
+        assert_eq!(findings[2].rule.as_deref(), Some("rule-msg"));
+        assert!(findings[2].message.contains("fake:9: warning: detail"));
     }
 }

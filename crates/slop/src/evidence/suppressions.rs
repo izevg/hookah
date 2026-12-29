@@ -357,6 +357,7 @@ pub(crate) enum CppNolintKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CppNolintMatch {
     pub(crate) line: u32,
+    pub(crate) end_line: u32,
     pub(crate) kind: CppNolintKind,
     pub(crate) directive: &'static str,
     pub(crate) breadth: SuppressionBreadth,
@@ -367,10 +368,11 @@ pub(crate) struct CppNolintMatch {
 /// (where whitespace before `(` leaves the directive as a blanket suppression).
 pub(crate) fn cpp_comment_nolints(comment: &Comment<'_>) -> Vec<CppNolintMatch> {
     let mut matches = Vec::new();
-    for (line, text) in cpp_logical_comment_lines(comment) {
+    for (line, end_line, text) in cpp_logical_comment_lines(comment) {
         for found in scan_cpp_nolint_line(&text) {
             matches.push(CppNolintMatch {
                 line,
+                end_line,
                 kind: found.0,
                 directive: found.1,
                 breadth: found.2,
@@ -380,7 +382,7 @@ pub(crate) fn cpp_comment_nolints(comment: &Comment<'_>) -> Vec<CppNolintMatch> 
     matches
 }
 
-fn cpp_logical_comment_lines(comment: &Comment<'_>) -> Vec<(u32, String)> {
+fn cpp_logical_comment_lines(comment: &Comment<'_>) -> Vec<(u32, u32, String)> {
     let body = comment.text.strip_prefix("/*").map_or_else(
         || content(comment.text),
         |block| block.strip_suffix("*/").unwrap_or(block),
@@ -395,7 +397,7 @@ fn cpp_logical_comment_lines(comment: &Comment<'_>) -> Vec<(u32, String)> {
         let mut combined = String::new();
         loop {
             let segment = raw_lines[idx].strip_suffix('\r').unwrap_or(raw_lines[idx]);
-            if let Some(prefix) = segment.strip_suffix('\\') {
+            if let Some(prefix) = segment.trim_end_matches([' ', '\t']).strip_suffix('\\') {
                 combined.push_str(prefix);
                 if idx + 1 < raw_lines.len() {
                     idx += 1;
@@ -406,12 +408,15 @@ fn cpp_logical_comment_lines(comment: &Comment<'_>) -> Vec<(u32, String)> {
             }
             break;
         }
+        let end_line = comment
+            .line
+            .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
         let cleaned = combined
             .trim_start()
             .trim_start_matches('*')
             .trim_start()
             .to_owned();
-        logical.push((start_line, cleaned));
+        logical.push((start_line, end_line, cleaned));
         idx += 1;
     }
     logical
@@ -465,7 +470,6 @@ fn cpp_comment_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {
     let mut nolint_begins = Vec::<usize>::new();
     let last_line = lexed.code_lines.last().copied().unwrap_or(0);
     for comment in &lexed.comments {
-        let next = SuppressionScope::Line(comment.end_line.saturating_add(1));
         for found in cpp_comment_nolints(comment) {
             match found.kind {
                 CppNolintKind::End => {
@@ -484,7 +488,7 @@ fn cpp_comment_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {
                     line: found.line,
                     directive: found.directive,
                     breadth: found.breadth,
-                    scope: next,
+                    scope: SuppressionScope::Line(found.end_line.saturating_add(1)),
                 }),
                 CppNolintKind::Begin => {
                     nolint_begins.push(sites.len());

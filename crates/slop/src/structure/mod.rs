@@ -55,7 +55,9 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language) -> Structure {
         Language::Ui => return Structure::default(),
         _ => brace::extract(lexed, language, &pairs),
     };
-    structure.incomplete |= pairs.incomplete;
+    if language != Language::Cpp {
+        structure.incomplete |= pairs.incomplete;
+    }
     if language == Language::Rust {
         structure.placeholders = placeholders::rust_macros(&lexed.tokens, &pairs);
     }

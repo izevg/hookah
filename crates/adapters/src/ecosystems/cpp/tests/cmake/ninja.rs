@@ -17,8 +17,8 @@ use crate::process::ProcessRunner;
 
 use super::probe::{ObjectDepProbeCache, ProbeCommand};
 use super::{
-    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, has_drive_prefix,
-    is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
+    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, effective_input_change_time,
+    has_drive_prefix, is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
     resolve_existing_executable, same_target_token,
 };
 
@@ -691,7 +691,7 @@ fn verify_ninja_input_freshness(
     input: &Path,
     probe_cache: &mut ObjectDepProbeCache,
 ) -> Result<(), PortError> {
-    let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
+    let Some(input_mtime) = effective_input_change_time(req.project_root, input) else {
         return Ok(());
     };
     let input_key = canonical_key(input);
@@ -717,7 +717,7 @@ fn verify_ninja_input_freshness(
             verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
         }
     }
-    verify_older_ninja_objects(
+    verify_unmatched_ninja_objects(
         req,
         snap,
         graph,
@@ -730,7 +730,7 @@ fn verify_ninja_input_freshness(
     Ok(())
 }
 
-fn verify_older_ninja_objects(
+fn verify_unmatched_ninja_objects(
     req: &FreshnessCheck<'_>,
     snap: &mut NinjaSnapshot,
     graph: &NinjaFreshnessGraph<'_>,

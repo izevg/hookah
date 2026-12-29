@@ -68,21 +68,28 @@ export async function mountBranch(
   entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
   inspection: { worktree: WorktreeRow; error: null } | Promise<{ worktree: WorktreeRow; error: null }> =
     { worktree: sibling, error: null },
-  refQueue: RefAnswer[] = [{ refs: ['main', 'origin/release/0.9.0', 'topic/fix'], error: null }]
+  refsByWorkspace: Map<string, RefAnswer> = new Map([
+    [workspaceId, { refs: ['main', 'origin/release/0.9.0', 'topic/fix'], error: null }]
+  ])
 ) {
   const table = new Map(entries.map(([input, result]) => [requestKey(input), result]))
   const inspections = new Map([[sibling.workspaceId, inspection]])
+  const refs = new Map(refsByWorkspace)
   const requests: BranchRequest[] = []
+  const refRequests: { workspaceId: string }[] = []
   const opened: { workspaceId: string; location: FindingLocation }[] = []
-  let refIndex = 0
+  let listReply: WorktreeList | Promise<WorktreeList> = listing
   const view = await mount(panel, { host: mockHost({ requests: {
-    'hookah.list': () => listing,
+    'hookah.list': () => listReply,
     'hookah.inspect': ({ workspaceId: id }) => required(inspections, id),
     'hookah.slop.branch': (input) => {
       requests.push(input)
       return required(table, requestKey(input))
     },
-    'hookah.slop.refs': () => refQueue[Math.min(refIndex++, refQueue.length - 1)],
+    'hookah.slop.refs': ({ workspaceId: id }) => {
+      refRequests.push({ workspaceId: id })
+      return required(refs, id)
+    },
     'hookah.openFile': ({ workspaceId: id, ...location }) => {
       opened.push({ workspaceId: id, location })
       return { error: null }
@@ -91,7 +98,10 @@ export async function mountBranch(
       hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: ''
     })
   } }) })
-  return { view, requests, opened }
+  return {
+    view, requests, refRequests, opened, refs,
+    setList: (next: WorktreeList | Promise<WorktreeList>) => { listReply = next }
+  }
 }
 
 export async function verifyRender(view: View): Promise<void> {

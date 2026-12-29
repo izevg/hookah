@@ -145,22 +145,32 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
   const doc = buildDocument();
   const requests = [];
   let onMessage = () => {};
-  const respond = path => {
-    requests.push(path);
-    const handler = routes.get(path);
-    if (!handler) throw new Error('No fixture route for ' + path);
-    return typeof handler === 'function' ? handler() : handler;
+  const respond = (method, path) => {
+    requests.push({ method, path });
+    return routes.get(`${method} ${path}`) ?? { ok: false, status: 405, body: { error: 'Method not allowed' } };
+  };
+  const messageHandlers = {
+    'hookah:api': msg => {
+      Promise.resolve(respond(msg.method, msg.path)).then(reply => {
+        onMessage({
+          data: {
+            type: 'hookah:api:response',
+            id: msg.id,
+            ok: reply.ok,
+            status: reply.status ?? (reply.ok ? 200 : 400),
+            data: reply.body,
+            error: reply.body?.error ?? null,
+          },
+        });
+      });
+    },
+    'hookah:copy': () => {},
   };
   const editorEnv = editor ? {
     acquireVsCodeApi: () => ({
       getState: () => Object.fromEntries(storage),
       setState: next => { storage.clear(); Object.entries(next).forEach(([k, v]) => storage.set(k, v)); },
-      postMessage: msg => {
-        if (msg.type !== 'hookah:api') return;
-        Promise.resolve(respond(msg.path)).then(reply => {
-          onMessage({ data: { type: 'hookah:api:response', id: msg.id, ok: reply.ok, data: reply.body, error: reply.body?.error ?? null } });
-        });
-      },
+      postMessage: msg => messageHandlers[msg.type]?.(msg),
     }),
     MutationObserver: class { observe() {} },
   } : {
@@ -168,9 +178,9 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
       getItem: key => storage.has(key) ? storage.get(key) : null,
       setItem: (key, val) => storage.set(key, String(val)),
     },
-    fetch: async path => {
-      const reply = await respond(path);
-      return { ok: reply.ok, json: async () => reply.body };
+    fetch: async (path, options) => {
+      const reply = await respond(options?.method ?? 'GET', path);
+      return { ok: reply.ok, status: reply.status ?? (reply.ok ? 200 : 400), json: async () => reply.body };
     },
   };
   const context = {

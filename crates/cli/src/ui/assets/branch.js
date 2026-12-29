@@ -5,6 +5,12 @@ function isBranchVisible(root = state.snapshot?.root) {
   return state.tab === 'slop' && state.scope === 'branch' && state.snapshot?.root === root;
 }
 
+function automaticBaseChanged(entry, base, previousDetected) {
+  if (previousDetected === base || entry.override || !entry.result) return false;
+  if (entry.result.commitOverride && (entry.result.loading || entry.result.error)) return false;
+  return entry.result.ref !== base;
+}
+
 function comparisonFor({ root, branch_base: detected }) {
   const base = detected || '';
   if (!comparisons.has(root)) {
@@ -17,8 +23,10 @@ function comparisonFor({ root, branch_base: detected }) {
     });
   }
   const entry = comparisons.get(root);
+  const previousDetected = entry.detected;
   entry.detected = base;
   if (!entry.override && !entry.dirty) entry.ref = base;
+  if (automaticBaseChanged(entry, base, previousDetected)) entry.stale = true;
   return entry;
 }
 

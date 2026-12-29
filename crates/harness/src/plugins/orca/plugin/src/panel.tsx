@@ -46,12 +46,17 @@ function openTab(value: string): void {
   if (tab === 'slop') loadBranch()
 }
 
-function loadBranch(force = false, changedWorkspace: string | null = null): void {
+function activeWorkspaceId(): string | null {
+  const pick = read(selected)
+  return pick === null ? read(snapshot)?.focusedWorkspaceId ?? null : pick.worktree?.workspaceId ?? pick.workspaceId
+}
+
+function loadBranch(changedWorkspace: string | null = null): void {
   if (!branchVisible()) return
   const pick = read(selected)
   const id = pick === null ? read(snapshot)?.focusedWorkspaceId : pick.worktree?.workspaceId
   if (id && (changedWorkspace === null || changedWorkspace === id || needsBranchLoad(id))) {
-    void compareBranch(id, force ? { refresh: true } : undefined)
+    void compareBranch(id)
   }
 }
 
@@ -61,14 +66,14 @@ function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeLis
   return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
 }
 
-async function inspect(workspaceId: string, refreshBranch = false, changedWorkspace: string | null = null): Promise<void> {
+async function inspect(workspaceId: string, changedWorkspace: string | null = null): Promise<void> {
   const id = ++latestInspection
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
   try {
     const answer = await plugin.request('hookah.inspect', { workspaceId })
     if (id !== latestInspection) return
     set(selected, { workspaceId, ...answer })
-    loadBranch(refreshBranch, changedWorkspace)
+    loadBranch(changedWorkspace)
   } catch (e) {
     if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
   }
@@ -85,8 +90,8 @@ async function refresh(force = false, changedWorkspace: string | null = null): P
     if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
     set(snapshot, answer)
     set(requestError, null)
-    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId, force, changedWorkspace)
-    else loadBranch(force, changedWorkspace)
+    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId, changedWorkspace)
+    else loadBranch(changedWorkspace)
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -169,7 +174,7 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
-    if (!branchVisible()) invalidateComparison(null)
+    invalidateComparison(activeWorkspaceId())
     invalidateRefs(null)
     return refresh(true)
   }} />

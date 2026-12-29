@@ -1,9 +1,10 @@
 import { assert, test } from 'orca/testing'
 import { parseSlopBranch } from '../../../src/hookah'
-import type { BranchRequest, BranchResponse } from '../../../src/protocol'
+import type { BranchRequest, BranchResponse, WorktreeList } from '../../../src/protocol'
 import { slopDocument, slopFile, tick } from '../../fixtures/hookah'
 import {
-  branchLink, empty, mountBranch, request, response, root, sibling, verifyRender, workspaceId, type RefAnswer
+  branchLink, empty, listing, mountBranch, request, response, root, sibling, tabs, verifyRender, workspaceId,
+  type RefAnswer
 } from '../fixture'
 
 function deferred<T>() {
@@ -14,9 +15,9 @@ function deferred<T>() {
 
 function mountCase(
   entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
-  refQueue: RefAnswer[] = [{ refs: ['main', 'old'], error: null }]
+  refsByWorkspace: Map<string, RefAnswer> = new Map([[workspaceId, { refs: ['main', 'old'], error: null }]])
 ) {
-  return mountBranch(entries, { worktree: sibling, error: null }, refQueue)
+  return mountBranch(entries, { worktree: sibling, error: null }, refsByWorkspace)
 }
 
 function roleBranchResponse(
@@ -96,7 +97,7 @@ test('selecting a branch from the picker during an in-flight refresh keeps the c
   const field = { type: 'Input', label: 'Base ref override' }
   const { view } = await mountCase(
     [[request, response('old')], [refresh, pendingRefresh.promise]],
-    [{ refs: ['main', 'old'], error: null }]
+    new Map([[workspaceId, { refs: ['main', 'old'], error: null }]])
   )
   await view.press(branchLink)
   await view.press({ type: 'Button', text: 'Browse branches' })
@@ -118,34 +119,37 @@ test('selecting a branch from the picker during an in-flight refresh keeps the c
 
 test('reopening the branch picker reloads newly created Git refs', async () => {
   const field = { type: 'Input', label: 'Base ref override' }
-  const { view } = await mountCase(
+  const { view, refs, refRequests } = await mountCase(
     [[request, empty]],
-    [{ refs: ['main'], error: null }, { refs: ['main', 'newly-created'], error: null }]
+    new Map([[workspaceId, { refs: ['main'], error: null }]])
   )
   await view.press(branchLink)
   await view.press({ type: 'Button', text: 'Browse branches' })
   await view.press({ type: 'Button', text: 'Hide branches' })
 
+  refs.set(workspaceId, { refs: ['main', 'newly-created'], error: null })
   await view.press({ type: 'Button', text: 'Browse branches' })
   await view.type(field, 'newly')
   const match = view.find({ type: 'ListItem', label: 'newly-created' })
 
   assert.ok(match)
+  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
   await verifyRender(view)
 })
 
 test('refreshing while the branch picker is open reloads refs and preserves the search query', async () => {
   const field = { type: 'Input', label: 'Base ref override' }
   const refresh = { ...request, refresh: true }
-  const { view } = await mountCase(
+  const { view, refs, refRequests } = await mountCase(
     [[request, response('old')], [refresh, response('old')]],
-    [{ refs: ['main'], error: null }, { refs: ['main', 'newly-created'], error: null }]
+    new Map([[workspaceId, { refs: ['main'], error: null }]])
   )
   await view.press(branchLink)
   await view.press({ type: 'Button', text: 'Browse branches' })
   await view.type(field, 'newly', { replace: true })
   const missingBeforeRefresh = view.find({ type: 'ListItem', label: 'newly-created' })
 
+  refs.set(workspaceId, { refs: ['main', 'newly-created'], error: null })
   await view.press({ type: 'IconButton', label: 'Refresh' })
   await tick()
   const matchAfterRefresh = view.find({ type: 'ListItem', label: 'newly-created' })
@@ -154,23 +158,166 @@ test('refreshing while the branch picker is open reloads refs and preserves the 
   assert.equal(missingBeforeRefresh, null)
   assert.ok(matchAfterRefresh)
   assert.equal(otherRefFilteredOut, null)
+  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
   await verifyRender(view)
 })
 
 test('branch picker surfaces the error reason and recovers when retried', async () => {
-  const { view } = await mountCase(
+  const { view, refs, refRequests } = await mountCase(
     [[request, empty]],
-    [{ refs: [], error: 'fatal: not a git repository' }, { refs: ['main'], error: null }]
+    new Map([[workspaceId, { refs: [], error: 'fatal: not a git repository' }]])
   )
   await view.press(branchLink)
 
   await view.press({ type: 'Button', text: 'Browse branches' })
   const errorMessage = view.find({ text: /fatal: not a git repository/ })
+  refs.set(workspaceId, { refs: ['main'], error: null })
   await view.press({ type: 'Button', text: 'Retry branches' })
   const recoveredRef = view.find({ type: 'ListItem', label: 'main' })
 
   assert.ok(errorMessage)
   assert.ok(recoveredRef)
+  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  await verifyRender(view)
+})
+
+test('focused and sibling branch pickers request their own workspaceId and render distinct ref lists', async () => {
+  const siblingRequest = { ...request, workspaceId: sibling.workspaceId }
+  const { view, refRequests } = await mountCase(
+    [[request, response('old')], [siblingRequest, response('sibling-base', sibling.path)]],
+    new Map([
+      [workspaceId, { refs: ['focused-only', 'main'], error: null }],
+      [sibling.workspaceId, { refs: ['sibling-only', 'release/0.9.0'], error: null }]
+    ])
+  )
+  await view.press(branchLink)
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  const focusedItem = view.find({ type: 'ListItem', label: 'focused-only' })
+  const siblingInFocused = view.find({ type: 'ListItem', label: 'sibling-only' })
+
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: sibling.name })
+  await view.select(tabs, 'slop')
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  const siblingItem = view.find({ type: 'ListItem', label: 'sibling-only' })
+  const focusedInSibling = view.find({ type: 'ListItem', label: 'focused-only' })
+
+  assert.ok(focusedItem)
+  assert.equal(siblingInFocused, null)
+  assert.ok(siblingItem)
+  assert.equal(focusedInSibling, null)
+  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId: sibling.workspaceId }])
+  await verifyRender(view)
+})
+
+test('manual Refresh survives a sibling-only hookah.changed while hookah.list is pending', async () => {
+  const pendingList = deferred<WorktreeList>()
+  const refresh = { ...request, refresh: true }
+  const { view, requests, setList } = await mountCase([[request, response('old')], [refresh, response('updated')]])
+  await view.press(branchLink)
+
+  setList(pendingList.promise)
+  const refreshing = view.press({ type: 'IconButton', label: 'Refresh' })
+  await tick()
+  setList(listing)
+  const siblingEvent = view.post('hookah.changed', { workspaceId: sibling.workspaceId })
+  pendingList.resolve(listing)
+  await Promise.all([refreshing, siblingEvent])
+  await tick()
+  const heading = view.find({ text: 'Resolved base updated (abcdef123456)' })
+
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(heading)
+  await verifyRender(view)
+})
+
+test('manual Refresh drains on re-entry when leaving Slop before hookah.list resolves', async () => {
+  const pendingList = deferred<WorktreeList>()
+  const refresh = { ...request, refresh: true }
+  const { view, requests, setList } = await mountCase([[request, response('old')], [refresh, response('updated')]])
+  await view.press(branchLink)
+
+  setList(pendingList.promise)
+  const refreshing = view.press({ type: 'IconButton', label: 'Refresh' })
+  await tick()
+  const leaving = view.select(tabs, 'overview')
+  await tick()
+  pendingList.resolve(listing)
+  await Promise.all([refreshing, leaving])
+  await tick()
+  const whileHidden = [...requests]
+
+  await view.select(tabs, 'slop')
+  await tick()
+  const heading = view.find({ text: 'Resolved base updated (abcdef123456)' })
+
+  assert.deepEqual(whileHidden, [request])
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(heading)
+  await verifyRender(view)
+})
+
+test('manual Refresh while hidden on Overview loads a fresh comparison when returning to Branch', async () => {
+  const refresh = { ...request, refresh: true }
+  const { view, requests } = await mountCase([[request, response('old')], [refresh, response('updated')]])
+  await view.press(branchLink)
+  await view.select(tabs, 'overview')
+
+  await view.press({ type: 'IconButton', label: 'Refresh' })
+  const whileHidden = [...requests]
+  await view.select(tabs, 'slop')
+  const heading = view.find({ text: 'Resolved base updated (abcdef123456)' })
+
+  assert.deepEqual(whileHidden, [request])
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(heading)
+  await verifyRender(view)
+})
+
+test('Retry after a failed Apply replays the failed candidate instead of the saved base', async () => {
+  const field = { type: 'Input', label: 'Base ref override' }
+  const applyStack = { ...request, baseOverride: 'stack' }
+  const retryStack = { ...request, baseOverride: 'stack', refresh: true }
+  const { view, requests } = await mountCase([
+    [request, response('main')],
+    [applyStack, { ...empty, baseOverride: 'main', error: 'Comparison timed out' }],
+    [retryStack, response('stack')],
+    [{ ...request, refresh: true }, response('main')]
+  ])
+  await view.press(branchLink)
+  await view.type(field, 'stack', { replace: true })
+  await view.press({ type: 'Button', text: 'Apply' })
+  const errorCallout = view.find({ text: /Comparison timed out/ })
+
+  await view.press({ type: 'Button', text: 'Retry' })
+  const heading = view.find({ text: 'Resolved base stack (abcdef123456)' })
+
+  assert.ok(errorCallout)
+  assert.deepEqual(requests, [request, applyStack, retryStack])
+  assert.ok(heading)
+  assert.equal(view.valueOf(field), 'stack')
+  await verifyRender(view)
+})
+
+test('manual Refresh after a failed Apply reloads the stored base without replaying the failed candidate', async () => {
+  const field = { type: 'Input', label: 'Base ref override' }
+  const applyStack = { ...request, baseOverride: 'stack' }
+  const reloadSaved = { ...request, refresh: true }
+  const { view, requests } = await mountCase([
+    [request, response('main')],
+    [applyStack, { ...empty, baseOverride: 'main', error: 'Comparison timed out' }],
+    [reloadSaved, response('main')]
+  ])
+  await view.press(branchLink)
+  await view.type(field, 'stack', { replace: true })
+  await view.press({ type: 'Button', text: 'Apply' })
+
+  await view.press({ type: 'IconButton', label: 'Refresh' })
+  const heading = view.find({ text: 'Resolved base main (abcdef123456)' })
+
+  assert.deepEqual(requests, [request, applyStack, reloadSaved])
+  assert.ok(heading)
+  assert.equal(view.valueOf(field), 'stack')
   await verifyRender(view)
 })
 

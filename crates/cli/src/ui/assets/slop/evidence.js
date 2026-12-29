@@ -178,7 +178,7 @@ const isPlainObject = value => Boolean(value) && typeof value === 'object' && !A
 function validAnalyzer(entry) {
   if (!isPlainObject(entry)) return false;
   const { engine, status, health_score: score, findings_count: total, findings, detail } = entry;
-  const headerOk = typeof engine === 'string' && engine.trim() !== '' && Object.hasOwn(analyzerStatus, status);
+  const headerOk = typeof engine === 'string' && engine.trim() !== '' && typeof status === 'string' && Object.hasOwn(analyzerStatus, status);
   const bodyOk = isHealthScore(score) && isCount(total) && isStringList(findings);
   return headerOk && bodyOk && (detail === null || typeof detail === 'string');
 }

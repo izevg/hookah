@@ -7,19 +7,35 @@ export const scope = atom<'project' | 'branch' | 'changed'>('project')
 export const changedOnly = atom(true)
 export const visibleFindings = atom(25)
 
+type Options = Partial<Omit<BranchRequest, 'workspaceId'>>
+type PendingRefresh = { all: boolean; workspaces: string[] }
+
 export type Comparison = {
   workspaceId: string
   includeUncommitted: boolean
   busy: boolean
-  refreshQueued: boolean
   response: BranchResponse | null
   draft: string
   draftDirty: boolean
+  retryOptions: Options | null
   openError: string | null
 }
 
 export const comparison = atom<Comparison | null>(null)
+const pendingRefresh = atom<PendingRefresh>({ all: false, workspaces: [] })
 let latest = 0
+
+function hasPendingRefresh(workspaceId: string): boolean {
+  const queued = read(pendingRefresh)
+  return queued.all || queued.workspaces.includes(workspaceId)
+}
+
+function consumePendingRefresh(workspaceId: string): boolean {
+  const queued = read(pendingRefresh)
+  if (!queued.all && !queued.workspaces.includes(workspaceId)) return false
+  set(pendingRefresh, { all: false, workspaces: queued.workspaces.filter((id) => id !== workspaceId) })
+  return true
+}
 
 export function updateDraft(workspaceId: string, draft: string): void {
   const state = read(comparison)
@@ -27,22 +43,22 @@ export function updateDraft(workspaceId: string, draft: string): void {
 }
 
 export function invalidateComparison(workspaceId: string | null): void {
-  const state = read(comparison)
-  if (state !== null && (workspaceId === null || workspaceId === state.workspaceId)) {
-    set(comparison, { ...state, refreshQueued: true })
+  const queued = read(pendingRefresh)
+  if (workspaceId === null) {
+    set(pendingRefresh, { all: true, workspaces: [] })
+  } else if (!queued.all && !queued.workspaces.includes(workspaceId)) {
+    set(pendingRefresh, { all: false, workspaces: [...queued.workspaces, workspaceId] })
   }
 }
 
 export function needsBranchLoad(workspaceId: string): boolean {
   const state = read(comparison)
-  return state?.workspaceId !== workspaceId || state.refreshQueued
+  return state?.workspaceId !== workspaceId || hasPendingRefresh(workspaceId)
 }
 
 export function branchVisible(): boolean {
   return read(activeTab) === 'slop' && read(scope) === 'branch'
 }
-
-type Options = Partial<Omit<BranchRequest, 'workspaceId'>>
 
 function requestComparison(request: BranchRequest): Promise<BranchResponse> {
   return plugin.request('hookah.slop.branch', request).catch((error: unknown) => ({
@@ -55,35 +71,49 @@ function startComparison(workspaceId: string, previous: Comparison | null, optio
   const state = previous ?? { includeUncommitted: false, draft: '', draftDirty: false, response: null }
   return {
     ...state, workspaceId, includeUncommitted: options?.includeUncommitted ?? state.includeUncommitted,
-    busy: true, refreshQueued: false, openError: null
+    busy: true, retryOptions: null, openError: null
   }
 }
 
-function shouldStart(previous: Comparison | null, options?: Options): boolean {
+function shouldStart(previous: Comparison | null, workspaceId: string, options?: Options): boolean {
   if (previous?.busy) {
-    if (options?.refresh === true) set(comparison, { ...previous, refreshQueued: true })
+    if (options?.refresh === true) invalidateComparison(workspaceId)
     return false
   }
-  return options !== undefined || previous?.refreshQueued === true || previous?.response?.error !== null
+  return options !== undefined || hasPendingRefresh(workspaceId) || previous?.response?.error !== null
 }
 
-function retryOptions(previous: Comparison | null, options?: Options): Options | undefined {
-  return previous?.refreshQueued || (options === undefined && (previous?.response?.error ?? null) !== null)
-    ? { ...options, refresh: true }
-    : options
+function resolveOptions(previous: Comparison | null, workspaceId: string, options?: Options): Options | undefined {
+  const queued = consumePendingRefresh(workspaceId)
+  if (queued || (options === undefined && (previous?.response?.error ?? null) !== null)) {
+    return { ...options, refresh: true }
+  }
+  return options
+}
+
+function failedRetryOptions(pending: Comparison, options?: Options): Options {
+  return options?.baseOverride === undefined || options.baseOverride === null
+    ? { includeUncommitted: pending.includeUncommitted }
+    : { includeUncommitted: pending.includeUncommitted, baseOverride: options.baseOverride }
+}
+
+function nextDraftState(
+  pending: Comparison, live: Comparison, response: BranchResponse, options?: Options
+): Pick<Comparison, 'draft' | 'draftDirty'> {
+  const applied = options?.baseOverride
+  const editedDuringFlight = live.draftDirty && live.draft !== pending.draft
+  const draftDirty = editedDuringFlight
+    || (applied === undefined ? live.draftDirty : applied !== null && response.error !== null)
+  return { draft: draftDirty ? live.draft : response.baseOverride ?? '', draftDirty }
 }
 
 function finishComparison(pending: Comparison, response: BranchResponse, options?: Options): boolean {
   const latestState = read(comparison)
   const live = latestState?.workspaceId === pending.workspaceId ? latestState : pending
-  const refreshQueued = live.refreshQueued
-  const applied = options?.baseOverride
-  const editedDuringFlight = live.draftDirty && live.draft !== pending.draft
-  const draftDirty = editedDuringFlight
-    || (applied === undefined ? live.draftDirty : applied !== null && response.error !== null)
-  const draft = draftDirty ? live.draft : response.baseOverride ?? ''
-  set(comparison, { ...live, draft, draftDirty, refreshQueued, busy: false, response })
-  return refreshQueued
+  const draft = nextDraftState(pending, live, response, options)
+  const retryOptions = response.error === null ? null : failedRetryOptions(pending, options)
+  set(comparison, { ...live, ...draft, retryOptions, busy: false, response })
+  return hasPendingRefresh(pending.workspaceId)
 }
 
 export async function compareBranch(
@@ -91,17 +121,23 @@ export async function compareBranch(
 ): Promise<void> {
   const current = read(comparison)
   const previous = current?.workspaceId === workspaceId ? current : null
-  if (!shouldStart(previous, options)) return
-  options = retryOptions(previous, options)
+  if (!shouldStart(previous, workspaceId, options)) return
+  const resolved = resolveOptions(previous, workspaceId, options)
 
   const id = ++latest
-  const pending = startComparison(workspaceId, previous, options)
+  const pending = startComparison(workspaceId, previous, resolved)
   set(comparison, pending)
   set(visibleFindings, 25)
-  const response = await requestComparison({ ...options, workspaceId, includeUncommitted: pending.includeUncommitted })
-  if (id === latest && finishComparison(pending, response, options) && branchVisible()) {
+  const response = await requestComparison({ ...resolved, workspaceId, includeUncommitted: pending.includeUncommitted })
+  if (id === latest && finishComparison(pending, response, resolved) && branchVisible()) {
     await compareBranch(workspaceId)
   }
+}
+
+export function retryBranch(workspaceId: string): Promise<void> {
+  const state = read(comparison)
+  const candidate = state?.workspaceId === workspaceId ? state.retryOptions : null
+  return compareBranch(workspaceId, { ...candidate, refresh: true })
 }
 
 export async function openFinding(workspaceId: string, location: FindingLocation): Promise<void> {

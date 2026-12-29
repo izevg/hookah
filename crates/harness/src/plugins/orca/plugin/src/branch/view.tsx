@@ -5,7 +5,7 @@ import type { BranchReport, SlopEvidence } from '../protocol'
 import { EvidenceFamilies } from '../slop/cards'
 import { dot } from '../slop/metrics'
 import { onChangedLine, parseFinding, safeLocation } from './report'
-import { changedOnly, compareBranch, comparison, openFinding, visibleFindings, type Comparison } from './state'
+import { changedOnly, compareBranch, comparison, openFinding, retryBranch, visibleFindings, type Comparison } from './state'
 import { BaseControls } from './controls/picker'
 import { BranchSummary, metricRows } from './evidence/summary'
 import { BranchRates } from './evidence/rates'
@@ -119,7 +119,7 @@ function ComparisonResult({ state }: { state: Comparison }) {
   if (response.error !== null) {
     return <>
       <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>
-      <Button size="sm" variant="outline" onPress={() => compareBranch(workspaceId, { refresh: true })}>Retry</Button>
+      <Button size="sm" variant="outline" onPress={() => retryBranch(workspaceId)}>Retry</Button>
     </>
   }
   if (response.report === null) {

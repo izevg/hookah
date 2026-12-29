@@ -77,6 +77,7 @@ pub(crate) struct CompilationDatabase {
     pub(crate) location: DatabaseLocation,
     records: BTreeMap<PathBuf, TuRecord>,
     unresolvable_stems: BTreeSet<OsString>,
+    unresolvable_relative_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,12 +181,15 @@ impl CompilationDatabase {
             .unwrap_or(&location.build_dir);
         let mut records: BTreeMap<PathBuf, TuRecord> = BTreeMap::new();
         let mut unresolvable_stems: BTreeSet<OsString> = BTreeSet::new();
+        let mut unresolvable_relative_files: Vec<PathBuf> = Vec::new();
         for item in raw {
             match decode_entry(item, db_dir)? {
                 DecodedRow::Valid(entry) => insert_entry(&mut records, entry),
                 DecodedRow::Unresolvable { abs_file, raw_file } => {
                     if let Some(path) = abs_file {
                         insert_unresolvable(&mut records, path);
+                    } else {
+                        unresolvable_relative_files.push(raw_file.clone());
                     }
                     if is_compiled_source(&raw_file)
                         && let Some(stem) = raw_file.file_stem()
@@ -200,6 +204,7 @@ impl CompilationDatabase {
             location,
             records,
             unresolvable_stems,
+            unresolvable_relative_files,
         })
     }
 
@@ -209,26 +214,71 @@ impl CompilationDatabase {
         self.unresolvable_stems.contains(stem)
     }
 
+    /// Returns `true` when any unresolvable relative row (whose `directory` could not be resolved)
+    /// could denote `abs_file` or one of its known lexical spellings.
+    fn matches_unresolvable_relative(&self, abs_file: &Path, spellings: &[PathBuf]) -> bool {
+        if self.unresolvable_relative_files.is_empty() {
+            return false;
+        }
+        let canon = canonical_key(abs_file);
+        let candidate_names: Vec<&OsStr> = std::iter::once(abs_file)
+            .chain(std::iter::once(canon.as_path()))
+            .chain(spellings.iter().map(PathBuf::as_path))
+            .filter_map(Path::file_name)
+            .collect();
+        for raw in &self.unresolvable_relative_files {
+            let Some(raw_name) = raw.file_name() else {
+                return true;
+            };
+            if candidate_names
+                .iter()
+                .any(|cand| os_file_names_match(raw_name, cand))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Looks up `abs_file` in the compilation database.
     pub(crate) fn lookup(&self, abs_file: &Path) -> LookupResult<'_> {
         match self.records.get(&canonical_key(abs_file)) {
-            Some(TuRecord::Unique { entry, .. }) => LookupResult::Unique(entry),
+            Some(TuRecord::Unique { entry, spellings }) => {
+                if self.matches_unresolvable_relative(abs_file, spellings) {
+                    LookupResult::Ambiguous
+                } else {
+                    LookupResult::Unique(entry)
+                }
+            }
             Some(TuRecord::Ambiguous(_)) => LookupResult::Ambiguous,
-            None => LookupResult::NotFound,
+            None => {
+                if self.matches_unresolvable_relative(abs_file, &[]) {
+                    LookupResult::Ambiguous
+                } else {
+                    LookupResult::NotFound
+                }
+            }
         }
     }
 
     /// Looks up `abs_file` along with all lexical spellings recorded for that canonical TU.
     pub(crate) fn lookup_with_spellings(&self, abs_file: &Path) -> Option<CandidateEntry<'_>> {
-        self.records
-            .get(&canonical_key(abs_file))
-            .map(|record| match record {
-                TuRecord::Unique { entry, spellings } => CandidateEntry::Unique {
-                    entry,
-                    spellings: spellings.as_slice(),
-                },
-                TuRecord::Ambiguous(paths) => CandidateEntry::Ambiguous(paths.as_slice()),
-            })
+        match self.records.get(&canonical_key(abs_file)) {
+            Some(TuRecord::Unique { entry, spellings }) => {
+                if self.matches_unresolvable_relative(abs_file, spellings) {
+                    Some(CandidateEntry::Ambiguous(spellings.as_slice()))
+                } else {
+                    Some(CandidateEntry::Unique {
+                        entry,
+                        spellings: spellings.as_slice(),
+                    })
+                }
+            }
+            Some(TuRecord::Ambiguous(paths)) => Some(CandidateEntry::Ambiguous(paths.as_slice())),
+            None => self
+                .matches_unresolvable_relative(abs_file, &[])
+                .then_some(CandidateEntry::Ambiguous(&[])),
+        }
     }
 
     /// Returns all unique (non-ambiguous) entries in deterministic order.
@@ -236,8 +286,12 @@ impl CompilationDatabase {
         self.records
             .values()
             .filter_map(|record| match record {
-                TuRecord::Unique { entry, .. } => Some(entry),
-                TuRecord::Ambiguous(_) => None,
+                TuRecord::Unique { entry, spellings }
+                    if !self.matches_unresolvable_relative(&entry.file, spellings) =>
+                {
+                    Some(entry)
+                }
+                TuRecord::Unique { .. } | TuRecord::Ambiguous(_) => None,
             })
             .collect()
     }
@@ -247,14 +301,32 @@ impl CompilationDatabase {
         self.records
             .values()
             .map(|record| match record {
-                TuRecord::Unique { entry, spellings } => CandidateEntry::Unique {
-                    entry,
-                    spellings: spellings.as_slice(),
-                },
+                TuRecord::Unique { entry, spellings } => {
+                    if self.matches_unresolvable_relative(&entry.file, spellings) {
+                        CandidateEntry::Ambiguous(spellings.as_slice())
+                    } else {
+                        CandidateEntry::Unique {
+                            entry,
+                            spellings: spellings.as_slice(),
+                        }
+                    }
+                }
                 TuRecord::Ambiguous(paths) => CandidateEntry::Ambiguous(paths.as_slice()),
             })
             .collect()
     }
+}
+
+fn os_file_names_match(a: &OsStr, b: &OsStr) -> bool {
+    if a == b {
+        return true;
+    }
+    if (cfg!(windows) || cfg!(target_os = "macos"))
+        && let (Some(sa), Some(sb)) = (a.to_str(), b.to_str())
+    {
+        return sa.eq_ignore_ascii_case(sb);
+    }
+    false
 }
 
 /// Outcome of selecting project TUs for a whole-project baseline.

@@ -195,6 +195,7 @@ fn verify_unix_makefiles_target(
 struct Makefile2 {
     deps: HashMap<String, Vec<String>>,
     recipes: HashMap<String, Vec<String>>,
+    makesilent_safe: bool,
 }
 
 fn make_target_lookup_key(token: &str) -> String {
@@ -219,6 +220,7 @@ fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
         .map_err(|err| PortError::new(format!("cannot read {}: {err}", mf2_path.display())))?;
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
     let mut recipes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut makesilent_safe = true;
     let mut current_targets: Vec<String> = Vec::new();
     for line in join_make_continuations(&text) {
         if line.starts_with('\t') {
@@ -232,6 +234,16 @@ fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
         }
         let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((var_name, var_val)) = split_make_assignment(trimmed) {
+            if (var_name == "MAKESILENT" && !is_safe_makesilent_value(var_val))
+                || matches!(var_name, "MAKE" | "MAKEFLAGS" | "GNUMAKEFLAGS")
+                    && !is_safe_make_override(var_name, var_val)
+            {
+                makesilent_safe = false;
+            }
+            current_targets.clear();
             continue;
         }
         if let Some((lhs, rhs)) = split_make_rule_header(&line) {
@@ -250,7 +262,11 @@ fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
             current_targets.clear();
         }
     }
-    Ok(Makefile2 { deps, recipes })
+    Ok(Makefile2 {
+        deps,
+        recipes,
+        makesilent_safe,
+    })
 }
 
 fn resolve_makefile2_target_dir(
@@ -297,6 +313,36 @@ fn resolve_makefile2_target_dir(
     Ok((dir_token.clone(), target_dir))
 }
 
+fn split_make_assignment(trimmed: &str) -> Option<(&str, &str)> {
+    let eq_pos = trimmed.find('=')?;
+    let before = trimmed[..eq_pos].trim_end_matches([':', '?', '+', '!']);
+    let name = before.trim_matches(is_make_ascii_whitespace);
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some((
+        name,
+        trimmed[eq_pos + 1..].trim_matches(is_make_ascii_whitespace),
+    ))
+}
+
+fn is_safe_makesilent_value(val: &str) -> bool {
+    split_recipe_tokens(val).iter().all(|tok| {
+        matches!(
+            tok.as_str(),
+            "-s" | "--silent" | "--quiet" | "--no-print-directory"
+        )
+    })
+}
+
+fn is_safe_make_override(var_name: &str, val: &str) -> bool {
+    if var_name == "MAKE" {
+        let tokens = split_recipe_tokens(val);
+        return tokens.len() == 1 && recipe_is_recursive_make(&tokens);
+    }
+    is_safe_makesilent_value(val)
+}
+
 fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
     let rule_key = make_target_lookup_key(&format!("{dir_token}/rule"));
     let Some(lines) = mf2.recipes.get(&rule_key) else {
@@ -307,9 +353,13 @@ fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
     for recipe in lines {
         let tokens = split_recipe_tokens(recipe);
         if !recipe_is_recursive_make(&tokens) {
+            if recipe_mentions_make_anywhere(&tokens) {
+                return false;
+            }
             continue;
         }
-        let Some((manifest, goals)) = parse_recursive_make_invocation(&tokens) else {
+        let Some((manifest, goals)) = parse_recursive_make_invocation(&tokens, mf2.makesilent_safe)
+        else {
             return false;
         };
         if !same_target_token(&manifest.replace('\\', "/"), "CMakeFiles/Makefile2") {
@@ -327,7 +377,7 @@ fn recipe_is_recursive_make(tokens: &[String]) -> bool {
     let Some(first) = tokens.first() else {
         return false;
     };
-    let stripped = first.trim_start_matches(['@', '-', '+']);
+    let stripped = first.trim_start_matches(['@', '+']);
     if matches!(stripped, "$(MAKE)" | "${MAKE}") {
         return true;
     }
@@ -339,22 +389,48 @@ fn recipe_is_recursive_make(tokens: &[String]) -> bool {
     )
 }
 
-fn parse_recursive_make_invocation(tokens: &[String]) -> Option<(String, Vec<String>)> {
+fn recipe_mentions_make_anywhere(tokens: &[String]) -> bool {
+    tokens.iter().any(|tok| {
+        let stripped = tok.trim_start_matches(['@', '-', '+']);
+        matches!(stripped, "$(MAKE)" | "${MAKE}")
+            || tok.contains("$(MAKE)")
+            || tok.contains("${MAKE}")
+    })
+}
+
+fn contains_make_recipe_shell_op(tok: &str) -> bool {
+    matches!(tok, ";" | "&&" | "||" | "|" | "&" | ">" | ">>" | "<")
+        || tok.contains([';', '|', '&', '>', '<', '`'])
+}
+
+fn parse_recursive_make_invocation(
+    tokens: &[String],
+    makesilent_safe: bool,
+) -> Option<(String, Vec<String>)> {
+    if !recipe_is_recursive_make(tokens) {
+        return None;
+    }
     let mut manifest: Option<String> = None;
     let mut goals = Vec::new();
     let mut idx = 1usize;
     while idx < tokens.len() {
         let tok = tokens[idx].as_str();
+        if contains_make_recipe_shell_op(tok) {
+            return None;
+        }
         if tok == "-f" || tok == "--file" || tok == "--makefile" {
             let next = tokens.get(idx + 1)?;
-            if manifest.is_some() {
+            if manifest.is_some() || contains_make_recipe_shell_op(next) {
                 return None;
             }
             manifest = Some(next.clone());
             idx += 2;
             continue;
         }
-        if let Some(rest) = tok.strip_prefix("-f")
+        if let Some(rest) = tok
+            .strip_prefix("-f")
+            .or_else(|| tok.strip_prefix("--file="))
+            .or_else(|| tok.strip_prefix("--makefile="))
             && !rest.is_empty()
         {
             if manifest.is_some() {
@@ -364,8 +440,15 @@ fn parse_recursive_make_invocation(tokens: &[String]) -> Option<(String, Vec<Str
             idx += 1;
             continue;
         }
-        if matches!(tok, "-C" | "-I" | "-j" | "-l" | "-o" | "-W") {
-            idx += 2;
+        if matches!(tok, "-s" | "--silent" | "--quiet" | "--no-print-directory") {
+            idx += 1;
+            continue;
+        }
+        if matches!(tok, "$(MAKESILENT)" | "${MAKESILENT}") {
+            if !makesilent_safe {
+                return None;
+            }
+            idx += 1;
             continue;
         }
         if tok.starts_with('-')
@@ -373,11 +456,13 @@ fn parse_recursive_make_invocation(tokens: &[String]) -> Option<(String, Vec<Str
             || tok.starts_with("${")
             || tok.contains('=')
         {
-            idx += 1;
-            continue;
+            return None;
         }
         goals.push(tok.to_owned());
         idx += 1;
+    }
+    if goals.is_empty() {
+        return None;
     }
     Some((manifest?, goals))
 }
@@ -386,49 +471,37 @@ fn verify_makefile2_all_dispatch(abs_build: &Path, mf2: &Makefile2, dir_token: &
     let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
     let expected_build_make = format!("{dir_token}/build.make");
     let expected_build_goal = format!("{dir_token}/build");
-    let has_recipe = mf2.recipes.get(&all_key).is_some_and(|lines| {
-        lines.iter().any(|recipe| {
-            recipe_dispatches_build_make(recipe, &expected_build_make, &expected_build_goal)
-        })
-    });
-    if !has_recipe {
+    let expected_goal_prefix = format!("{dir_token}/");
+    let Some(lines) = mf2.recipes.get(&all_key) else {
         return false;
-    }
-    resolve_build_artifact(abs_build, &expected_build_make).is_file()
-}
-
-fn recipe_dispatches_build_make(
-    recipe: &str,
-    expected_build_make: &str,
-    expected_build_goal: &str,
-) -> bool {
-    let tokens = split_recipe_tokens(recipe);
-    let mut has_build_make = false;
-    let mut has_build_goal = false;
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = tokens[idx].as_str();
-        if tok == "-f"
-            && let Some(next) = tokens.get(idx + 1)
-        {
-            if same_target_token(&next.replace('\\', "/"), expected_build_make) {
-                has_build_make = true;
+    };
+    let mut saw_build_goal = false;
+    for recipe in lines {
+        let tokens = split_recipe_tokens(recipe);
+        if !recipe_is_recursive_make(&tokens) {
+            if recipe_mentions_make_anywhere(&tokens) {
+                return false;
             }
-            idx += 2;
             continue;
         }
-        if let Some(rest) = tok.strip_prefix("-f")
-            && !rest.is_empty()
-            && same_target_token(&rest.replace('\\', "/"), expected_build_make)
-        {
-            has_build_make = true;
+        let Some((manifest, goals)) = parse_recursive_make_invocation(&tokens, mf2.makesilent_safe)
+        else {
+            return false;
+        };
+        if !same_target_token(&manifest.replace('\\', "/"), &expected_build_make) {
+            return false;
         }
-        if same_target_token(&tok.replace('\\', "/"), expected_build_goal) {
-            has_build_goal = true;
+        if goals.len() != 1 {
+            return false;
         }
-        idx += 1;
+        let goal_norm = goals[0].replace('\\', "/");
+        if same_target_token(&goal_norm, &expected_build_goal) {
+            saw_build_goal = true;
+        } else if !goal_norm.starts_with(&expected_goal_prefix) {
+            return false;
+        }
     }
-    has_build_make && has_build_goal
+    saw_build_goal && resolve_build_artifact(abs_build, &expected_build_make).is_file()
 }
 
 fn split_recipe_tokens(line: &str) -> Vec<String> {
@@ -453,7 +526,7 @@ fn split_recipe_tokens(line: &str) -> Vec<String> {
             }
         } else if matches!(ch, '"' | '\'') {
             quote = Some(ch);
-        } else if ch.is_whitespace() {
+        } else if is_make_ascii_whitespace(ch) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -490,12 +563,14 @@ fn verify_build_make_artifact(
             }
             continue;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some(after_phony) = trimmed.strip_prefix(".PHONY")
-            && let Some(rhs) = after_phony.trim_start().strip_prefix(':')
+            && let Some(rhs) = after_phony
+                .trim_start_matches(is_make_ascii_whitespace)
+                .strip_prefix(':')
         {
             phony_targets.extend(split_make_words(rhs));
             current_rule_targets.clear();
@@ -594,7 +669,7 @@ fn split_make_rule_header(line: &str) -> Option<(&str, &str)> {
             } else {
                 i + 1
             };
-            let lhs = line[..i].trim();
+            let lhs = line[..i].trim_matches(is_make_ascii_whitespace);
             if lhs.is_empty() || MAKE_SPECIAL_TARGETS.contains(&lhs) {
                 return None;
             }
@@ -795,9 +870,9 @@ fn parse_ninja_manifest_into(ninja_text: &str, edges: &mut Vec<NinjaBuildEdge>) 
     while let Some(raw_line) = lines.next() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if in_build_edge && (line.starts_with(' ') || line.starts_with('\t')) {
-            let trimmed = line.trim_start();
+            let trimmed = line.trim_start_matches([' ', '\t']);
             if let Some(rest) = trimmed.strip_prefix("DEP_FILE")
-                && rest.trim_start().starts_with('=')
+                && rest.trim_start_matches([' ', '\t']).starts_with('=')
                 && let Some(last) = edges.last_mut()
             {
                 last.has_depfile = true;
@@ -816,7 +891,10 @@ fn parse_ninja_manifest_into(ninja_text: &str, edges: &mut Vec<NinjaBuildEdge>) 
             let Some(next) = lines.next() else {
                 break;
             };
-            let next_clean = next.strip_suffix('\r').unwrap_or(next).trim_start();
+            let next_clean = next
+                .strip_suffix('\r')
+                .unwrap_or(next)
+                .trim_start_matches([' ', '\t']);
             stmt.push_str(next_clean);
         }
         if is_build {
@@ -910,7 +988,7 @@ fn split_ninja_words(input: &str) -> Vec<String> {
             if let Some(escaped) = chars.next() {
                 cur.push(escaped);
             }
-        } else if ch.is_whitespace() {
+        } else if is_make_ascii_whitespace(ch) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
@@ -1288,12 +1366,175 @@ pub(crate) fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, Por
     Ok(out)
 }
 
+#[derive(Default)]
+struct PostBuildVerificationCache {
+    generator: Option<ActiveGenerator>,
+    makefile2: Option<Makefile2>,
+    ninja_snapshots: HashMap<(PathBuf, Option<String>), NinjaSnapshot>,
+}
+
+struct NinjaSnapshot {
+    ninja_path: PathBuf,
+    edges: Vec<NinjaBuildEdge>,
+    producers: HashMap<String, Vec<usize>>,
+    deps: Option<HashMap<String, NinjaDepRecord>>,
+    symlink_presence: Option<SymlinkPresence>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SymlinkPresence {
+    has_dir_symlink: bool,
+    has_file_symlink: bool,
+    scan_incomplete: bool,
+}
+
+impl PostBuildVerificationCache {
+    fn generator(&mut self, abs_build: &Path) -> Result<ActiveGenerator, PortError> {
+        if let Some(active) = self.generator {
+            return Ok(active);
+        }
+        let active = read_active_generator(abs_build)?;
+        self.generator = Some(active);
+        Ok(active)
+    }
+
+    fn makefile2(&mut self, abs_build: &Path) -> Result<&Makefile2, PortError> {
+        if self.makefile2.is_none() {
+            self.makefile2 = Some(parse_makefile2(abs_build)?);
+        }
+        self.makefile2
+            .as_ref()
+            .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))
+    }
+
+    fn ninja_snapshot(
+        &mut self,
+        abs_build: &Path,
+        configuration: Option<&str>,
+    ) -> Result<&mut NinjaSnapshot, PortError> {
+        let key = (canonical_key(abs_build), configuration.map(str::to_owned));
+        if !self.ninja_snapshots.contains_key(&key) {
+            let ninja_path = match self.generator(abs_build)? {
+                ActiveGenerator::Ninja => {
+                    let path = abs_build.join("build.ninja");
+                    if !path.is_file() {
+                        return Err(PortError::new(format!(
+                            "active Ninja generator is missing {}; cannot verify build graph",
+                            path.display()
+                        )));
+                    }
+                    path
+                }
+                ActiveGenerator::NinjaMultiConfig => {
+                    ninja_multi_config_manifest_path(abs_build, configuration)?
+                }
+                ActiveGenerator::UnixMakefiles => {
+                    return Err(PortError::new(
+                        "unexpected Ninja snapshot request for Unix Makefiles build",
+                    ));
+                }
+            };
+            let edges = load_ninja_build_edges(abs_build, &ninja_path)?;
+            let mut producers: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, edge) in edges.iter().enumerate() {
+                for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
+                    producers.entry(ninja_node_key(out)).or_default().push(idx);
+                }
+            }
+            self.ninja_snapshots.insert(
+                key.clone(),
+                NinjaSnapshot {
+                    ninja_path,
+                    edges,
+                    producers,
+                    deps: None,
+                    symlink_presence: None,
+                },
+            );
+        }
+        self.ninja_snapshots
+            .get_mut(&key)
+            .ok_or_else(|| PortError::new("failed to cache Ninja build snapshot"))
+    }
+}
+
+fn verify_configured_build_target_abs_cached(
+    abs_build: &Path,
+    target: &str,
+    expected_abs: Option<&Path>,
+    configuration: Option<&str>,
+    cache: &mut PostBuildVerificationCache,
+) -> Result<(), PortError> {
+    if !is_safe_build_target(target) {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} is a housekeeping rule or intermediate artifact, not a buildable project target"
+        )));
+    }
+    match cache.generator(abs_build)? {
+        ActiveGenerator::UnixMakefiles => {
+            let mf2 = cache.makefile2(abs_build)?;
+            let (_, target_dir) = resolve_makefile2_target_dir(abs_build, mf2, target)?;
+            if let Some(expected_exe) = expected_abs {
+                let build_make = target_dir.join("build.make");
+                if !build_make.is_file() {
+                    return Err(PortError::new(format!(
+                        "missing {} for CMake target {target:?}; cannot verify mapped executable {}",
+                        build_make.display(),
+                        expected_exe.display()
+                    )));
+                }
+                let make_text = fs::read_to_string(&build_make).map_err(|err| {
+                    PortError::new(format!("cannot read {}: {err}", build_make.display()))
+                })?;
+                verify_build_make_artifact(
+                    abs_build,
+                    &target_dir,
+                    &make_text,
+                    target,
+                    expected_exe,
+                )?;
+            }
+            Ok(())
+        }
+        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => {
+            let active_cfg = match cache.generator(abs_build)? {
+                ActiveGenerator::NinjaMultiConfig => configuration,
+                _ => None,
+            };
+            let snap = cache.ninja_snapshot(abs_build, active_cfg)?;
+            let has_edge = snap.edges.iter().any(|edge| {
+                !edge.rule.contains("_COMPILER__")
+                    && edge
+                        .outputs
+                        .iter()
+                        .any(|out| ninja_output_names_target(out, target, active_cfg))
+            });
+            if !has_edge {
+                return Err(PortError::new(format!(
+                    "CMake target {target:?} is not defined in {}",
+                    snap.ninja_path.display()
+                )));
+            }
+            if let Some(expected_exe) = expected_abs {
+                verify_ninja_artifact_edges(
+                    abs_build,
+                    &snap.edges,
+                    target,
+                    expected_exe,
+                    active_cfg,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Verifies every selected test is present in the filtered CTest plan with a non-empty command,
 /// proves the mapped build target produces the registered executable (both when `executable` is
-/// explicitly configured and when omitted), verifies the built executable is not older than any
-/// matched changed input file at full filesystem timestamp precision (catching GNU Make's
-/// 1-second timestamp resolution skips), and ensures CTest's filtered plan adds no unmapped extra
-/// tests (such as `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
+/// explicitly configured and when omitted), verifies the built executable and active compilation
+/// graph are not stale relative to any matched changed input file at full filesystem timestamp
+/// precision, and ensures CTest's filtered plan adds no unmapped extra tests (such as
+/// `FIXTURES_REQUIRED` setup or cleanup tests not covered by `[[cpp.test]]`).
 pub(crate) fn verify_registrations(
     project_root: &Path,
     abs_build: &Path,
@@ -1316,6 +1557,10 @@ pub(crate) fn verify_registrations(
             extras.join(", ")
         )));
     }
+    let mut cache = PostBuildVerificationCache::default();
+    let mut verified_omitted_targets: BTreeSet<(String, PathBuf)> = BTreeSet::new();
+    let mut freshness_groups: BTreeMap<(String, PathBuf), (PathBuf, String, BTreeSet<PathBuf>)> =
+        BTreeMap::new();
     for name in &unique {
         let reg = find_unique_registration(planned, name)?;
         let exe = reg
@@ -1345,72 +1590,83 @@ pub(crate) fn verify_registrations(
                 &mapping.target,
                 exe,
             )?;
-            verify_configured_build_target_abs(
-                abs_build,
-                &mapping.target,
-                Some(&candidate_abs),
-                configuration,
-            )?;
+            let pair_key = (mapping.target.clone(), canonical_key(&candidate_abs));
+            if verified_omitted_targets.insert(pair_key) {
+                verify_configured_build_target_abs_cached(
+                    abs_build,
+                    &mapping.target,
+                    Some(&candidate_abs),
+                    configuration,
+                    &mut cache,
+                )?;
+            }
             candidate_abs
         };
-        if let Some(inputs) = matched_inputs.get(name) {
-            verify_post_build_freshness(
-                abs_build,
-                &mapping.target,
-                configuration,
-                name,
-                &verified_exe,
-                inputs,
-            )?;
+        if let Some(inputs) = matched_inputs.get(name)
+            && !inputs.is_empty()
+        {
+            let group_key = (mapping.target.clone(), canonical_key(&verified_exe));
+            let entry = freshness_groups
+                .entry(group_key)
+                .or_insert_with(|| (verified_exe.clone(), name.clone(), BTreeSet::new()));
+            entry.2.extend(inputs.iter().cloned());
         }
+    }
+    for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
+        let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
+        let req = FreshnessCheck {
+            project_root,
+            abs_build,
+            target: &target,
+            configuration,
+            name: &rep_name,
+            exe_path: &verified_exe,
+            matched_inputs: &inputs,
+        };
+        verify_post_build_freshness_cached(&req, &mut cache)?;
     }
     Ok(unique)
 }
 
-fn verify_post_build_freshness(
-    abs_build: &Path,
-    target: &str,
-    configuration: Option<&str>,
-    name: &str,
-    exe_path: &Path,
-    matched_inputs: &[PathBuf],
+struct FreshnessCheck<'a> {
+    project_root: &'a Path,
+    abs_build: &'a Path,
+    target: &'a str,
+    configuration: Option<&'a str>,
+    name: &'a str,
+    exe_path: &'a Path,
+    matched_inputs: &'a [PathBuf],
+}
+
+fn verify_post_build_freshness_cached(
+    req: &FreshnessCheck<'_>,
+    cache: &mut PostBuildVerificationCache,
 ) -> Result<(), PortError> {
-    if matched_inputs.is_empty() {
+    if req.matched_inputs.is_empty() {
         return Ok(());
     }
-    let resolved_exe = resolve_existing_executable(exe_path).ok_or_else(|| {
+    let resolved_exe = resolve_existing_executable(req.exe_path).ok_or_else(|| {
         PortError::new(format!(
-            "built executable {} for ctest {name:?} does not exist after build",
-            exe_path.display()
+            "built executable {} for ctest {:?} does not exist after build",
+            req.exe_path.display(),
+            req.name
         ))
     })?;
-    match read_active_generator(abs_build)? {
+    match cache.generator(req.abs_build)? {
         ActiveGenerator::UnixMakefiles => {
-            verify_unix_makefiles_freshness(abs_build, target, name, &resolved_exe, matched_inputs)
-        }
-        ActiveGenerator::Ninja => {
-            let ninja_path = abs_build.join("build.ninja");
-            verify_ninja_freshness(
-                abs_build,
-                &ninja_path,
-                target,
-                None,
-                name,
+            let mf2 = cache.makefile2(req.abs_build)?;
+            verify_unix_makefiles_freshness(
+                req.abs_build,
+                mf2,
+                req.target,
+                req.name,
                 &resolved_exe,
-                matched_inputs,
+                req.matched_inputs,
             )
         }
+        ActiveGenerator::Ninja => verify_ninja_freshness(req, None, &resolved_exe, cache),
         ActiveGenerator::NinjaMultiConfig => {
-            let ninja_path = ninja_multi_config_manifest_path(abs_build, configuration)?;
-            verify_ninja_freshness(
-                abs_build,
-                &ninja_path,
-                target,
-                configuration,
-                name,
-                &resolved_exe,
-                matched_inputs,
-            )
+            verify_ninja_freshness(req, req.configuration, &resolved_exe, cache)
         }
     }
 }
@@ -1421,14 +1677,16 @@ struct NinjaDepRecord {
 }
 
 fn verify_ninja_freshness(
-    abs_build: &Path,
-    ninja_path: &Path,
-    target: &str,
+    req: &FreshnessCheck<'_>,
     configuration: Option<&str>,
-    name: &str,
     resolved_exe: &Path,
-    matched_inputs: &[PathBuf],
+    cache: &mut PostBuildVerificationCache,
 ) -> Result<(), PortError> {
+    let project_root = req.project_root;
+    let abs_build = req.abs_build;
+    let target = req.target;
+    let name = req.name;
+    let matched_inputs = req.matched_inputs;
     const MAX_ACTIVE_EDGES: usize = 16_384;
     let exe_mtime = fs::metadata(resolved_exe)
         .and_then(|meta| meta.modified())
@@ -1438,13 +1696,7 @@ fn verify_ninja_freshness(
                 resolved_exe.display()
             ))
         })?;
-    let edges = load_ninja_build_edges(abs_build, ninja_path)?;
-    let mut producers: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, edge) in edges.iter().enumerate() {
-        for out in edge.outputs.iter().chain(&edge.implicit_outputs) {
-            producers.entry(ninja_node_key(out)).or_default().push(idx);
-        }
-    }
+    let snap = cache.ninja_snapshot(abs_build, configuration)?;
 
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut visited_nodes: BTreeSet<String> = BTreeSet::new();
@@ -1457,7 +1709,7 @@ fn verify_ninja_freshness(
     if let Some(cfg) = configuration {
         enqueue(ninja_node_key(&format!("{target}:{cfg}")));
     }
-    for edge in &edges {
+    for edge in &snap.edges {
         if edge.rule == "phony" {
             continue;
         }
@@ -1470,7 +1722,7 @@ fn verify_ninja_freshness(
 
     let mut active_edge_set: BTreeSet<usize> = BTreeSet::new();
     while let Some(node_key) = queue.pop_front() {
-        let Some(edge_indices) = producers.get(&node_key) else {
+        let Some(edge_indices) = snap.producers.get(&node_key) else {
             continue;
         };
         for &ei in edge_indices {
@@ -1482,7 +1734,7 @@ fn verify_ninja_freshness(
                     "Ninja dependency graph for ctest {name:?} exceeds {MAX_ACTIVE_EDGES} edges; cannot prove freshness"
                 )));
             }
-            let edge = &edges[ei];
+            let edge = &snap.edges[ei];
             for inp in edge
                 .inputs
                 .iter()
@@ -1500,17 +1752,15 @@ fn verify_ninja_freshness(
     let active_edges: Vec<usize> = active_edge_set.into_iter().collect();
     let needs_dep_query = active_edges
         .iter()
-        .any(|&ei| edges[ei].rule != "phony" && edges[ei].has_depfile);
-    let ninja_deps = if needs_dep_query {
-        query_ninja_deps(abs_build, ninja_path)?
-    } else {
-        HashMap::new()
-    };
+        .any(|&ei| snap.edges[ei].rule != "phony" && snap.edges[ei].has_depfile);
+    if needs_dep_query && snap.deps.is_none() {
+        snap.deps = Some(query_ninja_deps(abs_build, &snap.ninja_path)?);
+    }
 
     let mut edge_dep_keys: HashMap<usize, BTreeSet<PathBuf>> = HashMap::new();
     let mut data_flow_consumers: HashMap<String, Vec<usize>> = HashMap::new();
     for &ei in &active_edges {
-        let edge = &edges[ei];
+        let edge = &snap.edges[ei];
         for inp in edge.inputs.iter().chain(&edge.implicit_inputs) {
             data_flow_consumers
                 .entry(ninja_node_key(inp))
@@ -1526,7 +1776,7 @@ fn verify_ninja_freshness(
         }
         if edge.has_depfile {
             let primary_key = ninja_node_key(&edge.outputs[0]);
-            let Some(record) = ninja_deps.get(&primary_key) else {
+            let Some(record) = snap.deps.as_ref().and_then(|map| map.get(&primary_key)) else {
                 return Err(PortError::new(format!(
                     "Ninja dependency record for {} (ctest {name:?}) is missing after build; cannot prove freshness",
                     edge.outputs[0]
@@ -1539,7 +1789,7 @@ fn verify_ninja_freshness(
                 )));
             }
             for raw_dep in &record.raw_deps {
-                deps.insert(resolve_ninja_dep_path(abs_build, raw_dep)?);
+                deps.insert(resolve_ninja_depfile_entry(abs_build, raw_dep)?);
             }
         }
         edge_dep_keys.insert(ei, deps);
@@ -1547,7 +1797,7 @@ fn verify_ninja_freshness(
 
     let mut required_artifacts: Vec<(usize, PathBuf, SystemTime)> = Vec::new();
     for &ei in &active_edges {
-        let edge = &edges[ei];
+        let edge = &snap.edges[ei];
         if edge.rule == "phony" || !is_required_ninja_artifact_edge(abs_build, edge, resolved_exe) {
             continue;
         }
@@ -1571,29 +1821,80 @@ fn verify_ninja_freshness(
         }
     }
 
-    let ctx = NinjaFreshnessCtx {
-        abs_build,
-        edges: &edges,
-        data_flow_consumers: &data_flow_consumers,
-        resolved_exe,
-        exe_mtime,
-        name,
-    };
+    let mut external_dir_symlink_cache: HashMap<PathBuf, bool> = HashMap::new();
     for input in matched_inputs {
         let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
             continue;
         };
         let input_key = canonical_key(input);
         let mut matched_any_edge = false;
-        for &ei in &active_edges {
-            if !edge_dep_keys
+        {
+            let ctx = NinjaFreshnessCtx {
+                abs_build,
+                edges: &snap.edges,
+                data_flow_consumers: &data_flow_consumers,
+                resolved_exe,
+                exe_mtime,
+                name,
+            };
+            for &ei in &active_edges {
+                if !edge_dep_keys
+                    .get(&ei)
+                    .is_some_and(|deps| deps.contains(&input_key))
+                {
+                    continue;
+                }
+                matched_any_edge = true;
+                verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
+            }
+        }
+        // Per-compilation trust check: never let one fresh object certify an older object whose
+        // Ninja dep record lacks compiler depfile tracking or may have collapsed a symlink path.
+        for &(ei, ref artifact_path, artifact_mtime) in &required_artifacts {
+            if input_mtime <= artifact_mtime {
+                continue;
+            }
+            if edge_dep_keys
                 .get(&ei)
                 .is_some_and(|deps| deps.contains(&input_key))
             {
                 continue;
             }
-            matched_any_edge = true;
-            verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
+            let edge = &snap.edges[ei];
+            if !edge.has_depfile && !edge.rule.contains("_COMPILER__") {
+                continue;
+            }
+            if !edge.has_depfile {
+                return Err(PortError::new(format!(
+                    "built artifact {} for ctest {name:?} lacks compiler dependency tracking and predates changed input {}; cannot prove freshness",
+                    artifact_path.display(),
+                    input.display()
+                )));
+            }
+            let primary_key = ninja_node_key(&edge.outputs[0]);
+            let Some(record) = snap.deps.as_ref().and_then(|map| map.get(&primary_key)) else {
+                return Err(PortError::new(format!(
+                    "Ninja dependency record for {} (ctest {name:?}) is missing after build; cannot prove freshness",
+                    edge.outputs[0]
+                )));
+            };
+            let presence = *snap
+                .symlink_presence
+                .get_or_insert_with(|| scan_project_symlinks(project_root, abs_build));
+            if ninja_collapsed_dep_may_hide_input(
+                project_root,
+                abs_build,
+                record,
+                input,
+                presence,
+                &mut external_dir_symlink_cache,
+            ) {
+                return Err(PortError::new(format!(
+                    "built artifact {} for ctest {name:?} predates changed input {}; Ninja dependency record collapses paths across symlinks so freshness cannot be proved",
+                    artifact_path.display(),
+                    input.display()
+                )));
+            }
         }
         if !matched_any_edge {
             if input_mtime > exe_mtime {
@@ -1612,12 +1913,204 @@ fn verify_ninja_freshness(
                     )));
                 }
             }
+            let ctx = NinjaFreshnessCtx {
+                abs_build,
+                edges: &snap.edges,
+                data_flow_consumers: &data_flow_consumers,
+                resolved_exe,
+                exe_mtime,
+                name,
+            };
             for &(ei, _, artifact_mtime) in &required_artifacts {
                 verify_ninja_downstream_fresh(&ctx, ei, artifact_mtime, input)?;
             }
         }
     }
     Ok(())
+}
+
+fn resolve_ninja_depfile_entry(abs_build: &Path, raw: &str) -> Result<PathBuf, PortError> {
+    let path = Path::new(raw);
+    let candidate = if path.is_absolute() || has_drive_prefix(raw) {
+        path.to_path_buf()
+    } else {
+        abs_build.join(path)
+    };
+    if let Ok(canon) = dunce::canonicalize(&candidate) {
+        return Ok(canonical_key_from_canonical(canon));
+    }
+    Err(PortError::new(format!(
+        "Ninja dependency path {raw:?} does not resolve on disk against {}; cannot prove freshness",
+        abs_build.display()
+    )))
+}
+
+fn scan_project_symlinks(project_root: &Path, abs_build: &Path) -> SymlinkPresence {
+    const MAX_SCAN_ENTRIES: usize = 16_384;
+    let mut state = SymlinkPresence {
+        has_dir_symlink: false,
+        has_file_symlink: false,
+        scan_incomplete: false,
+    };
+    let mut visited = 0usize;
+    let mut stack = vec![project_root.to_path_buf()];
+    let root_key = canonical_key(project_root);
+    let build_key = canonical_key(abs_build);
+    if !build_key.starts_with(&root_key) {
+        stack.push(abs_build.to_path_buf());
+    }
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            state.scan_incomplete = true;
+            return state;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                state.scan_incomplete = true;
+                return state;
+            };
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                state.scan_incomplete = true;
+                return state;
+            }
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                state.scan_incomplete = true;
+                return state;
+            };
+            if ft.is_symlink() {
+                match fs::metadata(entry.path()) {
+                    Ok(meta) if meta.is_dir() => state.has_dir_symlink = true,
+                    Ok(_) => state.has_file_symlink = true,
+                    Err(_) => {
+                        state.has_dir_symlink = true;
+                        state.has_file_symlink = true;
+                    }
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    state
+}
+
+fn ninja_collapsed_dep_may_hide_input(
+    project_root: &Path,
+    abs_build: &Path,
+    record: &NinjaDepRecord,
+    input: &Path,
+    presence: SymlinkPresence,
+    external_dir_cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if presence.scan_incomplete {
+        return true;
+    }
+    if presence.has_dir_symlink && presence.has_file_symlink {
+        return true;
+    }
+    let Some(input_name) = input.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let matching_deps: Vec<&str> = record
+        .raw_deps
+        .iter()
+        .map(String::as_str)
+        .filter(|raw| {
+            Path::new(raw)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(input_name))
+        })
+        .collect();
+    if matching_deps.is_empty() {
+        return false;
+    }
+    if presence.has_dir_symlink {
+        return true;
+    }
+    let root_key = canonical_key(project_root);
+    let build_key = canonical_key(abs_build);
+    for raw_dep in matching_deps {
+        let dep_path = if Path::new(raw_dep).is_absolute() || has_drive_prefix(raw_dep) {
+            PathBuf::from(raw_dep)
+        } else {
+            abs_build.join(raw_dep)
+        };
+        let dep_key = canonical_key(&dep_path);
+        if dep_key.starts_with(&root_key) || dep_key.starts_with(&build_key) {
+            continue;
+        }
+        let Some(parent) = dep_path.parent() else {
+            continue;
+        };
+        if is_os_system_dir(parent) {
+            continue;
+        }
+        let parent_key = canonical_key(parent);
+        let has_ext_symlink = *external_dir_cache
+            .entry(parent_key)
+            .or_insert_with(|| dir_tree_contains_symlink(parent));
+        if has_ext_symlink {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_os_system_dir(dir: &Path) -> bool {
+    let norm = dir.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        let lower = norm.to_ascii_lowercase();
+        lower.starts_with("c:/windows/")
+            || lower.starts_with("c:/program files/")
+            || lower.starts_with("c:/program files (x86)/")
+    } else {
+        norm == "/usr"
+            || norm.starts_with("/usr/")
+            || norm == "/Library"
+            || norm.starts_with("/Library/")
+            || norm == "/System"
+            || norm.starts_with("/System/")
+            || norm == "/opt/homebrew"
+            || norm.starts_with("/opt/homebrew/")
+            || norm == "/lib"
+            || norm.starts_with("/lib/")
+    }
+}
+
+fn dir_tree_contains_symlink(root: &Path) -> bool {
+    const MAX_EXT_ENTRIES: usize = 2_048;
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            visited += 1;
+            if visited > MAX_EXT_ENTRIES {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return true;
+            };
+            if ft.is_symlink() {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
 }
 
 struct NinjaFreshnessCtx<'a> {
@@ -1879,6 +2372,7 @@ fn resolve_ninja_dep_path(abs_build: &Path, raw: &str) -> Result<PathBuf, PortEr
 struct MakeObjectNode {
     path: PathBuf,
     deps: BTreeSet<PathBuf>,
+    has_compiler_depfile: bool,
 }
 
 struct MakeTargetGraph {
@@ -1890,6 +2384,7 @@ struct MakeTargetGraph {
 
 fn verify_unix_makefiles_freshness(
     abs_build: &Path,
+    mf2: &Makefile2,
     target: &str,
     name: &str,
     resolved_exe: &Path,
@@ -1903,9 +2398,8 @@ fn verify_unix_makefiles_freshness(
                 resolved_exe.display()
             ))
         })?;
-    let mf2 = parse_makefile2(abs_build)?;
-    let (root_dir_token, _) = resolve_makefile2_target_dir(abs_build, &mf2, target)?;
-    let closure = collect_makefile2_closure(abs_build, &mf2, &root_dir_token)?;
+    let (root_dir_token, _) = resolve_makefile2_target_dir(abs_build, mf2, target)?;
+    let closure = collect_makefile2_closure(abs_build, mf2, &root_dir_token)?;
     let mut graphs = Vec::with_capacity(closure.len());
     for dir_token in closure {
         let is_root = dir_token == root_dir_token;
@@ -1978,6 +2472,31 @@ fn verify_unix_makefiles_freshness(
             input,
             name,
         )?;
+        // Never let another matched object certify an older object whose dependencies come only
+        // from CMake's scanner (`depend.make` without a raw compiler `.o.d` file).
+        for graph in &graphs {
+            for obj in &graph.objects {
+                if obj.deps.contains(&input_key) || obj.has_compiler_depfile {
+                    continue;
+                }
+                let obj_mtime = fs::metadata(&obj.path)
+                    .and_then(|meta| meta.modified())
+                    .map_err(|_| {
+                        PortError::new(format!(
+                            "built object {} for ctest {name:?} is missing after build; cannot prove freshness for {}",
+                            obj.path.display(),
+                            input.display()
+                        ))
+                    })?;
+                if input_mtime > obj_mtime {
+                    return Err(PortError::new(format!(
+                        "built object {} for ctest {name:?} uses scanner-only or missing compiler dependency tracking and predates changed input {}; cannot prove freshness",
+                        obj.path.display(),
+                        input.display()
+                    )));
+                }
+            }
+        }
         if !matched_any_object {
             if input_mtime > exe_mtime {
                 return Err(PortError::new(format!(
@@ -2076,12 +2595,14 @@ fn collect_makefile2_closure(
 ) -> Result<Vec<String>, PortError> {
     const MAX_MAKE_TARGETS: usize = 4_096;
     let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
+    let mut queue: VecDeque<(String, bool)> = VecDeque::new();
     let mut out = Vec::new();
     visited.insert(make_target_lookup_key(root_dir_token));
-    queue.push_back(root_dir_token.to_owned());
-    while let Some(dir_token) = queue.pop_front() {
-        out.push(dir_token.clone());
+    queue.push_back((root_dir_token.to_owned(), true));
+    while let Some((dir_token, has_build_make)) = queue.pop_front() {
+        if has_build_make {
+            out.push(dir_token.clone());
+        }
         let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
         let Some(prereqs) = mf2.deps.get(&all_key) else {
             continue;
@@ -2092,20 +2613,45 @@ fn collect_makefile2_closure(
                 continue;
             };
             let dep_key = make_target_lookup_key(dep_dir_token);
-            if !visited.contains(&dep_key)
-                && verify_makefile2_all_dispatch(abs_build, mf2, dep_dir_token)
-            {
-                if visited.len() >= MAX_MAKE_TARGETS {
-                    return Err(PortError::new(format!(
-                        "CMakeFiles/Makefile2 dependency graph exceeds {MAX_MAKE_TARGETS} targets; cannot prove freshness"
-                    )));
-                }
+            if visited.contains(&dep_key) {
+                continue;
+            }
+            if visited.len() >= MAX_MAKE_TARGETS {
+                return Err(PortError::new(format!(
+                    "CMakeFiles/Makefile2 dependency graph exceeds {MAX_MAKE_TARGETS} targets; cannot prove freshness"
+                )));
+            }
+            if verify_makefile2_all_dispatch(abs_build, mf2, dep_dir_token) {
                 visited.insert(dep_key);
-                queue.push_back(dep_dir_token.to_owned());
+                queue.push_back((dep_dir_token.to_owned(), true));
+            } else if is_makefile2_directory_aggregator(mf2, dep_dir_token) {
+                visited.insert(dep_key);
+                queue.push_back((dep_dir_token.to_owned(), false));
+            } else {
+                return Err(PortError::new(format!(
+                    "reachable target {dep_dir_token}/all in CMakeFiles/Makefile2 has an unverifiable dispatch; cannot prove freshness"
+                )));
             }
         }
     }
     Ok(out)
+}
+
+fn is_makefile2_directory_aggregator(mf2: &Makefile2, dir_token: &str) -> bool {
+    let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
+    let has_recipes = mf2
+        .recipes
+        .get(&all_key)
+        .is_some_and(|lines| !lines.is_empty());
+    if has_recipes {
+        return false;
+    }
+    mf2.deps.get(&all_key).is_some_and(|prereqs| {
+        !prereqs.is_empty()
+            && prereqs
+                .iter()
+                .all(|p| p.replace('\\', "/").ends_with("/all"))
+    })
 }
 
 fn parse_make_target_graph(
@@ -2127,6 +2673,7 @@ fn parse_make_target_graph(
 
     let mut phony_targets: Vec<String> = Vec::new();
     let mut recipe_targets: Vec<String> = Vec::new();
+    let mut rule_recipes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut candidate_outputs: Vec<String> = Vec::new();
     let mut rule_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut current_rule_targets: Vec<String> = Vec::new();
@@ -2137,6 +2684,10 @@ fn parse_make_target_graph(
                 if !recipe_targets.contains(rule_target) {
                     recipe_targets.push(rule_target.clone());
                 }
+                rule_recipes
+                    .entry(rule_target.clone())
+                    .or_default()
+                    .push(line.clone());
             }
             continue;
         }
@@ -2145,7 +2696,9 @@ fn parse_make_target_graph(
             continue;
         }
         if let Some(after_phony) = trimmed.strip_prefix(".PHONY")
-            && let Some(rhs) = after_phony.trim_start().strip_prefix(':')
+            && let Some(rhs) = after_phony
+                .trim_start_matches(is_make_ascii_whitespace)
+                .strip_prefix(':')
         {
             phony_targets.extend(split_make_words(rhs));
             current_rule_targets.clear();
@@ -2206,9 +2759,22 @@ fn parse_make_target_graph(
             deps.extend(from_depend_make.iter().cloned());
         }
         let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
+        let build_uses_compiler_dep = prereqs.iter().any(|p| {
+            p.replace('\\', "/").ends_with("/compiler_depend.ts") || p == "compiler_depend.ts"
+        }) || rule_recipes.get(rule_target).is_some_and(|lines| {
+            lines.iter().any(|recipe| {
+                split_recipe_tokens(recipe)
+                    .iter()
+                    .any(|t| t == "-MF" || t.starts_with("-MF"))
+            })
+        });
+        let mut has_compiler_depfile = false;
         if let Ok(text) = fs::read_to_string(&dot_d) {
             let mut per_obj = BTreeMap::new();
             collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
+            if build_uses_compiler_dep && per_obj.get(&obj_key).is_some_and(|set| !set.is_empty()) {
+                has_compiler_depfile = true;
+            }
             for dep_set in per_obj.into_values() {
                 deps.extend(dep_set);
             }
@@ -2216,6 +2782,7 @@ fn parse_make_target_graph(
         objects.push(MakeObjectNode {
             path: obj_path,
             deps,
+            has_compiler_depfile,
         });
     }
 

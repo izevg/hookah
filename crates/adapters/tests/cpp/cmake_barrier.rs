@@ -3370,4 +3370,564 @@ names = ["One"]
             "R8-M1: restoring Makefile2 dispatch must rebuild unit and expose ctest/One: {restored:?}"
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_b1_ninja_and_multiconfig_reject_stale_second_consumer_and_pass_clean_control() {
+        if !has_real_cmake_toolchain() || !has_ninja() {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+
+        for (generator, cfg_opt) in [("Ninja", None), ("Ninja Multi-Config", Some("Debug"))] {
+            let tree = Tree::new(&format!(
+                "r9-b1-second-consumer-{}",
+                generator.replace(' ', "-")
+            ));
+            fs::create_dir_all(tree.0.join("nested/sub")).unwrap();
+            symlink("nested/sub", tree.0.join("link")).unwrap();
+            tree.write("a.hpp", "const int answer = 0;\n");
+            let nested_hdr = tree.write("nested/a.hpp", "const int answer = 0;\n");
+            tree.write(
+                "a.cpp",
+                "#include \"link/../a.hpp\"\nint main() { return answer; }\n",
+            );
+            tree.write(
+                "b.cpp",
+                "#include \"nested/a.hpp\"\nint unused_fn() { return answer; }\n",
+            );
+            tree.write(
+                "CMakeLists.txt",
+                concat!(
+                    "cmake_minimum_required(VERSION 3.20)\n",
+                    "project(r9_b1 CXX)\n",
+                    "enable_testing()\n",
+                    "add_executable(unit a.cpp b.cpp)\n",
+                    "add_test(NAME One COMMAND unit)\n",
+                ),
+            );
+            let cfg_line = cfg_opt
+                .map(|c| format!("configuration = \"{c}\"\n"))
+                .unwrap_or_default();
+            run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", generator]);
+            let mut build_args = vec!["--build", "build", "--target", "unit"];
+            if let Some(cfg) = cfg_opt {
+                build_args.extend(["--config", cfg]);
+            }
+            run_checked_cmake(&tree.0, &build_args);
+
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            fs::write(&nested_hdr, "const int answer = 1;\n").unwrap();
+
+            let exe_rel = match cfg_opt {
+                Some(cfg) => format!("build/{cfg}/unit"),
+                None => "build/unit".into(),
+            };
+            for (label, exe_line) in [
+                ("explicit", format!("executable = \"{exe_rel}\"\n")),
+                ("omitted", String::new()),
+            ] {
+                tree.write(
+                    ".hookah.toml",
+                    &format!(
+                        "[cpp]\nbuild_dir = \"build\"\n{cfg_line}tests = \"ctest\"\n[[cpp.test]]\nsources = [\"nested/a.hpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                    ),
+                );
+                let run = run_strict_test_session(&tree, vec![nested_hdr.clone()], true);
+                assert!(
+                    matches!(run.outcome.verdict, Verdict::Fail(_)),
+                    "R9-B1 ({generator}/{label}): stale second consumer a.cpp.o must fail closed: {run:?}"
+                );
+                assert!(
+                    run.checks.iter().any(|c| {
+                        c.status == hookah_domain::verdict::CheckStatus::Error
+                            && c.reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("predates changed input"))
+                    }),
+                    "R9-B1 ({generator}/{label}): expected freshness error for stale a.cpp.o, got: {:?}",
+                    run.checks
+                );
+            }
+
+            // Clean rebuild refreshes a.cpp.o and exposes real ctest/One failure.
+            let mut clean_args = vec!["--build", "build", "--clean-first", "--target", "unit"];
+            if let Some(cfg) = cfg_opt {
+                clean_args.extend(["--config", cfg]);
+            }
+            run_checked_cmake(&tree.0, &clean_args);
+            let clean_run = run_strict_test_session(&tree, vec![nested_hdr], true);
+            assert!(
+                matches!(
+                    clean_run.outcome.verdict,
+                    Verdict::Fail(ref rep)
+                        if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+                ),
+                "R9-B1 ({generator}): clean rebuild must expose ctest/One: {clean_run:?}"
+            );
+        }
+
+        // Clean multi-TU Ninja control without symlinks: editing b.hpp leaves unrelated a.cpp.o
+        // older, and strict stop must still pass cleanly.
+        let clean = Tree::new("r9-b1-ninja-clean-control");
+        clean.write("a.hpp", "const int a_val = 0;\n");
+        let b_hdr = clean.write("b.hpp", "const int b_val = 0;\n");
+        clean.write(
+            "a.cpp",
+            "#include \"a.hpp\"\nint helper();\nint main() { return a_val + helper(); }\n",
+        );
+        clean.write(
+            "b.cpp",
+            "#include \"b.hpp\"\nint helper() { return b_val; }\n",
+        );
+        clean.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "project(r9_b1_clean CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp b.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        clean.write(
+            ".hookah.toml",
+            "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"b.hpp\"]\ntarget = \"unit\"\nnames = [\"One\"]\n",
+        );
+        run_checked_cmake(&clean.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+        run_checked_cmake(&clean.0, &["--build", "build", "--target", "unit"]);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        fs::write(&b_hdr, "const int b_val = 0; // comment edit\n").unwrap();
+        let control = run_strict_test_session(&clean, vec![b_hdr], true);
+        assert_eq!(
+            control.outcome.verdict,
+            Verdict::Pass,
+            "R9-B1 clean control: unrelated older a.cpp.o without symlinks must pass: {control:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_b2_unix_makefiles_scanner_only_rejects_stale_second_consumer() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+
+        let tree = Tree::new("r9-b2-make-scanner-only");
+        fs::create_dir_all(tree.0.join("nested/sub")).unwrap();
+        symlink("nested/sub", tree.0.join("link")).unwrap();
+        tree.write("a.hpp", "const int answer = 0;\n");
+        let nested_hdr = tree.write("nested/a.hpp", "const int answer = 0;\n");
+        tree.write(
+            "a.cpp",
+            "#include \"link/../a.hpp\"\nint main() { return answer; }\n",
+        );
+        tree.write(
+            "b.cpp",
+            "#include \"nested/a.hpp\"\nint unused_fn() { return answer; }\n",
+        );
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "set(CMAKE_DEPENDS_USE_COMPILER FALSE)\n",
+                "project(r9_b2 LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp b.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+        // Sleep > 1s so GNU Make whole-second mtimes definitely rebuild b.cpp.o and relink unit.
+        std::thread::sleep(std::time::Duration::from_millis(1_150));
+        fs::write(&nested_hdr, "const int answer = 1;\n").unwrap();
+
+        for (label, exe_line) in [
+            ("explicit", "executable = \"build/unit\"\n"),
+            ("omitted", ""),
+        ] {
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"nested/a.hpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                ),
+            );
+            let run = run_strict_test_session(&tree, vec![nested_hdr.clone()], true);
+            assert!(
+                matches!(run.outcome.verdict, Verdict::Fail(_)),
+                "R9-B2 ({label}): scanner-only Make with stale a.cpp.o must fail closed: {run:?}"
+            );
+            assert!(
+                run.checks.iter().any(|c| {
+                    c.status == hookah_domain::verdict::CheckStatus::Error
+                        && c.reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("predates changed input"))
+                }),
+                "R9-B2 ({label}): expected scanner-only freshness error, got: {:?}",
+                run.checks
+            );
+        }
+
+        run_checked_cmake(
+            &tree.0,
+            &["--build", "build", "--clean-first", "--target", "unit"],
+        );
+        let clean_run = run_strict_test_session(&tree, vec![nested_hdr], true);
+        assert!(
+            matches!(
+                clean_run.outcome.verdict,
+                Verdict::Fail(ref rep)
+                    if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            ),
+            "R9-B2: clean rebuild must expose ctest/One: {clean_run:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_b3_makefile2_preserves_unicode_nbsp_subdir_and_fails_unverifiable_child() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        use std::os::unix::fs::symlink;
+
+        let tree = Tree::new("r9-b3-nbsp-subdir");
+        fs::create_dir_all(tree.0.join("nested/sub")).unwrap();
+        symlink("nested/sub", tree.0.join("link")).unwrap();
+        tree.write("a.hpp", "const int answer = 0;\n");
+        let nested_hdr = tree.write("nested/a.hpp", "const int answer = 0;\n");
+        tree.write(
+            "a.cpp",
+            "#include \"link/../a.hpp\"\nint main() { return answer; }\n",
+        );
+        let b_src = tree.write("b.cpp", "int unrelated() { return 0; }\n");
+        let nbsp_dir = "lib\u{00A0}dir";
+        tree.write(
+            &format!("{nbsp_dir}/CMakeLists.txt"),
+            "add_library(obj OBJECT ../a.cpp)\n",
+        );
+        tree.write(
+            "CMakeLists.txt",
+            &format!(
+                concat!(
+                    "cmake_minimum_required(VERSION 3.20)\n",
+                    "project(r9_b3 LANGUAGES CXX)\n",
+                    "enable_testing()\n",
+                    "add_subdirectory(\"{}\")\n",
+                    "add_executable(unit b.cpp $<TARGET_OBJECTS:obj>)\n",
+                    "add_test(NAME One COMMAND unit)\n",
+                ),
+                nbsp_dir
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+        std::thread::sleep(std::time::Duration::from_millis(1_150));
+        fs::write(&nested_hdr, "const int answer = 1;\n").unwrap();
+        fs::write(
+            &b_src,
+            "int unrelated() { return 0; }\nint extra_decl = 1;\n",
+        )
+        .unwrap();
+
+        for (label, exe_line) in [
+            ("explicit", "executable = \"build/unit\"\n"),
+            ("omitted", ""),
+        ] {
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"nested/a.hpp\", \"b.cpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                ),
+            );
+            let run = run_strict_test_session(&tree, vec![nested_hdr.clone(), b_src.clone()], true);
+            assert!(
+                matches!(run.outcome.verdict, Verdict::Fail(_)),
+                "R9-B3 ({label}): U+00A0 subdir object library must NOT be dropped: {run:?}"
+            );
+            let exposed_ctest = matches!(
+                run.outcome.verdict,
+                Verdict::Fail(ref rep)
+                    if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            );
+            let caught_stale = run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("predates changed input"))
+            });
+            assert!(
+                exposed_ctest || caught_stale,
+                "R9-B3 ({label}): expected stale object rejection or ctest/One, got: {:?}",
+                run.checks
+            );
+        }
+
+        // Fault-injecting the reachable child target's /all recipe with a no-op `@true` lets
+        // `cmake --build` exit 0 while `collect_makefile2_closure` must fail closed rather than
+        // silently omitting the reachable target.
+        let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
+        let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
+        let needle_depend = format!(
+            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/depend"
+        );
+        let needle_build = format!(
+            "\t$(MAKE) $(MAKESILENT) -f {nbsp_dir}/CMakeFiles/obj.dir/build.make {nbsp_dir}/CMakeFiles/obj.dir/build"
+        );
+        let broken_mf2 = original_mf2
+            .replace(&needle_depend, "\t@true")
+            .replace(&needle_build, "\t@true");
+        assert_ne!(broken_mf2, original_mf2);
+        fs::write(&mf2_path, &broken_mf2).unwrap();
+        let broken_run = run_strict_test_session(&tree, vec![b_src], true);
+        assert!(
+            broken_run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("unverifiable dispatch"))
+            }),
+            "R9-B3: unverifiable reachable child target in Makefile2 must fail closed, got: {:?}",
+            broken_run.checks
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_m1_makefile2_rejects_recursive_make_flags_altering_dispatch() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        let tree = Tree::new("r9-m1-recursive-make-flags");
+        let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
+        tree.write("old.cpp", "int main() { return 0; }\n");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "project(r9_m1 CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit old.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "project(r9_m1 CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "spare", "-G", "Unix Makefiles"]);
+
+        let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
+        let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
+        let needle = "-f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all";
+        assert!(original_mf2.contains(needle));
+
+        for (flag_label, injected) in [
+            ("-C ../spare", format!("-C ../spare {needle}")),
+            ("-n", format!("-n {needle}")),
+            (
+                "-o unit.dir/all",
+                format!("-o CMakeFiles/unit.dir/all {needle}"),
+            ),
+        ] {
+            let tampered = original_mf2.replacen(needle, &injected, 1);
+            fs::write(&mf2_path, &tampered).unwrap();
+            for (exe_label, exe_line) in [
+                ("explicit", "executable = \"build/unit\"\n"),
+                ("omitted", ""),
+            ] {
+                tree.write(
+                    ".hookah.toml",
+                    &format!(
+                        "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                    ),
+                );
+                let run = run_strict_test_session(&tree, vec![a_src.clone()], true);
+                assert!(
+                    matches!(run.outcome.verdict, Verdict::Fail(_)),
+                    "R9-M1 ({flag_label}/{exe_label}): altered recursive Make flag must fail closed: {run:?}"
+                );
+                assert!(
+                    run.checks.iter().any(|c| {
+                        c.status == hookah_domain::verdict::CheckStatus::Error
+                            && c.reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("does not dispatch"))
+                    }),
+                    "R9-M1 ({flag_label}/{exe_label}): expected dispatch error, got: {:?}",
+                    run.checks
+                );
+            }
+        }
+
+        // Restoring original Makefile2 rebuilds unit and exposes ctest/One.
+        set_mtime(
+            &tree.0.join("build/unit"),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+        fs::write(&mf2_path, &original_mf2).unwrap();
+        let restored = run_strict_test_session(&tree, vec![a_src], true);
+        assert!(
+            matches!(
+                restored.outcome.verdict,
+                Verdict::Fail(ref rep)
+                    if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            ),
+            "R9-M1: restoring Makefile2 must rebuild unit and expose ctest/One: {restored:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_m9_ninja_handles_unicode_whitespace_and_ascii_space_source_paths() {
+        if !has_real_cmake_toolchain() || !has_ninja() {
+            return;
+        }
+        for (label, filename) in [
+            ("nbsp", "a\u{00A0}b.cpp"),
+            ("em-space", "a\u{2003}b.cpp"),
+            ("ascii-space", "a b.cpp"),
+        ] {
+            let tree = Tree::new(&format!("r9-m9-ninja-{label}"));
+            let src = tree.write(filename, "int main() { return 0; }\n");
+            tree.write(
+                "CMakeLists.txt",
+                &format!(
+                    concat!(
+                        "cmake_minimum_required(VERSION 3.20)\n",
+                        "project(r9_m9 LANGUAGES CXX)\n",
+                        "enable_testing()\n",
+                        "add_executable(unit \"{}\")\n",
+                        "add_test(NAME One COMMAND unit)\n",
+                    ),
+                    filename
+                ),
+            );
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"{}\"]\ntarget = \"unit\"\nnames = [\"One\"]\n",
+                    filename
+                ),
+            );
+            run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+            run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+            let pass_run = run_strict_test_session(&tree, vec![src.clone()], true);
+            assert_eq!(
+                pass_run.outcome.verdict,
+                Verdict::Pass,
+                "R9-M9 ({label}): passing Ninja build with {filename:?} must pass: {pass_run:?}"
+            );
+
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            fs::write(&src, "int main() { return 1; }\n").unwrap();
+            let fail_run = run_strict_test_session(&tree, vec![src], true);
+            assert!(
+                matches!(
+                    fail_run.outcome.verdict,
+                    Verdict::Fail(ref rep)
+                        if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+                ),
+                "R9-M9 ({label}): failing Ninja build with {filename:?} must expose ctest/One: {fail_run:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_r9_n1_ninja_caches_deps_snapshot_across_25_ctest_names() {
+        if !has_real_cmake_toolchain() || !has_ninja() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let ninja_bin = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|dir| dir.join("ninja"))
+                    .find(|cand| cand.is_file())
+            })
+            .unwrap();
+        let tree = Tree::new("r9-n1-ninja-25-names");
+        let deps_log = tree.0.join("deps-queries.log");
+        let wrap_ninja = tree.write(
+            "wrap/ninja",
+            &format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "prev=\"\"\n",
+                    "for a in \"$@\"; do\n",
+                    "  if [ \"$prev\" = \"-t\" ] && [ \"$a\" = \"deps\" ]; then\n",
+                    "    echo deps >> \"{}\"\n",
+                    "  fi\n",
+                    "  prev=\"$a\"\n",
+                    "done\n",
+                    "exec \"{}\" \"$@\"\n",
+                ),
+                deps_log.display(),
+                ninja_bin.display()
+            ),
+        );
+        fs::set_permissions(&wrap_ninja, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src = tree.write("a.cpp", "int main() { return 0; }\n");
+        let mut cmakelists = String::from(
+            "cmake_minimum_required(VERSION 3.20)\nproject(r9_n1 CXX)\nenable_testing()\nadd_executable(unit a.cpp)\n",
+        );
+        let mut names_toml = Vec::new();
+        for i in 1..=25 {
+            let name = format!("Case{i:02}");
+            cmakelists.push_str(&format!("add_test(NAME {name} COMMAND unit)\n"));
+            names_toml.push(format!("\"{name}\""));
+        }
+        tree.write("CMakeLists.txt", &cmakelists);
+        tree.write(
+            ".hookah.toml",
+            &format!(
+                "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\"]\ntarget = \"unit\"\nnames = [{}]\n",
+                names_toml.join(", ")
+            ),
+        );
+
+        let make_prog_arg = format!("-DCMAKE_MAKE_PROGRAM={}", wrap_ninja.display());
+        run_checked_cmake(
+            &tree.0,
+            &["-S", ".", "-B", "build", "-G", "Ninja", &make_prog_arg],
+        );
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+        let _ = fs::remove_file(&deps_log);
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        fs::write(&src, "int main() { return 0; } // touched\n").unwrap();
+        let run = run_strict_test_session(&tree, vec![src], true);
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Pass,
+            "R9-N1: 25-name Ninja stop must pass: {run:?}"
+        );
+        let deps_calls = fs::read_to_string(&deps_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            deps_calls, 1,
+            "R9-N1: 25 CTest names on one target must run ninja -t deps exactly once, got {deps_calls}"
+        );
+    }
 }

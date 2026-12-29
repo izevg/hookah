@@ -26,8 +26,37 @@ const DRAIN_GRACE: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessRunner;
 
-impl CheckRunner for ProcessRunner {
-    fn run(&self, spec: &CommandSpec, targets: &[String]) -> Result<ProcessOutput, PortError> {
+impl ProcessRunner {
+    /// Runs `spec` bounded by an absolute wall-clock `deadline` covering both process execution
+    /// and post-exit stdout/stderr pipe collection so stray descendants holding pipes open can
+    /// never overrun a shared discovery budget.
+    pub fn run_until(
+        &self,
+        spec: &CommandSpec,
+        targets: &[String],
+        deadline: Instant,
+    ) -> Result<ProcessOutput, PortError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(ProcessOutput {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: true,
+                output_incomplete: false,
+            });
+        }
+        let wait_deadline = (now + spec.timeout).min(deadline);
+        self.run_bounded(spec, targets, wait_deadline, Some(deadline))
+    }
+
+    fn run_bounded(
+        &self,
+        spec: &CommandSpec,
+        targets: &[String],
+        wait_deadline: Instant,
+        hard_drain_deadline: Option<Instant>,
+    ) -> Result<ProcessOutput, PortError> {
         let mut command = Command::new(&spec.program);
         command
             .args(spec.expand_args(targets))
@@ -42,11 +71,16 @@ impl CheckRunner for ProcessRunner {
         let out = drain(child.stdout.take());
         let err = drain(child.stderr.take());
 
-        let (status, timed_out) = wait(&mut child, tree, spec.timeout)
+        let (status, timed_out) = wait_until(&mut child, tree, wait_deadline)
             .map_err(|e| PortError::new(format!("waiting for `{}`: {e}", spec.program)))?;
 
-        let (stdout, out_incomplete) = collect(out);
-        let (stderr, err_incomplete) = collect(err);
+        let default_drain = Instant::now() + DRAIN_GRACE;
+        let drain_deadline = match hard_drain_deadline {
+            Some(hard) => default_drain.min(hard),
+            None => default_drain,
+        };
+        let (stdout, out_incomplete) = collect_until(out, drain_deadline);
+        let (stderr, err_incomplete) = collect_until(err, drain_deadline);
 
         Ok(ProcessOutput {
             exit_code: if timed_out { None } else { status },
@@ -55,6 +89,13 @@ impl CheckRunner for ProcessRunner {
             timed_out,
             output_incomplete: out_incomplete || err_incomplete,
         })
+    }
+}
+
+impl CheckRunner for ProcessRunner {
+    fn run(&self, spec: &CommandSpec, targets: &[String]) -> Result<ProcessOutput, PortError> {
+        let wait_deadline = Instant::now() + spec.timeout;
+        self.run_bounded(spec, targets, wait_deadline, None)
     }
 }
 
@@ -72,21 +113,26 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<(Vec<u8>, 
     rx
 }
 
-fn collect(rx: mpsc::Receiver<(Vec<u8>, bool)>) -> (String, bool) {
-    match rx.recv_timeout(DRAIN_GRACE) {
-        Ok((bytes, read_failed)) => (String::from_utf8_lossy(&bytes).into_owned(), read_failed),
-        Err(_) => (String::new(), true),
+fn collect_until(rx: mpsc::Receiver<(Vec<u8>, bool)>, deadline: Instant) -> (String, bool) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let received = if remaining.is_zero() {
+        rx.try_recv().ok()
+    } else {
+        rx.recv_timeout(remaining).ok()
+    };
+    match received {
+        Some((bytes, read_failed)) => (String::from_utf8_lossy(&bytes).into_owned(), read_failed),
+        None => (String::new(), true),
     }
 }
 
-/// Waits for the child; kills its process tree when `timeout` passes. Returns the exit code and
+/// Waits for the child; kills its process tree when `deadline` passes. Returns the exit code and
 /// whether the timeout fired.
-fn wait(
+fn wait_until(
     child: &mut Child,
     mut tree: Tree,
-    timeout: Duration,
+    deadline: Instant,
 ) -> std::io::Result<(Option<i32>, bool)> {
-    let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok((status.code(), false));
@@ -97,5 +143,39 @@ fn wait(
             return Ok((None, true));
         }
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use hookah_domain::toolchain::Arg;
+
+    use super::*;
+
+    #[test]
+    fn run_until_bounds_post_exit_pipe_drain_across_both_streams() {
+        let dir = std::env::temp_dir();
+        let spec = CommandSpec::new(
+            "sh",
+            vec![
+                Arg::Literal("-c".into()),
+                Arg::Literal("sleep 3 & echo ready".into()),
+            ],
+            &dir,
+            Duration::from_secs(5),
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(350);
+
+        let out = ProcessRunner.run_until(&spec, &[], deadline).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!out.timed_out);
+        assert!(out.output_incomplete);
+        assert!(
+            elapsed < Duration::from_millis(1_100),
+            "run_until must not wait independent 1s drain grace per stream (took {elapsed:?})"
+        );
     }
 }

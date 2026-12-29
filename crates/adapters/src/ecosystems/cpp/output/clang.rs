@@ -161,7 +161,10 @@ fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     for line in stderr.lines().chain(stdout.lines()) {
-        if is_non_diagnostic_line(line) || split_severity(line).is_some() {
+        if line.starts_with(char::is_whitespace)
+            || is_non_diagnostic_line(line)
+            || split_severity(line).is_some()
+        {
             continue;
         }
         if (line.starts_with("Skipping ") && line.contains("Compile command not found"))
@@ -251,6 +254,11 @@ fn parse_diagnostic_line(
     let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
         return ParsedDiagnostic::Ignored;
     };
+    if raw_path.starts_with(char::is_whitespace)
+        && !leading_ws_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
+    {
+        return ParsedDiagnostic::Ignored;
+    }
     let (message, rule) = split_rule(rest);
     if message.is_empty() {
         return ParsedDiagnostic::Ignored;
@@ -307,18 +315,34 @@ fn filter_by_header_mode(
     (severity == Severity::Warning).then_some(ParsedDiagnostic::Ignored)
 }
 
-fn is_non_diagnostic_line(line: &str) -> bool {
-    if line.is_empty() || line.starts_with(|ch: char| ch.is_whitespace()) {
+fn leading_ws_path_is_real(
+    project_root: &Path,
+    cwd: &Path,
+    raw_path: &str,
+    aliases: &[(PathBuf, PathBuf)],
+) -> bool {
+    let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
+    if dunce::canonicalize(&abs_diag).is_ok() || abs_diag.exists() {
         return true;
     }
-    if line.starts_with(['|', '^', '~'])
+    let key = canonical_key(&abs_diag);
+    aliases.iter().any(|(alias_key, _)| *alias_key == key)
+}
+
+fn is_non_diagnostic_line(line: &str) -> bool {
+    if line.is_empty() {
+        return true;
+    }
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['|', '^', '~'])
         || line.starts_with("In file included from ")
         || line.starts_with("In member function ")
         || line.starts_with("In function ")
     {
         return true;
     }
-    is_numbered_gutter(line)
+    is_numbered_gutter(trimmed)
 }
 
 fn is_numbered_gutter(line: &str) -> bool {
@@ -344,18 +368,18 @@ fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
     let last_num = parse_positive_u32(last_str)?;
     if let Some((path, line_str)) = before_last.rsplit_once(':')
         && let Some(line_num) = parse_positive_u32(line_str)
-        && is_plausible_path(path.trim())
+        && is_plausible_path(path)
     {
-        return Some((path.trim(), line_num, Some(last_num)));
+        return Some((path, line_num, Some(last_num)));
     }
-    if !is_plausible_path(before_last.trim()) {
+    if !is_plausible_path(before_last) {
         return None;
     }
-    Some((before_last.trim(), last_num, None))
+    Some((before_last, last_num, None))
 }
 
 fn is_plausible_path(path: &str) -> bool {
-    !path.is_empty() && !path.contains(['|', '"', '\n', '\r'])
+    !path.trim().is_empty() && !path.contains(['|', '"', '\n', '\r'])
 }
 
 fn parse_positive_u32(raw: &str) -> Option<u32> {
@@ -404,6 +428,15 @@ fn resolve_diag_path(
     let path = Path::new(raw_file);
     if path.is_absolute() {
         return relative(project_root, raw_file);
+    }
+    if path
+        .components()
+        .any(|comp| matches!(comp, std::path::Component::ParentDir))
+    {
+        let abs_diag = absolute_diag_path(project_root, cwd, raw_file);
+        if let Ok(canon) = dunce::canonicalize(&abs_diag) {
+            return relative(project_root, &canon.to_string_lossy());
+        }
     }
     let joined = if !cwd.as_os_str().is_empty() && cwd != project_root {
         normalize(&cwd.join(path))

@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hookah_application::ports::CheckRunner;
 use hookah_domain::project::Project;
@@ -745,12 +745,13 @@ fn prepare_tidy_db(
     }
     let canon_dir =
         dunce::canonicalize(&group.entry_dir).unwrap_or_else(|_| normalize(&group.entry_dir));
-    let canon_file =
-        dunce::canonicalize(&group.tu_path).unwrap_or_else(|_| normalize(&group.tu_path));
+    // Preserve the chosen absolute lexical TU path instead of canonicalizing symlinks so
+    // `clang-tidy` discovers `.clang-tidy` from the exact alias directory verified above.
+    let lexical_file = normalize(&group.tu_path);
     let temp_dir = allocate_tidy_db_dir(project_root)?;
     let entry_json = serde_json::json!([{
         "directory": canon_dir.to_string_lossy(),
-        "file": canon_file.to_string_lossy(),
+        "file": lexical_file.to_string_lossy(),
         "arguments": group.entry.arguments,
     }]);
     if let Err(err) = fs::write(
@@ -769,7 +770,7 @@ fn prepare_tidy_db(
     };
     Ok((
         temp_dir.to_string_lossy().into_owned(),
-        canon_file.to_string_lossy().into_owned(),
+        lexical_file.to_string_lossy().into_owned(),
         cwd,
     ))
 }
@@ -855,7 +856,7 @@ pub(crate) fn resolve_effective_tidy_config(
     let result = if let Some(real_program) =
         resolve_nonempty_tidy_program(&ctx.tool.command.program, ctx.path_dirs)
     {
-        let timeout = match ctx.budget {
+        let (timeout, deadline) = match ctx.budget {
             Some(b) => {
                 let remaining = b.remaining();
                 if remaining.is_zero() {
@@ -866,13 +867,21 @@ pub(crate) fn resolve_effective_tidy_config(
                     }
                     return Err(msg);
                 }
-                remaining
+                let timeout = remaining
                     .min(b.per_probe_timeout())
-                    .min(DUMP_CONFIG_TIMEOUT)
+                    .min(DUMP_CONFIG_TIMEOUT);
+                (timeout, Some(b.deadline()))
             }
-            None => DUMP_CONFIG_TIMEOUT,
+            None => (DUMP_CONFIG_TIMEOUT, None),
         };
-        query_clang_tidy_dump_config(&real_program, tu_path, tu_dir, effective_env, timeout)
+        query_clang_tidy_dump_config(
+            &real_program,
+            tu_path,
+            tu_dir,
+            effective_env,
+            timeout,
+            deadline,
+        )
     } else {
         read_project_tidy_config_fallback(ctx.project_root, tu_path)
     };
@@ -909,6 +918,7 @@ fn query_clang_tidy_dump_config(
     tu_dir: &Path,
     effective_env: Vec<(String, String)>,
     timeout: Duration,
+    deadline: Option<Instant>,
 ) -> Result<EffectiveTidyConfig, String> {
     let cwd = if tu_dir.is_dir() {
         tu_dir
@@ -926,9 +936,11 @@ fn query_clang_tidy_dump_config(
         timeout,
     )
     .with_env(effective_env);
-    let output = ProcessRunner
-        .run(&spec, &[])
-        .map_err(|err| format!("clang-tidy --dump-config failed: {err}"))?;
+    let output = match deadline {
+        Some(hard_deadline) => ProcessRunner.run_until(&spec, &[], hard_deadline),
+        None => ProcessRunner.run(&spec, &[]),
+    }
+    .map_err(|err| format!("clang-tidy --dump-config failed: {err}"))?;
     if output.timed_out || output.output_incomplete {
         return Err("clang-tidy --dump-config timed out or returned incomplete output".into());
     }

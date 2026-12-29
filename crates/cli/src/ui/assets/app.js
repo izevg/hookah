@@ -282,6 +282,7 @@ function selectTab(tab) {
   saved('hookah.tab', tab);
   render();
   if (tab === 'worktrees') refresh(true);
+  if (tab === 'slop' && state.scope === 'branch' && state.snapshot) ensureBranchComparison(state.snapshot);
 }
 
 function clearFilters() {
@@ -317,65 +318,69 @@ async function request(route, options) {
   return body;
 }
 
+async function requestResult(route, options) {
+  try {
+    return { ok: true, data: await request(route, options) };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 function showError(error) {
-  const banner = byId('error');
-  Object.assign(banner, { hidden: !error, textContent: error?.message ?? '' });
+  Object.assign(byId('error'), { hidden: !error, textContent: error?.message ?? '' });
 }
 
 async function refresh(force = false) {
   if (state.fetching && !force) return;
-  const worktree = state.worktree;
   const token = {};
   state.fetching = token;
-  const query = worktree === null ? '' : '?' + new URLSearchParams({ worktree });
-  try {
-    const overviewData = request('/api/overview' + query);
-    const treeData = state.tab === 'worktrees' ? request('/api/worktrees') : state.worktrees;
-    const [snapshot, rows] = await Promise.all([overviewData, treeData]);
-    if (state.fetching !== token) return;
-    Object.assign(state, { snapshot, worktrees: rows });
-    showError(null);
-    render();
-  } catch (error) {
-    if (state.fetching === token) showError(error);
-  } finally {
-    if (state.fetching === token) state.fetching = null;
-  }
+  const query = state.worktree === null ? '' : '?' + new URLSearchParams({ worktree: state.worktree });
+  const [overviewRes, treeRes] = await Promise.all([
+    requestResult('/api/overview' + query),
+    state.tab === 'worktrees' ? requestResult('/api/worktrees') : { ok: true, data: state.worktrees },
+  ]);
+  if (state.fetching !== token) return;
+  state.fetching = null;
+  const failure = !overviewRes.ok ? overviewRes.error : !treeRes.ok ? treeRes.error : null;
+  if (failure !== null) { showError(new Error(failure)); return; }
+  Object.assign(state, { snapshot: overviewRes.data, worktrees: treeRes.data });
+  showError(null);
+  render();
+  syncBranchAfterRefresh(overviewRes.data);
 }
 
-function post(route, worktree) {
-  return request('/api/' + route, {
-    method: 'POST',
-    headers: { 'X-Hookah-UI': '1', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ worktree }),
-  });
+function triggerRefresh() {
+  invalidateBranch(state.snapshot?.root);
+  refresh(true);
 }
+
+function postOptions(worktree) {
+  return { method: 'POST', headers: { 'X-Hookah-UI': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ worktree }) };
+}
+
+const post = (route, worktree) => request('/api/' + route, postOptions(worktree));
 
 async function checkNow() {
   const root = state.snapshot?.root;
   if (!root) return;
   state.checks.add(root);
   updateHeader();
-  try {
-    await post('check', root);
-    await refresh(true);
-  } catch (error) {
-    showError(error);
-  } finally {
-    state.checks.delete(root);
-    updateHeader();
-  }
+  const result = await requestResult('/api/check', postOptions(root));
+  if (result.ok) await refresh(true);
+  else showError(new Error(result.error));
+  state.checks.delete(root);
+  updateHeader();
 }
 
 async function setupHooks(root) {
   state.setups.set(root, { running: true });
   render();
-  try {
-    const result = await post('setup', root);
-    state.setups.set(root, { messages: result.messages.length ? result.messages : ['Project hooks are up to date.'] });
+  const result = await requestResult('/api/setup', postOptions(root));
+  if (result.ok) {
+    state.setups.set(root, { messages: result.data.messages.length ? result.data.messages : ['Project hooks are up to date.'] });
     await refresh(true);
-  } catch (error) {
-    state.setups.set(root, { messages: [error.message] });
+  } else {
+    state.setups.set(root, { messages: [result.error] });
   }
   render();
 }
@@ -403,7 +408,7 @@ if (vscodeApi) {
 
   window.addEventListener('message', ({ data }) => {
     if (data?.type === 'hookah:refresh') {
-      refresh(true);
+      triggerRefresh();
       return;
     }
     if (data?.type !== 'hookah:api:response') return;
@@ -424,10 +429,7 @@ byId('theme').addEventListener('click', () => {
 const previousTab = saved('hookah.tab');
 if (tabs.some(tab => tab.dataset.tab === previousTab)) state.tab = previousTab;
 for (const tab of tabs) tab.addEventListener('click', () => selectTab(tab.dataset.tab));
-byId('refresh').addEventListener('click', () => {
-  refreshComparison();
-  refresh(true);
-});
+byId('refresh').addEventListener('click', triggerRefresh);
 byId('check').addEventListener('click', checkNow);
 byId('back').addEventListener('click', () => inspect(null));
 

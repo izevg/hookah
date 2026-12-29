@@ -51,6 +51,7 @@ function side(raw: unknown, root: unknown, invalid: () => Error) {
     || raw.scope !== 'branch' || raw.root !== root) throw invalid()
   const report = readEvidence(raw, invalid)
   if (report.selection.mode !== 'branch' || report.selection.peerUniverse !== 'branch') throw invalid()
+  if (report.partial !== report.summary.partial) throw invalid()
   return report
 }
 

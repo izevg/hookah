@@ -57,6 +57,11 @@ function makeFixture(files: Record<string, string>): { dir: string; cleanup: () 
   return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
 
+async function runGit(dir: string, args: string[]): Promise<void> {
+  const result = await exec('git', args, { cwd: dir, timeoutMs: 10_000 })
+  if (result.code !== 0) throw new Error(result.stderr || result.failed || 'git failed')
+}
+
 async function commitFixture(dir: string): Promise<void> {
   const commands = [
     ['init', '-q', '-b', 'main'],
@@ -64,10 +69,7 @@ async function commitFixture(dir: string): Promise<void> {
     ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
       '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'initial tree']
   ]
-  for (const args of commands) {
-    const result = await exec('git', args, { cwd: dir, timeoutMs: 10_000 })
-    if (result.code !== 0) throw new Error(result.stderr || result.failed || 'git failed')
-  }
+  for (const args of commands) await runGit(dir, args)
 }
 
 const CC13_FN = [
@@ -100,16 +102,17 @@ if (hookahBin !== null) {
   const bin = hookahBin
   test('live producer: a Git-rejected override leaves the mounted worker saved base intact', async () => {
     const fixture = makeFixture({ 'package.json': '{}' })
+    let deactivate: (() => Promise<void>) | null = null
     try {
       await commitFixture(fixture.dir)
-      const branch = await exec('git', ['branch', 'stack'], { cwd: fixture.dir, timeoutMs: 10_000 })
-      if (branch.code !== 0) throw new Error(branch.stderr || branch.failed || 'git failed')
+      await runGit(fixture.dir, ['branch', 'stack'])
       const workspace = { id: 'live', kind: 'worktree', name: 'live', projectId: 'repo',
         path: fixture.dir, branch: 'main', hostId: 'local', baseRef: 'main' }
       const { worker } = await mountHookahWorker({
         exec, listing: { workspaces: [workspace], truncated: false },
         readContext: workspaceCtx(workspace.id), settings: { hookahPath: bin }
       })
+      deactivate = () => worker.deactivate()
       const request = { workspaceId: workspace.id, includeUncommitted: false }
 
       const applied = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack' })
@@ -120,8 +123,36 @@ if (hookahBin !== null) {
       assert.match(rejected.error ?? '', /Cannot resolve base ref main\.\.HEAD/)
       assert.deepEqual([rejected.baseOverride, rejected.report], ['stack', null])
       assert.deepEqual([saved.baseOverride, saved.report?.requestedBase, saved.error], ['stack', 'stack', null])
-      await worker.deactivate()
     } finally {
+      await deactivate?.()
+      fixture.cleanup()
+    }
+  })
+
+  test('live producer: hookah.slop.refs lists real local, remote-tracking, punctuation, and Unicode refs', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    let deactivate: (() => Promise<void>) | null = null
+    try {
+      await commitFixture(fixture.dir)
+      await runGit(fixture.dir, ['branch', 'release/a+b&c#d'])
+      await runGit(fixture.dir, ['branch', 'feature/caf\u00e9'])
+      await runGit(fixture.dir, ['update-ref', 'refs/remotes/origin/main', 'main'])
+      await runGit(fixture.dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'])
+      const workspace = { id: 'live-refs', kind: 'worktree', name: 'live-refs', projectId: 'repo',
+        path: fixture.dir, branch: 'main', hostId: 'local', baseRef: 'main' }
+      const { worker } = await mountHookahWorker({
+        exec, listing: { workspaces: [workspace], truncated: false },
+        readContext: workspaceCtx(workspace.id), settings: { hookahPath: bin }
+      })
+      deactivate = () => worker.deactivate()
+
+      const listed = await worker.request('hookah.slop.refs', { workspaceId: workspace.id })
+      const sorted = [...listed.refs].sort()
+
+      assert.equal(listed.error, null)
+      assert.deepEqual(sorted, ['feature/caf\u00e9', 'main', 'origin/main', 'release/a+b&c#d'])
+    } finally {
+      await deactivate?.()
       fixture.cleanup()
     }
   })

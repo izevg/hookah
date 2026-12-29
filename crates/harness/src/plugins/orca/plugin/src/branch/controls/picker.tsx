@@ -14,28 +14,47 @@ const picker = atom<RefPicker | null>(null)
 const maxRefs = 8
 let latestRequest = 0
 
-async function loadRefs(workspaceId: string) {
+function compactError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.replace(/\s+/g, ' ').trim().slice(0, 160) || 'Could not list Git branches.'
+}
+
+async function loadRefs(workspaceId: string, query = '') {
   const request = ++latestRequest
-  const pending = { workspaceId, open: true, loading: true, query: '', refs: [], error: null }
-  set(picker, pending)
+  const previous = read(picker)
+  const existing = previous?.workspaceId === workspaceId ? previous.refs : []
+  set(picker, { workspaceId, open: true, loading: true, query, refs: existing, error: null })
   const result = await plugin.request('hookah.slop.refs', { workspaceId })
-    .catch(() => ({ refs: [], error: 'Could not list Git branches.' }))
+    .catch((error: unknown) => ({ refs: [], error: compactError(error) }))
   const current = read(picker)
   if (request === latestRequest && current?.workspaceId === workspaceId) {
-    set(picker, { ...current, ...result, loading: false })
+    set(picker, {
+      ...current,
+      refs: result.refs,
+      error: result.error === null ? null : compactError(result.error),
+      loading: false
+    })
   }
 }
 
+export function invalidateRefs(workspaceId: string | null): void {
+  const current = read(picker)
+  if (current === null) return
+  if (workspaceId !== null && current.workspaceId !== workspaceId) return
+  if (current.open) void loadRefs(current.workspaceId, current.query)
+  else set(picker, null)
+}
+
 function togglePicker(workspaceId: string, current: RefPicker | null) {
-  if (current === null) return loadRefs(workspaceId)
-  set(picker, { ...current, open: !current.open, query: '' })
+  if (current === null || !current.open) return loadRefs(workspaceId, '')
+  set(picker, { ...current, open: false, query: '' })
 }
 
 function RefOptions({ current }: { current: RefPicker }) {
   if (current.loading) return <Spinner label="Loading Git branches" />
   if (current.error !== null) return <>
-    <Callout tone="warning" title="Could not list branches">Retry or enter a Git ref directly.</Callout>
-    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId)}>Retry branches</Button>
+    <Callout tone="warning" title="Could not list branches">{`${current.error} Retry or enter a Git ref directly.`}</Callout>
+    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId, current.query)}>Retry branches</Button>
   </>
   const query = current.query.toLowerCase()
   const matches = current.refs.filter((ref) => ref.toLowerCase().includes(query))

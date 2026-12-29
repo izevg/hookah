@@ -21,27 +21,38 @@ const TEST_TRUNCATED_BUCKET: BucketStub = {
   union_lines: 0
 }
 
-test('accepts optional external reports and rejects invalid health evidence', () => {
-  const base = slopDocument('/w', 0)
-  const value = {
-    engine: 'polyscan', status: 'timeout', health_score: 85, findings_count: 1,
-    findings: ['a.rs:1: [slop] check [polyscan/check]'], detail: 'Timed out'
-  }
-  const parse = (doc: unknown) => nativeEvidence(parseSlop(JSON.stringify(doc), '/w'))
+const externalBase = slopDocument('/w', 0)
+const validExternal = {
+  engine: 'polyscan', status: 'timeout', health_score: 85, findings_count: 1,
+  findings: ['a.rs:1: [slop] check [polyscan/check]'], detail: 'Timed out'
+}
 
-  assert.deepEqual(parse(base).external, [])
-  assert.deepEqual(parse({ ...base, external: [value] }).external, [{
-    engine: value.engine, status: value.status, healthScore: 85,
-    findingsCount: 1, findings: value.findings, detail: value.detail
+test('accepts absent and valid optional external reports', () => {
+  const withoutExternal = nativeEvidence(parseSlop(JSON.stringify(externalBase), '/w'))
+  const withExternal = nativeEvidence(parseSlop(JSON.stringify({ ...externalBase, external: [validExternal] }), '/w'))
+
+  assert.deepEqual(withoutExternal.external, [])
+  assert.deepEqual(withExternal.external, [{
+    engine: validExternal.engine, status: validExternal.status, healthScore: 85,
+    findingsCount: 1, findings: validExternal.findings, detail: validExternal.detail
   }])
-  for (const fields of [
-    { health_score: 101 }, { health_score: '85' }, { findings_count: -1 },
-    { findings: [4] }, { status: 'unknown' }, { detail: 1 }
-  ]) {
-    assert.throws(() => parse({ ...base, external: [{ ...value, ...fields }] }))
-  }
-  assert.throws(() => parse({ ...base, external: null }))
 })
+
+const invalidExternalCases: readonly [string, unknown][] = [
+  ['health_score above 100', [{ ...validExternal, health_score: 101 }]],
+  ['string health_score', [{ ...validExternal, health_score: '85' }]],
+  ['negative findings_count', [{ ...validExternal, findings_count: -1 }]],
+  ['non-string finding entry', [{ ...validExternal, findings: [4] }]],
+  ['unknown analyzer status', [{ ...validExternal, status: 'unknown' }]],
+  ['non-string detail', [{ ...validExternal, detail: 1 }]],
+  ['null external list', null]
+]
+
+for (const [name, external] of invalidExternalCases) {
+  test(`rejects external report with ${name}`, () => {
+    assert.throws(() => parseSlop(JSON.stringify({ ...externalBase, external }), '/w'))
+  })
+}
 
 test('accepts nullable max_cc and nullable language on file rows (B08)', () => {
   const doc = slopDocument('/w', 0, {

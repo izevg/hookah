@@ -8,7 +8,8 @@ import Overview, { standing, standingTone } from './tabs/overview'
 import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
 import Worktrees from './tabs/worktrees'
-import { activeTab, branchVisible, compareBranch, invalidateComparison, scope, type TabId } from './branch/state'
+import { activeTab, branchVisible, compareBranch, invalidateComparison, needsBranchLoad, scope, type TabId } from './branch/state'
+import { invalidateRefs } from './branch/controls/picker'
 
 type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
 type ActionReport = { workspaceId: string; message: string }
@@ -49,7 +50,7 @@ function loadBranch(force = false, changedWorkspace: string | null = null): void
   if (!branchVisible()) return
   const pick = read(selected)
   const id = pick === null ? read(snapshot)?.focusedWorkspaceId : pick.worktree?.workspaceId
-  if (id && (changedWorkspace === null || changedWorkspace === id)) {
+  if (id && (changedWorkspace === null || changedWorkspace === id || needsBranchLoad(id))) {
     void compareBranch(id, force ? { refresh: true } : undefined)
   }
 }
@@ -114,6 +115,7 @@ export function setup(ctx: PanelContext): void {
     }
     if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
     invalidateComparison(workspaceId)
+    invalidateRefs(workspaceId)
     void refresh(false, workspaceId)
   }))
   if (read(activeTab) === 'settings') void refreshSettings()
@@ -167,6 +169,8 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
+    if (!branchVisible()) invalidateComparison(null)
+    invalidateRefs(null)
     return refresh(true)
   }} />
 }

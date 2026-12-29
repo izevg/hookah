@@ -1,22 +1,14 @@
 import {
   Badge, Box, Button, Callout, Checkbox, Code, Collapsible, Heading, Link, read, Row, set, Spinner, Stack, Table, Text
 } from 'orca'
-import type { BranchReport, EvidenceSummary, SlopEvidence } from '../protocol'
+import type { BranchReport, SlopEvidence } from '../protocol'
 import { EvidenceFamilies } from '../slop/cards'
 import { dot } from '../slop/metrics'
 import { onChangedLine, parseFinding, safeLocation } from './report'
 import { changedOnly, compareBranch, comparison, openFinding, visibleFindings, type Comparison } from './state'
 import { BaseControls } from './controls/picker'
-import { BranchSummary } from './evidence/summary'
+import { BranchSummary, metricRows } from './evidence/summary'
 import { BranchRates } from './evidence/rates'
-
-const metrics = [
-  ['Excess', 'structuralExcess'],
-  ['Over limit', 'overLimitEntities'],
-  ['Dup lines', 'duplicatedLines'],
-  ['Review sites', 'reviewSites'],
-  ['Findings', 'totalFindings']
-] as const satisfies ReadonlyArray<readonly [string, keyof EvidenceSummary]>
 
 function Coverage({ name, report, touched }: { name: string; report: SlopEvidence; touched: number }) {
   const { measuredProductionFiles, measuredTestFiles } = report.summary
@@ -62,12 +54,7 @@ function EvidenceComparison({ report }: { report: BranchReport }) {
             { key: 'after', label: target, width: 'xs', align: 'end' },
             { key: 'delta', label: 'Delta', width: 'xs', align: 'end' }
           ]}
-          rows={metrics.map(([label, metric]) => {
-            const prior = report.before.summary[metric]
-            const next = report.after.summary[metric]
-            const delta = next - prior
-            return { key: metric, cells: { metric: label, before: prior, after: next, delta: delta > 0 ? `+${delta}` : String(delta) } }
-            })} />
+          rows={metricRows(report)} />
         </Collapsible>
         <Collapsible title="Measurement coverage" defaultOpen={report.before.partial || report.after.partial}>
           <Coverage name="Merge base" report={report.before} touched={before} />

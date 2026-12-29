@@ -231,6 +231,32 @@ test('direct SSH gets its base from Desktop metadata and keeps navigation disabl
   await worker.deactivate()
 })
 
+test('the refs handler lists local, remote, Unicode, and punctuation refs while omitting symrefs', async () => {
+  const calls: string[] = []
+  const refsCommand = 'git for-each-ref --sort=-committerdate --format=%(refname:short)%09%(symref) refs/heads refs/remotes'
+  const stdout = [
+    'main\t',
+    'release/a+b&c#d\t',
+    'feature/caf\u00e9\t',
+    'origin/main\t',
+    'origin/HEAD\trefs/remotes/origin/main'
+  ].join('\n')
+  const table = new Map([
+    ['hookah --version', okResult('hookah 0.9.0')],
+    [refsCommand, okResult(stdout)]
+  ])
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(table, calls), listing: { truncated: false, workspaces: [desktop] },
+    readContext: workspaceCtx(desktop.id)
+  })
+
+  const result = await worker.request('hookah.slop.refs', { workspaceId: desktop.id })
+
+  assert.deepEqual(result, { refs: ['main', 'release/a+b&c#d', 'feature/caf\u00e9', 'origin/main'], error: null })
+  assert.ok(calls.includes(refsCommand))
+  await worker.deactivate()
+})
+
 for (const [environment, mount] of [
   ['WSL', wslBranchWorker],
   ['SSH', () => pairedBranchWorker(serverId, SSH_MAIN_WS, false)]

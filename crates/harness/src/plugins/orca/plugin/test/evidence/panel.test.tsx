@@ -7,32 +7,59 @@ import { listing, row, tabs, verifyRender } from '../fixtures/panel'
 test('Slop switches between project and changed reports and expands findings', async () => {
   const host = mockHost({ requests: { 'hookah.list': () => listing([row()]) } })
   const view = await mount(panel, { host })
-  await view.press({ text: 'Details' })
-  assert.equal(view.valueOf(tabs), 'slop')
-  assert.ok(view.find({ type: 'Text', text: '42' }))
-  assert.ok(view.find({ type: 'Text', text: '1 file \u00b7 project peers' }))
-  assert.ok(view.find({ type: 'Badge', text: 'Partial' }))
-  assert.ok(view.find({ text: 'Structural' }))
-  assert.ok(view.find({ text: 'Duplication' }))
-  assert.ok(view.find({ text: 'Review' }))
-  assert.ok(view.find({ type: 'Text', text: '24' }))
-  assert.ok(view.find({ type: 'Text', text: '2' }))
-  assert.ok(view.find({ text: 'Clone search budget exhausted' }))
-  assert.ok(view.find({ type: 'Badge', text: 'incomplete' }))
-  assert.equal(view.find({ type: 'Progress', label: 'Duplicated eligible lines' })?.props.value, 12)
-  assert.equal(view.find({ text: /\/100/ }), null)
-  assert.equal(view.find({ text: /debt/ }), null)
   const hotspots = { type: 'Table', label: 'Hotspot files' }
-  assert.deepEqual(view.rowsOf(hotspots), ['src/hot.rs'])
-  assert.deepEqual(view.columnsOf(hotspots, { width: 300 }), ['file', 'excess', 'findings'])
   const findings = { type: 'Collapsible', label: 'Findings (1)' }
-  assert.equal(view.find(findings)?.props.defaultOpen, false)
+
+  await view.press({ text: 'Details' })
+  const project = {
+    tab: view.valueOf(tabs),
+    excess: view.find({ type: 'Text', text: '42' }),
+    peers: view.find({ type: 'Text', text: '1 file \u00b7 project peers' }),
+    partial: view.find({ type: 'Badge', text: 'Partial' }),
+    structural: view.find({ text: 'Structural' }),
+    duplication: view.find({ text: 'Duplication' }),
+    review: view.find({ text: 'Review' }),
+    dupLines: view.find({ type: 'Text', text: '24' }),
+    reviewSites: view.find({ type: 'Text', text: '2' }),
+    reason: view.find({ text: 'Clone search budget exhausted' }),
+    incomplete: view.find({ type: 'Badge', text: 'incomplete' }),
+    dupProgress: view.find({ type: 'Progress', label: 'Duplicated eligible lines' })?.props.value,
+    legacyScore: view.find({ text: /\/100/ }),
+    debtText: view.find({ text: /debt/ }),
+    rows: view.rowsOf(hotspots),
+    cols: view.columnsOf(hotspots, { width: 300 }),
+    findingsDefaultOpen: view.find(findings)?.props.defaultOpen
+  }
   await view.toggle(findings)
-  assert.ok(view.find({ type: 'Code', text: 'src/hot.rs:10: repeated block' }))
+  const expandedFinding = view.find({ type: 'Code', text: 'src/hot.rs:10: repeated block' })
   await view.press({ text: 'Changed' })
-  assert.ok(view.find({ type: 'Text', text: '12' }))
-  assert.equal(view.find({ text: 'Clone search budget exhausted' }), null)
-  assert.equal(view.find({ type: 'Progress', label: 'Duplicated eligible lines' })?.props.value, 0)
+  const changed = {
+    excess: view.find({ type: 'Text', text: '12' }),
+    reason: view.find({ text: 'Clone search budget exhausted' }),
+    dupProgress: view.find({ type: 'Progress', label: 'Duplicated eligible lines' })?.props.value
+  }
+
+  assert.equal(project.tab, 'slop')
+  assert.ok(project.excess)
+  assert.ok(project.peers)
+  assert.ok(project.partial)
+  assert.ok(project.structural)
+  assert.ok(project.duplication)
+  assert.ok(project.review)
+  assert.ok(project.dupLines)
+  assert.ok(project.reviewSites)
+  assert.ok(project.reason)
+  assert.ok(project.incomplete)
+  assert.equal(project.dupProgress, 12)
+  assert.equal(project.legacyScore, null)
+  assert.equal(project.debtText, null)
+  assert.deepEqual(project.rows, ['src/hot.rs'])
+  assert.deepEqual(project.cols, ['file', 'excess', 'findings'])
+  assert.equal(project.findingsDefaultOpen, false)
+  assert.ok(expandedFinding)
+  assert.ok(changed.excess)
+  assert.equal(changed.reason, null)
+  assert.equal(changed.dupProgress, 0)
   await verifyRender(view)
 })
 
@@ -50,13 +77,20 @@ test('Slop shows external analyzer health and listed rule counts', async () => {
   const view = await mount(panel, { host })
 
   await view.press({ text: 'Details' })
-  assert.ok(view.find({ type: 'Heading', text: 'External analyzers' }))
-  assert.equal(view.find({ type: 'Progress', label: 'polyscan health score' })?.props.value, 72)
-  assert.equal(view.find({ type: 'Progress', label: 'other health score' }), null)
-  assert.ok(view.find({ type: 'Badge', text: 'polyscan/check (2)' }))
-  assert.ok(view.find({ type: 'Text', text: 'Tool missing' }))
+  const heading = view.find({ type: 'Heading', text: 'External analyzers' })
+  const polyscanScore = view.find({ type: 'Progress', label: 'polyscan health score' })?.props.value
+  const otherScore = view.find({ type: 'Progress', label: 'other health score' })
+  const ruleBadge = view.find({ type: 'Badge', text: 'polyscan/check (2)' })
+  const missingDetail = view.find({ type: 'Text', text: 'Tool missing' })
   await view.toggle({ type: 'Collapsible', label: 'polyscan findings' })
-  assert.ok(view.find({ type: 'Code', text: /src\/app\.rs:2/ }))
+  const findingLine = view.find({ type: 'Code', text: /src\/app\.rs:2/ })
+
+  assert.ok(heading)
+  assert.equal(polyscanScore, 72)
+  assert.equal(otherScore, null)
+  assert.ok(ruleBadge)
+  assert.ok(missingDetail)
+  assert.ok(findingLine)
   await verifyRender(view)
 })
 
@@ -93,12 +127,19 @@ test('a clean changed-files report remains visible when project evidence is unav
   const worktree = row({ slop: { overall: null, changed } })
   const host = mockHost({ requests: { 'hookah.list': () => listing([worktree]) } })
   const view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'Text', text: 'Changed: no changes' }))
+
+  const overviewNotice = view.find({ type: 'Text', text: 'Changed: no changes' })
   await view.select(tabs, 'slop')
-  assert.ok(view.find({ type: 'Badge', text: 'Working tree clean' }))
-  assert.ok(view.find({ type: 'EmptyState', text: /No changed files/ }))
-  assert.equal(view.find({ text: /\/100/ }), null)
-  assert.equal(view.find({ type: 'Progress' }), null)
+  const cleanBadge = view.find({ type: 'Badge', text: 'Working tree clean' })
+  const emptyState = view.find({ type: 'EmptyState', text: /No changed files/ })
+  const legacyScore = view.find({ text: /\/100/ })
+  const progress = view.find({ type: 'Progress' })
+
+  assert.ok(overviewNotice)
+  assert.ok(cleanBadge)
+  assert.ok(emptyState)
+  assert.equal(legacyScore, null)
+  assert.equal(progress, null)
   await verifyRender(view)
 })
 

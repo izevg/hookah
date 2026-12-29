@@ -170,8 +170,23 @@ function analyzer(entry, index) {
     analyzerRules(entry.findings), analyzerFindings(entry, index));
 }
 
+const isCount = value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const isHealthScore = value => value === null || (isCount(value) && value <= 100);
+const isStringList = value => Array.isArray(value) && value.every(line => typeof line === 'string');
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+function validAnalyzer(entry) {
+  if (!isPlainObject(entry)) return false;
+  const { engine, status, health_score: score, findings_count: total, findings, detail } = entry;
+  const headerOk = typeof engine === 'string' && engine.trim() !== '' && Object.hasOwn(analyzerStatus, status);
+  const bodyOk = isHealthScore(score) && isCount(total) && isStringList(findings);
+  return headerOk && bodyOk && (detail === null || typeof detail === 'string');
+}
+
 function externalAnalyzers(entries) {
-  return entries?.length ? panel('External analyzers', el('div', 'dimensions', ...entries.map(analyzer))) : '';
+  if (!Array.isArray(entries)) return '';
+  const valid = entries.filter(validAnalyzer);
+  return valid.length ? panel('External analyzers', el('div', 'dimensions', ...valid.map(analyzer))) : '';
 }
 
 function evidencePanel({ error, summary, reasons, families }) {

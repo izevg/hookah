@@ -66,6 +66,14 @@ fn working_tree_adds_uncommitted_files_without_changing_the_index() {
         "",
         "200 OK",
     );
+    let index_after = fs::read(root.join(".git/index")).unwrap();
+    let clean = server.json(
+        "GET",
+        "/api/slop/branch?base=HEAD&include_uncommitted=false",
+        "",
+        "",
+        "200 OK",
+    );
 
     assert_eq!(value["branch"]["target"], "working_tree");
     assert_eq!(value["branch"]["include_uncommitted"], true);
@@ -74,46 +82,97 @@ fn working_tree_adds_uncommitted_files_without_changing_the_index() {
         value["branch"]["changed_lines"]["untracked.rs"],
         json!([[1, 1]])
     );
-    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
-    let clean = server.json(
-        "GET",
-        "/api/slop/branch?base=HEAD&include_uncommitted=false",
-        "",
-        "",
-        "200 OK",
-    );
+    assert_eq!(index_after, index);
     assert_eq!(clean["branch"]["touched_files"]["after"], 0);
     assert_eq!(clean["after_finding_details"], json!([]));
 }
 
+fn bad_branch_query(query: &str) -> serde_json::Value {
+    let fixture = repository();
+    let server = fixture.serve();
+    server.json(
+        "GET",
+        &format!("/api/slop/branch?{query}"),
+        "",
+        "",
+        "400 Bad Request",
+    )
+}
+
 #[test]
-fn invalid_queries_return_json_errors() {
+fn rejects_empty_branch_base() {
+    let data = bad_branch_query("base=");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("nonempty base ref"),
+        "{data}"
+    );
+}
+
+#[test]
+fn rejects_whitespace_branch_base() {
+    let data = bad_branch_query("base=%20");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("nonempty base ref"),
+        "{data}"
+    );
+}
+
+#[test]
+fn rejects_leading_dash_branch_base() {
+    let data = bad_branch_query("base=%2DHEAD");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("nonempty base ref"),
+        "{data}"
+    );
+}
+
+#[test]
+fn rejects_unknown_branch_base() {
+    let data = bad_branch_query("base=missing");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot resolve base ref missing"),
+        "{data}"
+    );
+}
+
+#[test]
+fn rejects_non_boolean_include_uncommitted() {
+    let data = bad_branch_query("base=main&include_uncommitted=1");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("must be true or false"),
+        "{data}"
+    );
+}
+
+#[test]
+fn forbids_branch_request_outside_registered_worktrees() {
     let fixture = repository();
     let server = fixture.serve();
 
-    for (query, message) in [
-        ("base=", "nonempty base ref"),
-        ("base=%20", "nonempty base ref"),
-        ("base=%2DHEAD", "nonempty base ref"),
-        ("base=missing", "Cannot resolve base ref missing"),
-        ("base=main&include_uncommitted=1", "must be true or false"),
-    ] {
-        let data = server.json(
-            "GET",
-            &format!("/api/slop/branch?{query}"),
-            "",
-            "",
-            "400 Bad Request",
-        );
-        assert!(data["error"].as_str().unwrap().contains(message), "{data}");
-    }
-    server.json(
+    let data = server.json(
         "GET",
         "/api/slop/branch?base=main&worktree=..",
         "",
         "",
         "403 Forbidden",
     );
+
+    assert!(!data["error"].as_str().unwrap().is_empty());
 }
 
 #[test]
@@ -121,22 +180,25 @@ fn overview_prefers_upstream_then_remote_default_then_local_base() {
     let fixture = repository();
     let server = fixture.serve();
     let detected = || server.json("GET", "/api/overview", "", "", "200 OK")["branch_base"].clone();
-    assert_eq!(detected(), "main");
 
+    let local = detected();
     fixture.git(&["update-ref", "refs/remotes/origin/main", "main"]);
     fixture.git(&[
         "symbolic-ref",
         "refs/remotes/origin/HEAD",
         "refs/remotes/origin/main",
     ]);
-    assert_eq!(detected(), "origin/main");
-
+    let remote = detected();
     fixture.git(&["branch", "release/0.9.0", "main"]);
     fixture.git(&["branch", "--set-upstream-to=release/0.9.0"]);
-    assert_eq!(detected(), "release/0.9.0");
-
+    let upstream = detected();
     fixture.git(&["checkout", "main"]);
-    assert!(detected().is_null());
+    let same_branch = detected();
+
+    assert_eq!(local, "main");
+    assert_eq!(remote, "origin/main");
+    assert_eq!(upstream, "release/0.9.0");
+    assert!(same_branch.is_null());
 }
 
 #[test]
@@ -159,6 +221,7 @@ fn lists_branches_for_a_linked_worktree_and_omits_symbolic_remote_refs() {
         "",
         "200 OK",
     );
+    let forbidden = server.json("GET", "/api/slop/refs?worktree=..", "", "", "403 Forbidden");
 
     let mut refs = branches["refs"].as_array().unwrap().clone();
     refs.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
@@ -169,5 +232,5 @@ fn lists_branches_for_a_linked_worktree_and_omits_symbolic_remote_refs() {
             .unwrap()
             .to_owned()
     );
-    server.json("GET", "/api/slop/refs?worktree=..", "", "", "403 Forbidden");
+    assert!(!forbidden["error"].as_str().unwrap().is_empty());
 }

@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import extension from '../extension/extension.js';
+import './dashboard.mjs';
 
 const { bridgeApi, isApiRequest, parsePort, renderDashboard, statusText } = extension;
 const asset = name => readFileSync(
@@ -55,17 +56,19 @@ test('inlines the real assets with a nonce and leaves the dashboard markup intac
 
 test('forwards HTTP verb, path, host, and POST authorization and returns JSON outcomes', async t => {
   const seen = [];
+  const replies = new Map([
+    ['POST /api/check', { status: 202, body: '{"started":true}' }],
+    ['GET /api/overview', { status: 403, body: '{"error":"Forbidden"}' }],
+    ['GET ' + branchPath, { status: 200, body: JSON.stringify({ v: 2, branch: { target: 'working_tree' }, after_finding_details: [] }) }],
+  ]);
   const server = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
     seen.push([request.method, request.url, request.headers.host, request.headers['x-hookah-ui'], body]);
+    const reply = replies.get(request.method + ' ' + request.url) ?? { status: 500, body: '{"error":"Unexpected"}' };
     response.setHeader('Content-Type', 'application/json');
-    if (request.url === branchPath) {
-      response.end(JSON.stringify({ v: 2, branch: { target: 'working_tree' }, after_finding_details: [] }));
-      return;
-    }
-    response.statusCode = request.method === 'POST' ? 202 : 403;
-    response.end(request.method === 'POST' ? '{"started":true}' : '{"error":"Forbidden"}');
+    response.statusCode = reply.status;
+    response.end(reply.body);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -73,16 +76,19 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   const { port } = server.address();
 
   const body = '{"worktree":"résumé"}';
-  assert.deepEqual(await bridgeApi(port, { id: 1, method: 'POST', path: '/api/check', body }), {
+  const check = await bridgeApi(port, { id: 1, method: 'POST', path: '/api/check', body });
+  const forbidden = await bridgeApi(port, { id: 2, method: 'GET', path: '/api/overview' });
+  const rejected = await bridgeApi(port, { id: 3, method: 'POST', path: '/style.css' });
+  const branch = await bridgeApi(port, { id: 4, method: 'GET', path: branchPath });
+
+  assert.deepEqual(check, {
     type: 'hookah:api:response', id: 1, ok: true, status: 202, data: { started: true }, error: null,
   });
-  assert.deepEqual(await bridgeApi(port, { id: 2, method: 'GET', path: '/api/overview' }), {
+  assert.deepEqual(forbidden, {
     type: 'hookah:api:response', id: 2, ok: false, status: 403, data: { error: 'Forbidden' }, error: 'Forbidden',
   });
-  const rejected = await bridgeApi(port, { id: 3, method: 'POST', path: '/style.css' });
   assert.equal(rejected.status, 400);
   assert.equal(rejected.ok, false);
-  const branch = await bridgeApi(port, { id: 4, method: 'GET', path: branchPath });
   assert.equal(branch.ok, true);
   assert.deepEqual(branch.data, { v: 2, branch: { target: 'working_tree' }, after_finding_details: [] });
   assert.deepEqual(seen, [

@@ -84,16 +84,15 @@ export function registerBranchRequests<W extends BranchWorktree>(
     return readBranch(input, response).catch((error: unknown) => ({ ...response, error: errorMessage(error) }))
   })
 
-  orca.panels.handle('hookah.slop.refs', async ({ workspaceId }) => {
-    try {
-      const worktree = await projectWorktree(workspaceId)
-      if (worktree === undefined) throw new Error(OUTSIDE_PROJECT)
-      const client = await hookahFor(worktree)
-      return { refs: await client.branchRefs(worktree.path), error: null }
-    } catch (error) {
-      return { refs: [], error: errorMessage(error) }
-    }
-  })
+  async function readRefs(workspaceId: string): Promise<{ refs: string[]; error: string | null }> {
+    const worktree = await projectWorktree(workspaceId)
+    if (worktree === undefined) throw new Error(OUTSIDE_PROJECT)
+    const client = await hookahFor(worktree)
+    return { refs: await client.branchRefs(worktree.path), error: null }
+  }
+
+  orca.panels.handle('hookah.slop.refs', ({ workspaceId }) =>
+    readRefs(workspaceId).catch((error: unknown) => ({ refs: [], error: errorMessage(error) })))
 
   orca.panels.handle('hookah.openFile', ({ workspaceId, ...location }) => projectWorktree(workspaceId, true).then(async (w) => {
     if (w === undefined) return { error: OUTSIDE_PROJECT }

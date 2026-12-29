@@ -33,6 +33,11 @@ export function invalidateComparison(workspaceId: string | null): void {
   }
 }
 
+export function needsBranchLoad(workspaceId: string): boolean {
+  const state = read(comparison)
+  return state?.workspaceId !== workspaceId || state.refreshQueued
+}
+
 export function branchVisible(): boolean {
   return read(activeTab) === 'slop' && read(scope) === 'branch'
 }
@@ -69,11 +74,15 @@ function retryOptions(previous: Comparison | null, options?: Options): Options |
 }
 
 function finishComparison(pending: Comparison, response: BranchResponse, options?: Options): boolean {
-  const refreshQueued = read(comparison)?.refreshQueued === true
+  const latestState = read(comparison)
+  const live = latestState?.workspaceId === pending.workspaceId ? latestState : pending
+  const refreshQueued = live.refreshQueued
   const applied = options?.baseOverride
-  const draftDirty = applied === undefined ? pending.draftDirty : applied !== null && response.error !== null
-  const draft = draftDirty ? pending.draft : response.baseOverride ?? ''
-  set(comparison, { ...pending, draft, draftDirty, refreshQueued, busy: false, response })
+  const editedDuringFlight = live.draftDirty && live.draft !== pending.draft
+  const draftDirty = editedDuringFlight
+    || (applied === undefined ? live.draftDirty : applied !== null && response.error !== null)
+  const draft = draftDirty ? live.draft : response.baseOverride ?? ''
+  set(comparison, { ...live, draft, draftDirty, refreshQueued, busy: false, response })
   return refreshQueued
 }
 

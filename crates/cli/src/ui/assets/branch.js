@@ -1,67 +1,122 @@
 const comparisons = new Map();
 const comparisonKey = root => 'hookah.branchBase:' + root;
 
+function isBranchVisible(root = state.snapshot?.root) {
+  return state.tab === 'slop' && state.scope === 'branch' && state.snapshot?.root === root;
+}
+
 function comparisonFor({ root, branch_base: detected }) {
+  const base = detected || '';
   if (!comparisons.has(root)) {
     const override = saved(comparisonKey(root)) || '';
     comparisons.set(root, {
-      override, ref: override || detected || '', includeUncommitted: false, result: null,
-      picker: false, refQuery: '', refs: null, refsPending: false, refError: false,
+      override, detected: base, ref: override || base, dirty: false,
+      includeUncommitted: false, result: null, stale: false,
+      picker: false, refQuery: '', refs: null, refsPending: false,
+      refsStale: false, refsSeq: 0, refError: '',
     });
   }
-  return comparisons.get(root);
+  const entry = comparisons.get(root);
+  entry.detected = base;
+  if (!entry.override && !entry.dirty) entry.ref = base;
+  return entry;
+}
+
+function activeBranchRef(data, entry) {
+  return entry.override || data.branch_base || '';
 }
 
 function renderComparison(root) {
-  if (state.tab === 'slop' && state.scope === 'branch' && state.snapshot?.root === root) render();
+  if (isBranchVisible(root)) render();
+}
+
+function commitOverride(data, entry, ref) {
+  const detected = state.snapshot?.root === data.root ? (state.snapshot.branch_base || '') : (data.branch_base || '');
+  const next = ref === detected ? '' : ref;
+  entry.override = next;
+  saved(comparisonKey(data.root), next);
+  if (entry.ref.trim() === ref) {
+    entry.ref = ref;
+    entry.dirty = false;
+  }
+}
+
+function finishBranchAttempt(data, entry, result, outcome) {
+  result.loading = false;
+  if (entry.result !== result) return;
+  if (outcome.ok) {
+    result.document = outcome.data;
+    if (result.commitOverride) commitOverride(data, entry, result.ref);
+  } else {
+    result.error = outcome.error;
+  }
+  renderComparison(data.root);
+  if (entry.stale && isBranchVisible(data.root)) ensureBranchComparison(state.snapshot);
 }
 
 async function compareBranch(data, attempt = null) {
   const entry = comparisonFor(data);
-  const ref = attempt?.ref ?? entry.ref.trim();
+  const ref = (attempt?.ref ?? activeBranchRef(data, entry)).trim();
   if (!ref) return;
   const includeUncommitted = attempt?.includeUncommitted ?? entry.includeUncommitted;
-  const result = { ref, includeUncommitted, loading: true };
+  const result = { ref, includeUncommitted, commitOverride: Boolean(attempt?.commitOverride), loading: true };
   entry.result = result;
+  entry.stale = false;
   const params = new URLSearchParams({ base: ref, include_uncommitted: includeUncommitted });
   if (state.worktree !== null) params.set('worktree', state.worktree);
   renderComparison(data.root);
-  try {
-    result.document = await request('/api/slop/branch?' + params);
-  } catch (error) {
-    result.error = error.message;
-  } finally {
-    result.loading = false;
-    if (entry.result === result) renderComparison(data.root);
-  }
+  const outcome = await requestResult('/api/slop/branch?' + params);
+  finishBranchAttempt(data, entry, result, outcome);
 }
 
 function ensureBranchComparison(data) {
+  if (!data) return;
   const entry = comparisonFor(data);
-  if (entry.result === null && entry.ref) compareBranch(data);
+  if (entry.result?.loading) return;
+  if (entry.result === null || entry.stale) {
+    const ref = activeBranchRef(data, entry);
+    if (ref) {
+      const includeUncommitted = entry.result?.includeUncommitted ?? entry.includeUncommitted;
+      compareBranch(data, { ref, includeUncommitted });
+    } else {
+      entry.stale = false;
+      entry.result = null;
+      renderComparison(data.root);
+    }
+  }
 }
 
-function refreshComparison() {
-  const data = state.snapshot;
-  if (state.tab !== 'slop' || state.scope !== 'branch' || !data) return;
-  const { result } = comparisonFor(data);
-  if (result && !result.loading) compareBranch(data, result);
+function invalidateBranch(root) {
+  if (!root || !comparisons.has(root)) return;
+  const entry = comparisons.get(root);
+  entry.stale = true;
+  entry.refsStale = true;
+}
+
+function syncBranchAfterRefresh(data) {
+  if (!data) return;
+  const entry = comparisons.has(data.root) ? comparisonFor(data) : null;
+  if (!isBranchVisible(data.root)) return;
+  ensureBranchComparison(data);
+  if (entry?.picker && entry.refsStale) loadBranchRefs(data);
 }
 
 function submitBranch(data, ref) {
   const entry = comparisonFor(data);
-  entry.ref = ref.trim();
-  entry.override = entry.ref === data.branch_base ? '' : entry.ref;
+  const candidate = ref.trim();
+  entry.ref = candidate;
+  entry.dirty = true;
   entry.picker = false;
-  saved(comparisonKey(data.root), entry.override);
   state.file = null;
-  compareBranch(data);
+  compareBranch(data, { ref: candidate, includeUncommitted: entry.includeUncommitted, commitOverride: true });
 }
 
 function resetBranch(data) {
   const entry = comparisonFor(data);
   entry.result = null;
+  entry.stale = false;
   entry.ref = data.branch_base ?? '';
+  entry.dirty = false;
   entry.picker = false;
   entry.override = '';
   saved(comparisonKey(data.root), '');

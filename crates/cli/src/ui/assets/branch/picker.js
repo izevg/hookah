@@ -1,4 +1,5 @@
 const branchRefLimit = 8;
+const compactRefError = message => String(message || 'Request failed').replace(/\s+/g, ' ').trim().slice(0, 160);
 
 function branchRefButtons(data, entry) {
   const search = entry.refQuery.toLowerCase();
@@ -7,6 +8,7 @@ function branchRefButtons(data, entry) {
   const options = matches.slice(0, branchRefLimit).map(name => {
     const choose = button(name, () => {
       entry.ref = name;
+      entry.dirty = true;
       entry.picker = false;
       renderComparison(data.root);
       byId('base-ref')?.focus();
@@ -26,9 +28,11 @@ function branchRefResults(data, entry) {
   results.setAttribute('role', 'group');
   results.setAttribute('aria-label', 'Matching Git branches');
   if (entry.refError) {
+    const message = empty('Could not list branches: ' + entry.refError + '. Retry or enter a Git ref directly.');
+    message.setAttribute('role', 'alert');
     const retry = button('Retry branches', () => loadBranchRefs(data));
     retry.dataset.focus = 'retry-branches';
-    results.append(empty('Could not list branches. Retry or enter a Git ref directly.'), retry);
+    results.append(message, retry);
   } else if (entry.refs == null) {
     const status = empty('Loading Git branches…');
     status.setAttribute('role', 'status');
@@ -41,30 +45,32 @@ function branchRefResults(data, entry) {
 
 async function loadBranchRefs(data) {
   const entry = comparisonFor(data);
-  if (entry.refsPending) return;
+  const seq = ++entry.refsSeq;
   entry.refsPending = true;
-  entry.refError = false;
+  entry.refError = '';
   const query = state.worktree === null ? '' : '?' + new URLSearchParams({ worktree: state.worktree });
   renderComparison(data.root);
-  try {
-    const { refs } = await request('/api/slop/refs' + query);
-    entry.refs = refs;
-  } catch {
-    entry.refError = true;
-  } finally {
-    entry.refsPending = false;
-    renderComparison(data.root);
+  const outcome = await requestResult('/api/slop/refs' + query);
+  if (entry.refsSeq !== seq) return;
+  entry.refsPending = false;
+  if (outcome.ok) {
+    entry.refs = outcome.data.refs;
+    entry.refsStale = false;
+  } else {
+    entry.refError = compactRefError(outcome.error);
   }
+  renderComparison(data.root);
 }
 
 function togglePicker(data, entry) {
   entry.picker = !entry.picker;
-  entry.refQuery = '';
-  if (entry.picker && entry.refs == null && !entry.refError) loadBranchRefs(data);
-  else renderComparison(data.root);
   if (entry.picker) {
+    entry.refQuery = '';
+    loadBranchRefs(data);
     byId('base-ref')?.focus();
     byId('base-ref')?.select();
+  } else {
+    renderComparison(data.root);
   }
 }
 
@@ -79,6 +85,7 @@ function branchPicker(data, entry, base, submit) {
   const results = branchRefResults(data, entry);
   base.addEventListener('input', () => {
     entry.ref = base.value;
+    entry.dirty = true;
     entry.refQuery = base.value;
     submit.disabled = !entry.ref.trim();
     if (entry.picker) results.replaceChildren(...branchRefResults(data, entry).childNodes);

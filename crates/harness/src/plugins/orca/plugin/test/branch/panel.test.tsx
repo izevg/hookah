@@ -1,77 +1,9 @@
-import { assert, mockHost, mount, test } from 'orca/testing'
-import * as panel from '../../src/panel'
-import { parseSlopBranch } from '../../src/hookah'
-import type { BranchRequest, BranchResponse, FindingLocation, WorktreeList, WorktreeRow } from '../../src/protocol'
+import { assert, test } from 'orca/testing'
+import type { BranchResponse, WorktreeRow } from '../../src/protocol'
 import { tick } from '../fixtures/hookah'
-import { branchDocument } from './fixture'
-
-const workspaceId = 'branch-workspace'
-const root = '/branch-workspace'
-const focused: WorktreeRow = {
-  workspaceId, path: root, name: 'feature', branch: 'feature', overall: null, problems: 0, atMs: null,
-  running: false, statusError: null, checkError: null, projects: [], agentHooks: [],
-  slop: { overall: null, changed: null }
-}
-const sibling = { ...focused, workspaceId: 'sibling', path: '/sibling', name: 'sibling' }
-const listing: WorktreeList = {
-  focusedWorkspaceId: workspaceId, projectId: 'p', error: null, unsupportedWorkspace: null,
-  worktrees: [focused, sibling]
-}
-const tabs = { type: 'Tabs', label: 'Sections' }
-const branchLink = { type: 'Link', text: 'Branch diff' }
-const request = { workspaceId, includeUncommitted: false }
-const empty: BranchResponse = { detectedBase: null, baseOverride: null, canOpen: true, report: null, error: null }
-
-function response(base: string, path = root, working = false): BranchResponse {
-  return { ...empty, baseOverride: base, report: parseSlopBranch(JSON.stringify(branchDocument(path, base, working))) }
-}
-
-function requestKey(input: BranchRequest): string {
-  return JSON.stringify([input.workspaceId, input.includeUncommitted, input.baseOverride ?? null,
-    input.baseOverride === null, input.refresh === true])
-}
-
-async function mountBranch(
-  entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
-  inspection: { worktree: WorktreeRow; error: null } | Promise<{ worktree: WorktreeRow; error: null }> =
-    { worktree: sibling, error: null }
-) {
-  const table = new Map(entries.map(([input, result]) => [requestKey(input), result]))
-  const inspections = new Map([[sibling.workspaceId, inspection]])
-  const requests: BranchRequest[] = []
-  const opened: { workspaceId: string; location: FindingLocation }[] = []
-  const view = await mount(panel, { host: mockHost({ requests: {
-    'hookah.list': () => listing,
-    'hookah.inspect': ({ workspaceId }) => required(inspections, workspaceId),
-    'hookah.slop.branch': (input) => {
-      requests.push(input)
-      return required(table, requestKey(input))
-    },
-    'hookah.slop.refs': () => ({ refs: ['main', 'origin/release/0.9.0', 'topic/fix'], error: null }),
-    'hookah.openFile': ({ workspaceId, ...location }) => {
-      opened.push({ workspaceId, location })
-      return { error: null }
-    },
-    'hookah.settings.get': () => ({
-      hookahPath: 'hookah', setup: 'suggest', checkTimeoutSeconds: 300, wslDistro: '', remoteHosts: ''
-    })
-  } }) })
-  return { view, requests, opened }
-}
-
-function required<T>(table: Map<string, T>, key: string): T {
-  const value = table.get(key)
-  if (value === undefined) throw new Error(`No test response for ${key}`)
-  return value
-}
-
-type View = Awaited<ReturnType<typeof mount>>
-
-async function verifyRender(view: View): Promise<void> {
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  await view.unmount()
-}
+import {
+  branchLink, empty, mountBranch, request, response, root, sibling, tabs, verifyRender, workspaceId, type View
+} from './fixture'
 
 async function selectSibling(view: View): Promise<void> {
   await view.select(tabs, 'worktrees')
@@ -106,13 +38,16 @@ test('branch picker filters a substring and fills the chosen ref', async () => {
   const input = { type: 'Input', label: 'Base ref override' }
   await view.press(branchLink)
   await view.press({ type: 'Button', text: 'Browse branches' })
-  assert.ok(view.find({ type: 'ListItem', label: 'main' }))
+  const beforeFilter = view.find({ type: 'ListItem', label: 'main' })
 
   await view.type(input, 'lease/0')
-  assert.equal(view.find({ type: 'ListItem', label: 'main' }), null)
+  const afterFilter = view.find({ type: 'ListItem', label: 'main' })
   await view.press({ type: 'ListItem', label: 'origin/release/0.9.0' })
+  const chosen = view.valueOf(input)
 
-  assert.equal(view.valueOf(input), 'origin/release/0.9.0')
+  assert.ok(beforeFilter)
+  assert.equal(afterFilter, null)
+  assert.equal(chosen, 'origin/release/0.9.0')
   assert.deepEqual(requests, [request])
   await verifyRender(view)
 })
@@ -131,12 +66,15 @@ test('resetting an override returns to the missing-base prompt', async () => {
 test('the findings filter reveals declarations outside changed lines', async () => {
   const { view } = await mountBranch([[request, response('stack')]])
   await view.press(branchLink)
-  assert.equal(view.find({ text: 'unchanged declaration' }), null)
-  assert.ok(view.find({ type: 'Button', text: 'On changed lines (1)' }))
+  const hiddenInitially = view.find({ text: 'unchanged declaration' })
+  const changedChip = view.find({ type: 'Button', text: 'On changed lines (1)' })
 
   await view.press({ type: 'Button', text: 'All findings (2)' })
+  const revealedAfterToggle = view.find({ text: 'unchanged declaration' })
 
-  assert.ok(view.find({ text: 'unchanged declaration' }))
+  assert.equal(hiddenInitially, null)
+  assert.ok(changedChip)
+  assert.ok(revealedAfterToggle)
   await verifyRender(view)
 })
 
@@ -182,12 +120,14 @@ test('Back to focused loads the focused comparison from a sibling Branch view', 
   await selectSibling(view)
   await view.select(tabs, 'slop')
   await view.press({ type: 'Button', text: 'Branch' })
-  assert.ok(view.find({ text: 'Resolved base sibling-base (abcdef123456)' }))
+  const siblingHeading = view.find({ text: 'Resolved base sibling-base (abcdef123456)' })
 
   await view.press({ type: 'Button', text: 'Back to focused' })
+  const focusedHeading = view.find({ text: 'Resolved base focused-base (abcdef123456)' })
 
+  assert.ok(siblingHeading)
   assert.deepEqual(requests.at(-1), request)
-  assert.ok(view.find({ text: 'Resolved base focused-base (abcdef123456)' }))
+  assert.ok(focusedHeading)
   await verifyRender(view)
 })
 
@@ -313,12 +253,14 @@ test('returning from Settings retries a transient branch error', async () => {
     [request, { ...empty, error: 'Hookah unavailable' }], [refresh, response('recovered')]
   ])
   await view.press(branchLink)
-  assert.ok(view.find({ text: /Hookah unavailable/ }))
+  const initialError = view.find({ text: /Hookah unavailable/ })
   await view.select(tabs, 'settings')
 
   await view.select(tabs, 'slop')
+  const recoveredHeading = view.find({ text: 'Resolved base recovered (abcdef123456)' })
 
+  assert.ok(initialError)
   assert.deepEqual(requests, [request, refresh])
-  assert.ok(view.find({ text: 'Resolved base recovered (abcdef123456)' }))
+  assert.ok(recoveredHeading)
   await verifyRender(view)
 })

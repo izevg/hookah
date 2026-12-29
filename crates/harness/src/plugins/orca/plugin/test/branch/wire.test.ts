@@ -38,12 +38,43 @@ const malformedSides = (['before', 'after'] as const).flatMap((side) => [
   [`future ${side} schema`, { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], schema_version: 'future' } } }]
 ])
 
+const completeDoc = {
+  ...doc,
+  partial: false,
+  branch: {
+    ...doc.branch,
+    before: { ...doc.branch.before, partial: false, summary: { ...doc.branch.before.summary, partial: false } },
+    after: { ...doc.branch.after, partial: false, summary: { ...doc.branch.after.summary, partial: false } }
+  }
+}
+
 for (const [name, malformed] of [
   ['reversed changed-line range', { ...doc, branch: { ...doc.branch, changed_lines: { 'src/app.rs': [[8, 7]] } } }],
   ['different nested root', { ...doc, branch: { ...doc.branch, after: { ...doc.branch.after, root: '/outside' } } }],
   ['absent outer partial', { ...doc, partial: undefined }],
   ['non-boolean outer partial', { ...doc, partial: 'yes' }],
   ['complete envelope with partial evidence', { ...doc, partial: false }],
+  ['contradictory before summary partial', {
+    ...completeDoc,
+    branch: {
+      ...completeDoc.branch,
+      before: { ...completeDoc.branch.before, summary: { ...completeDoc.branch.before.summary, partial: true } }
+    }
+  }],
+  ['contradictory after summary partial', {
+    ...completeDoc,
+    branch: {
+      ...completeDoc.branch,
+      after: { ...completeDoc.branch.after, summary: { ...completeDoc.branch.after.summary, partial: true } }
+    }
+  }],
+  ['contradictory after side partial', {
+    ...doc,
+    branch: {
+      ...doc.branch,
+      after: { ...doc.branch.after, partial: true, summary: { ...doc.branch.after.summary, partial: false } }
+    }
+  }],
   ['contradictory touched counts', { ...doc, branch: { ...doc.branch,
     touched_files: { ...doc.branch.touched_files, shared: 9 } } }],
   ['contradictory shared breakdown', { ...doc, branch: { ...doc.branch,

@@ -20,6 +20,8 @@ import {
   type Exec,
   type WorktreeDiffSummary
 } from '../src/hookah'
+import type { SlopDisplay } from '../src/protocol'
+import { nativeEvidence, slopDocument, slopFile } from './fixtures/hookah'
 
 const DETECT = [
   'claude: installed (binary /usr/bin/claude); project: not configured; user: not configured',
@@ -115,73 +117,148 @@ test('tool health recognizes explicitly tagged findings and falls back to test w
   assert.deepEqual(rows.map(({ state, count }) => [state, count]), [['fail', 1], ['fail', 1], ['fail', 1], ['fail', 1]])
 })
 
-const SLOP = {
-  v: 1, index: 42, partial: true, scoring_version: '1',
-  dimensions: [{ dimension: 'duplication', points: 4, normalized: 0.2, degraded: true, summary: 'sample' }],
-  files: [2, 9, 13, 3, 4, 29].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, max_cc: 8, findings: 1 })),
-  findings: ['src/a.rs:3: example']
-}
+const SLOP = slopDocument('/w', 27, {
+  files: [slopFile('src/a.rs', 27, { duplicated_lines: 12, review_sites: 3, findings: 5 })],
+  partial: true, findings: ['src/a.rs:3: example'], findingsCount: 5
+})
 
-test('reads legacy v1 sloppiness with no test marker and keeps the five highest scoring files', () => {
-  const result = parseSlop(JSON.stringify(SLOP))
-  assert.deepEqual(result, {
-    index: 42, partial: true, scoringVersion: '1', dimensions: SLOP.dimensions, findingsCount: 1,
-    filesCount: 6, findings: ['src/a.rs:3: example'],
-    topFiles: [29, 13, 9, 4, 3].map((score) => ({ path: `src/${score}.rs`, score, sloc: 34, maxCc: 8, findings: 1, isTest: false }))
+test('reads v2 compact summary, family evidence, reasons and capped findings', () => {
+  const report = nativeEvidence(parseSlop(JSON.stringify(SLOP)))
+
+  assert.equal(report.schemaVersion, '2.0.0-evidence')
+  assert.deepEqual(report.summary, {
+    structuralExcess: 27, overLimitEntities: 1, duplicatedLines: 12, reviewSites: 3, findingsCount: 5, partial: true
+  })
+  assert.deepEqual(report.families, SLOP.families)
+  assert.deepEqual(report.reasons, ['Clone search budget exhausted'])
+  assert.deepEqual([report.filesCount, report.findingsCount, report.findings, report.partial], [1, 5, SLOP.findings, true])
+  assert.deepEqual(report.topFiles[0], {
+    path: 'src/a.rs', language: 'rust', status: 'complete', sloc: 30, maxCc: 4, decisionLoad: 4, isTest: false,
+    structuralExcess: 27, duplicatedLines: 12, reviewSites: 3, findings: 5
   })
 })
 
-test('sloppiness hotspots prefer production and break score ties by source lines', () => {
-  const base = SLOP.files[0]
-  const files = [
-    { ...base, path: 'short.rs', is_test: false },
-    { ...base, path: 'long.rs', sloc: 100, is_test: false },
-    { ...base, path: 'test.rs', score: 99, is_test: true }
-  ]
-  const report = parseSlop(JSON.stringify({ ...SLOP, files }))
-  assert.equal(report.filesCount, 3)
-  assert.deepEqual(report.topFiles.map((file) => file.path), ['long.rs', 'short.rs'])
-  const testsOnly = parseSlop(JSON.stringify({ ...SLOP, files: [files[2]] }))
-  assert.equal(testsOnly.topFiles[0].isTest, true)
+test('reads a clean changed-only report with empty evidence families', () => {
+  const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { changedOnly: true, files: [] }))))
+
+  assert.deepEqual(report.topFiles, [])
+  assert.equal(report.filesCount, 0)
+  assert.equal(report.partial, false)
+  assert.equal(report.summary.findingsCount, 0)
+  assert.deepEqual(report.families.map((family) => family.status), ['empty', 'empty', 'empty'])
 })
+
+test('v2 hotspots prefer production, then order by debt, findings, source lines and path', () => {
+  const files = [
+    slopFile('tests/large.rs', 99, { is_test: true }),
+    slopFile('low.rs', 1),
+    slopFile('short.rs', 5),
+    slopFile('z-long.rs', 5, { sloc: 40 }),
+    slopFile('a-long.rs', 5, { sloc: 40 }),
+    slopFile('notes.rs', 5, { sloc: 15, findings: 1 }),
+    slopFile('debt.rs', 1, { duplicated_lines: 3, review_sites: 2 })
+  ]
+  const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files }))))
+
+  assert.equal(report.filesCount, 7)
+  assert.deepEqual(report.topFiles.map((file) => file.path), ['debt.rs', 'notes.rs', 'a-long.rs', 'z-long.rs', 'short.rs'])
+})
+
+for (const [kind, hotspot] of [
+  ['debt', slopFile('tests/debt.rs', 12, { is_test: true })],
+  ['findings', slopFile('tests/notes.rs', 0, { is_test: true, findings: 1 })]
+] as const) {
+  test(`v2 keeps test hotspots with ${kind} when production files are clean`, () => {
+    const files = [slopFile('src/clean.rs', 0), hotspot]
+
+    const report = nativeEvidence(parseSlop(JSON.stringify(slopDocument('/w', 0, { files }))))
+
+    assert.deepEqual(report.topFiles.map((file) => file.path), [hotspot.path])
+  })
+}
+
+test('reads evidence scoped to a path', () => {
+  const document = { ...SLOP, scope: 'path' }
+
+  const report = parseSlop(JSON.stringify(document))
+
+  assert.equal(report.version, 2)
+})
+
+test('reads legacy v1 as display data even if v2 counters are also present', () => {
+  const legacy = { v: 1, index: 42, root: '/w', partial: true, files: [{ score: 42 }], summary: SLOP.summary }
+
+  assert.deepEqual(parseSlop(JSON.stringify(legacy)), { version: 1, legacy: true, index: 42, partial: true, filesCount: 1 })
+  assert.deepEqual(parseSlop('{"v":1,"index":0}'), { version: 1, legacy: true, index: 0, partial: false, filesCount: null })
+  assert.throws(() => parseSlop(JSON.stringify(legacy), '/wrong'), /root mismatch/)
+})
+
+function diff(filesCount: number, structuralExcess: number, findingsCount = 0, partial = false): SlopDisplay {
+  return {
+    legacy: false, filesCount, partial,
+    summary: { structuralExcess, overLimitEntities: 0, duplicatedLines: 0, reviewSites: 0, findingsCount, partial }
+  }
+}
 
 function worktree(name: string, overrides: Partial<WorktreeDiffSummary> = {}): WorktreeDiffSummary {
   return {
     name, branch: 'main', focused: false, sameProject: false, overall: 'pass', problems: 0, statusError: null,
-    changedFilesCount: 0, diffSlopIndex: 0, diffFindingsCount: 0, lines: [], ...overrides
+    diff: diff(0, 0), lines: [], ...overrides
   }
 }
 
 test('tooltip orders focused, failing and dirty worktrees and summarizes clean worktrees', () => {
-  const focus = worktree('hookah', { focused: true, changedFilesCount: 3, diffSlopIndex: 18 })
-  const fail = worktree('feat-auth', { overall: 'fail', problems: 2, changedFilesCount: 4, diffSlopIndex: 35 })
-  const dirty = worktree('feat-ui', { changedFilesCount: 2, diffSlopIndex: 8 })
+  const focus = worktree('hookah', { focused: true, diff: diff(3, 18) })
+  const fail = worktree('feat-auth', { overall: 'fail', problems: 2, diff: diff(4, 35) })
+  const dirty = worktree('feat-ui', { diff: diff(2, 8) })
   const clean = worktree('main')
   assert.equal(formatStatusTooltip([dirty, clean, fail, focus]),
-    '* hookah: ok, diff 3f slop 18\nfeat-auth: 2 prob, diff 4f slop 35\nfeat-ui: ok, diff 2f slop 8\n+1 clean')
+    '* hookah: ok, diff 3f 18 debt\nfeat-auth: 2 prob, diff 4f 35 debt\nfeat-ui: ok, diff 2f 8 debt\n+1 clean')
   assert.equal(formatStatusTooltip([clean, worktree('other'), focus]),
-    '* hookah: ok, diff 3f slop 18\n2 other worktrees clean')
+    '* hookah: ok, diff 3f 18 debt\n2 other worktrees clean')
 })
 
-test('tooltip ranks failures ahead of higher scores and uses project and name to break ties', () => {
+test('tooltip ranks failures ahead of debt and uses project and name to break ties', () => {
   const focus = worktree('hookah', { focused: true })
   const fail = worktree('fail', { overall: 'fail', problems: 1 })
-  const dirty = { changedFilesCount: 3, diffSlopIndex: 90 }
+  const dirty = { diff: diff(3, 90) }
   const tooltip = formatStatusTooltip([
     worktree('b-local', { ...dirty, sameProject: true }),
     worktree('a-other', dirty),
     worktree('a-local', { ...dirty, sameProject: true }),
-    worktree('legacy', { changedFilesCount: 2, diffSlopIndex: null }),
+    worktree('legacy-a', { diff: { version: 1, legacy: true, index: 2, partial: false, filesCount: 2 } }),
+    worktree('legacy-z', { diff: { version: 1, legacy: true, index: 99, partial: false, filesCount: 2 } }),
     fail, focus
   ])
   assert.deepEqual(tooltip.split('\n').map((line) => line.split(':')[0]),
-    ['* hookah', 'fail', 'a-local', 'b-local', 'a-other', 'legacy'])
-  assert.match(tooltip, /legacy: ok, diff 2f$/)
+    ['* hookah', 'fail', 'a-local', 'b-local', 'a-other', 'legacy-a', 'legacy-z'])
+  assert.match(tooltip, /legacy-a: ok, diff 2f 2\/100 \(v1\)/)
+  assert.match(tooltip, /legacy-z: ok, diff 2f 99\/100 \(v1\)/)
+})
+
+test('tooltip keeps partial and findings-only reports visible with zero debt', () => {
+  const tooltip = formatStatusTooltip([
+    worktree('clean', { focused: true }), worktree('partial', { diff: diff(0, 0, 0, true) }),
+    worktree('finding', { diff: diff(1, 0, 1) })
+  ])
+
+  assert.match(tooltip, /finding: ok, diff 1f 1 finding/)
+  assert.match(tooltip, /partial: ok, diff 0f 0 debt \(partial\)/)
+  assert.equal(tooltip.includes('/100'), false)
+})
+
+test('a short tooltip keeps the legacy label attached to the score', () => {
+  const row = worktree('legacy', {
+    focused: true, diff: { version: 1, legacy: true, index: 37, partial: false, filesCount: 0 }
+  })
+
+  assert.equal(formatStatusTooltip([row], 23), '* legacy: ok')
+  assert.match(formatStatusTooltip([row]), /37\/100 \(v1\)$/)
 })
 
 test('tooltip fits long worktree names and error messages in the host limit', () => {
   const long = 'feature-'.repeat(45)
-  const many = Array.from({ length: 20 }, (_, i) => worktree(i + long, { changedFilesCount: 1, diffSlopIndex: i }))
+  const many = Array.from({ length: 20 }, (_, i) => worktree(i + long, { diff: diff(1, i) }))
   const tooltip = formatStatusTooltip([...many, worktree('focused', { focused: true })], 1000)
   assert.ok(tooltip.length <= 256)
   assert.match(tooltip, /^\* focused: ok, clean/)
@@ -193,25 +270,18 @@ test('tooltip fits long worktree names and error messages in the host limit', ()
   assert.equal(truncateTooltip('x'.repeat(300), 500).length, 256)
 })
 
-test('status report includes branches, scores and two active findings for each failure', () => {
+test('status report includes branches, debt and two active findings for each failure', () => {
   const report = formatStatusReport([
     worktree('main'),
-    worktree('feat-auth', { branch: 'feature/auth', overall: 'fail', problems: 2, changedFilesCount: 4,
-      diffSlopIndex: 35, lines: ['auth.rs:2: first', 'auth.rs:8: second', 'auth.rs:9: third'] }),
-    worktree('hookah', { focused: true, changedFilesCount: 3, diffSlopIndex: 18 })
+    worktree('feat-auth', { branch: 'feature/auth', overall: 'fail', problems: 2,
+      diff: diff(4, 35), lines: ['auth.rs:2: first', 'auth.rs:8: second', 'auth.rs:9: third'] }),
+    worktree('hookah', { focused: true, diff: diff(3, 18) })
   ])
   assert.equal(report, [
-    '* hookah (main): Passed, diff 3f, slop 18/100',
-    'feat-auth (feature/auth): 2 problems, diff 4f, slop 35/100',
+    '* hookah (main): Passed, diff 3f, 18 debt',
+    'feat-auth (feature/auth): 2 problems, diff 4f, 35 debt',
     '  auth.rs:2: first', '  auth.rs:8: second', 'main (main): Passed, clean'
   ].join('\n'))
-})
-
-test('rejects malformed or unsupported sloppiness documents', () => {
-  for (const doc of [null, { ...SLOP, v: 2 }, { ...SLOP, index: '42' }, { ...SLOP, files: [null] }, { ...SLOP, findings: [1] }]) {
-    assert.throws(() => parseSlop(JSON.stringify(doc)))
-  }
-  assert.throws(() => parseSlop('not json'))
 })
 
 test('uses the documented health commands and accepts an older binary without slop', async () => {
@@ -225,7 +295,7 @@ test('uses the documented health commands and accepts an older binary without sl
   const client = hookahClient(run, 'hookah')
   assert.equal((await client.toolchain('/w/a b'))?.ecosystem, 'rust')
   assert.equal(await client.slop('/w', false), null)
-  assert.equal((await client.slop('/w', true))?.index, 42)
+  assert.equal(nativeEvidence(await client.slop('/w', true)).summary.structuralExcess, 27)
   assert.deepEqual(calls, ['detect /w/a b /w/a b', 'slop --json --root /w /w', 'slop --changed --json --root /w /w'])
 })
 
@@ -362,7 +432,7 @@ test('hookahClient with verifyRoot accepts a matching slop root with trailing sl
 
   const slopSummary = await client.slop('/wsl/repo', false)
 
-  assert.equal(slopSummary?.index, 42)
+  assert.equal(nativeEvidence(slopSummary).summary.structuralExcess, 27)
 })
 
 test('hookahClient with verifyRoot rejects a mismatched status root', async () => {

@@ -86,15 +86,39 @@ function renderDashboard(html, css, js, nonce) {
     .replace('</body>', () => '<script nonce="' + nonce + '">' + js + '</script>\n</body>');
 }
 
-function statusText({ status, slop_index: score, check }) {
+const SLOP_COUNTERS = [
+  'structural_excess', 'over_limit_entities', 'duplicated_lines', 'review_sites', 'findings_count',
+];
+
+function validSlopSummary(slop) {
+  if (typeof slop !== 'object' || slop === null) return false;
+  const prototype = Object.getPrototypeOf(slop);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  return typeof slop.partial === 'boolean' && SLOP_COUNTERS.every(field => {
+    const count = slop[field];
+    return Number.isInteger(count) && count >= 0 && count <= 0xffffffff;
+  });
+}
+
+function evidenceText(slop) {
+  const debt = slop.structural_excess + slop.duplicated_lines + slop.review_sites;
+  const findings = slop.findings_count;
+  if (debt === 0 && findings === 0 && !slop.partial) return 'clean';
+  const unit = findings === 1 ? ' finding' : ' findings';
+  const evidence = debt === 0 && findings > 0 ? findings + unit : debt + ' debt';
+  return evidence + (slop.partial ? ' (partial)' : '');
+}
+
+function statusText({ status, slop, slop_index: score, check }) {
   if (check?.running) return '$(sync~spin) Hookah';
   const labels = {
     pass: '$(pass) Hookah',
     fail: '$(error) Hookah: ' + status.problems,
     degraded: '$(warning) Hookah',
   };
-  return (labels[status.overall] ?? '$(circle-outline) Hookah') +
-    (score == null ? '' : ' · ' + score + '/100');
+  const label = labels[status.overall] ?? '$(circle-outline) Hookah';
+  if (slop != null) return validSlopSummary(slop) ? label + ' · ' + evidenceText(slop) : label;
+  return typeof score === 'number' && Number.isFinite(score) ? label + ' · ' + score + '/100 (v1)' : label;
 }
 
 class DashboardServer {

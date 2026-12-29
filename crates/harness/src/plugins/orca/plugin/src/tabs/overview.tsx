@@ -1,7 +1,6 @@
 import { Box, Callout, Card, Code, Grid, Heading, Link, RelativeTime, Stack, Table, Text } from 'orca'
-import type { ToolHealthRow, WorktreeRow } from '../protocol'
-
-const DASH = '\u2014'
+import type { SlopSummary, ToolHealthRow, WorktreeRow } from '../protocol'
+import { formatEvidence, isCleanEvidence, isPartial } from '../slop/evidence'
 
 export function standing(row: WorktreeRow): string {
   if (row.statusError !== null) return 'Status unavailable'
@@ -20,11 +19,10 @@ export function standingTone(row: WorktreeRow): 'success' | 'warning' | 'danger'
   return 'neutral'
 }
 
-function slopTone(index: number): 'success' | 'neutral' | 'warning' | 'danger' {
-  if (index <= 20) return 'success'
-  if (index <= 45) return 'neutral'
-  if (index <= 70) return 'warning'
-  return 'danger'
+function slopTone(report: SlopSummary | null): 'success' | 'neutral' | 'warning' {
+  if (report === null) return 'neutral'
+  if (isPartial(report)) return 'warning'
+  return isCleanEvidence(report) ? 'success' : 'neutral'
 }
 
 function projectName(worktreePath: string, root: string): string {
@@ -100,6 +98,7 @@ export default function Overview({ worktree, unavailable, checkError, onDetails,
   const ready = worktree.agentHooks.filter((agent) => agent.scope === null).length
   const needsHooks = ready < worktree.agentHooks.length
   const { overall, changed } = worktree.slop
+  const evidenceTone = slopTone(overall ?? changed)
   return (
     <Stack gap="sm">
       <Grid columns={2} gap="xs">
@@ -108,12 +107,12 @@ export default function Overview({ worktree, unavailable, checkError, onDetails,
           <Text weight="semibold">{unavailable ? 'Unavailable' : standing(worktree)}</Text>
           {worktree.atMs !== null && worktree.atMs > 0 && <RelativeTime at={worktree.atMs} format="short" />}
         </Box>
-        <Box border={overall === null ? 'neutral' : slopTone(overall.index)} background="card" radius="md" padding="sm" gap="xs">
+        <Box border={evidenceTone} background="card" radius="md" padding="sm" gap="xs">
           <Text muted size="xs">Sloppiness</Text>
-          <Text size="md" weight="semibold" tone={overall === null ? 'neutral' : slopTone(overall.index)}>
-            {overall === null ? DASH : `${overall.index}/100`}
+          <Text size="md" weight="semibold" tone={slopTone(overall)}>
+            {overall === null ? 'Unavailable' : formatEvidence(overall)}
           </Text>
-          {changed !== null && <Text muted size="xs">{`Changed: ${changed.filesCount === 0 ? 'clean' : `${changed.index}/100`}`}</Text>}
+          {changed !== null && <Text muted size="xs">{`Changed: ${formatEvidence(changed)}`}</Text>}
           {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
         </Box>
         <Box border={missing > 0 ? 'warning' : 'neutral'} background="card" radius="md" padding="sm" gap="xs">

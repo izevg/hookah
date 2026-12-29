@@ -362,13 +362,15 @@ async function resolveWslFocus(distro: string, workspace: WorkspaceInfo): Promis
 }
 
 function toDiffSummary(row: WorktreeRow, focus: Worktree | null, w: Worktree): WorktreeDiffSummary {
-  const diff = row.slop.changed
+  const changed = row.slop.changed
+  const diff = changed === null || changed.legacy ? changed : {
+    legacy: false as const, summary: changed.summary, partial: changed.partial, filesCount: changed.filesCount
+  }
   return {
     name: w.name, branch: w.branch, focused: w.id === focus?.id,
     sameProject: focus?.projectId != null && w.projectId === focus.projectId,
     overall: row.overall, problems: row.problems, statusError: row.statusError,
-    changedFilesCount: diff?.filesCount ?? null, diffSlopIndex: diff?.index ?? null,
-    diffFindingsCount: diff?.findingsCount ?? null,
+    diff,
     lines: row.projects.flatMap(({ status }) => status?.standing === 'fail' ? status.lines : [])
   }
 }
@@ -377,7 +379,7 @@ function unsupportedDiffSummary(workspace: UnsupportedWorkspace): WorktreeDiffSu
   return {
     name: workspace.name, branch: workspace.branch, focused: true, sameProject: false,
     overall: null, problems: 0, statusError: workspace.reason,
-    changedFilesCount: null, diffSlopIndex: null, diffFindingsCount: null, lines: []
+    diff: null, lines: []
   }
 }
 

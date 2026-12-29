@@ -80,12 +80,74 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   ]);
 });
 
-test('formats standings and the recorded slop score in the status bar', () => {
-  assert.equal(statusText({ status: { overall: 'pass' }, slop_index: 24 }), '$(pass) Hookah · 24/100');
-  assert.equal(statusText({ status: { overall: 'fail', problems: 3 }, slop_index: 0 }), '$(error) Hookah: 3 · 0/100');
-  assert.equal(statusText({ status: { overall: 'degraded' }, slop_index: null }), '$(warning) Hookah');
-  assert.equal(statusText({ status: {}, check: { running: true } }), '$(sync~spin) Hookah');
-});
+const cleanSlop = {
+  structural_excess: 0, over_limit_entities: 0, duplicated_lines: 0,
+  review_sites: 0, findings_count: 0, partial: false,
+};
+const passed = { overall: 'pass' };
+const degraded = { overall: 'degraded' };
+
+const statusCases = [
+  ['prefers clean v2 evidence over a legacy score', { status: passed, slop: cleanSlop, slop_index: 24 }, '$(pass) Hookah · clean'],
+  ['adds the three debt counters', {
+    status: { overall: 'fail', problems: 3 }, slop: { ...cleanSlop, structural_excess: 2, duplicated_lines: 8, review_sites: 1 },
+  }, '$(error) Hookah: 3 · 11 debt'],
+  ['marks zero debt as partial', { status: passed, slop: { ...cleanSlop, partial: true } }, '$(pass) Hookah · 0 debt (partial)'],
+  ['shows a single finding', { status: passed, slop: { ...cleanSlop, findings_count: 1 } }, '$(pass) Hookah · 1 finding'],
+  ['shows plural findings', { status: passed, slop: { ...cleanSlop, findings_count: 2 } }, '$(pass) Hookah · 2 findings'],
+  ['marks findings-only evidence as partial', {
+    status: passed, slop: { ...cleanSlop, findings_count: 2, partial: true },
+  }, '$(pass) Hookah · 2 findings (partial)'],
+  ['accepts the u32 maximum', {
+    status: passed, slop: { ...cleanSlop, structural_excess: 0xffffffff },
+  }, '$(pass) Hookah · 4294967295 debt'],
+  ['labels a legacy score when v2 is absent', { status: degraded, slop_index: 24 }, '$(warning) Hookah · 24/100 (v1)'],
+  ['labels a zero legacy score when v2 is null', { status: degraded, slop: null, slop_index: 0 }, '$(warning) Hookah · 0/100 (v1)'],
+  ['omits absent evidence', { status: degraded }, '$(warning) Hookah'],
+  ['omits null evidence', { status: degraded, slop: null, slop_index: null }, '$(warning) Hookah'],
+  ['shows a running check', { status: {}, check: { running: true } }, '$(sync~spin) Hookah'],
+];
+
+for (const [name, snapshot, expected] of statusCases) {
+  test(name, () => {
+    const text = statusText(snapshot);
+
+    assert.equal(text, expected);
+  });
+}
+
+const malformedSlop = [
+  ['empty summary', {}],
+  ['array summary', Object.assign([], cleanSlop)],
+  ['non-plain summary', Object.assign(new Date(0), cleanSlop)],
+  ...Object.keys(cleanSlop).map(field => [`missing ${field}`, { ...cleanSlop, [field]: undefined }]),
+  ['negative structural_excess', { ...cleanSlop, structural_excess: -5 }],
+  ['fractional over_limit_entities', { ...cleanSlop, over_limit_entities: 0.5 }],
+  ['non-numeric duplicated_lines', { ...cleanSlop, duplicated_lines: '1' }],
+  ['overflowing review_sites', { ...cleanSlop, review_sites: 0x100000000 }],
+  ['non-finite findings_count', { ...cleanSlop, findings_count: Infinity }],
+  ['non-boolean partial', { ...cleanSlop, partial: 0 }],
+];
+
+for (const [name, slop] of malformedSlop) {
+  test(`omits evidence for ${name} even with a legacy score present`, () => {
+    const snapshot = { status: passed, slop, slop_index: 24 };
+
+    const text = statusText(snapshot);
+
+    assert.equal(text, '$(pass) Hookah');
+  });
+}
+
+for (const [name, score] of [['non-numeric', 'bad'], ['infinite', Infinity], ['NaN', NaN]]) {
+  test(`omits the legacy score when it is ${name}`, () => {
+    const snapshot = { status: passed, slop: null, slop_index: score };
+
+    const text = statusText(snapshot);
+
+    assert.equal(text, '$(pass) Hookah');
+  });
+}
 
 test('maintains one child per workspace folder and retries an unexpected exit', () => {
   const children = [];

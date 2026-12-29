@@ -1,8 +1,9 @@
 // Everything that talks to the `hookah` binary, and the pure functions that read its output.
 // The worker injects the process runner, so tests run without hookah installed.
 import type {
-  ProjectRow, SlopDimensionRow, SlopFileRow, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
+  ProjectRow, SlopDisplay, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
 } from './protocol'
+import { debt, EVIDENCE_SCHEMA, formatChangedEvidence, isCleanEvidence, readEvidence } from './slop/evidence'
 import { normalizePosixRoot, verifyRootMatch } from './wsl/bridge'
 
 export type ExecResult = { code: number | null; stdout: string; stderr: string; failed: string | null }
@@ -140,21 +141,6 @@ function isNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function parseDimension(row: unknown, invalid: () => Error): SlopDimensionRow {
-  if (!isRecord(row) || typeof row.dimension !== 'string' || !isNumber(row.points) || !isNumber(row.normalized) ||
-      typeof row.degraded !== 'boolean' || typeof row.summary !== 'string') throw invalid()
-  return { dimension: row.dimension, points: row.points, normalized: row.normalized, degraded: row.degraded, summary: row.summary }
-}
-
-function parseSlopFile(row: unknown, invalid: () => Error): SlopFileRow {
-  if (!isRecord(row) || typeof row.path !== 'string' || !isNumber(row.score) || !isNumber(row.sloc) ||
-      !isNumber(row.max_cc) || !isNumber(row.findings)) throw invalid()
-  return {
-    path: row.path, score: row.score, sloc: row.sloc, maxCc: row.max_cc, findings: row.findings,
-    isTest: typeof row.is_test === 'boolean' ? row.is_test : false
-  }
-}
-
 function assertRoot(doc: Record<string, unknown>, expectedRoot: string | undefined, command: string): void {
   if (expectedRoot === undefined) return
   const reported = typeof doc.root === 'string' ? doc.root : null
@@ -163,28 +149,22 @@ function assertRoot(doc: Record<string, unknown>, expectedRoot: string | undefin
   }
 }
 
-function isSlopDocument(doc: unknown): doc is Record<string, unknown> & {
-  index: number; partial: boolean; scoring_version: string; dimensions: unknown[]; files: unknown[]; findings: string[]
-} {
-  return isRecord(doc) && doc.v === 1 && isNumber(doc.index) &&
-    typeof doc.partial === 'boolean' && typeof doc.scoring_version === 'string' &&
-    Array.isArray(doc.dimensions) && Array.isArray(doc.files) &&
-    Array.isArray(doc.findings) && doc.findings.every((line) => typeof line === 'string')
-}
-
 /** Reads one versioned `hookah slop --json` report. */
 export function parseSlop(text: string, expectedRoot?: string): SlopSummary {
   const doc: unknown = JSON.parse(text)
   const invalid = () => new Error('unexpected `hookah slop` output')
-  if (!isSlopDocument(doc)) throw invalid()
+  if (!isRecord(doc)) throw invalid()
+  if (doc.v === 2 && doc.schema_version === EVIDENCE_SCHEMA) {
+    assertRoot(doc, expectedRoot, 'slop')
+    return readEvidence(doc, invalid)
+  }
+  if (doc.v !== 1 || !isNumber(doc.index)) throw invalid()
+
+  // Older binaries still provide a displayable index during rollout.
   assertRoot(doc, expectedRoot, 'slop')
-  const dimensions = doc.dimensions.map((row) => parseDimension(row, invalid))
-  const files = doc.files.map((row) => parseSlopFile(row, invalid))
-  const production = files.filter((file) => !file.isTest)
   return {
-    index: doc.index, partial: doc.partial, scoringVersion: doc.scoring_version, dimensions,
-    topFiles: (production.length > 0 ? production : files).sort((a, b) => b.score - a.score || b.sloc - a.sloc).slice(0, 5),
-    filesCount: files.length, findings: doc.findings, findingsCount: doc.findings.length
+    version: 1, legacy: true, index: doc.index, partial: doc.partial === true,
+    filesCount: Array.isArray(doc.files) ? doc.files.length : null
   }
 }
 
@@ -362,9 +342,7 @@ export type WorktreeDiffSummary = {
   overall: Standing | null
   problems: number
   statusError: string | null
-  changedFilesCount: number | null
-  diffSlopIndex: number | null
-  diffFindingsCount: number | null
+  diff: SlopDisplay | null
   lines: string[]
 }
 
@@ -383,14 +361,22 @@ export function truncateTooltip(text: string, maxLength = TOOLTIP_LIMIT): string
 
 function attention(entry: WorktreeDiffSummary): number {
   if (entry.overall === 'fail') return 2
-  return entry.statusError !== null || entry.overall === 'degraded' || (entry.changedFilesCount ?? 0) > 0 ? 1 : 0
+  if (entry.statusError !== null || entry.overall === 'degraded') return 1
+  const { diff } = entry
+  return diff !== null && (diff.filesCount !== 0 || !isCleanEvidence(diff)) ? 1 : 0
+}
+
+function compareEvidence(a: SlopDisplay | null, b: SlopDisplay | null): number {
+  const ae = a !== null && !a.legacy ? a.summary : null
+  const be = b !== null && !b.legacy ? b.summary : null
+  if (ae === null || be === null) return Number(be !== null) - Number(ae !== null)
+  return debt(be) - debt(ae) || be.findingsCount - ae.findingsCount
 }
 
 function ordered(entries: WorktreeDiffSummary[]): WorktreeDiffSummary[] {
-  const diff = (entry: WorktreeDiffSummary) => entry.diffSlopIndex ?? entry.changedFilesCount ?? -1
   return [...entries].sort((a, b) =>
     Number(b.focused) - Number(a.focused) || attention(b) - attention(a) ||
-    diff(b) - diff(a) || (b.changedFilesCount ?? 0) - (a.changedFilesCount ?? 0) ||
+    compareEvidence(a.diff, b.diff) || (b.diff?.filesCount ?? -1) - (a.diff?.filesCount ?? -1) ||
     Number(b.sameProject) - Number(a.sameProject) || a.name.localeCompare(b.name))
 }
 
@@ -414,16 +400,9 @@ function statusText(entry: WorktreeDiffSummary, compact: boolean): string {
   return compact ? pair[0] : pair[1]
 }
 
-function diffText(entry: WorktreeDiffSummary, compact: boolean): string {
-  if (entry.changedFilesCount === null) return compact ? '' : 'diff unavailable'
-  if (entry.changedFilesCount === 0) return 'clean'
-  const count = `diff ${entry.changedFilesCount}f`
-  if (entry.diffSlopIndex === null) return count
-  return count + (compact ? ` slop ${entry.diffSlopIndex}` : `, slop ${entry.diffSlopIndex}/100`)
-}
-
 function statusAndDiff(entry: WorktreeDiffSummary, compact: boolean): string {
-  return [statusText(entry, compact), diffText(entry, compact)].filter(Boolean).join(', ')
+  const diff = entry.diff === null ? (compact ? '' : 'diff unavailable') : formatChangedEvidence(entry.diff, compact ? ' ' : ', ')
+  return [statusText(entry, compact), diff].filter(Boolean).join(', ')
 }
 
 /** The hover summary fits Orca's tooltip limit even for very long worktree names. */
@@ -433,7 +412,7 @@ export function formatStatusTooltip(entries: WorktreeDiffSummary[], maxLength = 
 
   const limit = tooltipLimit(maxLength)
   const visible = others.filter((entry) => attention(entry) > 0)
-  const clean = others.filter((entry) => attention(entry) === 0 && entry.changedFilesCount === 0).length
+  const clean = others.filter((entry) => attention(entry) === 0 && entry.diff?.filesCount === 0).length
   const unknown = others.length - visible.length - clean + unscanned
   const remainder = (shown: number) => {
     const more = visible.length - shown + unknown
@@ -446,7 +425,11 @@ export function formatStatusTooltip(entries: WorktreeDiffSummary[], maxLength = 
 
   const prefix = first.focused ? '* ' : ''
   const suffix = `: ${statusAndDiff(first, true)}`
-  const name = truncateTooltip(singleLine(first.name), limit - prefix.length - suffix.length - remainder(0).length)
+  const nameLimit = limit - prefix.length - suffix.length - remainder(0).length
+  if (first.diff?.legacy && nameLimit < 0) {
+    return truncateTooltip(`${prefix}${singleLine(first.name)}: ${statusText(first, true)}`, limit)
+  }
+  const name = truncateTooltip(singleLine(first.name), nameLimit)
   let text = prefix + name + suffix
   let shown = 0
   for (const entry of visible) {

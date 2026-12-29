@@ -1,5 +1,6 @@
 import { Box, Grid, List, ListItem, Stack, Text } from 'orca'
 import type { WorktreeRow } from '../protocol'
+import { formatChangedEvidence } from '../slop/evidence'
 import { standing } from './overview'
 
 export default function Worktrees({ worktrees, focusId, selectedId, unavailable, onSelect }: {
@@ -30,7 +31,7 @@ export default function Worktrees({ worktrees, focusId, selectedId, unavailable,
           const detail = [
             w.branch !== w.name ? w.branch : null,
             unavailable ? 'Status unavailable' : w.running ? 'Checking' : w.checkError !== null ? 'Check error' : standing(w),
-            diff === null ? null : diff.filesCount === 0 ? 'clean' : `diff ${diff.filesCount}f \u00b7 slop ${diff.index}`,
+            diff === null ? null : formatChangedEvidence(diff, ' \u00b7 '),
             w.workspaceId === focusId ? 'focused' : null
           ].filter(Boolean).join(' \u00b7 ')
           return <ListItem key={w.workspaceId} title={w.name} description={detail} current={w.workspaceId === selectedId}

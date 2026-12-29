@@ -1,5 +1,5 @@
 //! Unix Makefiles build-graph validation, `Makefile2` dispatch verification, and post-build
-//! freshness checking with compiler dependency verification for suspect older objects.
+//! freshness checking with compiler dependency verification for older compiled objects.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -9,9 +9,10 @@ use std::time::SystemTime;
 use hookah_application::error::PortError;
 
 use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
+use crate::ecosystems::cpp::compilation::parse_command_string;
 use crate::ecosystems::output::normalize;
 
-use super::probe::{ObjectDepProbeCache, has_same_basename_path};
+use super::probe::{ObjectDepProbeCache, ProbeCommand};
 use super::{
     artifact_matches_abs, has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
     paths_match_executable, resolve_build_artifact, resolve_existing_executable, same_target_token,
@@ -160,14 +161,14 @@ enum AssignmentDisposition {
 }
 
 /// Inspects a non-recipe `Makefile2` line for any assignment, `define`, `eval`, qualifier-prefixed
-/// assignment (`override`, `export`, `private`), or target-specific assignment affecting
-/// `MAKESILENT`, `MAKE`, `MAKEFLAGS`, or `GNUMAKEFLAGS`.
+/// assignment (`override`, `export`, `private`), target-specific assignment, or computed variable
+/// name affecting `MAKESILENT`, `MAKE`, `MAKEFLAGS`, or `GNUMAKEFLAGS`.
 fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
     if trimmed.contains("$(eval") || trimmed.contains("${eval") {
         return AssignmentDisposition::UnsafeSensitive;
     }
     if let Some(defined_var) = parse_define_directive_var(trimmed) {
-        return if SENSITIVE_MAKE_VARS.contains(&defined_var) {
+        return if defined_var.contains('$') || SENSITIVE_MAKE_VARS.contains(&defined_var) {
             AssignmentDisposition::UnsafeSensitive
         } else {
             AssignmentDisposition::SafeOrOther
@@ -186,6 +187,35 @@ fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
         Some(rest) => (true, rest.trim_matches(is_make_ascii_whitespace)),
         None => (false, lhs_no_op),
     };
+    if var_part.contains('$') {
+        return classify_computed_makefile2_var(var_part, rhs, target_specific, is_shell_assign);
+    }
+    classify_plain_makefile2_var(var_part, rhs, target_specific, is_shell_assign)
+}
+
+fn classify_computed_makefile2_var(
+    var_part: &str,
+    rhs: &str,
+    target_specific: bool,
+    is_shell_assign: bool,
+) -> AssignmentDisposition {
+    let is_cmake_verbose_makesilent = !target_specific
+        && !is_shell_assign
+        && matches!(var_part, "$(VERBOSE)MAKESILENT" | "${VERBOSE}MAKESILENT")
+        && is_safe_makesilent_value(rhs);
+    if is_cmake_verbose_makesilent {
+        AssignmentDisposition::SafeOrOther
+    } else {
+        AssignmentDisposition::UnsafeSensitive
+    }
+}
+
+fn classify_plain_makefile2_var(
+    var_part: &str,
+    rhs: &str,
+    target_specific: bool,
+    is_shell_assign: bool,
+) -> AssignmentDisposition {
     let words: Vec<&str> = var_part
         .split(is_make_ascii_whitespace)
         .filter(|w| !w.is_empty())
@@ -193,11 +223,7 @@ fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
     let Some(&var_name) = words.last() else {
         return AssignmentDisposition::NotAssignment;
     };
-    let valid_ident = !var_name.is_empty()
-        && var_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !valid_ident {
+    if !is_plain_var_ident(var_name) {
         return if target_specific {
             AssignmentDisposition::NotAssignment
         } else {
@@ -348,6 +374,9 @@ fn is_safe_make_override(var_name: &str, val: &str) -> bool {
 }
 
 fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
+    if !mf2.makesilent_safe {
+        return false;
+    }
     let rule_key = make_target_lookup_key(&format!("{dir_token}/rule"));
     let Some(lines) = mf2.recipes.get(&rule_key) else {
         return false;
@@ -472,6 +501,9 @@ fn parse_recursive_make_invocation(
 }
 
 fn verify_makefile2_all_dispatch(abs_build: &Path, mf2: &Makefile2, dir_token: &str) -> bool {
+    if !mf2.makesilent_safe {
+        return false;
+    }
     let all_key = make_target_lookup_key(&format!("{dir_token}/all"));
     let expected_build_make = format!("{dir_token}/build.make");
     let expected_build_goal = format!("{dir_token}/build");
@@ -745,7 +777,6 @@ fn split_make_words(rhs: &str) -> Vec<String> {
 struct MakeObjectNode {
     path: PathBuf,
     deps: BTreeSet<PathBuf>,
-    has_compiler_depfile: bool,
     compile_command: Option<String>,
 }
 
@@ -824,7 +855,7 @@ fn verify_make_input_freshness(
         input,
         ctx.name,
     )?;
-    verify_suspect_older_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
+    verify_older_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
     if !matched_any_object {
         verify_unmatched_make_artifacts(
             ctx.graphs,
@@ -903,7 +934,7 @@ fn verify_graph_outputs_after_object(
     Ok(())
 }
 
-fn verify_suspect_older_make_objects(
+fn verify_older_make_objects(
     ctx: &MakeFreshnessCtx<'_>,
     input: &Path,
     input_key: &Path,
@@ -919,30 +950,67 @@ fn verify_suspect_older_make_objects(
             if input_mtime <= obj_mtime {
                 continue;
             }
-            let suspect = !obj.has_compiler_depfile || has_same_basename_path(&obj.deps, input);
-            if !suspect {
-                continue;
-            }
             probe_cache.verify_object_excludes_input(
                 &obj.path,
                 input,
                 input_key,
                 ctx.name,
                 || {
-                    obj.compile_command
-                        .clone()
-                        .map(|cmd| (ctx.abs_build.to_path_buf(), cmd))
-                        .ok_or_else(|| {
-                            PortError::new(format!(
-                                "cannot locate compile command in build.make for {}",
-                                obj.path.display()
-                            ))
-                        })
+                    let raw = obj.compile_command.as_deref().ok_or_else(|| {
+                        PortError::new(format!(
+                            "cannot locate compile command in build.make for {}",
+                            obj.path.display()
+                        ))
+                    })?;
+                    parse_make_probe_command(ctx.abs_build, raw)
                 },
             )?;
         }
     }
     Ok(())
+}
+
+/// Parses a `build.make` compile recipe into an explicit `(cwd, argv)` without invoking a shell.
+/// Recognizes ONLY the exact CMake subdirectory prefix `cd <dir> && <rest>` where `<dir>` stays
+/// inside `abs_build`; all other compound or shell-operator forms remain rejected downstream.
+fn parse_make_probe_command(abs_build: &Path, expanded: &str) -> Result<ProbeCommand, PortError> {
+    let argv = parse_command_string(expanded)?;
+    if argv.first().map(String::as_str) != Some("cd") {
+        return Ok(ProbeCommand::Argv {
+            cwd: abs_build.to_path_buf(),
+            argv,
+        });
+    }
+    if argv.len() < 4 || argv[2] != "&&" {
+        return Err(PortError::new(
+            "compile command contains unsupported cd shell form",
+        ));
+    }
+    let raw_dir = Path::new(&argv[1]);
+    let candidate = if raw_dir.is_absolute() || has_drive_prefix(&argv[1]) {
+        raw_dir.to_path_buf()
+    } else {
+        abs_build.join(raw_dir)
+    };
+    let canon_dir = dunce::canonicalize(&candidate).map_err(|err| {
+        PortError::new(format!(
+            "cannot resolve compile command working directory {}: {err}",
+            candidate.display()
+        ))
+    })?;
+    if !canon_dir.is_dir()
+        || !canonical_key_from_canonical(canon_dir.clone()).starts_with(canonical_key(abs_build))
+    {
+        return Err(PortError::new(format!(
+            "compile command working directory {} resolves outside build tree {}",
+            canon_dir.display(),
+            abs_build.display()
+        )));
+    }
+    Ok(ProbeCommand::Argv {
+        cwd: canon_dir,
+        argv: argv[3..].to_vec(),
+    })
 }
 
 fn verify_unmatched_make_artifacts(
@@ -1407,21 +1475,10 @@ fn build_make_object_nodes(
             .get(rule_target)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let build_uses_compiler_dep = prereqs.iter().any(|p| {
-            p.replace('\\', "/").ends_with("/compiler_depend.ts") || p == "compiler_depend.ts"
-        }) || recipes.iter().any(|recipe| {
-            split_recipe_tokens(recipe)
-                .iter()
-                .any(|t| t == "-MF" || t.starts_with("-MF"))
-        });
-        let mut has_compiler_depfile = false;
         let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
         if let Ok(text) = fs::read_to_string(&dot_d) {
             let mut per_obj = BTreeMap::new();
             collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
-            if build_uses_compiler_dep && per_obj.get(&obj_key).is_some_and(|set| !set.is_empty()) {
-                has_compiler_depfile = true;
-            }
             for dep_set in per_obj.into_values() {
                 deps.extend(dep_set);
             }
@@ -1430,7 +1487,6 @@ fn build_make_object_nodes(
         objects.push(MakeObjectNode {
             path: obj_path,
             deps,
-            has_compiler_depfile,
             compile_command,
         });
     }

@@ -27,8 +27,8 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
         } else if let Some((end, closed, doc)) = comment(input) {
             scanner.lexed.incomplete |= !closed;
             scanner.comment(end, doc);
-        } else if byte == b'#' && at_line_start {
-            directives::scan_directive(&mut scanner);
+        } else if at_line_start && let Some(intro_len) = directive_introducer_len(input) {
+            directives::scan_directive(&mut scanner, intro_len);
             at_line_start = true;
         } else {
             scan_code_token(&mut scanner, input, byte);
@@ -55,8 +55,25 @@ fn scan_code_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) {
         };
         scanner.token_with_logical(physical_len, class, owned, false);
     } else {
-        let text = cpp_symbol(input);
-        scanner.token(text.len(), symbol_class(text));
+        let (physical_len, logical) = scan_cpp_symbol(input);
+        let class = symbol_class(&logical);
+        let owned = match logical {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        scanner.token_with_logical(physical_len, class, owned, false);
+    }
+}
+
+pub(super) fn directive_introducer_len(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match bytes.first() {
+        Some(b'#') => Some(1),
+        Some(b'%') => {
+            let next = skip_splices_bytes(bytes, 1);
+            (bytes.get(next) == Some(&b':')).then_some(next + 1)
+        }
+        _ => None,
     }
 }
 
@@ -185,12 +202,45 @@ const MULTI_CHAR_OPERATORS: &[&str] = &[
     "--", "...", ".*", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "##",
 ];
 
-pub(super) fn cpp_symbol(input: &str) -> &str {
-    MULTI_CHAR_OPERATORS
+pub(super) fn scan_cpp_symbol(input: &str) -> (usize, Cow<'_, str>) {
+    let bytes = input.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return (0, Cow::Borrowed(""));
+    };
+    if !first.is_ascii() {
+        let len = input.chars().next().map_or(0, char::len_utf8);
+        return (len, Cow::Borrowed(&input[..len]));
+    }
+    let mut logical = [0u8; 4];
+    let mut ends = [0usize; 4];
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while count < 4 && pos < bytes.len() {
+        let b = bytes[pos];
+        if !b.is_ascii() {
+            break;
+        }
+        logical[count] = b;
+        pos += 1;
+        ends[count] = pos;
+        count += 1;
+        pos = skip_splices_bytes(bytes, pos);
+    }
+    let logical_str = std::str::from_utf8(&logical[..count]).unwrap_or("");
+    if let Some(op) = MULTI_CHAR_OPERATORS
         .iter()
         .copied()
-        .find(|op| input.starts_with(op))
-        .unwrap_or_else(|| &input[..input.chars().next().map_or(0, char::len_utf8)])
+        .find(|op| logical_str.starts_with(op))
+    {
+        let phys_len = ends[op.len() - 1];
+        let spelling = if phys_len == op.len() {
+            Cow::Borrowed(&input[..phys_len])
+        } else {
+            Cow::Owned(op.to_owned())
+        };
+        return (phys_len, spelling);
+    }
+    (1, Cow::Borrowed(&input[..1]))
 }
 
 #[cfg(test)]

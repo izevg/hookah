@@ -1,11 +1,9 @@
-//! Real compiler dependency verification for suspect older compiled objects.
+//! Real compiler dependency verification for older compiled objects.
 //!
 //! When an object file predates a changed input and its recorded dependency list does not directly
-//! match that input, suspect consumers (objects lacking a compiler depfile or carrying a
-//! same-basename dependency that could have collapsed across a symlink or been shadowed by a
-//! higher-priority include directory) are verified directly by running their actual compile command
-//! with `-M -MT probe -MF -`. Any probe failure, missing compile command, or budget exhaustion
-//! fails closed.
+//! match that input, the object is verified directly by running its actual compile command with
+//! `-M -MT probe -MF -`. Any probe failure, missing compile command, or budget exhaustion fails
+//! closed.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,6 +25,12 @@ const MAX_SUSPECT_PROBES: usize = 32;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(15);
 
+/// Command specification supplied to [`ObjectDepProbeCache`] for running a real `-M` probe.
+pub(super) enum ProbeCommand {
+    Raw { cwd: PathBuf, command: String },
+    Argv { cwd: PathBuf, argv: Vec<String> },
+}
+
 /// Per-verification bounded cache of real compiler `-M` dependency probes keyed by canonical
 /// compiled object path.
 #[derive(Default)]
@@ -46,7 +50,7 @@ impl ObjectDepProbeCache {
         input: &Path,
         input_key: &Path,
         test_name: &str,
-        command_lookup: impl FnOnce() -> Result<(PathBuf, String), PortError>,
+        command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
     ) -> Result<(), PortError> {
         let obj_key = canonical_key(obj_path);
         if !self.results.contains_key(&obj_key) {
@@ -77,11 +81,11 @@ impl ObjectDepProbeCache {
         &mut self,
         obj_path: &Path,
         test_name: &str,
-        command_lookup: impl FnOnce() -> Result<(PathBuf, String), PortError>,
+        command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
     ) -> Result<BTreeSet<PathBuf>, String> {
         if self.probes_run >= MAX_SUSPECT_PROBES {
             return Err(format!(
-                "suspect object dependency probe budget ({MAX_SUSPECT_PROBES}) exhausted for ctest {test_name:?}"
+                "older object dependency probe budget ({MAX_SUSPECT_PROBES}) exhausted for ctest {test_name:?}"
             ));
         }
         let deadline = *self
@@ -90,13 +94,22 @@ impl ObjectDepProbeCache {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!(
-                "suspect object dependency probe time budget exhausted for {}",
+                "older object dependency probe time budget exhausted for {}",
                 obj_path.display()
             ));
         }
-        let (cwd, raw_command) = command_lookup().map_err(|err| err.message().to_owned())?;
+        let cmd = command_lookup().map_err(|err| err.message().to_owned())?;
         let timeout = remaining.min(PROBE_TIMEOUT);
-        let spec = build_dep_probe_spec(&cwd, &raw_command, timeout)?;
+        let (cwd, spec) = match cmd {
+            ProbeCommand::Raw { cwd, command } => {
+                let spec = build_dep_probe_spec(&cwd, &command, timeout)?;
+                (cwd, spec)
+            }
+            ProbeCommand::Argv { cwd, argv } => {
+                let spec = build_dep_probe_spec_from_argv(&cwd, &argv, timeout)?;
+                (cwd, spec)
+            }
+        };
         self.probes_run += 1;
         let output = ProcessRunner
             .run_until(&spec, &[], deadline)
@@ -114,39 +127,6 @@ impl ObjectDepProbeCache {
     }
 }
 
-/// Returns `true` when any raw dependency path shares the same basename as `input`.
-pub(super) fn has_same_basename_raw(raw_deps: &[String], input: &Path) -> bool {
-    let Some(input_name) = input.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    raw_deps.iter().any(|raw| {
-        Path::new(raw)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| names_match(name, input_name))
-    })
-}
-
-/// Returns `true` when any resolved dependency path shares the same basename as `input`.
-pub(super) fn has_same_basename_path(dep_paths: &BTreeSet<PathBuf>, input: &Path) -> bool {
-    let Some(input_name) = input.file_name().and_then(|n| n.to_str()) else {
-        return true;
-    };
-    dep_paths.iter().any(|dep| {
-        dep.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| names_match(name, input_name))
-    })
-}
-
-fn names_match(a: &str, b: &str) -> bool {
-    if cfg!(windows) || cfg!(target_os = "macos") {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a == b
-    }
-}
-
 fn build_dep_probe_spec(
     cwd: &Path,
     raw_command: &str,
@@ -154,10 +134,18 @@ fn build_dep_probe_spec(
 ) -> Result<CommandSpec, String> {
     let argv = parse_command_string(raw_command)
         .map_err(|err| format!("cannot parse compile command: {err}"))?;
+    build_dep_probe_spec_from_argv(cwd, &argv, timeout)
+}
+
+fn build_dep_probe_spec_from_argv(
+    cwd: &Path,
+    argv: &[String],
+    timeout: Duration,
+) -> Result<CommandSpec, String> {
     let Some((program, rest)) = argv.split_first() else {
         return Err("compile command is empty".into());
     };
-    if contains_shell_op(&argv) || has_unsafe_flags(&argv) {
+    if contains_shell_op(argv) || has_unsafe_flags(argv) {
         return Err("compile command contains unsupported shell or compiler flags".into());
     }
     let mut args = strip_compile_output_flags(rest)?;

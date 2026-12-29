@@ -335,22 +335,27 @@ mod real_cmake {
 
     use super::*;
 
-    fn has_real_cmake_toolchain() -> bool {
+    fn require_cmake_toolchain() {
         let has_cmake = Command::new("cmake")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
+        assert!(has_cmake, "requires live C/C++ host tool cmake on PATH");
         let has_ctest = Command::new("ctest")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
+        assert!(has_ctest, "requires live C/C++ host tool ctest on PATH");
         let has_cxx = ["c++", "clang++", "g++"].iter().any(|cc| {
             Command::new(cc)
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success())
         });
-        has_cmake && has_ctest && has_cxx
+        assert!(
+            has_cxx,
+            "requires live C/C++ host compiler (c++, clang++, or g++) on PATH"
+        );
     }
 
     fn run_checked_cmake(root: &Path, args: &[&str]) {
@@ -441,10 +446,9 @@ names = ["Math.Adds"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_rebuilds_before_ctest_and_prevents_stale_green() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let run = run_real_case(
             "real-stale",
             Some("int add(int a, int b) { return a + b + 1; }\n"),
@@ -464,10 +468,9 @@ names = ["Math.Adds"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_build_failure_blocks_ctest_and_degrades() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let run = run_real_case(
             "real-build-err",
             Some("int add(int a, int b) { broken_syntax }\n"),
@@ -484,10 +487,9 @@ names = ["Math.Adds"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_unmapped_edit_runs_neither_build_nor_ctest() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let run = run_real_case("real-unmapped", None, true);
 
         assert_eq!(run.outcome.verdict, Verdict::Pass);
@@ -501,10 +503,9 @@ names = ["Math.Adds"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_fixture_setup_and_cleanup_blocks_unmapped_fixture_execution() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let tree = Tree::new("real-fixture");
         tree.write(
             "CMakeLists.txt",
@@ -556,10 +557,9 @@ names = ["CaseC"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_rejects_makefile_helper_and_object_targets_without_stale_green() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use hookah_application::ports::Ports;
         use hookah_application::usecases::check_session::CheckSession;
         use hookah_application::usecases::request::StopRequest;
@@ -636,10 +636,9 @@ names = ["CaseC"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ctest_preserves_failure_finding_when_sibling_test_is_disabled_under_both_policies() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use hookah_application::ports::Ports;
         use hookah_application::usecases::check_session::CheckSession;
         use hookah_application::usecases::request::StopRequest;
@@ -834,11 +833,12 @@ names = ["One"]
         ));
     }
 
-    fn has_ninja() -> bool {
-        Command::new("ninja")
+    fn require_ninja() {
+        let ok = Command::new("ninja")
             .arg("--version")
             .output()
-            .is_ok_and(|o| o.status.success())
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "requires live C/C++ host tool ninja on PATH");
     }
 
     fn run_strict_test_session(
@@ -875,10 +875,10 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_rejects_unrelated_executable_and_noop_custom_target() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         let build_ninja_case = |label: &str, target: &str| {
             let tree = Tree::new(label);
             tree.write(
@@ -935,10 +935,9 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_validates_every_executable_for_shared_target_in_both_orders() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let run_shared = |label: &str, toml: &str| {
             let tree = Tree::new(label);
             tree.write(
@@ -1107,14 +1106,11 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_accepts_executable_path_with_spaces_in_makefiles_and_ninja() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
-        let mut generators = vec!["Unix Makefiles"];
-        if has_ninja() {
-            generators.push("Ninja");
-        }
+        require_cmake_toolchain();
+        require_ninja();
+        let generators = ["Unix Makefiles", "Ninja"];
         for generator in generators {
             let slug = generator.replace(' ', "-").to_ascii_lowercase();
             let tree = Tree::new(&format!("r3-m11-{slug}"));
@@ -1158,10 +1154,9 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_accepts_user_target_cmake_tests_and_rejects_cmake_check_build_system() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let tree = Tree::new("r3-m12-cmake-tests");
         tree.write(
             "CMakeLists.txt",
@@ -1219,10 +1214,10 @@ names = ["Valid"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_rejects_phony_dependency_pointing_to_input_only_stale_file() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         // Negative control: stale build/unit with alias DEPENDS "${CMAKE_BINARY_DIR}/unit" and no producer.
         let stale = Tree::new("r4-b1-ninja-stale-phony");
         stale.write(
@@ -1321,10 +1316,9 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_rejects_phony_utility_target_masquerading_as_executable() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let tree = Tree::new("r4-b2-make-phony");
         tree.write(
             "CMakeLists.txt",
@@ -1387,14 +1381,11 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_regeneration_during_build_rejects_output_name_drift_on_ninja_and_make() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
-        let mut generators = vec!["Unix Makefiles"];
-        if has_ninja() {
-            generators.push("Ninja");
-        }
+        require_cmake_toolchain();
+        require_ninja();
+        let generators = ["Unix Makefiles", "Ninja"];
         for generator in generators {
             let slug = generator.replace(' ', "-").to_ascii_lowercase();
             let tree = Tree::new(&format!("r4-b3-regen-{slug}"));
@@ -1592,10 +1583,10 @@ names = ["Two"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_traversal_ignores_filesystem_symlink_to_independent_target() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new("r5-b1-ninja-symlink");
@@ -1690,14 +1681,11 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_omitted_executable_verifies_registered_artifact_on_ninja_and_make() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
-        let mut generators = vec![("Unix Makefiles", "make")];
-        if has_ninja() {
-            generators.push(("Ninja", "ninja"));
-        }
+        require_cmake_toolchain();
+        require_ninja();
+        let generators = [("Unix Makefiles", "make"), ("Ninja", "ninja")];
 
         for (generator, slug) in generators {
             // Part A: Stale custom utility target with omitted executable must fail closed.
@@ -1821,10 +1809,9 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_accepts_subdirectory_target_and_dot_prefixed_output_dir() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
 
         // R5-M1: add_subdirectory(tests) defining add_executable(unit ../a.cpp) mapped to build/tests/unit.
         let sub_tree = Tree::new("r5-m1-subdir-make");
@@ -2015,10 +2002,10 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_rejects_build_root_symlink_absolute_depends_alias() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new("r6-b1-build-symlink");
@@ -2093,10 +2080,10 @@ names = ["One"]
     }
 
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_cmake_dispatches_by_active_generator_and_rejects_missing_or_unsupported_graph() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
 
         // Part A: Build with Unix Makefiles, delete only CMakeCache.txt, add OUTPUT_NAME
         // replacement, reconfigure same directory with Ninja (leaving stale build.make behind).
@@ -2199,10 +2186,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_rejects_same_second_stale_binary_for_subdir_and_dot_dir() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
         let set_mtime = |path: &Path, time: SystemTime| {
@@ -2423,10 +2409,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_rejects_stale_root_build_make_when_target_moved_and_list_removed() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let tree = Tree::new("r7-b1-makefile2-dispatch");
         tree.write("old.cpp", "int main() { return 0; }\n");
         let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
@@ -2510,10 +2495,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_makefiles_rejects_relink_hiding_stale_object_in_same_second() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
         let set_mtime = |path: &Path, time: SystemTime| {
@@ -2780,10 +2764,10 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_runtime_module_dependency_runs_ctest_without_relinking_harness() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         let tree = Tree::new("r7-m1-ninja-module-dep");
         tree.write(
             "CMakeLists.txt",
@@ -2865,10 +2849,10 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_ninja_and_multi_config_reject_stale_symlink_header_and_keep_runtime_module() {
-        if !has_real_cmake_toolchain() || !has_ninja() {
-            return;
-        }
+        require_cmake_toolchain();
+        require_ninja();
         use std::os::unix::fs::symlink;
 
         // 1. Single-source Ninja and Ninja Multi-Config Debug with symlinked `link/../a.hpp`.
@@ -3057,10 +3041,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_unix_makefiles_canonicalizes_symlink_dep_before_lexical_collapse() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new("r8-b2-make-symlink-dep");
@@ -3128,10 +3111,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_unix_makefiles_object_library_verifies_direct_object_to_consumer_link_freshness() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use std::time::{Duration, UNIX_EPOCH};
 
         let tree = Tree::new("r8-b3-make-object-lib");
@@ -3201,10 +3183,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_unix_makefiles_large_target_graph_still_checks_last_object_library() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         use std::time::{Duration, UNIX_EPOCH};
 
         let tree = Tree::new("r8-b4-make-65-targets");
@@ -3277,10 +3258,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_unix_makefiles_rejects_mismatched_makefile2_rule_to_all_dispatch() {
-        if !has_real_cmake_toolchain() {
-            return;
-        }
+        require_cmake_toolchain();
         let tree = Tree::new("r8-m1-rule-to-all-dispatch");
         let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
         tree.write("old.cpp", "int main() { return 0; }\n");
@@ -3423,25 +3403,11 @@ names = ["One"]
     }
 
     #[cfg(unix)]
-    fn ensure_cmake_prereqs(test_name: &str, needs_ninja: bool) -> bool {
-        let missing = if !has_real_cmake_toolchain() {
-            Some("cmake/ctest/c++")
-        } else if needs_ninja && !has_ninja() {
-            Some("ninja")
-        } else {
-            None
-        };
-        let Some(tool) = missing else {
-            return true;
-        };
-        let require_tools = std::env::var_os("HOOKAH_REQUIRE_CPP_TOOLS").is_some()
-            || std::env::var_os("CI").is_none();
-        assert!(
-            !require_tools,
-            "{test_name}: required host tool missing ({tool}); install it or set CI=true"
-        );
-        eprintln!("SKIPPED {test_name}: missing host tool {tool}");
-        false
+    fn ensure_cmake_prereqs(_test_name: &str, needs_ninja: bool) {
+        require_cmake_toolchain();
+        if needs_ninja {
+            require_ninja();
+        }
     }
 
     #[cfg(unix)]
@@ -3532,9 +3498,7 @@ names = ["One"]
         mapping: ExeMapping,
         scanner_only_make: bool,
     ) {
-        if !ensure_cmake_prereqs(label, generator.needs_ninja()) {
-            return;
-        }
+        ensure_cmake_prereqs(label, generator.needs_ninja());
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new(label);
@@ -3579,10 +3543,9 @@ names = ["One"]
         label: &str,
         generator: GeneratorSpec,
         mapping: ExeMapping,
+        different_basename_alias: bool,
     ) {
-        if !ensure_cmake_prereqs(label, generator.needs_ninja()) {
-            return;
-        }
+        ensure_cmake_prereqs(label, generator.needs_ninja());
         use std::os::unix::fs::symlink;
 
         let outer = Tree::new(label);
@@ -3592,12 +3555,24 @@ names = ["One"]
         fs::create_dir_all(proj_dir.join("sub")).unwrap();
         fs::create_dir_all(ext_dir.join("sub")).unwrap();
         symlink("../proj/nested", ext_dir.join("link")).unwrap();
-        fs::write(ext_dir.join("sub/a.hpp"), "const int answer = 0;\n").unwrap();
         let proj_hdr = proj_dir.join("sub/a.hpp");
         fs::write(&proj_hdr, "const int answer = 0;\n").unwrap();
+        let included_name = if different_basename_alias {
+            symlink("a.hpp", proj_dir.join("sub/alias.hpp")).unwrap();
+            "alias.hpp"
+        } else {
+            "a.hpp"
+        };
+        fs::write(
+            ext_dir.join(format!("sub/{included_name}")),
+            "const int answer = 0;\n",
+        )
+        .unwrap();
         fs::write(
             proj_dir.join("a.cpp"),
-            "#include \"../ext/link/../sub/a.hpp\"\nint main() { return answer; }\n",
+            format!(
+                "#include \"../ext/link/../sub/{included_name}\"\nint main() {{ return answer; }}\n"
+            ),
         )
         .unwrap();
         fs::write(
@@ -3637,9 +3612,7 @@ names = ["One"]
         generator: GeneratorSpec,
         mapping: ExeMapping,
     ) {
-        if !ensure_cmake_prereqs(label, generator.needs_ninja()) {
-            return;
-        }
+        ensure_cmake_prereqs(label, generator.needs_ninja());
         let tree = Tree::new(label);
         fs::create_dir_all(tree.0.join("sub")).unwrap();
         tree.write("fallback/a.hpp", "const int answer = 0;\n");
@@ -3684,9 +3657,7 @@ names = ["One"]
         tamper: impl FnOnce(&str) -> String,
         restore_and_verify: bool,
     ) {
-        if !ensure_cmake_prereqs(label, false) {
-            return;
-        }
+        ensure_cmake_prereqs(label, false);
         let tree = Tree::new(label);
         let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
         tree.write("old.cpp", "int main() { return 0; }\n");
@@ -3750,9 +3721,7 @@ names = ["One"]
 
     #[cfg(unix)]
     fn run_nbsp_subdir_object_case(label: &str, mapping: ExeMapping) {
-        if !ensure_cmake_prereqs(label, false) {
-            return;
-        }
+        ensure_cmake_prereqs(label, false);
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new(label);
@@ -3812,9 +3781,7 @@ names = ["One"]
 
     #[cfg(unix)]
     fn run_ninja_whitespace_source_case(label: &str, filename: &str) {
-        if !ensure_cmake_prereqs(label, true) {
-            return;
-        }
+        ensure_cmake_prereqs(label, true);
         let tree = Tree::new(label);
         let src = tree.write(filename, "int main() { return 0; }\n");
         tree.write(
@@ -3846,9 +3813,7 @@ names = ["One"]
 
     #[cfg(unix)]
     fn run_unrelated_symlink_same_basename_control(label: &str, generator: GeneratorSpec) {
-        if !ensure_cmake_prereqs(label, generator.needs_ninja()) {
-            return;
-        }
+        ensure_cmake_prereqs(label, generator.needs_ninja());
         use std::os::unix::fs::symlink;
 
         let tree = Tree::new(label);
@@ -3889,6 +3854,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b1_ninja_explicit_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b1-ninja-explicit",
@@ -3900,6 +3866,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b1_ninja_omitted_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b1-ninja-omitted",
@@ -3911,6 +3878,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b1_multiconfig_explicit_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b1-mc-explicit",
@@ -3922,6 +3890,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b1_multiconfig_omitted_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b1-mc-omitted",
@@ -3933,10 +3902,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b1_ninja_clean_two_tu_control_passes() {
-        if !ensure_cmake_prereqs("r9-b1-clean-control", true) {
-            return;
-        }
+        ensure_cmake_prereqs("r9-b1-clean-control", true);
         let clean = Tree::new("r9-b1-ninja-clean-control");
         clean.write("a.hpp", "const int a_val = 0;\n");
         let b_hdr = clean.write("b.hpp", "const int b_val = 0;\n");
@@ -3978,6 +3946,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b2_make_scanner_only_explicit_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b2-make-explicit",
@@ -3989,6 +3958,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b2_make_scanner_only_omitted_rejects_stale_second_consumer() {
         run_in_tree_symlink_second_consumer_case(
             "r9-b2-make-omitted",
@@ -4000,22 +3970,23 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b3_makefile2_nbsp_subdir_explicit_rejects_stale_object() {
         run_nbsp_subdir_object_case("r9-b3-nbsp-explicit", ExeMapping::Explicit);
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b3_makefile2_nbsp_subdir_omitted_rejects_stale_object() {
         run_nbsp_subdir_object_case("r9-b3-nbsp-omitted", ExeMapping::Omitted);
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_b3_makefile2_fails_closed_on_unverifiable_reachable_child() {
-        if !ensure_cmake_prereqs("r9-b3-unverifiable-child", false) {
-            return;
-        }
+        ensure_cmake_prereqs("r9-b3-unverifiable-child", false);
         let tree = Tree::new("r9-b3-unverifiable-child");
         tree.write("a.cpp", "int main() { return 0; }\n");
         let b_src = tree.write("b.cpp", "int unrelated() { return 0; }\n");
@@ -4066,6 +4037,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_c_spare_explicit() {
         run_makefile2_tamper_case(
             "r9-m1-dash-c-explicit",
@@ -4083,6 +4055,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_c_spare_omitted() {
         run_makefile2_tamper_case(
             "r9-m1-dash-c-omitted",
@@ -4100,6 +4073,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_n() {
         run_makefile2_tamper_case(
             "r9-m1-dash-n",
@@ -4117,6 +4091,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m1_makefile2_rejects_dash_o_unit_all() {
         run_makefile2_tamper_case(
             "r9-m1-dash-o",
@@ -4134,28 +4109,30 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m9_ninja_handles_nbsp_source_path() {
         run_ninja_whitespace_source_case("r9-m9-ninja-nbsp", "a\u{00A0}b.cpp");
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m9_ninja_handles_em_space_source_path() {
         run_ninja_whitespace_source_case("r9-m9-ninja-em-space", "a\u{2003}b.cpp");
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_m9_ninja_handles_ascii_space_source_path() {
         run_ninja_whitespace_source_case("r9-m9-ninja-ascii-space", "a b.cpp");
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r9_n1_ninja_caches_deps_snapshot_across_25_ctest_names() {
-        if !ensure_cmake_prereqs("r9-n1-ninja-25-names", true) {
-            return;
-        }
+        ensure_cmake_prereqs("r9-n1-ninja-25-names", true);
         use std::os::unix::fs::PermissionsExt;
 
         let ninja_bin = std::env::var_os("PATH")
@@ -4236,46 +4213,55 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b1_ninja_explicit_rejects_sibling_symlink_stale_consumer() {
         run_sibling_symlink_second_consumer_case(
             "r10-b1-ninja-explicit",
             GeneratorSpec::Ninja,
             ExeMapping::Explicit,
+            false,
         );
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b1_ninja_omitted_rejects_sibling_symlink_stale_consumer() {
         run_sibling_symlink_second_consumer_case(
             "r10-b1-ninja-omitted",
             GeneratorSpec::Ninja,
             ExeMapping::Omitted,
+            false,
         );
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b1_multiconfig_explicit_rejects_sibling_symlink_stale_consumer() {
         run_sibling_symlink_second_consumer_case(
             "r10-b1-mc-explicit",
             GeneratorSpec::NinjaMultiConfigDebug,
             ExeMapping::Explicit,
+            false,
         );
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b1_multiconfig_omitted_rejects_sibling_symlink_stale_consumer() {
         run_sibling_symlink_second_consumer_case(
             "r10-b1-mc-omitted",
             GeneratorSpec::NinjaMultiConfigDebug,
             ExeMapping::Omitted,
+            false,
         );
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_ninja_explicit_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-ninja-explicit",
@@ -4286,6 +4272,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_ninja_omitted_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-ninja-omitted",
@@ -4296,6 +4283,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_multiconfig_explicit_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-mc-explicit",
@@ -4306,6 +4294,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_multiconfig_omitted_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-mc-omitted",
@@ -4316,6 +4305,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_make_explicit_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-make-explicit",
@@ -4326,6 +4316,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_b2_make_omitted_rejects_shadowed_header_stale_consumer() {
         run_shadowed_header_second_consumer_case(
             "r10-b2-make-omitted",
@@ -4336,6 +4327,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m1_makefile2_rejects_override_makesilent() {
         run_makefile2_tamper_case(
             "r10-m1-override-makesilent",
@@ -4347,6 +4339,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m1_makefile2_rejects_export_makesilent() {
         run_makefile2_tamper_case(
             "r10-m1-export-makesilent",
@@ -4358,6 +4351,7 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m1_makefile2_rejects_target_specific_makesilent() {
         run_makefile2_tamper_case(
             "r10-m1-target-makesilent",
@@ -4369,10 +4363,9 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m6_scanner_only_make_unrelated_older_tu_passes() {
-        if !ensure_cmake_prereqs("r10-m6-scanner-only-make", false) {
-            return;
-        }
+        ensure_cmake_prereqs("r10-m6-scanner-only-make", false);
         let tree = Tree::new("r10-m6-scanner-only-make");
         tree.write("other.hpp", "const int other_val = 0;\n");
         let sub_hdr = tree.write("sub/a.hpp", "const int sub_val = 0;\n");
@@ -4415,16 +4408,333 @@ names = ["One"]
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m6_ninja_unrelated_symlink_and_separate_same_basename_passes() {
         run_unrelated_symlink_same_basename_control("r10-m6-ninja", GeneratorSpec::Ninja);
     }
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires live C/C++ host tools"]
     fn real_r10_m6_multiconfig_unrelated_symlink_and_separate_same_basename_passes() {
         run_unrelated_symlink_same_basename_control(
             "r10-m6-mc",
             GeneratorSpec::NinjaMultiConfigDebug,
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_has_include_new_header_case(label: &str, generator: GeneratorSpec, mapping: ExeMapping) {
+        ensure_cmake_prereqs(label, generator.needs_ninja());
+        let tree = Tree::new(label);
+        fs::create_dir_all(tree.0.join("sub")).unwrap();
+        tree.write("fallback/a.hpp", "const int answer = 0;\n");
+        let shared = concat!(
+            "#if __has_include(\"sub/a.hpp\")\n",
+            "#include \"sub/a.hpp\"\n",
+            "#else\n",
+            "const int answer = 0;\n",
+            "#endif\n",
+        );
+        tree.write(
+            "a.cpp",
+            &format!("{shared}int main() {{ return answer; }}\n"),
+        );
+        let b_src = tree.write(
+            "b.cpp",
+            &format!("{shared}int unused_fn() {{ return answer; }}\n"),
+        );
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "project(r11_b1_has_include LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp b.cpp)\n",
+                "target_include_directories(unit PRIVATE sub fallback)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        configure_and_build(&tree.0, generator, false);
+        std::thread::sleep(std::time::Duration::from_millis(generator.edit_delay_ms()));
+        let new_hdr = tree.write("sub/a.hpp", "const int answer = 1;\n");
+        let b_bytes = fs::read(&b_src).unwrap();
+        fs::write(&b_src, b_bytes).unwrap();
+        write_unit_hookah_toml(&tree.0, generator, mapping, &["sub/a.hpp"]);
+
+        let stale = run_strict_test_session(&tree, vec![new_hdr.clone()], true);
+        assert_stale_freshness_error(&stale, label);
+
+        configure_and_build(&tree.0, generator, true);
+        let clean = run_strict_test_session(&tree, vec![new_hdr], true);
+        assert_ctest_one_failure(&clean, label);
+    }
+
+    #[cfg(unix)]
+    fn run_sibling_alias_diff_basename_case(
+        label: &str,
+        generator: GeneratorSpec,
+        mapping: ExeMapping,
+    ) {
+        run_sibling_symlink_second_consumer_case(label, generator, mapping, true);
+    }
+
+    #[cfg(unix)]
+    fn run_make_subdir_object_lib_clean_control(
+        label: &str,
+        mapping: ExeMapping,
+        scanner_only: bool,
+    ) {
+        ensure_cmake_prereqs(label, false);
+        let tree = Tree::new(label);
+        tree.write("lib/a.hpp", "const int a_val = 0;\n");
+        tree.write(
+            "lib/a.cpp",
+            "#include \"a.hpp\"\nint main() { return a_val; }\n",
+        );
+        tree.write("lib/CMakeLists.txt", "add_library(obj OBJECT a.cpp)\n");
+        let sub_hdr = tree.write("sub/a.hpp", "const int b_val = 0;\n");
+        tree.write(
+            "b.cpp",
+            "#include \"sub/a.hpp\"\nint unused_fn() { return b_val; }\n",
+        );
+        let dep_opt = if scanner_only {
+            "set(CMAKE_DEPENDS_USE_COMPILER FALSE)\n"
+        } else {
+            ""
+        };
+        tree.write(
+            "CMakeLists.txt",
+            &format!(
+                concat!(
+                    "cmake_minimum_required(VERSION 3.20)\n",
+                    "{}",
+                    "project(r11_m1_subdir LANGUAGES CXX)\n",
+                    "enable_testing()\n",
+                    "add_subdirectory(lib)\n",
+                    "add_executable(unit b.cpp $<TARGET_OBJECTS:obj>)\n",
+                    "add_test(NAME One COMMAND unit)\n",
+                ),
+                dep_opt
+            ),
+        );
+        configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+        std::thread::sleep(std::time::Duration::from_millis(1_150));
+        fs::write(&sub_hdr, "const int b_val = 1;\n").unwrap();
+        write_unit_hookah_toml(
+            &tree.0,
+            GeneratorSpec::UnixMakefiles,
+            mapping,
+            &["sub/a.hpp"],
+        );
+
+        let run = run_strict_test_session(&tree, vec![sub_hdr], true);
+        assert_eq!(
+            run.outcome.verdict,
+            Verdict::Pass,
+            "{label}: clean Make subdirectory OBJECT library must pass: {run:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_ninja_explicit_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-ninja-explicit",
+            GeneratorSpec::Ninja,
+            ExeMapping::Explicit,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_ninja_omitted_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-ninja-omitted",
+            GeneratorSpec::Ninja,
+            ExeMapping::Omitted,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_multiconfig_explicit_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-mc-explicit",
+            GeneratorSpec::NinjaMultiConfigDebug,
+            ExeMapping::Explicit,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_multiconfig_omitted_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-mc-omitted",
+            GeneratorSpec::NinjaMultiConfigDebug,
+            ExeMapping::Omitted,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_make_explicit_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-make-explicit",
+            GeneratorSpec::UnixMakefiles,
+            ExeMapping::Explicit,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_has_include_make_omitted_rejects_stale_consumer() {
+        run_has_include_new_header_case(
+            "r11-b1-has-include-make-omitted",
+            GeneratorSpec::UnixMakefiles,
+            ExeMapping::Omitted,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_sibling_alias_ninja_explicit_rejects_stale_consumer() {
+        run_sibling_alias_diff_basename_case(
+            "r11-b1-alias-ninja-explicit",
+            GeneratorSpec::Ninja,
+            ExeMapping::Explicit,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_sibling_alias_ninja_omitted_rejects_stale_consumer() {
+        run_sibling_alias_diff_basename_case(
+            "r11-b1-alias-ninja-omitted",
+            GeneratorSpec::Ninja,
+            ExeMapping::Omitted,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_sibling_alias_multiconfig_explicit_rejects_stale_consumer() {
+        run_sibling_alias_diff_basename_case(
+            "r11-b1-alias-mc-explicit",
+            GeneratorSpec::NinjaMultiConfigDebug,
+            ExeMapping::Explicit,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b1_sibling_alias_multiconfig_omitted_rejects_stale_consumer() {
+        run_sibling_alias_diff_basename_case(
+            "r11-b1-alias-mc-omitted",
+            GeneratorSpec::NinjaMultiConfigDebug,
+            ExeMapping::Omitted,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b2_makefile2_rejects_computed_var_indirection_explicit() {
+        run_makefile2_tamper_case(
+            "r11-b2-computed-var-explicit",
+            ExeMapping::Explicit,
+            |mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b2_makefile2_rejects_computed_var_indirection_omitted() {
+        run_makefile2_tamper_case(
+            "r11-b2-computed-var-omitted",
+            ExeMapping::Omitted,
+            |mf2| format!("{mf2}\nV := MAKESILENT\n$(V) := -n\n"),
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b2_makefile2_rejects_computed_concat_var_explicit() {
+        run_makefile2_tamper_case(
+            "r11-b2-computed-concat-explicit",
+            ExeMapping::Explicit,
+            |mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_b2_makefile2_rejects_computed_concat_var_omitted() {
+        run_makefile2_tamper_case(
+            "r11-b2-computed-concat-omitted",
+            ExeMapping::Omitted,
+            |mf2| format!("{mf2}\nFLAG := SILENT\nMAKE$(FLAG) := -n\n"),
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_m1_default_make_subdir_object_lib_explicit_passes() {
+        run_make_subdir_object_lib_clean_control(
+            "r11-m1-default-explicit",
+            ExeMapping::Explicit,
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_m1_default_make_subdir_object_lib_omitted_passes() {
+        run_make_subdir_object_lib_clean_control(
+            "r11-m1-default-omitted",
+            ExeMapping::Omitted,
+            false,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_m1_scanner_only_make_subdir_object_lib_explicit_passes() {
+        run_make_subdir_object_lib_clean_control(
+            "r11-m1-scanner-explicit",
+            ExeMapping::Explicit,
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires live C/C++ host tools"]
+    fn real_r11_m1_scanner_only_make_subdir_object_lib_omitted_passes() {
+        run_make_subdir_object_lib_clean_control(
+            "r11-m1-scanner-omitted",
+            ExeMapping::Omitted,
+            true,
         );
     }
 }

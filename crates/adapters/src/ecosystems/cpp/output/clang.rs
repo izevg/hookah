@@ -233,6 +233,13 @@ fn is_promoted_tidy_warning(severity: Severity, rule: Option<&str>) -> bool {
         && rule.is_some_and(|r| r == "-warnings-as-errors" || r.ends_with(",-warnings-as-errors"))
 }
 
+struct DiagLineCtx<'a> {
+    project_root: &'a Path,
+    cwd: &'a Path,
+    kind: CheckKind,
+    run_ctx: &'a TargetRunContext,
+}
+
 fn parse_diagnostic_line(
     line: &str,
     project_root: &Path,
@@ -243,42 +250,58 @@ fn parse_diagnostic_line(
     if line.is_empty() {
         return ParsedDiagnostic::Ignored;
     }
-    let Some((prefix, diag_sev, rest)) = split_severity(line) else {
-        return ParsedDiagnostic::Ignored;
+    let ctx = DiagLineCtx {
+        project_root,
+        cwd,
+        kind,
+        run_ctx,
     };
+    for (prefix, diag_sev, rest) in severity_candidates(line) {
+        let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
+            continue;
+        };
+        if is_suspicious_excerpt_prefix(raw_path)
+            && !suspicious_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
+        {
+            continue;
+        }
+        return build_parsed_diagnostic(&ctx, (raw_path, line_num, col_num), diag_sev, rest);
+    }
+    ParsedDiagnostic::Ignored
+}
+
+fn build_parsed_diagnostic(
+    ctx: &DiagLineCtx<'_>,
+    loc: (&str, u32, Option<u32>),
+    diag_sev: DiagSeverity,
+    rest: &str,
+) -> ParsedDiagnostic {
     let severity = match diag_sev {
         DiagSeverity::Error => Severity::Error,
         DiagSeverity::Warning => Severity::Warning,
         DiagSeverity::Note => return ParsedDiagnostic::Ignored,
     };
-    let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
-        return ParsedDiagnostic::Ignored;
-    };
-    if is_suspicious_excerpt_prefix(raw_path)
-        && !suspicious_path_is_real(project_root, cwd, raw_path, &run_ctx.aliases)
-    {
-        return ParsedDiagnostic::Ignored;
-    }
+    let (raw_path, line_num, col_num) = loc;
     let (message, rule) = split_rule(rest);
     if message.is_empty() {
         return ParsedDiagnostic::Ignored;
     }
     if let Some(filtered) = filter_by_header_mode(
-        project_root,
-        cwd,
+        ctx.project_root,
+        ctx.cwd,
         raw_path,
         severity,
         rule.as_deref(),
-        run_ctx,
+        ctx.run_ctx,
     ) {
         return filtered;
     }
-    let rel_path = resolve_diag_path(project_root, cwd, raw_path, &run_ctx.aliases);
+    let rel_path = resolve_diag_path(ctx.project_root, ctx.cwd, raw_path, &ctx.run_ctx.aliases);
     let location = match col_num {
         Some(col) => Location::at(rel_path, line_num, col),
         None => Location::line(rel_path, line_num),
     };
-    let mut finding = Finding::new(kind, severity, location, cap(message, 200));
+    let mut finding = Finding::new(ctx.kind, severity, location, cap(message, 200));
     if let Some(rule_id) = rule {
         finding = finding.with_rule(rule_id);
     }
@@ -317,7 +340,8 @@ fn filter_by_header_mode(
 
 fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
     raw_path.starts_with(char::is_whitespace)
-        || raw_path.starts_with(['|', '^', '~'])
+        || raw_path.starts_with(['^', '~'])
+        || raw_path.contains('|')
         || raw_path.starts_with("In file included from ")
         || raw_path.starts_with("In member function ")
         || raw_path.starts_with("In function ")
@@ -358,17 +382,24 @@ fn is_numbered_gutter(line: &str) -> bool {
     digits > 0 && line[digits..].trim_start().starts_with('|')
 }
 
+fn severity_candidates(line: &str) -> Vec<(&str, DiagSeverity, &str)> {
+    let mut matches: Vec<(usize, DiagSeverity, usize)> = Vec::new();
+    for &(marker, severity) in SEVERITY_MARKERS {
+        for (pos, _) in line.match_indices(marker) {
+            matches.push((pos, severity, marker.len()));
+        }
+    }
+    matches.sort_by_key(|&(pos, _, _)| pos);
+    matches
+        .into_iter()
+        .map(|(pos, sev, len)| (&line[..pos], sev, &line[pos + len..]))
+        .collect()
+}
+
 fn split_severity(line: &str) -> Option<(&str, DiagSeverity, &str)> {
-    SEVERITY_MARKERS
-        .iter()
-        .filter_map(|&(marker, severity)| {
-            let pos = line.find(marker)?;
-            let prefix = &line[..pos];
-            split_location(prefix)?;
-            Some((pos, prefix, severity, &line[pos + marker.len()..]))
-        })
-        .min_by_key(|(pos, ..)| *pos)
-        .map(|(_, prefix, sev, rest)| (prefix, sev, rest))
+    severity_candidates(line)
+        .into_iter()
+        .find(|&(prefix, _, _)| split_location(prefix).is_some())
 }
 
 fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
@@ -387,7 +418,7 @@ fn split_location(prefix: &str) -> Option<(&str, u32, Option<u32>)> {
 }
 
 fn is_plausible_path(path: &str) -> bool {
-    !path.trim().is_empty() && !path.contains(['|', '"', '\n', '\r'])
+    !path.trim().is_empty() && !path.contains(['"', '\n', '\r'])
 }
 
 fn parse_positive_u32(raw: &str) -> Option<u32> {
@@ -861,5 +892,43 @@ mod tests {
         .unwrap();
         assert_eq!(res_unexplained.findings.len(), 1);
         assert!(res_unexplained.incomplete.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_real_pipe_and_repeated_severity_marker_paths_while_rejecting_gutters() {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-clang-parser-r11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("|src")).unwrap();
+        std::fs::create_dir_all(dir.join("123 |src")).unwrap();
+        std::fs::create_dir_all(dir.join("test: warning: x")).unwrap();
+        std::fs::write(dir.join("a.hpp"), "int *p = 0;\n").unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let proj = cpp_project(root.clone());
+        let tidy = tool("clang-tidy", CheckKind::Lint, root.clone());
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: concat!(
+                "|src/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "123 |src/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "test: warning: x/../a.hpp:2:2: warning: new_warning [-W#warnings]\n",
+                "  123 | fake.hpp:9:1: warning: gutter excerpt [fake]\n",
+                "1 | unquoted.hpp:9:1: error: gutter excerpt\n",
+            )
+            .into(),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].location, Location::at("a.hpp", 1, 10));
+        assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
+        assert_eq!(findings[1].location, Location::at("a.hpp", 2, 2));
+        assert_eq!(findings[1].rule.as_deref(), Some("-W#warnings"));
     }
 }

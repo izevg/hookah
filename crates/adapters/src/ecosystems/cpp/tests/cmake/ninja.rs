@@ -1,5 +1,5 @@
 //! Ninja and Ninja Multi-Config build-graph validation, dependency queries, and post-build
-//! freshness checking with compiler dependency verification for suspect older objects.
+//! freshness checking with compiler dependency verification for older compiled objects.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -15,7 +15,7 @@ use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key
 use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
-use super::probe::{ObjectDepProbeCache, has_same_basename_raw};
+use super::probe::{ObjectDepProbeCache, ProbeCommand};
 use super::{
     FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, has_drive_prefix,
     is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
@@ -717,7 +717,7 @@ fn verify_ninja_input_freshness(
             verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
         }
     }
-    verify_suspect_older_ninja_objects(
+    verify_older_ninja_objects(
         req,
         snap,
         graph,
@@ -730,7 +730,7 @@ fn verify_ninja_input_freshness(
     Ok(())
 }
 
-fn verify_suspect_older_ninja_objects(
+fn verify_older_ninja_objects(
     req: &FreshnessCheck<'_>,
     snap: &mut NinjaSnapshot,
     graph: &NinjaFreshnessGraph<'_>,
@@ -757,26 +757,24 @@ fn verify_suspect_older_ninja_objects(
         }
         let primary_out = snap.edges[ei].outputs[0].clone();
         let primary_key = ninja_node_key(&primary_out);
-        let suspect = if !has_depfile {
-            true
-        } else {
-            let Some(record) = snap.deps.as_ref().and_then(|map| map.get(&primary_key)) else {
-                return Err(PortError::new(format!(
-                    "Ninja dependency record for {primary_out} (ctest {name:?}) is missing after build; cannot prove freshness"
-                )));
-            };
-            has_same_basename_raw(&record.raw_deps, input)
-        };
-        if !suspect {
-            continue;
+        if has_depfile
+            && !snap
+                .deps
+                .as_ref()
+                .is_some_and(|map| map.contains_key(&primary_key))
+        {
+            return Err(PortError::new(format!(
+                "Ninja dependency record for {primary_out} (ctest {name:?}) is missing after build; cannot prove freshness"
+            )));
         }
         probe_cache.verify_object_excludes_input(artifact_path, input, input_key, name, || {
             let compdb = snap.ensure_compdb(req.abs_build)?;
-            compdb.get(&primary_key).cloned().ok_or_else(|| {
+            let (cwd, command) = compdb.get(&primary_key).cloned().ok_or_else(|| {
                 PortError::new(format!(
                     "ninja -t compdb did not report a compile command for {primary_out}"
                 ))
-            })
+            })?;
+            Ok(ProbeCommand::Raw { cwd, command })
         })?;
     }
     Ok(())

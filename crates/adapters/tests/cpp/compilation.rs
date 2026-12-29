@@ -72,9 +72,7 @@ fn ambiguous_root_and_build_databases_skip_specialization_and_baseline() {
 
 #[test]
 fn clang_tidy_specializes_header_via_explicit_mapping_with_escaped_header_filter() {
-    let Some(clangxx) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
 
     let tree = Tree::new("tidy-header");
@@ -286,29 +284,20 @@ fn clang_format_specializes_header_directly_and_skips_ignored_paths() {
 }
 
 fn find_real_llvm_bin(tool: &str) -> Option<std::path::PathBuf> {
-    let candidates = [
-        std::path::PathBuf::from(format!("/opt/homebrew/opt/llvm/bin/{tool}")),
-        std::path::PathBuf::from(format!("/usr/local/opt/llvm/bin/{tool}")),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        let exe = if cfg!(windows) {
-            format!("{tool}.exe")
-        } else {
-            tool.to_owned()
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let full = dir.join(&exe);
-            if full.is_file() {
-                return Some(full);
-            }
-        }
-    }
-    None
+    let path_var = std::env::var_os("PATH")?;
+    let exe = if cfg!(windows) {
+        format!("{tool}.exe")
+    } else {
+        tool.to_owned()
+    };
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(&exe))
+        .find(|full| full.is_file())
+}
+
+fn require_llvm_bin(tool: &str) -> std::path::PathBuf {
+    find_real_llvm_bin(tool)
+        .unwrap_or_else(|| panic!("requires live C/C++ host tool {tool} on PATH"))
 }
 
 fn llvm_host_path(bin: &std::path::Path) -> hookah_adapters::config::env::Host {
@@ -326,13 +315,10 @@ fn llvm_host_path(bin: &std::path::Path) -> hookah_adapters::config::env::Host {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_tidy_rejects_mismatched_input_handles_relative_dir_and_out_of_source_diags() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -452,13 +438,10 @@ fn real_clang_tidy_rejects_mismatched_input_handles_relative_dir_and_out_of_sour
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_tidy_relative_header_filter_stays_consistent_across_baseline_edit_and_stop() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -579,10 +562,9 @@ fn real_clang_tidy_relative_header_filter_stays_consistent_across_baseline_edit_
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_matches_installed_clang_format_on_counterexamples() {
-    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
-        return;
-    };
+    let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
 
     // Counterexample 1: root has `src/*.cpp`, nested `src/.clang-format-ignore` has `other.cpp`.
@@ -634,10 +616,9 @@ fn real_clang_format_ignore_matches_installed_clang_format_on_counterexamples() 
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_relative_clang_driver_resolves_against_row_directory_regardless_of_launch_cwd() {
-    let Some(real_clangxx) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let real_clangxx = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -710,10 +691,9 @@ fn real_relative_clang_driver_resolves_against_row_directory_regardless_of_launc
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_rejects_inactive_if0_raw_string_and_stale_intermediate_depfile_header_coverage() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::process::Command;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -870,10 +850,9 @@ fn real_clang_rejects_inactive_if0_raw_string_and_stale_intermediate_depfile_hea
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_rejects_working_directory_flag_two_file_control() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -954,10 +933,9 @@ fn real_tidy_rejects_working_directory_flag_two_file_control() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_dep_probe_honors_project_env_and_bounded_timeout() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::config::env::ProjectEnvRunner;
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
@@ -1072,13 +1050,10 @@ fn real_clang_dep_probe_honors_project_env_and_bounded_timeout() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_tidy_ffunction_sections_and_unknown_flag_ifndef_clang_uncovered() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1146,13 +1121,10 @@ fn real_clang_tidy_ffunction_sections_and_unknown_flag_ifndef_clang_uncovered() 
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_absolute_tu_reports_relative_include_header_warning() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1212,13 +1184,10 @@ fn real_tidy_absolute_tu_reports_relative_include_header_warning() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_yaml_comment_header_filter_preserves_baseline_parity() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1311,13 +1280,10 @@ fn real_tidy_yaml_comment_header_filter_preserves_baseline_parity() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_symlink_alias_attributes_warning_to_changed_file() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -1403,13 +1369,10 @@ fn real_tidy_symlink_alias_attributes_warning_to_changed_file() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_source_containing_compdb_error_string_reports_genuine_warning() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1467,10 +1430,9 @@ fn real_tidy_source_containing_compdb_error_string_reports_genuine_warning() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn partial_baseline_with_relative_directory_rows_leaks_zero_tidy_db_dirs() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1535,10 +1497,9 @@ fn partial_baseline_with_relative_directory_rows_leaks_zero_tidy_db_dirs() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_matches_native_brackets_and_dotslash() {
-    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
-        return;
-    };
+    let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -1603,10 +1564,9 @@ fn real_clang_format_ignore_matches_native_brackets_and_dotslash() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_external_depfile_from_different_env_never_overrides_project_env_probe() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::process::Command;
 
     use hookah_adapters::config::env::ProjectEnvRunner;
@@ -1701,10 +1661,9 @@ fn real_clang_external_depfile_from_different_env_never_overrides_project_env_pr
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_timed_out_candidate_marks_ambiguous_header_uncovered() {
-    let Some(real_clangxx) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let real_clangxx = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
 
     let tree = Tree::new("r4-m3-timeout-ambig");
@@ -1775,13 +1734,10 @@ fn real_clang_timed_out_candidate_marks_ambiguous_header_uncovered() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_and_tidy_share_dep_probe_cache_across_tools_and_baseline() {
-    let Some(real_clangxx) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let real_clangxx = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1881,16 +1837,11 @@ fn real_clang_and_tidy_share_dep_probe_cache_across_tools_and_baseline() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_fallback_rejects_c17_if_true_and_cpp23_elifdef() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clang_bin) = find_real_llvm_bin("clang") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clang_bin = require_llvm_bin("clang");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -1983,13 +1934,10 @@ fn real_clang_fallback_rejects_c17_if_true_and_cpp23_elifdef() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_captures_transitive_dot_segment_and_symlink_header_findings() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -2092,13 +2040,10 @@ fn real_tidy_captures_transitive_dot_segment_and_symlink_header_findings() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_valid_yaml_forms_preserve_baseline_parity() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -2202,10 +2147,9 @@ fn real_tidy_valid_yaml_forms_preserve_baseline_parity() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_matches_native_caret_and_leading_slash_patterns() {
-    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
-        return;
-    };
+    let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -2254,13 +2198,10 @@ fn real_clang_format_ignore_matches_native_caret_and_leading_slash_patterns() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_empty_filter_keeps_compiler_errors_and_handles_warnings_as_errors() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -2445,16 +2386,11 @@ fn real_tidy_empty_filter_keeps_compiler_errors_and_handles_warnings_as_errors()
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_rejects_untrusted_depfile_and_unsupported_flag_conditionals() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clang_bin) = find_real_llvm_bin("clang") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clang_bin = require_llvm_bin("clang");
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::process::Command;
 
     use hookah_adapters::config::env::Host;
@@ -2674,10 +2610,9 @@ fn real_clang_rejects_untrusted_depfile_and_unsupported_flag_conditionals() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_conflicting_candidate_rows_mark_header_uncovered() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -2758,13 +2693,10 @@ fn real_clang_conflicting_candidate_rows_mark_header_uncovered() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_probe_deadline_isolated_across_edits_and_short_circuits_slow_tus() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -2930,13 +2862,10 @@ fn real_clang_probe_deadline_isolated_across_edits_and_short_circuits_slow_tus()
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_custom_header_filter_preserves_relative_include_spellings() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3012,13 +2941,10 @@ fn real_tidy_custom_header_filter_preserves_relative_include_spellings() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_inherited_config_above_project_root_preserves_baseline_parity() {
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let tidy_bin = require_llvm_bin("clang-tidy");
+    let clangxx_bin = require_llvm_bin("clang++");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -3116,10 +3042,9 @@ fn real_tidy_inherited_config_above_project_root_preserves_baseline_parity() {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_preserves_literal_absolute_patterns() {
-    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
-        return;
-    };
+    let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3194,10 +3119,9 @@ fn real_clang_format_ignore_preserves_literal_absolute_patterns() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_syntax_check_matches_probe_input_spelling_on_symlink_view() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3264,13 +3188,10 @@ fn real_clang_syntax_check_matches_probe_input_spelling_on_symlink_view() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_include_trace_rejects_failed_probe_has_include_and_make_quoting_collisions() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3442,13 +3363,10 @@ fn real_clang_include_trace_rejects_failed_probe_has_include_and_make_quoting_co
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_tidy_probe_honors_effective_extra_args_and_extra_args_before() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -3563,10 +3481,9 @@ fn real_clang_tidy_probe_honors_effective_extra_args_and_extra_args_before() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_conflicting_alias_rows_order_independent() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3651,10 +3568,9 @@ fn real_clang_conflicting_alias_rows_order_independent() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_header_probe_resolves_parent_segments_through_symlinks_first() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -3735,13 +3651,10 @@ fn real_clang_header_probe_resolves_parent_segments_through_symlinks_first() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_probe_timeout_does_not_poison_subsequent_edit_in_same_process() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -3849,13 +3762,10 @@ names = ["One"]
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_tidy_baseline_discovery_budget_and_timeout_uncovered_kind() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -3987,10 +3897,9 @@ fn real_clang_tidy_baseline_discovery_budget_and_timeout_uncovered_kind() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_preserves_posix_literal_backslashes() {
-    let Some(fmt_bin) = find_real_llvm_bin("clang-format") else {
-        return;
-    };
+    let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4055,13 +3964,10 @@ fn real_clang_format_ignore_preserves_posix_literal_backslashes() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_resolves_row_directory_ending_in_symlink_parent() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4186,10 +4092,9 @@ fn real_clang_resolves_row_directory_ending_in_symlink_parent() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_retains_duplicate_command_spellings_before_later_conflict() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4295,13 +4200,10 @@ fn real_clang_retains_duplicate_command_spellings_before_later_conflict() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_rejects_imacros_coverage_while_preserving_include() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -4397,13 +4299,10 @@ fn real_clang_rejects_imacros_coverage_while_preserving_include() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_rejects_synthetic_gnu_linemarkers_impersonating_header() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -4496,13 +4395,10 @@ fn real_clang_rejects_synthetic_gnu_linemarkers_impersonating_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_preserves_trailing_extra_args_x_language_order() {
-    let Some(clang_bin) = find_real_llvm_bin("clang") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clang_bin = require_llvm_bin("clang");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
     use hookah_adapters::process::ProcessRunner;
@@ -4598,10 +4494,9 @@ fn real_tidy_preserves_trailing_extra_args_x_language_order() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_incomplete_stderr_capture_makes_probe_inconclusive() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4700,13 +4595,10 @@ fn real_clang_incomplete_stderr_capture_makes_probe_inconclusive() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_nonzero_probe_never_certifies_clean_pass_but_surfaces_errors() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4825,13 +4717,10 @@ fn real_clang_nonzero_probe_never_certifies_clean_pass_but_surfaces_errors() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_dump_config_respects_edit_and_baseline_discovery_budgets() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -5046,13 +4935,10 @@ fn real_tidy_dump_config_respects_edit_and_baseline_discovery_budgets() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_and_clang_unify_request_local_failure_cache_across_tools_and_reset_between_edits() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -5246,13 +5132,10 @@ fn real_tidy_and_clang_unify_request_local_failure_cache_across_tools_and_reset_
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_cpp_baseline_incomplete_discovery_with_slop_off_records_incomplete_reason() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -5351,13 +5234,10 @@ fn real_cpp_baseline_incomplete_discovery_with_slop_off_records_incomplete_reaso
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_and_tidy_preserve_trailing_space_in_compdb_directory() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
@@ -5430,13 +5310,10 @@ fn real_clang_and_tidy_preserve_trailing_space_in_compdb_directory() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_and_tidy_retain_unresolvable_compdb_rows_as_inconclusive_competitors() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
@@ -5520,13 +5397,10 @@ fn real_clang_and_tidy_retain_unresolvable_compdb_rows_as_inconclusive_competito
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_detects_conflicting_tidy_configs_across_aliased_rows_in_both_orders() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::symlink;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -5684,13 +5558,10 @@ fn real_tidy_detects_conflicting_tidy_configs_across_aliased_rows_in_both_orders
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_and_tidy_reject_has_include_paired_with_synthetic_linemarker() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
     use hookah_adapters::fs::FsLocator;
@@ -5828,13 +5699,10 @@ fn real_clang_and_tidy_reject_has_include_paired_with_synthetic_linemarker() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_clang_and_tidy_preserve_unicode_whitespace_and_reject_truncated_depfile() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -6018,13 +5886,10 @@ fn real_clang_and_tidy_preserve_unicode_whitespace_and_reject_truncated_depfile(
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_incomplete_final_stdout_fails_closed_in_edit_stop_and_baseline() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -6146,13 +6011,10 @@ fn real_tidy_incomplete_final_stdout_fails_closed_in_edit_stop_and_baseline() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_baseline_filtering_preserves_uncertified_probe_incomplete_in_edit_and_stop() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
 
     use hookah_adapters::config::env::Host;
@@ -6290,13 +6152,10 @@ fn real_baseline_filtering_preserves_uncertified_probe_incomplete_in_edit_and_st
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_tidy_and_clang_share_one_lazy_edit_budget_across_distinct_arguments() {
-    let Some(clangxx_bin) = find_real_llvm_bin("clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = find_real_llvm_bin("clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_bin("clang++");
+    let tidy_bin = require_llvm_bin("clang-tidy");
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
 
@@ -6427,18 +6286,9 @@ fn real_tidy_and_clang_share_one_lazy_edit_budget_across_distinct_arguments() {
 }
 
 #[cfg(unix)]
-fn require_llvm_tool(test_name: &str, tool: &str) -> Option<std::path::PathBuf> {
-    if let Some(bin) = find_real_llvm_bin(tool) {
-        return Some(bin);
-    }
-    let require_tools =
-        std::env::var_os("HOOKAH_REQUIRE_CPP_TOOLS").is_some() || std::env::var_os("CI").is_none();
-    assert!(
-        !require_tools,
-        "{test_name}: required LLVM tool missing ({tool}); install LLVM or set CI=true"
-    );
-    eprintln!("SKIPPED {test_name}: missing LLVM tool {tool}");
-    None
+fn require_llvm_tool(test_name: &str, tool: &str) -> std::path::PathBuf {
+    find_real_llvm_bin(tool)
+        .unwrap_or_else(|| panic!("{test_name}: requires live C/C++ host tool {tool} on PATH"))
 }
 
 struct StrictSemanticHarness {
@@ -6542,9 +6392,7 @@ fn assert_skipped_kinds(
 }
 
 fn run_r9_m2_unresolved_same_name_case(label: &str, reverse: bool) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
     let fx = StrictSemanticHarness::new(label, clangxx_bin.clone(), vec![CheckKind::Typecheck]);
     let hdr = fx
         .tree
@@ -6586,23 +6434,21 @@ fn run_r9_m2_unresolved_same_name_case(label: &str, reverse: bool) {
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m2_unresolved_relative_competitor_good_first_skips() {
     run_r9_m2_unresolved_same_name_case("r9-m2-good-first", false);
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m2_unresolved_relative_competitor_unresolved_first_skips() {
     run_r9_m2_unresolved_same_name_case("r9-m2-unresolved-first", true);
 }
 
 #[cfg(unix)]
 fn run_r9_m3_relative_compdb_alias_case(label: &str, two_aliases: bool) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
+    let tidy_bin = require_llvm_tool(label, "clang-tidy");
     use hookah_domain::verdict::Verdict;
     use std::os::unix::fs::symlink;
 
@@ -6665,24 +6511,22 @@ fn run_r9_m3_relative_compdb_alias_case(label: &str, two_aliases: bool) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m3_relative_compdb_single_alias_preserves_lexical_path() {
     run_r9_m3_relative_compdb_alias_case("r9-m3-single-alias", false);
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m3_relative_compdb_two_aliases_preserves_lexical_path() {
     run_r9_m3_relative_compdb_alias_case("r9-m3-two-aliases", true);
 }
 
 #[cfg(unix)]
 fn run_spoofed_include_never_certifies_case(label: &str, extra_flags: &[&str], source: &str) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
+    let tidy_bin = require_llvm_tool(label, "clang-tidy");
     let fx =
         StrictSemanticHarness::new(label, tidy_bin, vec![CheckKind::Lint, CheckKind::Typecheck]);
     fx.tree
@@ -6718,6 +6562,7 @@ fn run_spoofed_include_never_certifies_case(label: &str, extra_flags: &[&str], s
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m4_raw_string_never_certifies_header() {
     run_spoofed_include_never_certifies_case(
         "r9-m4-raw-string",
@@ -6736,6 +6581,7 @@ fn real_r9_m4_raw_string_never_certifies_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m4_raw_string_plus_marker_never_certifies_header() {
     run_spoofed_include_never_certifies_case(
         "r9-m4-raw-string-plus-marker",
@@ -6757,6 +6603,7 @@ fn real_r9_m4_raw_string_plus_marker_never_certifies_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m5_skipped_pragma_once_gnu_marker_never_certifies_header() {
     run_spoofed_include_never_certifies_case(
         "r9-m5-gnu-marker",
@@ -6776,6 +6623,7 @@ fn real_r9_m5_skipped_pragma_once_gnu_marker_never_certifies_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m5_skipped_pragma_once_line_directive_never_certifies_header() {
     run_spoofed_include_never_certifies_case(
         "r9-m5-line-directive",
@@ -6795,6 +6643,7 @@ fn real_r9_m5_skipped_pragma_once_line_directive_never_certifies_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m5_skipped_pragma_once_warning_suppressed_never_certifies_header() {
     run_spoofed_include_never_certifies_case(
         "r9-m5-warning-suppressed",
@@ -6815,13 +6664,10 @@ fn real_r9_m5_skipped_pragma_once_warning_suppressed_never_certifies_header() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_octal_escape_collision_never_credits_literal_digits_dir() {
-    let Some(clangxx_bin) = require_llvm_tool("r9-m6-octal", "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool("r9-m6-octal", "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r9-m6-octal", "clang++");
+    let tidy_bin = require_llvm_tool("r9-m6-octal", "clang-tidy");
     let fx = StrictSemanticHarness::new(
         "r9-m6-octal-collision",
         tidy_bin,
@@ -6865,12 +6711,8 @@ fn real_r9_m6_octal_escape_collision_never_credits_literal_digits_dir() {
 
 #[cfg(unix)]
 fn run_r9_m6_unrelated_nonascii_include_case(label: &str, dir_name: &str) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
+    let tidy_bin = require_llvm_tool(label, "clang-tidy");
     use hookah_domain::verdict::Verdict;
 
     let fx =
@@ -6918,37 +6760,38 @@ fn run_r9_m6_unrelated_nonascii_include_case(label: &str, dir_name: &str) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_unrelated_cyrillic_include_preserves_diagnostics() {
     run_r9_m6_unrelated_nonascii_include_case("r9-m6-cyrillic", "тест");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_unrelated_cjk_include_preserves_diagnostics() {
     run_r9_m6_unrelated_nonascii_include_case("r9-m6-cjk", "中文");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_unrelated_nbsp_include_preserves_diagnostics() {
     run_r9_m6_unrelated_nonascii_include_case("r9-m6-nbsp", "u\u{00A0}d");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_unrelated_em_space_include_preserves_diagnostics() {
     run_r9_m6_unrelated_nonascii_include_case("r9-m6-em-space", "u\u{2003}d");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m6_unique_nonascii_header_and_exact_two_tu_ambiguity() {
-    let Some(clangxx_bin) = require_llvm_tool("r9-m6-unique", "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool("r9-m6-unique", "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r9-m6-unique", "clang++");
+    let tidy_bin = require_llvm_tool("r9-m6-unique", "clang-tidy");
     use hookah_domain::verdict::{CheckStatus, Verdict};
 
     let fx = StrictSemanticHarness::new(
@@ -7023,13 +6866,10 @@ fn real_r9_m6_unique_nonascii_header_and_exact_two_tu_ambiguity() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m7_unmatched_trace_with_missing_depfile_key_skips() {
-    let Some(clangxx_bin) = require_llvm_tool("r9-m7", "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool("r9-m7", "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r9-m7", "clang++");
+    let tidy_bin = require_llvm_tool("r9-m7", "clang-tidy");
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let fx = StrictSemanticHarness::new(
@@ -7117,12 +6957,8 @@ fn real_r9_m7_unmatched_trace_with_missing_depfile_key_skips() {
 
 #[cfg(unix)]
 fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool(label, "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
+    let tidy_bin = require_llvm_tool(label, "clang-tidy");
     use hookah_domain::verdict::Verdict;
 
     let fx =
@@ -7181,19 +7017,17 @@ fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m8_leading_whitespace_relative_path_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r9-m8-leading-space", " src");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
-    let Some(clangxx_bin) = require_llvm_tool("r9-m10", "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool("r9-m10", "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r9-m10", "clang++");
+    let tidy_bin = require_llvm_tool("r9-m10", "clang-tidy");
     use hookah_adapters::config::env::Host;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Instant;
@@ -7308,9 +7142,7 @@ fn real_r9_m10_shared_edit_budget_bounds_post_exit_pipe_collection() {
 
 #[cfg(unix)]
 fn run_r10_m2_diff_basename_alias_case(label: &str, reverse: bool) {
-    let Some(clangxx_bin) = require_llvm_tool(label, "clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool(label, "clang++");
     use std::os::unix::fs::symlink;
 
     let fx = StrictSemanticHarness::new(label, clangxx_bin.clone(), vec![CheckKind::Typecheck]);
@@ -7359,22 +7191,23 @@ fn run_r10_m2_diff_basename_alias_case(label: &str, reverse: bool) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m2_unresolved_diff_basename_alias_good_first_skips() {
     run_r10_m2_diff_basename_alias_case("r10-m2-good-first", false);
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m2_unresolved_diff_basename_alias_unresolved_first_skips() {
     run_r10_m2_diff_basename_alias_case("r10-m2-unresolved-first", true);
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m2_restoring_alias_dir_conflicts_and_sole_alias_exposes_error() {
-    let Some(clangxx_bin) = require_llvm_tool("r10-m2-restore", "clang++") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r10-m2-restore", "clang++");
     use hookah_domain::verdict::Verdict;
     use std::os::unix::fs::symlink;
 
@@ -7425,6 +7258,7 @@ fn real_r10_m2_restoring_alias_dir_conflicts_and_sole_alias_exposes_error() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m3_suppressed_angle_skip_line_reset_skips() {
     run_spoofed_include_never_certifies_case(
         "r10-m3-line-reset",
@@ -7445,6 +7279,7 @@ fn real_r10_m3_suppressed_angle_skip_line_reset_skips() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m3_suppressed_angle_skip_gnu_reset_skips() {
     run_spoofed_include_never_certifies_case(
         "r10-m3-gnu-reset",
@@ -7465,13 +7300,10 @@ fn real_r10_m3_suppressed_angle_skip_gnu_reset_skips() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m3_genuine_quoted_root_include_exposes_error() {
-    let Some(clangxx_bin) = require_llvm_tool("r10-m3-real", "clang++") else {
-        return;
-    };
-    let Some(tidy_bin) = require_llvm_tool("r10-m3-real", "clang-tidy") else {
-        return;
-    };
+    let clangxx_bin = require_llvm_tool("r10-m3-real", "clang++");
+    let tidy_bin = require_llvm_tool("r10-m3-real", "clang-tidy");
     use hookah_domain::verdict::Verdict;
 
     let fx = StrictSemanticHarness::new(
@@ -7516,27 +7348,52 @@ fn real_r10_m3_genuine_quoted_root_include_exposes_error() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m4_tilde_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r10-m4-tilde", "~src");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m4_caret_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r10-m4-caret", "^src");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m4_in_function_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r10-m4-in-fn", "In function src");
 }
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn real_r10_m4_in_file_included_from_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case(
         "r10-m4-in-file-inc",
         "In file included from src",
     );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r11_m2_pipe_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r11-m2-pipe", "|src");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r11_m2_numbered_pipe_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r11-m2-numbered-pipe", "123 |src");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r11_m3_repeated_severity_marker_dir_preserves_clang_and_tidy_warnings() {
+    run_relative_dir_diagnostic_preservation_case("r11-m3-severity-dir", "test: warning: x");
 }

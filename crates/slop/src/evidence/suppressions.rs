@@ -464,7 +464,7 @@ fn cpp_comment_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {
     let mut sites = Vec::<SuppressionSite>::new();
     let mut nolint_begins = Vec::<usize>::new();
     let last_line = lexed.code_lines.last().copied().unwrap_or(0);
-    for comment in lexed.comments.iter().filter(|comment| !comment.doc) {
+    for comment in &lexed.comments {
         let next = SuppressionScope::Line(comment.end_line.saturating_add(1));
         for found in cpp_comment_nolints(comment) {
             match found.kind {

@@ -4,14 +4,15 @@ use std::borrow::Cow;
 
 use super::super::{Language, Scanner, TokenClass, symbol_class, word_class};
 use super::{
-    comment, cpp_symbol, line_splice_len, line_splice_len_bytes, literals, scan_spliced_word,
+    comment, line_splice_len, line_splice_len_bytes, literals, scan_cpp_symbol, scan_spliced_word,
 };
 
-/// Scans one preprocessor directive beginning at `#`, continuing across `\` + newline splices
-/// until an unescaped newline or EOF.
-pub(super) fn scan_directive(scanner: &mut Scanner<'_>) {
+/// Scans one preprocessor directive beginning at `#` or its `%:` digraph (including spliced
+/// `%\<newline>:`), continuing across `\` + newline splices until an unescaped newline or EOF.
+pub(super) fn scan_directive(scanner: &mut Scanner<'_>, intro_len: usize) {
     let start_tok = scanner.lexed.tokens.len();
-    scanner.token_with_logical(1, symbol_class("#"), None, true);
+    let logical = (intro_len > 1).then(|| "#".to_owned());
+    scanner.token_with_logical(intro_len, symbol_class("#"), logical, true);
     let mut expect_directive_name = true;
     let mut expect_header_name = false;
 
@@ -77,8 +78,13 @@ fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> boo
         scanner.token_with_logical(physical_len, class, owned, true);
         return is_inc;
     }
-    let text = cpp_symbol(input);
-    scanner.token_with_logical(text.len(), symbol_class(text), None, true);
+    let (physical_len, logical) = scan_cpp_symbol(input);
+    let class = symbol_class(&logical);
+    let owned = match logical {
+        Cow::Owned(s) => Some(s),
+        Cow::Borrowed(_) => None,
+    };
+    scanner.token_with_logical(physical_len, class, owned, true);
     false
 }
 

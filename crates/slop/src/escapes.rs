@@ -16,7 +16,7 @@ pub(super) fn findings(
     for comment in lexed
         .comments
         .iter()
-        .filter(|comment| !comment.doc || language == Language::Php)
+        .filter(|comment| !comment.doc || matches!(language, Language::Php | Language::Cpp))
     {
         if language == Language::Cpp {
             for found in cpp_comment_nolints(comment) {

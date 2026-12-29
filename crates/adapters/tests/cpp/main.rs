@@ -1830,6 +1830,7 @@ fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_m
 }
 
 #[test]
+#[ignore = "requires live C/C++ host tools"]
 fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() {
     use std::cell::RefCell;
 
@@ -1839,15 +1840,8 @@ fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() 
     use hookah_adapters::slop::ConfiguredSlopAnalyzer;
     use hookah_domain::light::CheckPolicy;
 
-    let Some(clangxx) = [
-        "/opt/homebrew/opt/llvm/bin/clang++",
-        "/usr/local/opt/llvm/bin/clang++",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-    .or_else(|| {
-        std::env::var_os("PATH").and_then(|pv| {
+    let clangxx = std::env::var_os("PATH")
+        .and_then(|pv| {
             std::env::split_paths(&pv)
                 .map(|d| {
                     d.join(if cfg!(windows) {
@@ -1858,9 +1852,7 @@ fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() 
                 })
                 .find(|p| p.is_file())
         })
-    }) else {
-        return;
-    };
+        .expect("requires live C/C++ host tool clang++ on PATH");
 
     struct DispatchRunner {
         polyscan_calls: RefCell<Vec<Vec<String>>>,

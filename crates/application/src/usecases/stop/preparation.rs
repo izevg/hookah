@@ -160,12 +160,17 @@ fn failure_detail(step: &Tool, out: &ProcessOutput) -> String {
 }
 
 fn first_diagnostic_line(output: &ProcessOutput) -> Option<&str> {
-    output
-        .stderr
-        .lines()
-        .chain(output.stdout.lines())
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let lines = || {
+        output
+            .stderr
+            .lines()
+            .chain(output.stdout.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    lines()
+        .find(|line| line.contains("fatal error:") || line.contains("error:"))
+        .or_else(|| lines().next())
 }
 
 #[cfg(test)]
@@ -519,6 +524,37 @@ mod tests {
         assert_eq!(
             run.checks[0].reason.as_deref(),
             Some("cmake-build failed with exit code 127")
+        );
+    }
+
+    #[test]
+    fn build_failure_prefers_compiler_error_line_over_ninja_progress() {
+        let mut w = cpp_world();
+        let build = literal_tool("cmake-build", "cmake", "--build");
+        w.test_preparations.insert(
+            "ctest".into(),
+            Ok(TestPreparation::Ordered {
+                builds: vec![build],
+                inspect: vec![],
+            }),
+        );
+        w.run_outputs.insert(
+            "cmake".into(),
+            ProcessOutput {
+                exit_code: Some(1),
+                stdout: "[1/3] Building CXX object math.cpp.o\nsrc/math.cpp:5:37: error: expected ';'"
+                    .into(),
+                stderr: String::new(),
+                timed_out: false,
+            },
+        );
+
+        let run = CheckSession::new(w.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
+
+        assert_eq!(
+            run.checks[0].reason.as_deref(),
+            Some("cmake-build: src/math.cpp:5:37: error: expected ';'")
         );
     }
 

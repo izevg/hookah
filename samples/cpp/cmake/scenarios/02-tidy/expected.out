@@ -2,4 +2,4 @@ exit: 2
 --- stdout
 --- stderr
 hookah: 1 problem. Fix before continuing.
-src/math.cpp:6:12: use nullptr [modernize-use-nullptr]
+src/math.cpp:6:12: warning: use nullptr [modernize-use-nullptr]

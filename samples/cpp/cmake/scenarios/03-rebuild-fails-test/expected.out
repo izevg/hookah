@@ -2,4 +2,4 @@ exit: 2
 --- stdout
 --- stderr
 hookah: 1 problem. Fix before finishing.
-tests/math_test.cpp: test Math.Add failed
+tests/math_test.cpp: expected add(2, 3) == 5 [ctest/Math.Add]

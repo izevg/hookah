@@ -2,4 +2,4 @@ exit: 2
 --- stdout
 --- stderr
 hookah: 1 problem. Fix before continuing.
-src/calc.c:3:28: use of undeclared identifier 'missing_value'
+src/calc.c:3:28: [typecheck] use of undeclared identifier 'missing_value'

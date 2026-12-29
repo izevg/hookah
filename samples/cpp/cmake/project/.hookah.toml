@@ -1,6 +1,5 @@
 [cpp]
 build_dir = "build"
-lint = "clang-tidy"
 tests = "ctest"
 
 [[cpp.test]]

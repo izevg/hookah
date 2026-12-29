@@ -43,8 +43,11 @@ fn unsupported_operation(name: &[Token<'_>], language: Language) -> bool {
 
 pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<PlaceholderSite> {
     let mut sites = Vec::new();
-    let mut at = 0;
-    while let Some(token) = tokens.get(at) {
+    let mut skip_until = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        if at < skip_until {
+            continue;
+        }
         let group = if token.is("#") {
             let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
             is(tokens, bracket, "[").then_some(bracket)
@@ -67,9 +70,7 @@ pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Place
             {
                 sites.push(site(token, kind));
             }
-            at = end.saturating_add(1);
-        } else {
-            at += 1;
+            skip_until = end.saturating_add(1);
         }
     }
     sites

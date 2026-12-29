@@ -1188,7 +1188,7 @@ fn the_background_job_outlives_the_hook_and_finishes_the_baseline() {
     let start = f.hookah_with(&["hook", "claude"], &f.start_payload("sess-bg"), env);
     let edit = f.session_edit_payload("src/lib.rs", "sess-bg");
 
-    let settled = poll_edit_until_pass(&f, &edit, env, std::time::Duration::from_secs(300));
+    let settled = poll_edit_until_pass(&f, &edit, env, std::time::Duration::from_secs(30));
 
     assert_eq!(start.status.code(), Some(0));
     assert!(settled, "no baseline in time");

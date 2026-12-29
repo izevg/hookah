@@ -92,6 +92,90 @@ fn call_classification_requires_a_complete_argument_list() {
 }
 
 #[test]
+fn call_classification_preserves_nested_arguments_without_outer_delimiters() {
+    let source = lex("warn(format(error), label)", Language::Node);
+
+    let names = call(&source.tokens).map(|(callee, args)| {
+        (
+            callee.iter().map(|token| token.text).collect::<Vec<_>>(),
+            args.iter().map(|token| token.text).collect::<Vec<_>>(),
+        )
+    });
+
+    assert_eq!(
+        names,
+        Some((
+            vec!["warn"],
+            vec!["format", "(", "error", ")", ",", "label"]
+        ))
+    );
+}
+
+#[test]
+fn php_global_exception_is_broad_but_project_exception_is_specific() {
+    let global = lex(r"<?php (\Exception $error)", Language::Php);
+    let local = lex(r"<?php (Project\Exception $error)", Language::Php);
+
+    let (global, _) = brace_handler(&global.tokens, Language::Php);
+    let (local, _) = brace_handler(&local.tokens, Language::Php);
+
+    assert_eq!(global, HandlerBreadth::Broad);
+    assert_eq!(local, HandlerBreadth::Specific);
+}
+
+#[test]
+fn rust_macro_scan_skips_nested_tokens_then_records_the_following_placeholder() {
+    use super::{PlaceholderKind, placeholders::rust_macros};
+    use crate::structure::Delimiters;
+
+    let source = lex(
+        "fn run() { ignore!(todo!());\nunimplemented!(); }",
+        Language::Rust,
+    );
+    let pairs = Delimiters::new(&source.tokens);
+
+    let sites = rust_macros(&source.tokens, &pairs);
+
+    assert_eq!(
+        sites
+            .iter()
+            .map(|site| (site.line, site.kind))
+            .collect::<Vec<_>>(),
+        [(2, PlaceholderKind::RustUnimplemented)]
+    );
+}
+
+#[test]
+fn qualified_java_suppression_reads_rules_after_the_full_annotation_name() {
+    use super::{SuppressionBreadth, SuppressionScope, suppressions};
+
+    let source = lex(
+        "class Reader {\n@java.lang.SuppressWarnings({\"unchecked\", \"deprecation\"})\nvoid read() {}\n}",
+        Language::Java,
+    );
+
+    let report = suppressions(&source, Language::Java);
+
+    assert!(matches!(&report.sites[..], [site] if site.line == 2
+        && site.scope == SuppressionScope::Unknown
+        && site.breadth == SuppressionBreadth::Named(vec!["deprecation".into(), "unchecked".into()])));
+}
+
+#[test]
+fn line_suppression_counts_the_target_line_only() {
+    use super::suppressions;
+
+    let source = lex(
+        "read();\n// eslint-disable-next-line no-console\nconsole.log(value);\nfinish();\n",
+        Language::Node,
+    );
+
+    let report = suppressions(&source, Language::Node);
+
+    assert_eq!(report.affected_code_lines, [3]);
+}
+
+#[test]
 fn keyword_matching_respects_php_case_rules_without_treating_strings_as_code() {
     let spellings = [
         (Language::Php, "<?php RETURN"),

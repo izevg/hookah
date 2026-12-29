@@ -292,4 +292,18 @@ mod tests {
 
         assert!(kept.is_empty());
     }
+
+    #[test]
+    fn unavailable_slop_prior_preserves_reason_and_changed_lines() {
+        let filter = filter().with_slop_unavailable(ComparisonReason::Partial);
+
+        assert!(matches!(
+            filter.slop_prior(),
+            PriorEvidence::Unavailable(ComparisonReason::Partial)
+        ));
+        assert_eq!(
+            filter.lines_of(Path::new("src/new.rs")),
+            Some(&ChangedLines::All)
+        );
+    }
 }

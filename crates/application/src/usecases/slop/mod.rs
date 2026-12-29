@@ -345,11 +345,13 @@ impl Measurement {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::ports::fakes::World;
+    use crate::ports::fakes::{World, tool};
     use hookah_domain::slop::{
-        AnalysisState, CloneGroup, CloneMember, EvidenceStatus, FileSlop, FunctionMetrics,
-        SlopProfile, warning,
+        AnalysisState, BodyShape, CloneGroup, CloneMeasurement, CloneMember, EvidenceStatus,
+        FileSlop, FunctionMetrics, HandlerBreadth, HandlerSite, NativeFileEvidence, SlopProfile,
+        SourceObservations, warning,
     };
+    use hookah_domain::toolchain::{CheckKind, Toolchain};
 
     fn request() -> SlopRequest {
         SlopRequest {
@@ -365,6 +367,29 @@ mod tests {
             state: AnalysisState::Complete,
             ..FileSlop::default()
         }
+    }
+
+    fn native_review(path: &str) -> NativeEvidence {
+        NativeEvidence::from([(
+            path.into(),
+            NativeFileEvidence {
+                language: Some("rust"),
+                structure_state: AnalysisState::Complete,
+                duplication: CloneMeasurement {
+                    state: AnalysisState::Complete,
+                    duplicated_lines: 8,
+                    ..Default::default()
+                },
+                observations: SourceObservations {
+                    handlers: vec![HandlerSite {
+                        line: 3,
+                        breadth: HandlerBreadth::Broad,
+                        body: BodyShape::Empty,
+                    }],
+                    ..Default::default()
+                },
+            },
+        )])
     }
 
     fn world() -> World {
@@ -497,6 +522,7 @@ mod tests {
     #[test]
     fn changed_audit_measures_only_touched_files_but_retains_cross_file_clones() {
         let mut world = world();
+        world.slop_native = native_review("src/new.rs");
         world.files = ["/r/src/./new.rs", "src/new.rs", "../outside.rs"]
             .map(PathBuf::from)
             .to_vec();
@@ -508,6 +534,9 @@ mod tests {
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
         assert_eq!(audit.evidence.summary().duplicated_lines, 8);
+        assert_eq!(audit.evidence.summary().review_sites, 1);
+        assert_eq!(audit.selection.peer_universe, "project");
+        assert_eq!(audit.selection.selected_paths, [Path::new("src/new.rs")]);
         assert_eq!(audit.evidence.summary().structural_excess, 3);
         assert_eq!(audit.files.len(), 1);
         assert_eq!(audit.files[0].path, Path::new("src/new.rs"));
@@ -520,6 +549,22 @@ mod tests {
         );
         assert!(audit.findings[2].message.contains("src/peer.rs:9"));
         assert_eq!(world.slop_project_calls.get(), 1);
+    }
+
+    #[test]
+    fn changed_audit_sends_only_touched_files_to_external_analysis() {
+        let mut world = world();
+        world.files = vec!["src/new.rs".into()];
+        world.toolchain = Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]);
+        let request = SlopRequest {
+            changed: true,
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(world.calls(), ["polyscan src/new.rs"]);
+        assert_eq!(audit.external.len(), 1);
     }
 
     #[test]
@@ -549,8 +594,64 @@ mod tests {
         assert_eq!(audit.files.len(), 1);
         assert!(audit.files[0].is_test);
         assert_eq!(audit.files[0].findings, 2);
+        assert_eq!(audit.evidence.summary().test.findings_count, 2);
+        assert_eq!(audit.selection.peer_universe, "local");
+        assert_eq!(audit.selection.selected_paths, [Path::new("src/new.rs")]);
         assert_eq!(world.slop_project_calls.get(), 0);
         assert_eq!(*world.slop_file_calls.borrow(), vec![(source.path, true)]);
+    }
+
+    #[test]
+    fn single_file_audit_preserves_native_review_and_production_clone_findings() {
+        let mut world = world();
+        let mut source = world.slop_project.files[3].clone();
+        source.clones = world.slop_project.production_clones.clone();
+        world.slop_native = native_review("src/new.rs");
+        world.slop_targets.insert(
+            source.path.clone(),
+            SlopTarget::File {
+                path: source.path.clone(),
+                is_test: false,
+            },
+        );
+        world.slop_files.insert(source.path.clone(), source);
+        let request = SlopRequest {
+            paths: vec!["src/new.rs".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(audit.evidence.summary().review_sites, 1);
+        assert_eq!(audit.evidence.summary().production.findings_count, 3);
+        assert_eq!(audit.evidence.duplication.clone_groups, 1);
+        assert_eq!(audit.findings[2].rule.as_deref(), Some("slop/duplication"));
+    }
+
+    #[test]
+    fn single_file_audit_reports_test_clone_findings_in_the_test_role() {
+        let mut world = world();
+        let mut source = world.slop_project.files[3].clone();
+        source.is_test = true;
+        source.clones = world.slop_project.production_clones.clone();
+        world.slop_targets.insert(
+            source.path.clone(),
+            SlopTarget::File {
+                path: source.path.clone(),
+                is_test: true,
+            },
+        );
+        world.slop_files.insert(source.path.clone(), source);
+        let request = SlopRequest {
+            paths: vec!["src/new.rs".into()],
+            ..request()
+        };
+
+        let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
+
+        assert_eq!(audit.evidence.summary().test.findings_count, 3);
+        assert_eq!(audit.evidence.summary().production.findings_count, 0);
+        assert_eq!(audit.findings[2].rule.as_deref(), Some("slop/duplication"));
     }
 
     #[test]

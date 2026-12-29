@@ -18,7 +18,7 @@ use crate::{SourceFile, analyze, discover, discover_bounded, io_error, read};
 /// Upper bounds for synchronous pre-edit manifest capture at session start.
 const MAX_MANIFEST_FILES: usize = 10_000;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
-const STREAM_BUFFER_BYTES: usize = 16 * 1024;
+const STREAM_BUFFER_BYTES: usize = 16_384; // 16 KiB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EntryStamp {
@@ -64,16 +64,21 @@ impl EntryStamp {
     }
 
     fn not_after(&self, claim_time: SystemTime) -> bool {
+        let modified_in_time = self.modified <= claim_time;
         #[cfg(unix)]
         {
-            self.modified <= claim_time
+            modified_in_time
                 && ctime_as_system_time(self.ctime, self.ctime_nsec)
                     .is_some_and(|ctime| ctime <= claim_time)
         }
         #[cfg(not(unix))]
         {
-            self.modified <= claim_time
+            modified_in_time
         }
+    }
+
+    fn matches_after_read(&self, opened: Self, path: Self) -> bool {
+        opened == *self && path == *self
     }
 }
 
@@ -154,7 +159,7 @@ fn capture_with_limits(
         return None;
     }
     let root_stamp = EntryStamp::dir(&dir_metadata(root, Path::new(""))?)?;
-    if root_stamp != expected_root.0 || !root_stamp.not_after(claim_time) {
+    if root_stamp != expected_root.0 {
         return None;
     }
     let config = SlopConfig::default();
@@ -184,7 +189,7 @@ fn capture_with_limits(
     }
     verify_capture_window(root, &config, claim_time, max_files, &dir_stamps, &stamps)?;
     let final_root = EntryStamp::dir(&dir_metadata(root, Path::new(""))?)?;
-    if final_root != expected_root.0 || !final_root.not_after(claim_time) {
+    if final_root != expected_root.0 {
         return None;
     }
     Some(PreEditManifest { files })
@@ -247,7 +252,7 @@ fn read_verified_file(
     let digest = stream_digest(&file, stamp_before.len, remaining, buf)?;
     let fd_after = EntryStamp::file(&file.metadata().ok()?)?;
     let path_after = EntryStamp::file(&fs::symlink_metadata(absolute).ok()?)?;
-    if fd_after != stamp_before || path_after != stamp_before || !path_after.not_after(claim_time) {
+    if !stamp_before.matches_after_read(fd_after, path_after) {
         return None;
     }
     Some((digest, stamp_before))
@@ -450,6 +455,259 @@ mod tests {
         let manifest = manifest.expect("clean pre-edit manifest");
         assert_eq!(manifest.files.len(), 1);
         assert!(manifest.files.contains_key(Path::new("src.js")));
+    }
+
+    #[test]
+    fn capture_now_records_source_bytes() {
+        let dir = TempDir::new("capture-now");
+        fs::write(dir.0.join("calc.js"), "const n = 2;\n").unwrap();
+
+        let manifest = capture_pre_edit_manifest(&dir.0).unwrap();
+
+        assert_eq!(manifest.files[Path::new("calc.js")].len, 13);
+    }
+
+    #[test]
+    fn capture_accepts_a_source_that_spans_multiple_mebibytes() {
+        let dir = TempDir::new("multi-mib-source");
+        let source = File::create(dir.0.join("data.js")).unwrap();
+        source.set_len(2_097_152).unwrap();
+        drop(source);
+
+        let manifest = capture_pre_edit_manifest(&dir.0).unwrap();
+
+        assert_eq!(manifest.files[Path::new("data.js")].len, 2_097_152);
+    }
+
+    #[test]
+    fn verifying_after_read_rejects_a_replaced_path() {
+        let dir = TempDir::new("replaced-file");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let original = EntryStamp::file(&fs::metadata(&path).unwrap()).unwrap();
+        let different_path = EntryStamp { len: 6, ..original };
+
+        assert!(!original.matches_after_read(original, different_path));
+    }
+
+    #[test]
+    fn verifying_after_read_rejects_a_changed_open_file() {
+        let dir = TempDir::new("changed-open-file");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let original = EntryStamp::file(&fs::metadata(&path).unwrap()).unwrap();
+        let different_file = EntryStamp { len: 6, ..original };
+
+        assert!(!original.matches_after_read(different_file, original));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctime_at_claim_is_allowed_even_with_subsecond_precision() {
+        let claim = SystemTime::UNIX_EPOCH + Duration::from_nanos(45);
+        let stamp = EntryStamp {
+            modified: claim,
+            ..timestamped_file_stamp(45)
+        };
+
+        assert!(stamp.not_after(claim));
+    }
+
+    #[cfg(unix)]
+    fn timestamped_file_stamp(ctime_nsec: i64) -> EntryStamp {
+        EntryStamp {
+            len: 3,
+            modified: SystemTime::UNIX_EPOCH,
+            ctime: 0,
+            ctime_nsec,
+            ino: 1,
+            dev: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newer_ctime_rejects_a_file_even_with_an_older_mtime() {
+        let claim = SystemTime::UNIX_EPOCH + Duration::from_nanos(45);
+        let stamp = timestamped_file_stamp(46);
+
+        assert!(!stamp.not_after(claim));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctime_before_epoch_preserves_subsecond_precision() {
+        let converted = ctime_as_system_time(-1, 250_000_000);
+
+        assert_eq!(
+            converted,
+            Some(SystemTime::UNIX_EPOCH - Duration::from_millis(750))
+        );
+    }
+
+    #[test]
+    fn directory_stamping_requires_the_original_root_identity() {
+        let dir = TempDir::new("stamp-root-identity");
+        let mut prior = directory_identity(&dir.0).unwrap().0;
+        prior.modified -= Duration::from_secs(2);
+
+        let stamps = stamp_directories(&dir.0, &[PathBuf::new()], prior, SystemTime::now());
+
+        assert_eq!(stamps, None);
+    }
+
+    #[test]
+    fn verified_file_accepts_the_exact_remaining_budget() {
+        let dir = TempDir::new("exact-budget");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let stamp = EntryStamp::file(&fs::metadata(&path).unwrap()).unwrap();
+
+        let verified = read_verified_file(
+            &path,
+            SystemTime::now(),
+            stamp,
+            3,
+            &mut [0; STREAM_BUFFER_BYTES],
+        );
+
+        assert_eq!(verified.map(|(digest, _)| digest.len), Some(3));
+    }
+
+    #[test]
+    fn verified_file_rejects_a_changed_stamp_within_budget() {
+        let dir = TempDir::new("changed-stamp");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let mut stamp = EntryStamp::file(&fs::metadata(&path).unwrap()).unwrap();
+        stamp.modified -= Duration::from_secs(2);
+
+        let verified = read_verified_file(
+            &path,
+            SystemTime::now(),
+            stamp,
+            10,
+            &mut [0; STREAM_BUFFER_BYTES],
+        );
+
+        assert_eq!(verified, None);
+    }
+
+    #[test]
+    fn verified_file_rejects_a_stamp_newer_than_claim() {
+        let dir = TempDir::new("late-stamp");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let stamp = EntryStamp::file(&fs::metadata(&path).unwrap()).unwrap();
+        let claim = stamp.modified - Duration::from_secs(1);
+
+        let verified = read_verified_file(&path, claim, stamp, 10, &mut [0; STREAM_BUFFER_BYTES]);
+
+        assert_eq!(verified, None);
+    }
+
+    #[test]
+    fn stream_rejects_growth_past_remaining_budget() {
+        let dir = TempDir::new("growth-budget");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let file = File::open(path).unwrap();
+
+        let digest = stream_digest(&file, 3, 2, &mut [0; STREAM_BUFFER_BYTES]);
+
+        assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn capture_window_rejects_a_file_added_after_the_initial_discovery() {
+        let dir = TempDir::new("added-source");
+        let config = SlopConfig::default();
+        fs::write(dir.0.join("calc.js"), b"abc").unwrap();
+        let claim = SystemTime::now();
+        let directories = BTreeMap::from([(PathBuf::new(), directory_identity(&dir.0).unwrap().0)]);
+
+        let verified =
+            verify_capture_window(&dir.0, &config, claim, 1, &directories, &BTreeMap::new());
+
+        assert_eq!(verified, None);
+    }
+
+    #[test]
+    fn verification_rejects_a_changed_root_stamp_before_the_time_bound() {
+        let dir = TempDir::new("root-recheck");
+        let mut stamp = directory_identity(&dir.0).unwrap().0;
+        stamp.modified -= Duration::from_secs(2);
+        let expected = BTreeMap::from([(PathBuf::new(), stamp)]);
+
+        let verified = verify_directories(&dir.0, &[PathBuf::new()], &expected, SystemTime::now());
+
+        assert_eq!(verified, None);
+    }
+
+    #[test]
+    fn verification_rejects_a_changed_file_stamp_before_the_time_bound() {
+        let dir = TempDir::new("file-recheck");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, b"abc").unwrap();
+        let claim = SystemTime::now();
+        let mut stamp = EntryStamp::file(&fs::metadata(path).unwrap()).unwrap();
+        stamp.modified -= Duration::from_secs(2);
+        let files = discover(&dir.0, &SlopConfig::default()).unwrap().files;
+        let expected = BTreeMap::from([("calc.js".into(), stamp)]);
+
+        let verified = verify_files(&dir.0, &files, &expected, claim);
+
+        assert_eq!(verified, None);
+    }
+
+    fn capture_claim(root: &Path) -> BaselineClaim {
+        let claim_time = SystemTime::now();
+        BaselineClaim {
+            generation: "visit-1".into(),
+            pre_edit_at: Some(claim_time),
+            pre_edit_manifest: Some(capture_pre_edit_manifest_at(root, claim_time).unwrap()),
+        }
+    }
+
+    #[test]
+    fn matching_baseline_excludes_ui_files_from_membership() {
+        let dir = TempDir::new("baseline-membership");
+        fs::write(dir.0.join("calc.js"), "const n = 2;\n").unwrap();
+        fs::write(dir.0.join("view.css"), "div { color: red; }\n").unwrap();
+        let claim = capture_claim(&dir.0);
+        let mut config = SlopConfig::default();
+        config.rules.ui_a11y = true;
+
+        let (_, _, coherent) = analyze_baseline(&dir.0, &config, Some(&claim)).unwrap();
+
+        assert!(coherent);
+    }
+
+    #[test]
+    fn changed_bytes_of_equal_length_make_baseline_incoherent() {
+        let dir = TempDir::new("baseline-changed-bytes");
+        let path = dir.0.join("calc.js");
+        fs::write(&path, "const n = 2;\n").unwrap();
+        let claim = capture_claim(&dir.0);
+        fs::write(&path, "const n = 3;\n").unwrap();
+
+        let (_, _, coherent) =
+            analyze_baseline(&dir.0, &SlopConfig::default(), Some(&claim)).unwrap();
+
+        assert!(!coherent);
+    }
+
+    #[test]
+    fn newly_discovered_file_makes_baseline_incoherent() {
+        let dir = TempDir::new("baseline-added-source");
+        fs::write(dir.0.join("calc.js"), "const n = 2;\n").unwrap();
+        let claim = capture_claim(&dir.0);
+        fs::write(dir.0.join("more.js"), "const m = 7;\n").unwrap();
+
+        let (_, _, coherent) =
+            analyze_baseline(&dir.0, &SlopConfig::default(), Some(&claim)).unwrap();
+
+        assert!(!coherent);
     }
 
     #[test]

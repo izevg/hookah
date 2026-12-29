@@ -21,39 +21,38 @@ pub(super) fn create_dir(dir: &Path) -> Result<(), PortError> {
         .map_err(|e| PortError::new(format!("cannot create {}: {e}", dir.display())))
 }
 
-#[cfg(unix)]
 fn same_lock_inode(file: &File, path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(fd_meta) = file.metadata() else {
-        return false;
-    };
-    let Ok(path_meta) = fs::metadata(path) else {
-        return false;
-    };
-    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
-}
-
-#[cfg(not(unix))]
-fn same_lock_inode(_file: &File, path: &Path) -> bool {
-    path.is_file()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = fs::metadata(path) else {
+            return false;
+        };
+        (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.is_file()
+    }
 }
 
 pub(super) fn lock(dir: &Path, session: &str, attempts: usize) -> Result<Option<File>, PortError> {
     create_dir(dir)?;
     let path = dir.join(lock_name(session));
-    for attempt in 0..attempts {
+    for remaining in (0..attempts).rev() {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
             .map_err(|e| PortError::new(format!("cannot open {}: {e}", path.display())))?;
-        match file.try_lock() {
-            Ok(()) if same_lock_inode(&file, &path) => return Ok(Some(file)),
-            Ok(()) | Err(TryLockError::WouldBlock) if attempt + 1 < attempts => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(()) | Err(TryLockError::WouldBlock) => return Ok(None),
+        match try_lock_file(&file, &path) {
+            Ok(true) => return Ok(Some(file)),
+            Ok(false) | Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => {
                 return Err(PortError::new(format!(
                     "cannot lock {}: {e}",
@@ -61,8 +60,16 @@ pub(super) fn lock(dir: &Path, session: &str, attempts: usize) -> Result<Option<
                 )));
             }
         }
+        if remaining != 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     Ok(None)
+}
+
+pub(super) fn try_lock_file(file: &File, path: &Path) -> Result<bool, TryLockError> {
+    file.try_lock()?;
+    Ok(same_lock_inode(file, path))
 }
 
 fn write_atomic_json(dir: &Path, name: &str, text: &str) -> Result<(), PortError> {

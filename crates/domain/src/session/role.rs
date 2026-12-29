@@ -120,19 +120,19 @@ mod tests {
         assert!(mutation_applies([FileRole::Source, FileRole::Test]));
     }
 
-    macro_rules! node_role_cases {
-        ($(($name:ident, $path:expr, $expected:expr)),* $(,)?) => {$(
+    macro_rules! role_cases {
+        ($ecosystem:ident; $(($name:ident, $path:expr, $expected:expr)),* $(,)?) => {$(
             #[test]
             fn $name() {
                 assert_eq!(
-                    classify_path(Path::new($path), Ecosystem::Node),
+                    classify_path(Path::new($path), Ecosystem::$ecosystem),
                     $expected
                 );
             }
         )*};
     }
 
-    node_role_cases!(
+    role_cases!(Node;
         (
             classifies_node_root_test_dir,
             "test/helper.js",
@@ -198,5 +198,38 @@ mod tests {
             "src/Button.stories.tsx",
             FileRole::Source
         ),
+    );
+
+    role_cases!(Python;
+        (python_directory, "src/test/helpers.py", FileRole::Test),
+        (python_fixture, "src/conftest.py", FileRole::Test),
+        (python_prefix, "src/test_parser.py", FileRole::Test),
+        (python_suffix, "src/parser_test.py", FileRole::Test),
+        (python_bare_prefix, "src/test_.py", FileRole::Source),
+        (python_source, "src/parser.py", FileRole::Source),
+    );
+
+    role_cases!(Php;
+        (php_directory, "test/bootstrap.php", FileRole::Test),
+        (php_pest, "Pest.php", FileRole::Test),
+        (php_suffix, "src/ParserTest.php", FileRole::Test),
+        (php_source, "src/Parser.php", FileRole::Source),
+    );
+
+    role_cases!(Java;
+        (java_singular, "main/ParserTest.java", FileRole::Test),
+        (java_plural, "main/ParserTests.java", FileRole::Test),
+        (java_suffix_it, "main/ParserIT.java", FileRole::Test),
+        (java_test_set, "module/src/test/java/Parser.java", FileRole::Test),
+        (java_it_set, "module/src/it/java/Parser.java", FileRole::Test),
+        (java_integration_test_set, "module/src/integrationTest/java/Parser.java", FileRole::Test),
+        (java_source, "module/src/main/java/Parser.java", FileRole::Source),
+    );
+
+    role_cases!(Rust;
+        (rust_suffix, "src/parser_test.rs", FileRole::Test),
+        (rust_bench, "benches/parser.rs", FileRole::Test),
+        (rust_example, "examples/parser.rs", FileRole::Test),
+        (rust_nested_bench_directory, "src/benches/parser.rs", FileRole::Source),
     );
 }

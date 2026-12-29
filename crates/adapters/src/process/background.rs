@@ -114,10 +114,8 @@ impl BaselineSpawner for BackgroundSpawner {
             let output = child
                 .wait_with_output()
                 .map_err(|e| PortError::new(format!("cannot wait for the baseline job: {e}")))?;
-            if !output.stderr.is_empty() {
-                use std::io::Write;
-                let _ = std::io::stderr().write_all(&output.stderr);
-            }
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(&output.stderr);
         }
         Ok(())
     }

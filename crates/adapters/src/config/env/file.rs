@@ -304,6 +304,20 @@ mod tests {
     }
 
     #[test]
+    fn retired_threshold_records_presence_even_when_the_value_is_false() {
+        let config = parse("[slop.thresholds]\nmax_index_delta = false").unwrap();
+
+        assert!(config.slop.thresholds.unwrap().max_index_delta);
+    }
+
+    #[test]
+    fn retired_threshold_still_rejects_a_malformed_value() {
+        let mut malformed = serde_json::Deserializer::from_str("[");
+
+        assert!(present(&mut malformed).is_err());
+    }
+
+    #[test]
     fn slop_external_engines_only_reports_applied() {
         use hookah_domain::slop::{ExternalSlopConfig, ExternalSlopEngine};
 

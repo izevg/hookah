@@ -67,7 +67,7 @@ pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Place
             {
                 sites.push(site(token, kind));
             }
-            at = end + 1;
+            at = end.saturating_add(1);
         } else {
             at += 1;
         }

@@ -107,8 +107,28 @@ mod tests {
         }
 
         fn analyze_project(&self, _: &Project, _: &SlopConfig) -> Result<ProjectSlop, PortError> {
-            Ok(ProjectSlop::default())
+            Ok(ProjectSlop {
+                files: vec![FileSlop {
+                    path: "src/parser.rs".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
         }
+    }
+
+    #[test]
+    fn default_baseline_analysis_measures_project_without_certifying_coherence() {
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: hookah_domain::project::Ecosystem::Rust,
+            manifests: vec![],
+        };
+
+        let analyzed = Plain.analyze_baseline_evidence(&project, &SlopConfig::default(), None);
+
+        assert!(matches!(analyzed, Ok((project, _, false))
+            if project.files.first().is_some_and(|file| file.path == Path::new("src/parser.rs"))));
     }
 
     #[test]

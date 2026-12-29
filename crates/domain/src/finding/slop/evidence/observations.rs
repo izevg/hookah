@@ -227,3 +227,36 @@ pub struct CloneBucketEvidence {
     pub union_tokens: u64,
     pub union_lines: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_kind_has_stable_report_name() {
+        assert_eq!(DecisionKind::OptionalAccess.name(), "optional_access");
+    }
+
+    #[test]
+    fn handler_breadth_has_stable_report_name() {
+        assert_eq!(HandlerBreadth::Specific.name(), "specific");
+    }
+
+    #[test]
+    fn handler_body_shape_has_stable_report_name() {
+        assert_eq!(
+            BodyShape::SoleLiteralFallback.name(),
+            "sole_literal_fallback"
+        );
+    }
+
+    #[test]
+    fn placeholder_kind_has_stable_report_name() {
+        assert_eq!(PlaceholderKind::RustTodo.name(), "rust_todo");
+    }
+
+    #[test]
+    fn comment_tag_has_stable_report_name() {
+        assert_eq!(CommentTag::VagueTodo.name(), "vague_todo");
+    }
+}

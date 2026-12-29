@@ -437,6 +437,26 @@ mod tests {
     }
 
     #[test]
+    fn slop_edit_reports_discrete_advisory_only() {
+        use hookah_domain::slop::warning;
+
+        let mut world = slop_edit_world(SlopMode::Warn);
+        let path = Path::new("src/a.rs");
+        let mut file = slop_file(14, 440);
+        file.findings = vec![
+            warning(path, 4, "slop/comment-banner", "Banner comment"),
+            warning(path, 4, "slop/complexity", "Absolute hotspot"),
+            warning(path, 4, "slop/duplication", "File-local clone"),
+        ];
+        world.slop_files.insert("/r/src/a.rs".into(), file);
+
+        let outcome = run(&world);
+
+        assert!(matches!(&outcome.notices[..], [Notice::Advisory(message)]
+            if message.contains("Banner comment")));
+    }
+
+    #[test]
     fn slop_edit_block_fails_open_without_a_baseline() {
         let world = slop_edit_world(SlopMode::Block);
 

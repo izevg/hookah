@@ -132,7 +132,7 @@ mod tests {
         let root = dunce::canonicalize(fixture.path()).unwrap();
         fs::write(
             root.join(".hookah.toml"),
-            "[slop.rules]\ncomments = false\n[slop.thresholds]\nmax_cc = 3\n",
+            "[slop.rules]\ncomments = false\n[slop.thresholds]\nmax_cc = 3\nmax_index_delta = false\n",
         )
         .unwrap();
         fs::create_dir(root.join("src")).unwrap();
@@ -152,8 +152,12 @@ mod tests {
             windows: cfg!(windows),
         });
 
-        let config = analyzer.config_for(&project);
+        let (config, warnings) = analyzer.config_with_warnings(&project);
         assert_eq!(config.thresholds.max_cc, 3);
+        assert_eq!(analyzer.config_for(&project).thresholds.max_cc, 3);
+        assert!(
+            matches!(&warnings[..], [warning] if warning.contains("max_index_delta was retired"))
+        );
         assert!(!config.rules.comments);
         assert_eq!(
             analyzer.resolve_target(&root, Path::new("src")).unwrap(),
@@ -167,10 +171,16 @@ mod tests {
             }
         );
 
-        let file = analyzer
+        let (file, file_evidence) = analyzer
+            .analyze_file_evidence(&project, path, true, &config)
+            .unwrap();
+        let (audit, project_evidence) = analyzer
+            .analyze_project_evidence(&project, &config)
+            .unwrap();
+        let legacy_file = analyzer
             .analyze_file(&project, path, true, &config)
             .unwrap();
-        let audit = analyzer.analyze_project(&project, &config).unwrap();
+        let legacy_audit = analyzer.analyze_project(&project, &config).unwrap();
 
         assert_eq!(file.path, path);
         assert!(file.is_test);
@@ -178,7 +188,17 @@ mod tests {
         assert_eq!(file.escape_count, 1);
         assert_eq!(file.slop_comment_count, 0);
         assert_eq!(file.functions[0].name, "check");
+        assert_eq!(legacy_file.functions[0].name, "check");
+        assert_eq!(legacy_audit.files.len(), 1);
         assert_eq!(audit.files, [file]);
+        assert_eq!(
+            file_evidence.get(path).and_then(|facts| facts.language),
+            Some("node")
+        );
+        assert_eq!(
+            project_evidence.get(path).and_then(|facts| facts.language),
+            Some("node")
+        );
         let missing = analyzer
             .resolve_target(&root, Path::new("missing.ts"))
             .unwrap_err();
@@ -229,17 +249,28 @@ mod tests {
             manifests: Vec::new(),
         };
         let config = SlopConfig::default();
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        });
         let claim = BaselineClaim {
             generation: "g1".into(),
             pre_edit_at: Some(std::time::SystemTime::now()),
             pre_edit_manifest: hookah_slop::capture_pre_edit_manifest(&root),
         };
 
-        let (_, _, coherent) = NativeSlopAnalyzer
+        let (report, evidence, coherent) = analyzer
             .analyze_baseline_evidence(&project, &config, Some(&claim))
             .unwrap();
         assert!(coherent);
-        let (_, _, unclaimed) = NativeSlopAnalyzer
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            evidence
+                .get(Path::new("src.rs"))
+                .and_then(|facts| facts.language),
+            Some("rust")
+        );
+        let (_, _, unclaimed) = analyzer
             .analyze_baseline_evidence(&project, &config, None)
             .unwrap();
         assert!(!unclaimed);
@@ -252,7 +283,7 @@ mod tests {
             .unwrap()
             .set_modified(original_mtime)
             .unwrap();
-        let (_, _, restored_mtime) = NativeSlopAnalyzer
+        let (_, _, restored_mtime) = analyzer
             .analyze_baseline_evidence(&project, &config, Some(&claim))
             .unwrap();
         assert!(!restored_mtime);

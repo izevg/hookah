@@ -34,17 +34,18 @@ impl Sha256Hasher {
 
     pub(super) fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.pending_len > 0 {
+        if self.pending_len != 0 {
             let need = 64 - self.pending_len;
-            if data.len() < need {
-                self.pending[self.pending_len..self.pending_len + data.len()].copy_from_slice(data);
-                self.pending_len += data.len();
+            let Some((prefix, remaining)) = data.split_at_checked(need) else {
+                let end = self.pending_len + data.len();
+                self.pending[self.pending_len..end].copy_from_slice(data);
+                self.pending_len = end;
                 return;
-            }
-            self.pending[self.pending_len..64].copy_from_slice(&data[..need]);
+            };
+            self.pending[self.pending_len..].copy_from_slice(prefix);
             compress(&mut self.state, &self.pending, &SHA256_K);
             self.pending_len = 0;
-            data = &data[need..];
+            data = remaining;
         }
         let (blocks, remainder) = data.as_chunks::<64>();
         for block in blocks {
@@ -100,14 +101,14 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64], k: &[u32; 64]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for i in 0..64 {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
+        let ch = g ^ (e & (f ^ g));
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
             .wrapping_add(k[i])
             .wrapping_add(w[i]);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let maj = b ^ ((a ^ b) & (b ^ c));
         let temp2 = s0.wrapping_add(maj);
 
         h = g;
@@ -164,5 +165,19 @@ mod tests {
         hasher.update(&payload[90..]);
 
         assert_eq!(hasher.finalize(), sha256(&payload));
+    }
+
+    #[test]
+    fn streaming_sha256_matches_known_vector_across_short_updates() {
+        let mut hasher = Sha256Hasher::new();
+
+        hasher.update(b"ab");
+        hasher.update(b"");
+        hasher.update(b"c");
+
+        assert_eq!(
+            hex(hasher.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

@@ -115,12 +115,6 @@ fn typed_breadth(types: &[Token<'_>], language: Language) -> HandlerBreadth {
             kind.text.to_ascii_lowercase().as_str(),
             "throwable" | "exception"
         ),
-        (Language::Php, [slash, kind]) if slash.is("\\") => {
-            matches!(
-                kind.text.to_ascii_lowercase().as_str(),
-                "throwable" | "exception"
-            )
-        }
         _ => false,
     };
     name_list_breadth(types.split(|token| token.is("|")), separator, broad)
@@ -149,7 +143,7 @@ fn name_list_breadth<'a>(
         {
             return HandlerBreadth::Unknown;
         }
-        if broad(part) {
+        if broad(path) {
             breadth = HandlerBreadth::Broad;
         }
     }
@@ -285,11 +279,13 @@ pub(crate) fn trim_semicolons<'a, 's>(tokens: &'a [Token<'s>]) -> &'a [Token<'s>
 }
 
 pub(crate) fn call<'a>(tokens: &'a [Token<'a>]) -> Option<(&'a [Token<'a>], &'a [Token<'a>])> {
-    let open = tokens.iter().position(|token| token.is("("))?;
-    if !tokens.last()?.is(")") || open >= tokens.len() - 1 {
+    let (close, head) = tokens.split_last()?;
+    if !close.is(")") {
         return None;
     }
-    let args = &tokens[open + 1..tokens.len() - 1];
+    let open = head.iter().position(|token| token.is("("))?;
+    let (callee, open_and_args) = head.split_at(open);
+    let (_, args) = open_and_args.split_first()?;
     let mut depth = 0usize;
     for token in args {
         if token.is("(") {
@@ -298,7 +294,7 @@ pub(crate) fn call<'a>(tokens: &'a [Token<'a>]) -> Option<(&'a [Token<'a>], &'a 
             depth = depth.checked_sub(1)?;
         }
     }
-    (depth == 0).then_some((&tokens[..open], args))
+    (depth == 0).then_some((callee, args))
 }
 
 pub(crate) fn word(token: &Token<'_>, text: &str, language: Language) -> bool {

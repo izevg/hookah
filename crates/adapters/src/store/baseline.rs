@@ -49,8 +49,7 @@ use snapshot::StoredSlopSnapshot;
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// An `in_progress` record older than this is a dead job.
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
-const BEGIN_LOCK_ATTEMPTS: usize = 40;
-const PUBLISH_LOCK_ATTEMPTS: usize = 40;
+const LOCK_ATTEMPTS: usize = 40;
 
 /// Stores baselines as files in the project cache directory.
 #[derive(Debug, Clone, Default)]
@@ -99,12 +98,8 @@ impl FileBaselineStore {
         }
     }
 
-    fn begin_attempts(&self) -> usize {
-        self.lock_attempts.unwrap_or(BEGIN_LOCK_ATTEMPTS)
-    }
-
-    fn publish_attempts(&self) -> usize {
-        self.lock_attempts.unwrap_or(PUBLISH_LOCK_ATTEMPTS)
+    fn lock_attempts(&self) -> usize {
+        self.lock_attempts.unwrap_or(LOCK_ATTEMPTS)
     }
 }
 
@@ -117,17 +112,11 @@ impl BaselineStore for FileBaselineStore {
     }
 
     fn begin(&self, root: &Path, session: &str) -> Result<bool, PortError> {
-        begin_in(&self.dir(root)?, root, session, true, self.begin_attempts())
+        begin_in(&self.dir(root)?, root, session, true, self.lock_attempts())
     }
 
     fn begin_after_edit(&self, root: &Path, session: &str) -> Result<bool, PortError> {
-        begin_in(
-            &self.dir(root)?,
-            root,
-            session,
-            false,
-            self.begin_attempts(),
-        )
+        begin_in(&self.dir(root)?, root, session, false, self.lock_attempts())
     }
 
     fn claim(&self, root: &Path, session: &str) -> Result<Option<BaselineClaim>, PortError> {
@@ -149,7 +138,7 @@ impl BaselineStore for FileBaselineStore {
         }
         let dir = self.dir(root)?;
         let owner_root = canonical_root(root);
-        let Some(_lock) = lock(&dir, session, self.publish_attempts())? else {
+        let Some(_lock) = lock(&dir, session, self.lock_attempts())? else {
             record_publish_busy(&dir, session, &owner_root, claim);
             return Err(PortError::new("baseline publication is busy"));
         };
@@ -187,7 +176,7 @@ impl FileBaselineStore {
         }
         let dir = self.dir(root)?;
         let owner_root = canonical_root(root);
-        let Some(_lock) = lock(&dir, session, self.publish_attempts())? else {
+        let Some(_lock) = lock(&dir, session, self.lock_attempts())? else {
             return Err(PortError::new("baseline publication is busy"));
         };
         if !unclaimed_can_write(&dir, &owner_root, session) {

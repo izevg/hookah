@@ -121,7 +121,7 @@ pub(super) fn extract(lexed: &Lexed<'_>, pairs: &Delimiters) -> Structure {
                 .map(|frame| (frame, depth_controls.len() - frame.depth_base, depth_body)),
             &mut result,
         );
-        if depth_body.is_some() && statement.suite_end > index + 1 {
+        if depth_body.is_some() && statement.suite_end != index.saturating_add(1) {
             depth_controls.push(statement.suite_end);
         }
         if let Some(frame) = active.last()
@@ -200,7 +200,11 @@ fn measure_statement(
         } else if let Some((frame, depth, body)) = outer
             && decision(tokens, at, statement.start, statement.colon)
         {
-            let depth = depth + usize::from(body.is_some_and(|colon| at > colon));
+            let depth =
+                depth
+                    + usize::from(body.is_some_and(|colon| {
+                        (colon.saturating_add(1)..statement.end).contains(&at)
+                    }));
             result.record_decision(frame.function, depth, tokens[at].text);
         }
     }
@@ -446,6 +450,36 @@ mod tests {
         let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
 
         assert_functions(&result, &[("route", 1, 7, 7, 6, 1, 1)], &[(2, 7)]);
+    }
+
+    #[test]
+    fn inline_python_body_adds_depth_only_to_decisions_after_the_header() {
+        use crate::evidence::DecisionKind;
+
+        let lexed = lex(
+            "def choose(a, b, c):\n    if a and b: return b or c\n    return a or c\n",
+            Language::Python,
+        );
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        let histogram = &result.decisions[0].histogram;
+        assert_eq!(histogram.get(&(0, DecisionKind::Logical)), Some(&2));
+        assert_eq!(histogram.get(&(1, DecisionKind::Logical)), Some(&1));
+    }
+
+    #[test]
+    fn indented_python_suite_adds_depth_until_the_dedent() {
+        use crate::evidence::DecisionKind;
+
+        let lexed = lex(
+            "def choose(a, b):\n    if a:\n        return a and b\n    return a or b\n",
+            Language::Python,
+        );
+        let result = extract(&lexed, &Delimiters::new(&lexed.tokens));
+
+        let histogram = &result.decisions[0].histogram;
+        assert_eq!(histogram.get(&(0, DecisionKind::Logical)), Some(&1));
+        assert_eq!(histogram.get(&(1, DecisionKind::Logical)), Some(&1));
     }
 
     #[test]

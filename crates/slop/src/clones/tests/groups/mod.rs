@@ -1,5 +1,6 @@
 use super::{
-    Group, Intervals, coverage, covered, display, exact_single_pair_display_bytes, subsumed,
+    Group, Intervals, coverage, covered, display, exact_single_pair_display_bytes, sort_delta,
+    subsumed, union_count,
 };
 use crate::clones::baker::{BASE, Encoded, Symbol};
 use crate::clones::{Input, Resources, Source, detect};
@@ -81,10 +82,37 @@ fn display_reserves_the_members_and_their_projected_copies() {
     .pairs;
     let mut resources = Resources::new(&Default::default());
     resources.bytes = exact_single_pair_display_bytes(1, 1).unwrap() - 1;
+    let mut sufficient = Resources::new(&Default::default());
 
     let result = display(&files, &encoded, &matches, &mut resources.bucket());
+    let admitted = display(&files, &encoded, &matches, &mut sufficient.bucket()).unwrap();
 
     assert_eq!(result.err(), Some(CloneTruncation::Memory));
+    assert_eq!(admitted[0].id, "clone-group-1");
+}
+
+#[test]
+fn incremental_sort_charge_crosses_a_logarithmic_boundary() {
+    let work = sort_delta(3, 4);
+
+    // Three entries cost six units and four entries cost twelve.
+    assert_eq!(work, Ok(6));
+}
+
+#[test]
+fn clone_union_does_not_measure_empty_or_fully_covered_intervals() {
+    use std::cell::RefCell;
+
+    let mut ranges = [(8, 8), (1, 4), (2, 4)];
+    let measured = RefCell::new(Vec::new());
+
+    let count = union_count(&mut ranges, |lo, hi| {
+        measured.borrow_mut().push((lo, hi));
+        hi - lo
+    });
+
+    assert_eq!(count, Ok(3));
+    assert_eq!(measured.into_inner(), [(1, 4)]);
 }
 
 fn group(length: usize, start_token: usize) -> Group {

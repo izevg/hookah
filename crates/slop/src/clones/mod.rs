@@ -369,13 +369,9 @@ impl Budget<'_> {
         let capacity = entries.capacity();
         if entries.len() == capacity {
             let growth = capacity.max(1);
-            let charge_elems = if capacity == 0 {
-                1
-            } else {
-                capacity
-                    .checked_add(growth)
-                    .ok_or(CloneTruncation::Arithmetic)?
-            };
+            let charge_elems = capacity
+                .checked_add(growth)
+                .ok_or(CloneTruncation::Arithmetic)?;
             self.storage(charge_elems, size_of::<T>())?;
             entries
                 .try_reserve_exact(growth)

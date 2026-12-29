@@ -253,3 +253,103 @@ pub(crate) fn selection_json(
         "displayed_files": displayed_files,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hookah_domain::slop::{
+        BodyShape, CommentRegion, CommentSpan, CommentTag, HandlerBreadth, HandlerSite,
+        PlaceholderKind, PlaceholderSite, SuppressionSite,
+    };
+
+    fn named_suppression() -> SuppressionSite {
+        SuppressionSite {
+            line: 5,
+            directive: "allow",
+            breadth: SuppressionBreadth::Named(vec!["dead_code".into()]),
+            scope: SuppressionScope::Region {
+                start_line: 6,
+                end_line: 8,
+            },
+        }
+    }
+
+    #[test]
+    fn review_json_counts_omissions_across_every_capped_category() {
+        let sites = ReviewSiteEvidence {
+            handlers: vec![
+                (
+                    "app.rs".into(),
+                    HandlerSite {
+                        line: 1,
+                        breadth: HandlerBreadth::Broad,
+                        body: BodyShape::Empty,
+                    }
+                );
+                257
+            ],
+            placeholders: vec![
+                (
+                    "app.rs".into(),
+                    PlaceholderSite {
+                        line: 2,
+                        start_byte: 8,
+                        kind: PlaceholderKind::RustTodo,
+                    }
+                );
+                258
+            ],
+            suppressions: vec![("app.rs".into(), named_suppression()); 259],
+            comment_spans: vec![
+                (
+                    "app.rs".into(),
+                    CommentSpan {
+                        bytes: 10..14,
+                        line: 3,
+                        tags: vec![CommentTag::Banner],
+                        advisory_only: true,
+                    }
+                );
+                260
+            ],
+            comment_regions: vec![
+                (
+                    "app.rs".into(),
+                    CommentRegion {
+                        start_line: 4,
+                        end_line: 8,
+                        tag: CommentTag::Density,
+                        advisory_only: true,
+                    }
+                );
+                261
+            ],
+        };
+
+        let report = review_sites_json(&sites);
+
+        assert_eq!(report["omitted"], 15);
+        assert_eq!(report["handlers"].as_array().map(Vec::len), Some(256));
+    }
+
+    #[test]
+    fn review_json_preserves_named_suppression_and_affected_region() {
+        let sites = ReviewSiteEvidence {
+            suppressions: vec![("app.rs".into(), named_suppression())],
+            ..Default::default()
+        };
+
+        let report = review_sites_json(&sites);
+
+        assert_eq!(
+            report["suppressions"],
+            json!([{
+                "path": "app.rs",
+                "line": 5,
+                "directive": "allow",
+                "breadth": { "kind": "named", "names": ["dead_code"] },
+                "scope": { "kind": "region", "start_line": 6, "end_line": 8 }
+            }])
+        );
+    }
+}

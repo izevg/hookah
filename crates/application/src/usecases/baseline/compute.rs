@@ -141,11 +141,13 @@ impl<'a> ComputeBaseline<'a> {
                     .iter()
                     .map(|file| file.path.clone())
                     .collect();
-                slop_snapshot = (coherent && has_pre_edit_epoch)
-                    .then(|| snapshot_from_project(&project_slop, &evidence, &slop_config));
-                if !coherent && has_pre_edit_epoch {
-                    slop_snapshot = Some(unavailable_snapshot(&slop_config));
-                }
+                slop_snapshot = has_pre_edit_epoch.then(|| {
+                    if coherent {
+                        snapshot_from_project(&project_slop, &evidence, &slop_config)
+                    } else {
+                        unavailable_snapshot(&slop_config)
+                    }
+                });
                 log.findings
                     .extend(project_slop.files.into_iter().flat_map(|file| {
                         file.findings

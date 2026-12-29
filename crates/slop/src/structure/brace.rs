@@ -1730,4 +1730,105 @@ mod tests {
         assert_eq!(inline, (3, 0, 1));
         assert_eq!(wrapped, inline);
     }
+
+    #[test]
+    fn newline_before_the_first_else_body_token_does_not_end_the_body() {
+        let lexed = lex("else\nrun();", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let body = unbraced_body_end(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert_eq!(body, Some((1, 4)));
+    }
+
+    #[test]
+    fn java_return_can_continue_after_a_newline() {
+        let lexed = lex("return\nvalue;", Language::Java);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let body = unbraced_body_end(&lexed.tokens, &pairs, 0, Language::Java);
+
+        assert_eq!(body, Some((0, 2)));
+    }
+
+    #[test]
+    fn javascript_prefix_operator_continues_on_the_next_line() {
+        let lexed = lex("typeof\nvalue", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            1,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_callee_alone_does_not_continue_into_a_new_statement() {
+        let lexed = lex("value\nother()", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(!unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            1,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_statement_keyword_cannot_be_called_across_a_newline() {
+        let lexed = lex("debugger\n(ready && flag);", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let continues = unbraced_line_continues(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert!(!continues);
+    }
+
+    #[test]
+    fn javascript_string_literal_does_not_continue_the_previous_expression() {
+        let lexed = lex("value\n\"label\";", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let continues = unbraced_line_continues(&lexed.tokens, &pairs, 1, Language::Node);
+
+        assert!(!continues);
+    }
+
+    #[test]
+    fn private_field_name_requires_member_access_before_the_hash() {
+        let access = lex("receiver.#return", Language::Node);
+        let declaration = lex("class Widget { #return; }", Language::Node);
+
+        assert!(is_member_property(&access.tokens, 3, Language::Node));
+        assert!(!is_member_property(&declaration.tokens, 4, Language::Node));
+    }
+
+    #[test]
+    fn javascript_control_head_continues_to_the_unbraced_body() {
+        let lexed = lex("if (ready)\nrun()", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(unbraced_line_continues(
+            &lexed.tokens,
+            &pairs,
+            4,
+            Language::Node
+        ));
+    }
+
+    #[test]
+    fn javascript_object_close_is_not_a_template_interpolation() {
+        let lexed = lex("({ value: 1 })", Language::Node);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        assert!(!continues_after_close(
+            &lexed.tokens,
+            &pairs,
+            5,
+            Language::Node
+        ));
+    }
 }

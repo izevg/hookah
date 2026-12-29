@@ -463,6 +463,7 @@ mod tests {
             AnalysisState::Incomplete(_)
         ));
         assert!(evidence.files[path].structure_incomplete);
+        assert!(evidence.files[path].source_unavailable);
         assert_eq!(evidence.clone_buckets[0].role, FileRole::Test);
         assert_eq!(
             evidence.clone_buckets[0].status,
@@ -470,6 +471,59 @@ mod tests {
         );
         assert_eq!(evidence.clone_buckets[0].unavailable_peers, [0]);
         assert_eq!(evidence.clone_buckets[0].coverage, Some(vec![None]));
+    }
+
+    #[test]
+    fn project_port_returns_native_observations() {
+        let fixture = Fixture::new("project-evidence");
+        let path = Path::new("example.rs");
+        fs::write(fixture.path().join(path), "fn run() { todo!(); }").unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Rust,
+            manifests: Vec::new(),
+        };
+
+        let (_, native) = NativeSlopAnalyzer
+            .analyze_project_evidence(&project, &SlopConfig::default())
+            .unwrap();
+
+        assert_eq!(
+            native.get(path).unwrap().observations.placeholders[0].kind,
+            evidence::PlaceholderKind::RustTodo
+        );
+    }
+
+    #[test]
+    fn baseline_port_preserves_evidence_and_certifies_only_a_matching_claim() {
+        let fixture = Fixture::new("baseline-evidence");
+        let path = Path::new("example.rs");
+        fs::write(fixture.path().join(path), "fn run() { todo!(); }").unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Rust,
+            manifests: Vec::new(),
+        };
+        let claim = BaselineClaim {
+            generation: "g1".into(),
+            pre_edit_at: Some(std::time::SystemTime::now()),
+            pre_edit_manifest: capture_pre_edit_manifest(&project.root),
+        };
+        let config = SlopConfig::default();
+
+        let (_, native, coherent) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, Some(&claim))
+            .unwrap();
+        let (_, _, unclaimed) = NativeSlopAnalyzer
+            .analyze_baseline_evidence(&project, &config, None)
+            .unwrap();
+
+        assert!(coherent);
+        assert!(!unclaimed);
+        assert_eq!(
+            native.get(path).unwrap().observations.placeholders[0].kind,
+            evidence::PlaceholderKind::RustTodo
+        );
     }
 
     #[test]

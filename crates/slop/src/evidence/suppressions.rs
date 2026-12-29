@@ -32,9 +32,7 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
         let remaining = &lexed.code_lines[cursor..];
         let first = remaining.partition_point(|&line| line < start);
         let after = remaining.partition_point(|&line| line <= end);
-        if first < after {
-            affected_code_lines.extend_from_slice(&remaining[first..after]);
-        }
+        affected_code_lines.extend_from_slice(remaining.get(first..after).unwrap_or_default());
         cursor += after;
     }
     SuppressionReport {
@@ -356,7 +354,8 @@ fn java_sites(tokens: &[Token<'_>]) -> Vec<SuppressionSite> {
         let open = index + 1 + skip;
         if !name.is("SuppressWarnings") || !tokens.get(open)?.is("(") { return None; }
         let end = pairs.partner(open)?;
-        let rules = tokens[open + 1..end].iter().filter(|token| token.literal())
+        let (_, arguments) = tokens.get(open..end)?.split_first()?;
+        let rules = arguments.iter().filter(|token| token.literal())
             .filter_map(|token| token.text.strip_prefix('"')?.strip_suffix('"')).collect::<Vec<_>>().join(",");
         let breadth = if rules.is_empty() { SuppressionBreadth::Unknown } else { named(&rules) };
         Some(SuppressionSite { line: token.line, directive: "SuppressWarnings", breadth, scope: SuppressionScope::Unknown })

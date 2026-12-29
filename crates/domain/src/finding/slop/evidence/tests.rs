@@ -630,3 +630,235 @@ fn failed_unlisted_node_bucket_does_not_taint_rust_only_projection() {
     assert_eq!(vector.buckets[0].language, "rust");
     assert!(!vector.duplication.clone_search_truncated);
 }
+
+#[test]
+fn structural_limits_exclude_entities_at_the_threshold() {
+    let config = SlopConfig::default();
+    let project = ProjectSlop {
+        files: vec![
+            source("below.rs", 399, 9),
+            source("at.rs", 400, 10),
+            source("above.rs", 401, 11),
+            source("another_above.rs", 380, 12),
+        ],
+        ..Default::default()
+    };
+    let limits = SlopThresholds {
+        max_nesting: 5,
+        max_params: 7,
+        max_function_sloc: 84,
+        ..config.thresholds
+    };
+
+    let vector = EvidenceVector::from_project(
+        &project,
+        &NativeEvidence::default(),
+        &SlopConfig {
+            thresholds: limits,
+            ..config
+        },
+        None,
+    );
+
+    assert_eq!(vector.structural.excess.over_limit_entities, 3);
+    assert_eq!(vector.structural.metrics.cc.over_limit, 2);
+}
+
+#[test]
+fn structural_coverage_reports_each_distinct_reason_once() {
+    let mut coverage = FamilyCoverage::default();
+    let parse_error = AnalysisState::Incomplete("parse error".into());
+    let source_limit = AnalysisState::Incomplete("source limit".into());
+
+    coverage.observe(&parse_error, false);
+    coverage.observe(&source_limit, false);
+    coverage.observe(&parse_error, false);
+    coverage.finish(true, 3, 3);
+
+    assert_eq!(coverage.reasons, ["parse error", "source limit"]);
+    assert_eq!(coverage.status.name(), "incomplete");
+}
+
+#[test]
+fn replacing_finding_counts_updates_both_roles() {
+    let mut vector = EvidenceVector::default();
+
+    vector.set_role_findings(3, 5);
+
+    let summary = vector.summary();
+    assert_eq!(
+        (
+            summary.production.findings_count,
+            summary.test.findings_count
+        ),
+        (3, 5)
+    );
+}
+
+#[test]
+fn truncated_bucket_alone_makes_evidence_partial() {
+    let vector = EvidenceVector {
+        buckets: vec![CloneBucketEvidence {
+            is_test: false,
+            language: "rust",
+            status: "incomplete",
+            clone_search_truncated: true,
+            truncation_reason: Some("work budget".into()),
+            peers: vec!["src/lib.rs".into()],
+            unavailable_peers: vec![],
+            eligible_tokens: 32,
+            eligible_lines: 12,
+            exact_tokens: 0,
+            exact_lines: 0,
+            parameterized_tokens: 0,
+            parameterized_lines: 0,
+            union_tokens: 0,
+            union_lines: 0,
+        }],
+        ..Default::default()
+    };
+
+    assert!(vector.partial());
+}
+
+#[test]
+fn review_sites_keep_the_source_path() {
+    let file = source("src/dispatch.rs", 20, 3);
+    let site = HandlerSite {
+        line: 8,
+        breadth: HandlerBreadth::Broad,
+        body: BodyShape::Empty,
+    };
+    let observation = NativeFileEvidence {
+        structure_state: AnalysisState::Complete,
+        observations: SourceObservations {
+            handlers: vec![site],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let native = NativeEvidence::from([(file.path.clone(), observation)]);
+    let project = ProjectSlop {
+        files: vec![file],
+        ..Default::default()
+    };
+
+    let evidence = EvidenceVector::from_project(&project, &native, &SlopConfig::default(), None);
+
+    assert_eq!(
+        evidence.review.sites.handlers,
+        [("src/dispatch.rs".into(), site)]
+    );
+}
+
+#[test]
+fn unavailable_test_source_contributes_no_measured_files() {
+    let file = FileSlop {
+        is_test: true,
+        ..source("tests/dispatch.rs", 20, 3)
+    };
+    let observation = NativeFileEvidence {
+        observations: SourceObservations {
+            source_unavailable: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let native = NativeEvidence::from([(file.path.clone(), observation)]);
+    let project = ProjectSlop {
+        files: vec![file],
+        ..Default::default()
+    };
+
+    let evidence = EvidenceVector::from_project(&project, &native, &SlopConfig::default(), None);
+
+    assert_eq!(evidence.summary().test.measured_files, 0);
+}
+
+fn rules_for_ui_only() -> super::super::SlopRules {
+    super::super::SlopRules {
+        complexity: false,
+        duplication: false,
+        comments: false,
+        escapes: false,
+        ui_a11y: true,
+    }
+}
+
+#[test]
+fn a_single_general_rule_counts_a_non_ui_file_as_measured() {
+    let file = source("src/dispatch.rs", 20, 3);
+    let rules = rules_for_ui_only();
+    let measured = |rules| {
+        review::file_measured_by_rules(
+            &file,
+            &SlopConfig {
+                rules,
+                ..Default::default()
+            },
+        )
+    };
+
+    assert!(measured(super::super::SlopRules {
+        complexity: true,
+        ..rules.clone()
+    }));
+    assert!(measured(super::super::SlopRules {
+        duplication: true,
+        ..rules.clone()
+    }));
+    assert!(measured(super::super::SlopRules {
+        comments: true,
+        ..rules.clone()
+    }));
+    assert!(measured(super::super::SlopRules {
+        escapes: true,
+        ..rules
+    }));
+}
+
+#[test]
+fn ui_only_rule_does_not_measure_non_ui_files() {
+    let file = source("src/dispatch.rs", 20, 3);
+    let config = SlopConfig {
+        rules: rules_for_ui_only(),
+        ..Default::default()
+    };
+
+    assert!(!review::file_measured_by_rules(&file, &config));
+}
+
+#[test]
+fn escape_only_analysis_counts_test_placeholders() {
+    let file = FileSlop {
+        is_test: true,
+        ..source("tests/dispatch.rs", 20, 3)
+    };
+    let observation = NativeFileEvidence {
+        observations: SourceObservations {
+            placeholders: vec![PlaceholderSite {
+                line: 2,
+                start_byte: 15,
+                kind: PlaceholderKind::RustTodo,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let config = SlopConfig {
+        rules: super::super::SlopRules {
+            escapes: true,
+            ..rules_for_ui_only()
+        },
+        ..Default::default()
+    };
+    let native = NativeEvidence::from([(file.path.clone(), observation)]);
+    let project = ProjectSlop {
+        files: vec![file],
+        ..Default::default()
+    };
+
+    let evidence = EvidenceVector::from_project(&project, &native, &config, None);
+
+    assert_eq!(evidence.summary().test.review_sites, 1);
+}

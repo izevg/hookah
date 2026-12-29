@@ -190,3 +190,166 @@ fn language_name(language: Language) -> &'static str {
         Language::Ui => "ui",
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::evidence::{CloneTruncation, FileEvidence, PlaceholderKind, PlaceholderSite};
+    use std::path::Path;
+
+    fn file(path: &str) -> FileSlop {
+        FileSlop {
+            path: path.into(),
+            state: AnalysisState::Incomplete("source analysis incomplete".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn projection_preserves_language_and_local_observations() {
+        let file = file("source.rs");
+        let placeholder = PlaceholderSite {
+            line: 7,
+            start_byte: 28,
+            kind: PlaceholderKind::RustTodo,
+        };
+        let evidence = SlopEvidence {
+            files: [(
+                file.path.clone(),
+                FileEvidence {
+                    placeholders: vec![placeholder],
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+
+        let project = evidence.project(&[file]);
+
+        let native = project.get(Path::new("source.rs")).unwrap();
+        assert_eq!(native.language, Some("rust"));
+        assert_eq!(native.observations.placeholders, [placeholder]);
+        assert_eq!(native.structure_state, AnalysisState::Complete);
+    }
+
+    #[test]
+    fn projection_preserves_incomplete_structure_for_a_source_file() {
+        let file = file("broken.py");
+        let evidence = SlopEvidence {
+            files: [(
+                file.path.clone(),
+                FileEvidence {
+                    structure_incomplete: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+
+        let project = evidence.project(&[file]);
+
+        assert_eq!(
+            project.get(Path::new("broken.py")).unwrap().structure_state,
+            AnalysisState::Incomplete("source analysis incomplete".into())
+        );
+    }
+
+    #[test]
+    fn ui_files_have_no_structural_measurement() {
+        let file = file("site.css");
+        let evidence = SlopEvidence {
+            files: [(file.path.clone(), FileEvidence::default())].into(),
+            ..Default::default()
+        };
+
+        let project = evidence.project(&[file]);
+
+        assert_eq!(
+            project.get(Path::new("site.css")).unwrap().structure_state,
+            AnalysisState::Unsupported
+        );
+    }
+
+    fn truncated_test_bucket(peers: Vec<std::path::PathBuf>) -> CloneBucketReport {
+        CloneBucketReport {
+            role: FileRole::Test,
+            language: Language::Rust,
+            peers,
+            unavailable_peers: vec![],
+            status: CloneBucketStatus::Truncated(CloneTruncation::MatchWork),
+            clone_search_truncated: true,
+            coverage: None,
+            pairs: vec![],
+        }
+    }
+
+    #[test]
+    fn listed_bucket_transfers_truncation_to_its_peer() {
+        let file = FileSlop {
+            is_test: true,
+            ..file("tests/check.rs")
+        };
+        let evidence = SlopEvidence {
+            files: [(file.path.clone(), FileEvidence::default())].into(),
+            clone_buckets: vec![truncated_test_bucket(vec![file.path.clone()])],
+        };
+
+        let project = evidence.project(&[file]);
+
+        let peer = project.get(Path::new("tests/check.rs")).unwrap();
+        assert!(peer.duplication.truncated);
+        assert_eq!(
+            peer.duplication.state,
+            AnalysisState::Incomplete("Clone match work budget exhausted".into())
+        );
+        assert!(project.buckets[0].is_test);
+    }
+
+    #[test]
+    fn unlisted_bucket_marks_only_files_in_its_language_and_role() {
+        let rust_test = FileSlop {
+            is_test: true,
+            ..file("tests/check.rs")
+        };
+        let py_test = FileSlop {
+            is_test: true,
+            ..file("tests/check.py")
+        };
+        let rust_source = file("src/check.rs");
+        let evidence = SlopEvidence {
+            files: [
+                (rust_test.path.clone(), FileEvidence::default()),
+                (py_test.path.clone(), FileEvidence::default()),
+                (rust_source.path.clone(), FileEvidence::default()),
+            ]
+            .into(),
+            clone_buckets: vec![truncated_test_bucket(vec![])],
+        };
+
+        let project = evidence.project(&[rust_test, py_test, rust_source]);
+
+        let peer = project.get(Path::new("tests/check.rs")).unwrap();
+        assert!(peer.duplication.truncated);
+        assert_eq!(
+            peer.duplication.state,
+            AnalysisState::Incomplete("Clone match work budget exhausted".into())
+        );
+        assert!(
+            !project
+                .get(Path::new("tests/check.py"))
+                .unwrap()
+                .duplication
+                .truncated
+        );
+        assert!(
+            !project
+                .get(Path::new("src/check.rs"))
+                .unwrap()
+                .duplication
+                .truncated
+        );
+    }
+}

@@ -713,6 +713,20 @@ fn unclaimed_save_cannot_overwrite_active_claim_or_claimed_ready_record() {
 }
 
 #[test]
+fn publication_without_a_claim_cannot_overwrite_an_active_generation() {
+    let temp = Temp::new("publish-owner-guard");
+    let store = FileBaselineStore::in_dir(&temp.0);
+    store.begin_after_edit(root(), "active").unwrap();
+
+    let error = store
+        .publish(root(), "active", None, &Ok(sample()))
+        .unwrap_err();
+
+    assert_eq!(error.message(), "baseline claim is no longer current");
+    assert_eq!(store.state(root(), "active"), BaselineState::InProgress);
+}
+
+#[test]
 fn unclaimed_counts_only_save_respects_session_lock() {
     let t = Temp::new("save-lock-busy");
     fs::create_dir_all(&t.0).unwrap();
@@ -930,9 +944,9 @@ fn prune_ignores_missing_directories_and_subdirectories() {
 
 #[test]
 fn file_names_are_case_independent_sha_hex() {
-    let upper = file_name("Case");
-    let lower = file_name("case");
-    let path_traversal = file_name("../../etc/passwd");
+    let upper = FileBaselineStore::record_file_name("Case");
+    let lower = FileBaselineStore::record_file_name("case");
+    let path_traversal = FileBaselineStore::record_file_name("../../etc/passwd");
 
     assert!(upper.starts_with("sha-") && upper.ends_with(".json"));
     assert!(lower.starts_with("sha-") && lower.ends_with(".json"));
@@ -941,6 +955,169 @@ fn file_names_are_case_independent_sha_hex() {
     assert_ne!(file_name("a b"), file_name("a c"));
     assert_eq!(file_name("a b"), file_name("a b"));
     assert!(file_name("").starts_with("sha-"));
+}
+
+#[test]
+fn public_lock_file_name_is_the_file_created_for_the_claim() {
+    let temp = Temp::new("lock-name");
+    let store = FileBaselineStore::in_dir(&temp.0);
+    let name = FileBaselineStore::lock_file_name("run-1");
+
+    store.begin_after_edit(root(), "run-1").unwrap();
+
+    assert!(name.ends_with(".lock"));
+    assert!(temp.0.join(name).is_file());
+}
+
+#[test]
+fn pre_edit_claim_round_trips_source_digest() {
+    use sha2::{Digest, Sha256};
+
+    let temp = Temp::new("manifest-round-trip");
+    let source_dir = temp.0.join("project");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("small.js"), "const n = 1;\n").unwrap();
+    let store = FileBaselineStore::in_dir(temp.0.join("store"));
+
+    store.begin(&source_dir, "s").unwrap();
+
+    let claim = store.claim(&source_dir, "s").unwrap().unwrap();
+    let manifest = claim.pre_edit_manifest.unwrap();
+    assert!(claim.pre_edit_at.is_some());
+    assert_eq!(
+        manifest.files,
+        BTreeMap::from([(
+            "small.js".into(),
+            hookah_application::ports::FileDigest {
+                len: 13,
+                sha256: Sha256::digest(b"const n = 1;\n").into(),
+            },
+        )])
+    );
+}
+
+#[test]
+fn active_claim_rejects_a_different_owner() {
+    let temp = Temp::new("claim-owner");
+    let store = FileBaselineStore::in_dir(&temp.0);
+    store.begin_after_edit(root(), "s").unwrap();
+
+    let claim = store.claim(Path::new("/different/root"), "s").unwrap();
+
+    assert_eq!(claim, None);
+}
+
+#[test]
+fn active_claim_rejects_an_expired_record() {
+    let temp = Temp::new("claim-expiry");
+    let store = FileBaselineStore::in_dir(&temp.0);
+    store.begin_after_edit(root(), "s").unwrap();
+    age(
+        &temp.0.join(file_name("s")),
+        STALE_AFTER + Duration::from_secs(2),
+    );
+
+    let claim = store.claim(root(), "s").unwrap();
+
+    assert_eq!(claim, None);
+}
+
+#[test]
+fn takeover_waits_until_strictly_after_the_stale_boundary() {
+    let temp = Temp::new("takeover-boundary");
+    let owner = canonical_root(root());
+    begin_in(&temp.0, &owner, "s", false, 1).unwrap();
+    let modified = fs::metadata(temp.0.join(file_name("s")))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let next = next_pre_edit_payload(&temp.0, &owner, "s", modified + STALE_AFTER, None);
+
+    assert!(next.is_none());
+}
+
+#[test]
+fn clearing_failure_markers_removes_only_the_target_sessions_markers() {
+    let temp = Temp::new("clear-markers");
+    let owner = canonical_root(root());
+    write_failure_marker(&temp.0, "old", &owner, "g1", "busy").unwrap();
+    write_failure_marker(&temp.0, "other", &owner, "g1", "busy").unwrap();
+
+    clear_failure_markers(&temp.0, "old");
+
+    assert!(!temp.0.join(failed_name("old", "g1")).exists());
+    assert!(temp.0.join(failed_name("other", "g1")).exists());
+}
+
+#[test]
+fn pruning_keeps_an_expired_lock_with_a_live_record() {
+    let temp = Temp::new("expired-lock-live-record");
+    let store = FileBaselineStore::in_dir(&temp.0);
+    publish_claimed(&store, root(), "s", &sample());
+    let path = temp.0.join(lock_name("s"));
+    age(&path, MAX_AGE + Duration::from_secs(2));
+
+    prune_in(&temp.0, SystemTime::now(), MAX_AGE, None);
+
+    assert!(path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_locked_file_replaced_at_its_path_cannot_fence_the_session() {
+    let temp = Temp::new("replaced-lock");
+    fs::create_dir_all(&temp.0).unwrap();
+    let path = temp.0.join("session.lock");
+    let original = File::create(&path).unwrap();
+    fs::rename(&path, temp.0.join("previous.lock")).unwrap();
+    File::create(&path).unwrap();
+
+    let locked = io::try_lock_file(&original, &path).unwrap();
+
+    assert!(!locked);
+}
+
+#[test]
+fn stored_claim_rejects_each_wrong_owner_component() {
+    let claim = StoredClaim {
+        root: root().into(),
+        session: "s".into(),
+        generation: "g1".into(),
+        pre_edit_ns: None,
+        pre_edit_manifest: None,
+    };
+    let empty_generation = StoredClaim {
+        generation: " ".into(),
+        ..claim.clone()
+    };
+
+    assert!(!claim.owns(root(), "different"));
+    assert!(!claim.owns(Path::new("/different"), "s"));
+    assert!(!empty_generation.owns(root(), "s"));
+}
+
+#[test]
+fn failure_marker_rejects_a_mismatched_generation_even_with_the_correct_owner() {
+    let temp = Temp::new("marker-generation");
+    let root = canonical_root(root());
+    write_failure_marker(&temp.0, "s", &root, "g1", "busy").unwrap();
+    let path = temp.0.join(failed_name("s", "g1"));
+
+    let marker = read_failure_marker(&path, &root, "s", "g2");
+
+    assert_eq!(marker, None);
+}
+
+#[test]
+fn failure_marker_rejects_a_foreign_owner_even_with_the_correct_generation() {
+    let temp = Temp::new("marker-owner");
+    write_failure_marker(&temp.0, "s", root(), "g1", "busy").unwrap();
+    let path = temp.0.join(failed_name("s", "g1"));
+
+    let marker = read_failure_marker(&path, Path::new("/different"), "s", "g1");
+
+    assert_eq!(marker, None);
 }
 
 #[test]

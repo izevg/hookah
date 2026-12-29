@@ -389,12 +389,12 @@ test('passive hookah.changed while Branch is visible recovers an ordinary load e
 
 test('Reset clears and closes an open branch picker with an unmatched search query', async () => {
   const applyStack = { ...request, baseOverride: 'stack' }
-  const resetBase = { ...request, baseOverride: null }
-  const { view } = await mountBranch(
+  const resetBase = { ...request, baseOverride: null, refresh: true }
+  const { view, requests } = await mountBranch(
     [
       [request, response('main')],
       [applyStack, { ...empty, baseOverride: 'main', error: 'Comparison timed out' }],
-      [resetBase, empty]
+      [resetBase, { ...response('main'), detectedBase: 'main', baseOverride: null }]
     ],
     { worktree: sibling, error: null },
     new Map([[workspaceId, { refs: ['main', 'topic/fix'], error: null }]])
@@ -411,13 +411,20 @@ test('Reset clears and closes an open branch picker with an unmatched search que
   const draftAfterReset = view.valueOf(field)
   const browseAfterReset = view.find({ type: 'Button', text: 'Browse branches' })
   const noMatchesAfterReset = view.find({ text: /No matching branches/ })
+  const resolvedAfterReset = view.find({ text: 'Resolved base main (abcdef123456)' })
+  const errorAfterReset = view.find({ text: /Branch comparison unavailable/ })
+  const retryAfterReset = view.find({ type: 'Button', text: 'Retry' })
 
   await view.press({ type: 'Button', text: 'Browse branches' })
 
+  assert.deepEqual(requests, [request, applyStack, resetBase])
   assert.ok(noMatchesBeforeReset)
   assert.equal(draftAfterReset, '')
   assert.ok(browseAfterReset)
   assert.equal(noMatchesAfterReset, null)
+  assert.ok(resolvedAfterReset)
+  assert.equal(errorAfterReset, null)
+  assert.equal(retryAfterReset, null)
   assert.ok(view.find({ type: 'ListItem', label: 'main' }))
   await verifyRender(view)
 })

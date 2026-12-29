@@ -94,50 +94,80 @@ async function openCdpSocket(wsUrl) {
 let sharedBrowser = null;
 let exitHookRegistered = false;
 
+async function runRollbacks(rollbacks) {
+  let firstError = null;
+  while (rollbacks.length > 0) {
+    try {
+      await rollbacks.pop()();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError !== null) throw firstError;
+}
+
+async function withRollbacks(rollbacks, work, onFailure = () => {}) {
+  try {
+    return await work();
+  } catch (error) {
+    onFailure();
+    await runRollbacks(rollbacks);
+    throw error;
+  }
+}
+
+async function stopChild(child) {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  child.kill('SIGTERM');
+  const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2000);
+  await exited;
+  clearTimeout(timeout);
+}
+
 async function startBrowser() {
+  const chromeBin = findChrome();
   const userDataDir = mkdtempSync(join(tmpdir(), 'hookah-chrome-'));
-  const child = spawn(findChrome(), [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
-    '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
-    `--user-data-dir=${userDataDir}`, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  const removeProfile = () => rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  const rollbacks = [removeProfile];
   let closed = false;
+  let child = null;
   const forceCleanup = () => {
     if (closed) return;
     closed = true;
-    if (child.exitCode === null) child.kill('SIGKILL');
-    rmSync(userDataDir, { recursive: true, force: true });
+    if (child && child.exitCode === null) child.kill('SIGKILL');
+    removeProfile();
   };
   if (!exitHookRegistered) {
     exitHookRegistered = true;
     process.once('exit', forceCleanup);
   }
-  let started = false;
-  try {
+  return withRollbacks(rollbacks, async () => {
+    child = spawn(chromeBin, [
+      '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+      '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    rollbacks.push(() => stopChild(child));
     const wsUrl = await waitForDevToolsUrl(child);
     const cdp = await openCdpSocket(wsUrl);
+    rollbacks.push(() => cdp.close());
     const shutdown = async () => {
       if (closed) return;
       closed = true;
-      cdp.close();
-      if (child.exitCode === null) {
-        const exited = once(child, 'exit');
-        child.kill('SIGTERM');
-        const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2000);
-        await exited;
-        clearTimeout(timeout);
-      }
-      rmSync(userDataDir, { recursive: true, force: true });
+      await runRollbacks(rollbacks);
     };
-    started = true;
     return { ...cdp, shutdown };
-  } finally {
-    if (!started) forceCleanup();
-  }
+  }, () => { closed = true; });
 }
 
 function getBrowser() {
-  sharedBrowser ??= startBrowser();
+  if (!sharedBrowser) {
+    sharedBrowser = startBrowser().catch(error => {
+      sharedBrowser = null;
+      throw error;
+    });
+  }
   return sharedBrowser;
 }
 
@@ -147,29 +177,35 @@ after(async () => {
   if (active) await (await active).shutdown();
 });
 
-function editorPage(storage) {
+function editorPage(storage, bodyClass = '') {
   const seed = JSON.stringify(Object.fromEntries(storage));
   const script = `<script>
 (() => {
   let state = ${seed};
   window.__editorState = () => state;
   window.__copied = [];
-  window.acquireVsCodeApi = () => ({
-    getState: () => state,
-    setState: next => { state = { ...next }; },
-    postMessage: msg => {
-      if (msg.type === 'hookah:copy') { window.__copied.push(msg.text); return; }
-      if (msg.type !== 'hookah:api') return;
+  window.__sentApi = [];
+  const bridgeHandlers = {
+    'hookah:copy': msg => { window.__copied.push(msg.text); },
+    'hookah:api': msg => {
+      window.__sentApi.push(msg);
       fetch('/__bridge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(msg),
       }).then(r => r.json()).then(reply => window.postMessage(reply, '*'));
     },
+  };
+  window.acquireVsCodeApi = () => ({
+    getState: () => state,
+    setState: next => { state = { ...next }; },
+    postMessage: msg => bridgeHandlers[msg.type]?.(msg),
   });
 })();
 </script>`;
-  return indexHtml.replace('<script src="/app.js" defer></script>', `${script}\n  <script src="/app.js" defer></script>`);
+  return indexHtml
+    .replace('<body>', `<body class="${bodyClass}">`)
+    .replace('<script src="/app.js" defer></script>', `${script}\n  <script src="/app.js" defer></script>`);
 }
 
 async function readBody(req) {
@@ -178,12 +214,11 @@ async function readBody(req) {
   return text;
 }
 
+const METHOD_NOT_ALLOWED = { ok: false, status: 405, body: { error: 'Method not allowed' } };
+
 async function lookupRoute(routes, requests, method, path) {
   requests.push({ method, path });
-  const entry = routes.get(`${method} ${path}`);
-  return entry === undefined
-    ? { ok: false, status: 405, body: { error: 'Method not allowed' } }
-    : await entry;
+  return await (routes.get(`${method} ${path}`) ?? METHOD_NOT_ALLOWED);
 }
 
 function sendStatic(res, kind, body, status = 200) {
@@ -192,32 +227,35 @@ function sendStatic(res, kind, body, status = 200) {
   res.end(body);
 }
 
-async function startFixtureServer({ routes, storage, requests }) {
-  const staticPages = new Map([
-    ['GET /', ['text/html; charset=utf-8', () => indexHtml, 200]],
-    ['GET /editor', ['text/html; charset=utf-8', () => editorPage(storage), 200]],
-    ['GET /style.css', ['text/css; charset=utf-8', () => styleCss, 200]],
-    ['GET /app.js', ['application/javascript; charset=utf-8', () => appJs, 200]],
-    ['GET /favicon.ico', ['image/x-icon', () => '', 204]],
-  ]);
-  const server = createServer(async (req, res) => {
-    const url = req.url ?? '/';
-    const page = staticPages.get(`${req.method} ${url}`);
-    if (page) return sendStatic(res, page[0], page[1](), page[2]);
-    if (req.method === 'POST' && url === '/__bridge') {
+async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus }) {
+  const handlers = new Map([
+    ['GET /', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', indexHtml, 200)],
+    ['GET /editor', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', editorPage(storage, bodyClass), 200)],
+    ['GET /style.css', (_req, res) => sendStatic(res, 'text/css; charset=utf-8', styleCss, 200)],
+    ['GET /app.js', (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200)],
+    ['GET /favicon.ico', (_req, res) => sendStatic(res, 'image/x-icon', '', 204)],
+    ['POST /__bridge', async (req, res) => {
       const msg = JSON.parse(await readBody(req));
       const reply = await lookupRoute(routes, requests, msg.method, msg.path);
-      return sendStatic(res, 'application/json', JSON.stringify({
+      onEditorStatus(msg.method, msg.path, reply.status);
+      sendStatic(res, 'application/json', JSON.stringify({
         type: 'hookah:api:response',
         id: msg.id,
         ok: reply.ok,
         status: reply.status,
         data: reply.body,
+        body: reply.body,
         error: reply.body?.error ?? null,
       }));
-    }
-    const reply = await lookupRoute(routes, requests, req.method, url);
+    }],
+  ]);
+  const apiHandler = async (req, res) => {
+    const reply = await lookupRoute(routes, requests, req.method, req.url ?? '/');
     sendStatic(res, 'application/json', JSON.stringify(reply.body), reply.status);
+  };
+  const server = createServer(async (req, res) => {
+    const handler = handlers.get(`${req.method} ${req.url ?? '/'}`) ?? apiHandler;
+    await handler(req, res);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -229,16 +267,35 @@ function formatConsoleArgs(args) {
   return (args ?? []).map(arg => arg.value ?? arg.description ?? arg.type).join(' ');
 }
 
-function recordSessionErrors(errors) {
-  return (method, params) => {
-    if (method === 'Runtime.exceptionThrown') {
+function createSessionMonitor(errors, allowedStatuses, onLoad) {
+  const requestUrls = new Map();
+  const cdpHandlers = {
+    'Page.loadEventFired': () => { onLoad(); },
+    'Runtime.exceptionThrown': params => {
       const detail = params.exceptionDetails;
       errors.push(detail?.exception?.description ?? detail?.text ?? 'Uncaught browser exception');
-    }
-    if (method === 'Runtime.consoleAPICalled' && (params.type === 'error' || params.type === 'warning')) {
-      errors.push(`console.${params.type}: ${formatConsoleArgs(params.args)}`);
-    }
+    },
+    'Runtime.consoleAPICalled': params => {
+      if (params.type === 'error' || params.type === 'warning') {
+        errors.push(`console.${params.type}: ${formatConsoleArgs(params.args)}`);
+      }
+    },
+    'Network.requestWillBeSent': params => {
+      requestUrls.set(params.requestId, `${params.request.method} ${params.request.url}`);
+    },
+    'Network.loadingFailed': params => {
+      if (params.canceled) return;
+      const target = requestUrls.get(params.requestId) ?? params.requestId;
+      errors.push(`network failure: ${target} (${params.errorText})`);
+    },
+    'Network.responseReceived': params => {
+      const status = params.response?.status ?? 0;
+      if (status >= 500 && !allowedStatuses.has(status)) {
+        errors.push(`HTTP ${status}: ${params.response.url}`);
+      }
+    },
   };
+  return (method, params) => cdpHandlers[method]?.(params);
 }
 
 function createHelpers(browser, sessionId, editor) {
@@ -287,54 +344,75 @@ function createHelpers(browser, sessionId, editor) {
   };
 }
 
-export async function mountDashboard(t, { routes, storage = new Map(), editor = false } = {}) {
+export async function mountDashboard(t, {
+  routes, storage = new Map(), editor = false, bodyClass = '', allowedHttpStatuses = [],
+} = {}) {
   const requests = [];
   const errors = [];
-  const browser = await getBrowser();
-  const { server, port } = await startFixtureServer({ routes, storage, requests });
-  const { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
+  const allowedStatuses = new Set(allowedHttpStatuses);
+  const rollbacks = [];
   let closed = false;
-  let sessionId = null;
 
   const close = async () => {
     if (closed) return;
     closed = true;
-    try {
-      if (sessionId) browser.unsubscribe(sessionId);
-      await browser.send('Target.disposeBrowserContext', { browserContextId });
-    } finally {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-    }
+    await runRollbacks(rollbacks);
     if (errors.length > 0) throw new Error(`Unexpected browser errors:\n${errors.join('\n')}`);
   };
-  t.after(close);
 
-  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
-  ({ sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true }));
-  browser.subscribe(sessionId, recordSessionErrors(errors));
-  await browser.send('Runtime.enable', {}, sessionId);
-  await browser.send('Page.enable', {}, sessionId);
-
-  if (!editor && storage.size > 0) {
-    const entries = JSON.stringify([...storage.entries()]);
-    await browser.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: `if (location.origin !== 'null') { for (const [k, v] of ${entries}) localStorage.setItem(k, v); }`,
-    }, sessionId);
-  }
-
-  const loaded = new Promise(resolve => {
-    const prev = recordSessionErrors(errors);
-    browser.subscribe(sessionId, (method, params) => {
-      prev(method, params);
-      if (method === 'Page.loadEventFired') resolve();
+  return withRollbacks(rollbacks, async () => {
+    const browser = await getBrowser();
+    const { server, port } = await startFixtureServer({
+      routes, storage, requests, bodyClass,
+      onEditorStatus: (method, path, status) => {
+        if (status >= 500 && !allowedStatuses.has(status)) {
+          errors.push(`editor HTTP ${status}: ${method} ${path}`);
+        }
+      },
     });
-  });
-  await browser.send('Page.navigate', { url: `http://127.0.0.1:${port}${editor ? '/editor' : '/'}` }, sessionId);
-  await loaded;
+    rollbacks.push(async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    });
 
-  const helpers = createHelpers(browser, sessionId, editor);
-  await helpers.waitFor("document.getElementById('name')?.textContent !== 'Dashboard' || document.getElementById('error')?.hidden === false");
-  await helpers.settle();
-  return { ...helpers, requests, errors, close };
+    const { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
+    rollbacks.push(() => browser.send('Target.disposeBrowserContext', { browserContextId }));
+
+    if (!editor) {
+      await browser.send('Browser.grantPermissions', {
+        permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+        origin: `http://127.0.0.1:${port}`,
+        browserContextId,
+      });
+    }
+
+    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
+    rollbacks.push(() => browser.send('Target.closeTarget', { targetId }));
+
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+    let resolveLoaded;
+    const loaded = new Promise(resolve => { resolveLoaded = resolve; });
+    browser.subscribe(sessionId, createSessionMonitor(errors, allowedStatuses, () => resolveLoaded()));
+    rollbacks.push(() => browser.unsubscribe(sessionId));
+
+    await browser.send('Runtime.enable', {}, sessionId);
+    await browser.send('Page.enable', {}, sessionId);
+    await browser.send('Network.enable', {}, sessionId);
+
+    if (!editor && storage.size > 0) {
+      const entries = JSON.stringify([...storage.entries()]);
+      await browser.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `if (location.origin !== 'null') { for (const [k, v] of ${entries}) localStorage.setItem(k, v); }`,
+      }, sessionId);
+    }
+
+    await browser.send('Page.navigate', { url: `http://127.0.0.1:${port}${editor ? '/editor' : '/'}` }, sessionId);
+    await loaded;
+
+    const helpers = createHelpers(browser, sessionId, editor);
+    await helpers.waitFor("document.getElementById('name')?.textContent !== 'Dashboard' || document.getElementById('error')?.hidden === false");
+    await helpers.settle();
+    t.after(close);
+    return { ...helpers, requests, errors, close };
+  }, () => { closed = true; });
 }

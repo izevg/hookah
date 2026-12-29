@@ -51,26 +51,51 @@ function overrideCandidate(value: string | undefined | null): string | null {
   return next
 }
 
+type PendingResolution = {
+  seq: number
+  settled: Promise<void>
+  finish: () => void
+}
+
+function createPending(seq: number): PendingResolution {
+  let finish!: () => void
+  const settled = new Promise<void>((resolve) => { finish = resolve })
+  return { seq, settled, finish }
+}
+
+async function awaitNewer(
+  pending: Map<string, Set<PendingResolution>>, workspaceId: string, seq: number
+): Promise<void> {
+  while (true) {
+    const newer = [...(pending.get(workspaceId) ?? [])].filter((entry) => entry.seq > seq)
+    if (newer.length === 0) return
+    await Promise.all(newer.map((entry) => entry.settled))
+  }
+}
+
 function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (message: string) => void) {
   let nextSeq = 0
-  const latestByWorkspace = new Map<string, number>()
+  const pendingByWorkspace = new Map<string, Set<PendingResolution>>()
   const latestByKey = new Map<string, number>()
   const writeChain = new Map<string, Promise<void>>()
 
-  function begin(workspaceId: string, baseOverride: string | null | undefined): number | null {
+  function begin(workspaceId: string, baseOverride: string | null | undefined): PendingResolution | null {
     if (baseOverride === undefined) return null
     if (baseOverride !== null && validOverride(baseOverride) === null) return null
-    const seq = ++nextSeq
-    latestByWorkspace.set(workspaceId, seq)
-    return seq
+    const entry = createPending(++nextSeq)
+    const set = pendingByWorkspace.get(workspaceId) ?? new Set<PendingResolution>()
+    set.add(entry)
+    pendingByWorkspace.set(workspaceId, set)
+    return entry
   }
 
-  function trackKey(key: string, seq: number | null): void {
-    if (seq !== null && (latestByKey.get(key) ?? 0) < seq) latestByKey.set(key, seq)
-  }
-
-  function isLatestMutation(workspaceId: string, key: string, seq: number): boolean {
-    return latestByWorkspace.get(workspaceId) === seq && latestByKey.get(key) === seq
+  function resolveKey(workspaceId: string, entry: PendingResolution | null, key: string | null): void {
+    if (entry === null) return
+    if (key !== null && (latestByKey.get(key) ?? 0) < entry.seq) latestByKey.set(key, entry.seq)
+    const set = pendingByWorkspace.get(workspaceId)
+    set?.delete(entry)
+    if (set?.size === 0) pendingByWorkspace.delete(workspaceId)
+    entry.finish()
   }
 
   async function readStored(key: string): Promise<string | null> {
@@ -81,7 +106,8 @@ function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (messag
   function commit(workspaceId: string, key: string, seq: number, value: string | null): Promise<string | null> {
     const previous = writeChain.get(key) ?? Promise.resolve()
     const next = previous.then(async () => {
-      if (!isLatestMutation(workspaceId, key, seq)) return readStored(key)
+      await awaitNewer(pendingByWorkspace, workspaceId, seq)
+      if (latestByKey.get(key) !== seq) return readStored(key)
       if (value === null) await storage.delete(key)
       else await storage.set(key, value)
       return value
@@ -96,7 +122,7 @@ function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (messag
     return next
   }
 
-  return { begin, trackKey, readStored, commit }
+  return { begin, resolveKey, readStored, commit }
 }
 
 export function registerBranchRequests<W extends BranchWorktree>(
@@ -107,34 +133,38 @@ export function registerBranchRequests<W extends BranchWorktree>(
   const mutations = createOverrideMutations(orca.storage, (message) => orca.log(message))
 
   async function readBranch(
-    input: BranchRequest, response: BranchResponse, seq: number | null
+    input: BranchRequest, response: BranchResponse, ticket: PendingResolution | null
   ): Promise<BranchResponse> {
-    const w = await projectWorktree(input.workspaceId)
-    if (w === undefined) throw new Error(OUTSIDE_PROJECT)
-    response.canOpen = canOpen(w)
-    const key = await baseStorageKey(w)
-    mutations.trackKey(key, seq)
-    response.baseOverride = await mutations.readStored(key)
-    response.detectedBase = await readBase(w, input.refresh === true, exec, lookup).catch((error: unknown) => {
-      orca.log(`Orca branch base: ${errorMessage(error)}`)
-      return null
-    })
-    const candidate = overrideCandidate(input.baseOverride)
-    if (input.baseOverride === null && seq !== null) {
-      response.baseOverride = await mutations.commit(input.workspaceId, key, seq, null)
+    try {
+      const w = await projectWorktree(input.workspaceId)
+      if (w === undefined) throw new Error(OUTSIDE_PROJECT)
+      response.canOpen = canOpen(w)
+      const key = await baseStorageKey(w)
+      mutations.resolveKey(input.workspaceId, ticket, key)
+      response.baseOverride = await mutations.readStored(key)
+      response.detectedBase = await readBase(w, input.refresh === true, exec, lookup).catch((error: unknown) => {
+        orca.log(`Orca branch base: ${errorMessage(error)}`)
+        return null
+      })
+      const candidate = overrideCandidate(input.baseOverride)
+      if (input.baseOverride === null && ticket !== null) {
+        response.baseOverride = await mutations.commit(input.workspaceId, key, ticket.seq, null)
+      }
+      const base = candidate ?? response.baseOverride ?? response.detectedBase
+      if (base !== null) response.report = await (await hookahFor(w)).slopBranch(w.path, base, input.includeUncommitted)
+      if (candidate !== null && ticket !== null) {
+        response.baseOverride = await mutations.commit(input.workspaceId, key, ticket.seq, candidate)
+      }
+      return response
+    } finally {
+      mutations.resolveKey(input.workspaceId, ticket, null)
     }
-    const base = candidate ?? response.baseOverride ?? response.detectedBase
-    if (base !== null) response.report = await (await hookahFor(w)).slopBranch(w.path, base, input.includeUncommitted)
-    if (candidate !== null && seq !== null) {
-      response.baseOverride = await mutations.commit(input.workspaceId, key, seq, candidate)
-    }
-    return response
   }
 
   orca.panels.handle('hookah.slop.branch', (input) => {
-    const seq = mutations.begin(input.workspaceId, input.baseOverride)
+    const ticket = mutations.begin(input.workspaceId, input.baseOverride)
     const response: BranchResponse = { detectedBase: null, baseOverride: null, canOpen: false, report: null, error: null }
-    return readBranch(input, response, seq).catch((error: unknown) => ({ ...response, error: errorMessage(error) }))
+    return readBranch(input, response, ticket).catch((error: unknown) => ({ ...response, error: errorMessage(error) }))
   })
 
   async function readRefs(workspaceId: string): Promise<{ refs: string[]; error: string | null }> {

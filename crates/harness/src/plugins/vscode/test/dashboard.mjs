@@ -46,12 +46,12 @@ function makeReport({ summary = makeSummary(), external = [], partial = false } 
   };
 }
 
-function makeOverview({ root = '/repo', branchBase = 'main', external = [] } = {}) {
+export function makeOverview({ root = '/repo', branchBase = 'main', external = [], projects = [] } = {}) {
   const overall = makeReport({ external });
   const changed = makeReport();
   return {
     name: 'repo', root, branch: 'feature', branch_base: branchBase, changed_files: 0,
-    status: { overall: 'pass', problems: 0, at_ms: Date.now(), projects: [] },
+    status: { overall: projects.length ? 'fail' : 'pass', problems: projects.length, at_ms: Date.now(), projects },
     check: { running: false, last_error: null },
     agents: [], config: { slop_mode: 'warn', slop_profile: 'default', slop_source: null, files: [] },
     t3_snippet: '{}',

@@ -189,16 +189,15 @@ S1 ==
              e == observation[1].input.evidence
              c == observation[1].input.config
              r == observation[1].result
-         IN /\ (c.mode = "Off" => r.verdict = "Pass" /\ r.reason = "Silent")
-            /\ (c.mode # "Off" /\ s.status \notin {"Ready", "Legacy"} =>
-                  r.verdict = "Pass" /\ r.reason = s.status /\ ~r.compared)
-            /\ (c.mode # "Off" /\ s.status = "Legacy" =>
-                  r.verdict = "Pass" /\ r.reason = "Schema" /\ ~r.compared)
-            /\ (~r.compared => r.verdict = "Pass")
-            /\ (c.mode # "Off" /\ ~r.compared => r.reason \in
-                {"Absent", "InProgress", "Stale", "Failed", "Schema", "Scope",
-                 "Policy", "Partial", "Ambiguous"})
-            /\ (r.compared => e.kind = "Complete")
+             expected == IF c.mode = "Off" THEN "Silent"
+                         ELSE IF s.status = "Legacy" THEN "Schema"
+                         ELSE IF s.status # "Ready" THEN s.status
+                         ELSE IF s.payload.scope # c.scope THEN "Scope"
+                         ELSE IF s.payload.policy # c.policy THEN "Policy"
+                         ELSE IF e.kind # "Complete" THEN e.kind
+                         ELSE "Comparable"
+         IN /\ r.reason = expected
+            /\ (expected # "Comparable" => r.verdict = "Pass" /\ ~r.compared)
 
 \* S2: A visible v2 snapshot carries one complete publication and its exact fence.
 S2 ==

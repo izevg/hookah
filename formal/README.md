@@ -8,7 +8,7 @@ refinement obligation.
 | --- | --- | --- |
 | 1 | [Z3 and Baker oracle](z3/) | Scalar policy, checked arithmetic, and finite independent matching checks |
 | 2 | [TLA+ and TLC](tla/) | Bounded session interleavings and resource-limited clone search |
-| 3 | [Lean 4](lean/) | Separate lane for general finite-sequence proofs |
+| 3 | Lean 4 (`formal/lean/`) | Separate lane for general finite-sequence proofs |
 
 ## Reproduce locally
 
@@ -25,7 +25,7 @@ tlc_work=$(mktemp -d)
 trap 'rm -rf "$tlc_work"' EXIT
 for model in SlopSession ClonePipeline; do
     java -XX:+UseParallelGC -cp "$HOME/.cache/specular-lite/tla2tools-1.8.0.jar" \
-        tlc2.TLC -deadlock -workers auto -noGenerateSpecTE \
+        tlc2.TLC -deadlock -workers auto -coverage 1 -noGenerateSpecTE \
         -metadir "$tlc_work/$model" \
         -config "formal/tla/$model.cfg" "formal/tla/$model.tla"
 done
@@ -75,22 +75,24 @@ tagged encoding and search. The oracle prints these three lines.
 
 | Model | Checked contract | Finite bounds |
 | --- | --- | --- |
-| `SlopSession` | S1 visible fail-open, with silent Off mode. S2 atomic publication fenced by root, session, and generation, plus the pre-edit epoch check. S3 schema, scope, policy, and per-entity comparability. S4 repeatable verdicts for identical inputs. `ClaimSettles` checks progress separately under weak fairness of read, publish, timeout, or failure. | Two workers, two files with one edit each, generations 1–2, three root/session keys with at most one context switch, v1 and v2 snapshots, nine settings records, and three current-evidence kinds |
-| `ClonePipeline` | C1 language and role isolation and production priority. C2 retained antichain and one retained parent covering each subsumed group. C3 coverage of all qualified pair members before display pruning. C4 equivalent paired runs over permuted discovery, identical truncation reasons and balances, no overdraft, no cross-cut pair, and same-file nonoverlap. | Four language/role buckets, 12 file IDs, 13 seed records, three discovery orders, work limits 5/12/26, byte limits 3/7/14, posting caps 5/2/2/2, width and code-line minima of 2, and display cap 1 per bucket |
+| `SlopSession` | S1 exact Stop diagnostics and visible fail-open, with silent Off mode. S2 atomic publication fenced by root, session, and generation, plus the pre-edit epoch check. S3 schema, scope, policy, and per-entity comparability. S4 repeatable verdicts for identical inputs. `ClaimSettles` checks progress separately under weak fairness of read, publish, timeout, or failure. | Two workers, two files with one edit each, generations 1–2, three root/session keys with at most one context switch, v1 and v2 snapshots, nine settings records, and three current-evidence kinds |
+| `ClonePipeline` | C1 language and role isolation and production priority. C2 retained antichain and one same-class retained parent covering each subsumed group. C3 coverage of all qualified pair members before display pruning and exclusion of non-code lines. C4 equivalent paired runs over permuted discovery, identical truncation reasons and balances, no overdraft, no cross-cut pair, and same-file nonoverlap. | Four language/role buckets, 12 file IDs, 14 seed records, three discovery orders, work limits 5/12/26, byte limits 3/7/16, posting caps 6/2/2/2, width and code-line minima of 2, and display cap 1 per bucket |
 
 | Model | Generated states | Distinct states | Depth | Errors |
 | --- | ---: | ---: | ---: | ---: |
 | `SlopSession` | 2,928,781 | 531,740 | 25 | 0 |
-| `ClonePipeline` | 6,714 | 3,636 | 31 | 0 |
+| `ClonePipeline` | 6,738 | 3,648 | 33 | 0 |
+
+Every reported TLC coverage entry had at least one hit in both runs.
 
 ### Seeded faults
 
 Each row is a fresh TLC run with a single local edit to a temporary model
 copy. The original config and invariants stay enabled. To reproduce, copy the
 model and config into a fresh temporary directory, apply the row's edit, and
-run the same Java command there with `-workers 1 -fp 0 -seed 0` and the copied
-paths. TLC exited 12 and reported the indicated invariant and trace for every
-row. Counts describe the search stopped at the counterexample.
+run the same Java command there with `-workers 1 -fp 0 -seed 0`, omitting
+`-coverage 1`. TLC exited 12 for invariant violations and 13 for the temporal
+violation. Counts describe the search stopped at the counterexample.
 
 | Edit in the temporary copy | Caught by | Generated | Distinct | Depth | Counterexample |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -98,13 +100,27 @@ row. Counts describe the search stopped at the counterexample.
 | Remove key equality from `OwnsSlot` | S2 | 38,073 | 11,992 | 8 | Worker 1 publishes into another session's generation 1 claim. |
 | Replace the intended-epoch guard in `Publish` with `TRUE` | S2 | 10,047 | 3,594 | 7 | A snapshot containing file epochs `<<1, 0>>` becomes Ready. |
 | Delete the version case in `ComparisonReason` | S1 | 389 | 271 | 4 | A legacy snapshot loses its schema failure report at Stop. |
+| Change the scope reason to `Absent` | S1 | 18,024 | 6,014 | 7 | A Ready snapshot reports absence for an incompatible scope. |
+| Change the policy reason to `Absent` | S1 | 18,032 | 6,022 | 7 | A Ready snapshot reports absence for an incompatible policy. |
+| Change the partial-evidence reason to `Absent` | S1 | 18,034 | 6,024 | 7 | Stop reports absence for partial current evidence. |
+| Change the ambiguous-evidence reason to `Absent` | S1 | 18,043 | 6,033 | 7 | Stop reports absence for ambiguous current evidence. |
+| Render `Comparable` as `Absent` without changing the comparison | S1 | 18,025 | 6,015 | 7 | A numeric comparison reports absence. |
+| Render a reason in Off mode | S1 | 11 | 11 | 2 | An Off Stop emits an absence diagnostic. |
+| Permit comparison on a `Scope` mismatch | S1 | 18,024 | 6,014 | 7 | Stop compares evidence while reporting an incompatible scope. |
+| Set the reported comparison flag to `FALSE` | S3 | 18,025 | 6,015 | 7 | Stop suppresses the flag on a comparable v2 snapshot. |
+| Raise the regression threshold inside `StopResult` to 12 | S4 | 45,084 | 13,883 | 8 | One edit gives CC 12 and an incorrect Pass at threshold 10. |
 | Require `attempt = 1` in the active branch of the Stop verdict | S4 | 101,625 | 28,655 | 9 | Two Stops with identical inputs give Block then Pass. |
+| Delete `WF_vars(Settle)` from `Spec` | ClaimSettles | 16,685 | 5,675 | 7 | An in-progress claim can stutter indefinitely. |
 | Change the child-member quantifier in `Subsumes` from universal to existential | C2 | 3,082 | 1,801 | 12 | A group sharing just one covered member loses its independent peer. |
+| Remove the match-class check from `Subsumes` | C2 | 4,012 | 2,284 | 14 | Exact seed 1 discards the geometrically contained renamed seed 14. |
 | Move both Test buckets ahead of Source in `RoleOrder` | C1 | 28 | 28 | 2 | The Rust test bucket starts before either source bucket concludes. |
-| Copy a later failure into the completed Rust Source status in `CloseBucket` | C1 | 2,692 | 1,597 | 11 | A later cap relabels the completed source bucket. |
+| Interleave Test and Source in `RoleOrder` with `<<1, 3, 2, 4>>` | C1 | 190 | 163 | 4 | The Rust test bucket starts before Python Source concludes. |
+| Copy a later failure into the completed Rust Source status in `CloseBucket` | C1 | 1,780 | 1,108 | 9 | The Python Source budget failure relabels the completed Rust Source bucket. |
 | Overwrite `covered` in the Prune branch of `Advance` using `Coverage(Display(kept[b]))` | C3 | 3,082 | 1,801 | 12 | The display limit drops qualified peer coverage. |
+| Remove the eligible line intersection from `CodeLines` | C3 | 2,632 | 1,564 | 11 | Seed 3 counts the non-code line `<<3, 2>>` as covered. |
 | Select the earliest discovered pending ID in `ScanBucket` | C4 | 87 | 86 | 3 | The two runs charge different seeds at the same step. |
 | Remove the first member's segment-end cap in `Reach` | C4 | 472 | 346 | 5 | Seed 4 emits a span across file 1's cut. |
+| Remove the same-file cap from `Reach` | C4 | 1,924 | 1,189 | 9 | Seed 6 emits overlapping spans in file 4. |
 
 ## Runtime obligations
 

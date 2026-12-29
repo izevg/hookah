@@ -7,11 +7,11 @@ RoleOrder == <<1, 2, 3, 4>>
 Buckets == 1..4
 Scope == << <<"Source", "Rust">>, <<"Source", "Python">>,
             <<"Test", "Rust">>, <<"Test", "Python">> >>
-PostingCaps == <<5, 2, 2, 2>>
-CandidateIds == 1..13
+PostingCaps == <<6, 2, 2, 2>>
 Files == 1..12
 FileBucket(file) == ((file - 1) \div 3) + 1
 Cut(file) == IF file = 1 THEN 9 ELSE 10
+EligibleCodeLines == (Files \X (0..5)) \ {<<3, 2>>}
 
 Seed(bucket, fileA, startA, fileB, startB, rightMatch, leftMatch, class) ==
     [bucket |-> bucket, fileA |-> fileA, startA |-> startA,
@@ -20,10 +20,12 @@ Seed(bucket, fileA, startA, fileB, startB, rightMatch, leftMatch, class) ==
 
 \* rightMatch abstracts the number of equal clamped tags from the seed.
 \* leftMatch abstracts equality of full-window predecessor signatures.
+\* Seed 3 covers a non-code line. Seed 14 uses a shifted relative offset
+\* inside the spans of exact seed 1 and belongs to a different match class.
 Candidates ==
     <<Seed(1, 1, 0, 2, 0, 8, FALSE, "Exact"),
       Seed(1, 1, 2, 2, 2, 4, FALSE, "Exact"),
-      Seed(1, 1, 2, 3, 2, 4, FALSE, "Exact"),
+      Seed(1, 1, 2, 3, 2, 6, FALSE, "Exact"),
       Seed(1, 1, 8, 2, 6, 4, FALSE, "Exact"),
       Seed(1, 1, 1, 2, 1, 7, TRUE, "Exact"),
       Seed(2, 4, 0, 4, 4, 7, FALSE, "Renamed"),
@@ -33,12 +35,14 @@ Candidates ==
       Seed(3, 8, 0, 9, 0, 4, FALSE, "Exact"),
       Seed(4, 10, 0, 11, 0, 4, FALSE, "Renamed"),
       Seed(1, 1, 0, 5, 0, 4, FALSE, "Exact"),
-      Seed(1, 1, 0, 8, 0, 4, FALSE, "Exact")>>
+      Seed(1, 1, 0, 8, 0, 4, FALSE, "Exact"),
+      Seed(1, 1, 2, 2, 3, 4, FALSE, "Renamed")>>
 
-Canonical == <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13>>
+CandidateIds == 1..Len(Candidates)
+Canonical == <<1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14>>
 DiscoveryOrders ==
-    {Canonical, <<13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1>>,
-     <<6, 2, 11, 9, 4, 12, 8, 1, 10, 7, 13, 3, 5>>}
+    {Canonical, <<14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1>>,
+     <<6, 2, 11, 9, 4, 12, 8, 1, 10, 14, 7, 13, 3, 5>>}
 
 Ids(seq) == {seq[i] : i \in 1..Len(seq)}
 BucketIds(bucket) ==
@@ -55,7 +59,7 @@ Span(file, offset, length) == [file |-> file, lo |-> offset, hi |-> offset + len
 Members(c) == {Span(c.fileA, c.startA, Reach(c)), Span(c.fileB, c.startB, Reach(c))}
 Position(m) == {<<m.file, i>> : i \in m.lo..(m.hi - 1)}
 LineIds(m) == {<<p[1], p[2] \div 2>> : p \in Position(m)}
-CodeLines(m) == {line \in LineIds(m) : line # <<3, 4>>}
+CodeLines(m) == LineIds(m) \cap EligibleCodeLines
 
 Qualifies(c) ==
     /\ Reach(c) >= MinWidth
@@ -204,6 +208,7 @@ C3 ==
           \A b \in Buckets :
             /\ r.covered[b] = Coverage({id \in Ids(r.charged) \cap BucketIds(b) :
                                          Qualifies(Candidates[id])})
+            /\ r.covered[b].lines \subseteq EligibleCodeLines
             /\ r.shown[b] \subseteq r.retained[b]
             /\ Cardinality(r.shown[b]) <= DisplayLimit
 

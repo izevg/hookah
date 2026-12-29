@@ -3,12 +3,13 @@
 use std::path::Path;
 use std::time::Instant;
 
+use hookah_domain::finding::Finding;
 use hookah_domain::light::CheckPolicy;
 use hookah_domain::project::Project;
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{
-    EvidenceVector, PROJECT_SCOPE, SlopConfig, SlopMode, SlopSummary, clone_findings, compare,
-    is_hotspot_rule,
+    EvidenceVector, PROJECT_SCOPE, ProjectSlop, SlopConfig, SlopMode, SlopSummary, clone_findings,
+    compare, is_hotspot_rule,
 };
 use hookah_domain::toolchain::Toolchain;
 use hookah_domain::verdict::CheckStatus;
@@ -56,6 +57,7 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let started = Instant::now();
+    let mode = input.policy.effective_slop_mode(input.config.mode);
     let (project, evidence) = match input
         .ports
         .slop
@@ -63,28 +65,18 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
     {
         Ok(measured) => measured,
         Err(e) => {
-            let mode = input.policy.effective_slop_mode(input.config.mode);
-            let comparison = compare(
-                input.prep.filter.slop_prior(),
-                [],
-                &Default::default(),
+            log.report_slop_analysis_error(
+                &input.prep.filter,
                 input.config,
-                PROJECT_SCOPE,
                 mode,
-            );
-            log.report_slop_diagnostics(&comparison);
-            log.record_slop_check(
-                CheckStatus::Error,
                 elapsed_ms(started),
                 scope,
-                0,
-                Some(format!("slop: {e}")),
+                &e,
             );
             return None;
         }
     };
     let vector = EvidenceVector::from_project(&project, &evidence, input.config, None);
-    let mode = input.policy.effective_slop_mode(input.config.mode);
     let touched = project
         .files
         .iter()
@@ -107,27 +99,7 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
     let findings = input
         .policy
         .apply_finding_waivers(Some("hookah-slop"), comparison.findings);
-    let mut sites: Vec<_> = touched
-        .filter(|file| !file.is_test)
-        .flat_map(|file| {
-            file.findings
-                .iter()
-                .filter(|finding| {
-                    !is_hotspot_rule(finding.rule.as_deref())
-                        && finding.rule.as_deref() != Some("slop/duplication")
-                })
-                .cloned()
-        })
-        .collect();
-    if input.config.rules.duplication {
-        sites.extend(clone_findings(
-            &project.production_clones,
-            Some(&input.prep.touched),
-        ));
-    }
-    let advisories = input
-        .policy
-        .apply_finding_waivers(Some("hookah-slop"), input.prep.filter.apply(sites));
+    let advisories = collect_advisories(input, &project);
     let count = findings.len() + advisories.len();
     let status = if count == 0 {
         CheckStatus::Pass
@@ -150,4 +122,32 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
         input.report_limit,
     );
     Some(vector.summary())
+}
+
+fn collect_advisories(input: &StopSlopInput<'_>, project: &ProjectSlop) -> Vec<Finding> {
+    let touched = project
+        .files
+        .iter()
+        .filter(|file| input.prep.touched.contains(&file.path));
+    let mut sites: Vec<_> = touched
+        .filter(|file| !file.is_test)
+        .flat_map(|file| {
+            file.findings
+                .iter()
+                .filter(|finding| {
+                    !is_hotspot_rule(finding.rule.as_deref())
+                        && finding.rule.as_deref() != Some("slop/duplication")
+                })
+                .cloned()
+        })
+        .collect();
+    if input.config.rules.duplication {
+        sites.extend(clone_findings(
+            &project.production_clones,
+            Some(&input.prep.touched),
+        ));
+    }
+    input
+        .policy
+        .apply_finding_waivers(Some("hookah-slop"), input.prep.filter.apply(sites))
 }

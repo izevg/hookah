@@ -222,6 +222,84 @@ mod tests {
     use crate::ports::BaselineState;
     use crate::ports::fakes::{World, tool};
 
+    fn claimed_world(pre_edit_at: Option<std::time::SystemTime>) -> World {
+        let mut world = World::new("/r/Cargo.toml", vec![]);
+        world.baseline_claim = Some(crate::ports::BaselineClaim {
+            generation: "current".into(),
+            pre_edit_at,
+        });
+        world.baseline_evidence_coherent = false;
+        world.slop_config.mode = SlopMode::Warn;
+        world.set_baseline("s", BaselineState::InProgress);
+        world
+    }
+
+    #[test]
+    fn stale_generation_cannot_compute_or_publish() {
+        let world = claimed_world(Some(std::time::UNIX_EPOCH));
+        let baseline = ComputeBaseline::new(world.ports());
+
+        let error = baseline
+            .run_claimed(Path::new("/r"), "s", Some("expired"))
+            .unwrap_err();
+
+        assert_eq!(error.message(), "baseline claim is no longer current");
+        assert_eq!(world.slop_project_calls.get(), 0);
+        assert_eq!(world.baseline_state("s"), BaselineState::InProgress);
+    }
+
+    fn prior_reason(world: &World) -> hookah_domain::slop::ComparisonReason {
+        use hookah_domain::slop::{PROJECT_SCOPE, compare};
+
+        let filter = world.baseline_state("s").reporting_filter();
+        let result = compare(
+            filter.slop_prior(),
+            [],
+            &Default::default(),
+            &world.slop_config,
+            PROJECT_SCOPE,
+            SlopMode::Warn,
+        );
+        result.diagnostics[0].0
+    }
+
+    #[test]
+    fn mixed_pre_edit_epoch_publishes_partial_evidence() {
+        let world = claimed_world(Some(std::time::UNIX_EPOCH));
+        let baseline = ComputeBaseline::new(world.ports());
+
+        baseline
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
+
+        assert!(
+            matches!(world.baseline_state("s"), BaselineState::Ready(baseline)
+            if baseline.slop().is_some_and(|slop| !slop.population_complete))
+        );
+        assert_eq!(
+            prior_reason(&world),
+            hookah_domain::slop::ComparisonReason::Partial
+        );
+    }
+
+    #[test]
+    fn claim_without_pre_edit_epoch_leaves_slop_baseline_absent() {
+        let world = claimed_world(None);
+        let baseline = ComputeBaseline::new(world.ports());
+
+        baseline
+            .run_claimed(Path::new("/r"), "s", Some("current"))
+            .unwrap();
+
+        assert!(
+            matches!(world.baseline_state("s"), BaselineState::Ready(baseline) if baseline.slop().is_none())
+        );
+        assert_eq!(
+            prior_reason(&world),
+            hookah_domain::slop::ComparisonReason::Absent
+        );
+    }
+
     fn world() -> World {
         let mut w = World::new(
             "/r/Cargo.toml",

@@ -214,6 +214,9 @@ impl DuplicationEvidence {
             self.coverage
                 .observe(&clone.state, native.observations.source_unavailable);
             self.clone_search_truncated |= clone.truncated;
+            if native.observations.source_unavailable {
+                return;
+            }
             add(&mut self.eligible_lines, clone.eligible_lines);
             add(&mut self.eligible_tokens, clone.eligible_tokens);
             add(&mut self.counts.duplicated_lines, clone.duplicated_lines);
@@ -263,6 +266,9 @@ impl ReviewEvidence {
         let unavailable = native.is_some_and(|native| native.observations.source_unavailable);
         let state = native.map_or(&file.state, |native| &native.structure_state);
         self.coverage.observe(state, unavailable);
+        if unavailable {
+            return;
+        }
         add(&mut self.sloc, file.sloc);
         if let Some(native) = native {
             let review = native.review();

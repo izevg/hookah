@@ -72,8 +72,7 @@ function age(ms) {
 let toastTimeout;
 function notify(text) {
   const toast = byId('toast');
-  toast.textContent = text;
-  toast.hidden = false;
+  Object.assign(toast, { textContent: text, hidden: false });
   clearTimeout(toastTimeout);
   toastTimeout = setTimeout(() => { toast.hidden = true; }, 2200);
 }
@@ -102,13 +101,14 @@ function stat(label, value, detail, tone = '', action = null) {
   return node;
 }
 
-function evidencePanel(report) {
-  if (report.error) return panel('Slop evidence', empty(report.error));
-  const { summary } = report;
-  return panel('Slop evidence', partialBadge(summary), el('div', 'kpis',
+const reasonRows = reasons => reasons.map(reason => el('p', 'caption', reason));
+
+function evidencePanel({ error, summary, reasons, families }) {
+  if (error) return panel('Slop evidence', empty(error));
+  return panel('Slop evidence', partialBadge(summary), ...reasonRows(reasons), el('div', 'kpis',
     stat('Structural excess', String(summary.structural_excess), summary.over_limit_entities + ' over limit'),
-    stat('Duplicated lines', String(summary.duplicated_lines), report.families[1].status),
-    stat('Review sites', String(summary.review_sites), report.families[2].status),
+    stat('Duplicated lines', String(summary.duplicated_lines), families[1].status),
+    stat('Review sites', String(summary.review_sites), families[2].status),
     stat('Findings', String(summary.findings_count), 'Production')));
 }
 
@@ -162,7 +162,7 @@ function activeFindings({ status, check }) {
 function overview(data) {
   const { status, agents, slop, changed_files: changed } = data;
   const [label, tone] = standing(status);
-  const tools = status.projects.flatMap(project => project.tools).length;
+  const tools = status.projects.reduce((sum, project) => sum + project.tools.length, 0);
   const missing = status.projects.flatMap(project => project.missing).length;
   const ready = agents.filter(agent => agent.status === 'ok').length;
   const kpis = el('div', 'kpis',
@@ -182,16 +182,15 @@ const familyTitles = { structural: 'Structural', duplication: 'Duplication', rev
 const rate = (value, unit) => value == null ? 'N/A' : value.toFixed(1) + unit;
 function family(row) {
   const context = {
-    structural: () => rate(row.context.excess_per_ksloc, ' excess/kSLOC'),
-    duplication: () => rate(row.context.duplicated_fraction == null ? null : row.context.duplicated_fraction * 100, '% of eligible lines'),
-    review: () => rate(row.context.sites_per_ksloc, ' sites/kSLOC'),
+    structural: rate(row.context.excess_per_ksloc, ' excess/kSLOC'),
+    duplication: rate(row.context.duplicated_fraction == null ? null : row.context.duplicated_fraction * 100, '% of eligible lines'),
+    review: rate(row.context.sites_per_ksloc, ' sites/kSLOC'),
   };
-  const partial = ['incomplete', 'unavailable'].includes(row.status);
   return el('article', 'dimension',
-    el('div', 'section-head', el('h3', '', familyTitles[row.family]), badge(row.status, partial ? 'warn' : '')),
+    el('div', 'section-head', el('h3', '', familyTitles[row.family]), badge(row.status, ['incomplete', 'unavailable'].includes(row.status) ? 'warn' : '')),
     el('strong', '', row.summary),
-    el('span', 'caption mono', context[row.family]()),
-    ...row.reasons.map(reason => el('p', 'caption', reason)),
+    el('span', 'caption mono', context[row.family]),
+    ...reasonRows(row.reasons),
   );
 }
 
@@ -228,25 +227,21 @@ function hotspotRow(file) {
 function hotspots(files) {
   const columns = [['Excess', 'structural_excess'], ['Duplicate lines', 'duplicated_lines'],
     ['Review sites', 'review_sites'], ['SLOC', 'sloc'], ['Max CC', 'max_cc'], ['Findings', 'findings']];
-  const headers = columns.map(([label, key]) => {
-    const arrow = state.ascending ? ' ↑' : ' ↓';
-    return button(key === state.sort ? label + arrow : label, () => sortBy(key), 'sort');
-  });
+  const arrow = state.ascending ? ' ↑' : ' ↓';
+  const headers = columns.map(([label, key]) => button(key === state.sort ? label + arrow : label, () => sortBy(key), 'sort'));
   const toggle = value => { state.includeTests = value; render(); };
   const controls = el('div', 'controls', chip('Production only', !state.includeTests, () => toggle(false)),
     chip('Include tests', state.includeTests, () => toggle(true)));
   const rows = files.filter(file => state.includeTests || !file.is_test);
-  const order = state.ascending ? 1 : -1;
   const sortValue = row => state.sort === 'debt' ? debt(row) : row[state.sort];
   rows.sort((a, b) => {
     const x = sortValue(a);
     const y = sortValue(b);
     if (x == null || y == null) return Number(x == null) - Number(y == null);
     const byPath = Number(a.path > b.path) - Number(a.path < b.path);
-    return order * (x - y) || b.findings - a.findings || b.sloc - a.sloc || byPath;
+    return (state.ascending ? 1 : -1) * (x - y) || b.findings - a.findings || b.sloc - a.sloc || byPath;
   });
-  const listing = rows.length ? table(['File', ...headers], rows.map(hotspotRow)) : empty('No files in this scope.');
-  return panel('Hotspots', controls, listing);
+  return panel('Hotspots', controls, rows.length ? table(['File', ...headers], rows.map(hotspotRow)) : empty('No files in this scope.'));
 }
 
 const categories = ['All', 'complexity', 'duplication', 'comments', 'escapes', 'other'];
@@ -298,16 +293,16 @@ function slop(data) {
   const report = data.slop[state.scope];
   const controls = slopScope(data);
   if (report.error) return el('div', 'view-grid', controls, panel('Analysis unavailable', empty(report.error)));
+  const shown = new Set(report.families.flatMap(row => row.reasons));
   return el('div', 'view-grid', controls, partialBadge(report.summary),
+    ...reasonRows(report.reasons.filter(reason => !shown.has(reason))),
     el('div', 'dimensions', ...report.families.map(family)),
     el('div', 'slop-details view-grid', hotspots(report.files), explorer(data.slop.finding_details[state.scope])));
 }
 
 function inspect(path) {
   const tree = state.worktrees?.find(row => row.path === path);
-  state.worktree = tree?.current ? null : path;
-  state.fetching = null;
-  state.snapshot = null;
+  Object.assign(state, { worktree: tree?.current ? null : path, fetching: null, snapshot: null });
   clearFilters();
   selectTab('overview');
   refresh();
@@ -406,11 +401,11 @@ function render() {
   }
   const ready = state.tab === 'worktrees' ? state.worktrees : state.snapshot;
   const search = document.activeElement?.id === 'finding-search' ? document.activeElement : null;
-  const selection = search && [search.selectionStart, search.selectionEnd];
   view.replaceChildren(ready ? renderTab[state.tab](state.snapshot) : empty('Loading workspace…'));
-  if (search && byId('finding-search')) {
-    byId('finding-search').focus();
-    byId('finding-search').setSelectionRange(...selection);
+  const newSearch = byId('finding-search');
+  if (search && newSearch) {
+    newSearch.focus();
+    newSearch.setSelectionRange(search.selectionStart, search.selectionEnd);
   }
 }
 
@@ -456,8 +451,7 @@ async function request(route, options) {
 
 function showError(error) {
   const banner = byId('error');
-  banner.hidden = !error;
-  banner.textContent = error?.message ?? '';
+  Object.assign(banner, { hidden: !error, textContent: error?.message ?? '' });
 }
 
 async function refresh(force = false) {
@@ -471,8 +465,7 @@ async function refresh(force = false) {
     const treeData = state.tab === 'worktrees' ? request('/api/worktrees') : state.worktrees;
     const [snapshot, rows] = await Promise.all([overviewData, treeData]);
     if (state.fetching !== token) return;
-    state.snapshot = snapshot;
-    state.worktrees = rows;
+    Object.assign(state, { snapshot, worktrees: rows });
     showError(null);
     render();
   } catch (error) {

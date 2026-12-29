@@ -178,6 +178,64 @@ fn projects_add_extensive_observations_and_sum_exposure_before_rates() {
 }
 
 #[test]
+fn unavailable_source_contributes_no_review_exposure() {
+    let path = PathBuf::from("missing.rs");
+    let state = AnalysisState::Incomplete("Source unavailable".into());
+    let file = FileSlop {
+        path,
+        sloc: 12,
+        state: state.clone(),
+        ..Default::default()
+    };
+    let native = NativeFileEvidence {
+        structure_state: state,
+        observations: SourceObservations {
+            source_unavailable: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut review = ReviewEvidence::default();
+
+    review.measure(&file, Some(&native));
+
+    assert_eq!(review.sloc, 0);
+    assert_eq!(review.sites_per_ksloc(), None);
+}
+
+#[test]
+fn unavailable_source_contributes_no_clone_observations() {
+    let file = FileSlop {
+        path: "missing.rs".into(),
+        ..Default::default()
+    };
+    let native = NativeFileEvidence {
+        observations: SourceObservations {
+            source_unavailable: true,
+            ..Default::default()
+        },
+        duplication: CloneMeasurement {
+            state: AnalysisState::Incomplete("Source unavailable".into()),
+            eligible_lines: 12,
+            eligible_tokens: 24,
+            duplicated_lines: 6,
+            duplicated_tokens: 12,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut duplication = DuplicationEvidence::default();
+
+    duplication.measure(&file, Some(&native), &file.state);
+
+    assert_eq!(
+        (duplication.eligible_lines, duplication.eligible_tokens),
+        (0, 0)
+    );
+    assert_eq!(duplication.counts, DuplicationCounts::default());
+}
+
+#[test]
 fn distinguishes_missing_empty_disabled_and_unavailable_evidence() {
     let config = SlopConfig::default();
     let path = "src/missing.rs";

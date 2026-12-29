@@ -148,14 +148,7 @@ impl EvidenceVector {
         {
             let observations = native.get(&file.path);
             if file.is_test {
-                for state in [
-                    &file.state,
-                    observations.map_or(&file.state, |facts| &facts.duplication.state),
-                ] {
-                    if let AnalysisState::Incomplete(reason) = state {
-                        result.test_issues.insert(reason.clone());
-                    }
-                }
+                result.record_test_issues(file, observations);
                 continue;
             }
             production_files += 1;
@@ -167,19 +160,13 @@ impl EvidenceVector {
                 continue;
             }
             supported_files += 1;
-            if config.rules.complexity {
-                result
-                    .structural
-                    .measure(file, observations, &config.thresholds, &mut ccs);
-            }
-            if config.rules.comments || config.rules.escapes {
-                result.review.measure(file, observations);
-            }
-            if config.rules.duplication {
-                result
-                    .duplication
-                    .measure(file, observations, &project.duplication_state);
-            }
+            result.measure_source(
+                file,
+                observations,
+                config,
+                &project.duplication_state,
+                &mut ccs,
+            );
         }
         for (coverage, family_enabled) in [
             (&mut result.structural.coverage, config.rules.complexity),
@@ -210,6 +197,38 @@ impl EvidenceVector {
         }
         result.findings_count = count(findings);
         result
+    }
+
+    fn record_test_issues(&mut self, file: &FileSlop, observations: Option<&NativeFileEvidence>) {
+        for state in [
+            &file.state,
+            observations.map_or(&file.state, |facts| &facts.duplication.state),
+        ] {
+            if let AnalysisState::Incomplete(reason) = state {
+                self.test_issues.insert(reason.clone());
+            }
+        }
+    }
+
+    fn measure_source(
+        &mut self,
+        file: &FileSlop,
+        observations: Option<&NativeFileEvidence>,
+        config: &SlopConfig,
+        duplication_state: &AnalysisState,
+        ccs: &mut Vec<u32>,
+    ) {
+        if config.rules.complexity {
+            self.structural
+                .measure(file, observations, &config.thresholds, ccs);
+        }
+        if config.rules.comments || config.rules.escapes {
+            self.review.measure(file, observations);
+        }
+        if config.rules.duplication {
+            self.duplication
+                .measure(file, observations, duplication_state);
+        }
     }
 
     pub fn partial(&self) -> bool {

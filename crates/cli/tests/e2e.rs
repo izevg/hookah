@@ -506,47 +506,83 @@ fn slop_regression_gate_uses_a_session_evidence_baseline() {
     );
 }
 
-#[test]
-fn slop_standalone_split_policy_rejects_each_new_over_limit_helper() {
+fn split_audit(values: &[u32]) -> (Output, Output) {
     let f = Fixture::new("slop-splits", &slop_cc_function("dispatch", 22));
     f.write(
         ".hookah.toml",
         "[slop]\nmode = \"block\"\n[slop.rules]\nduplication = false\n",
     );
     let start = f.hookah(&["hook", "claude"], &f.start_payload("split"));
-    assert!(start.status.success(), "{}", stderr(&start));
-    for (values, expected) in [
-        (&[10, 10, 10][..], 0),
-        (&[10, 12, 12][..], 2),
-        (&[1, 21][..], 1),
-        (&[10, 19, 1, 1, 1, 1, 1][..], 1),
-    ] {
-        let mut source = slop_cc_function("dispatch", values[0]);
-        for (index, cc) in values[1..].iter().enumerate() {
-            source.push_str(&slop_cc_function(&format!("helper_{index}"), *cc));
-        }
-        f.write("src/lib.rs", &source);
-        let output = audit(
-            &f,
-            &[
-                "--changed",
-                "--json",
-                "--fail-on-regression",
-                "--session",
-                "split",
-            ],
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(i32::from(expected != 0)),
-            "{values:?}: {}",
-            stderr(&output)
-        );
-        assert_eq!(
-            stderr(&output).matches("cyclomatic complexity").count(),
-            expected
-        );
+    let mut source = slop_cc_function("dispatch", values[0]);
+    for (index, cc) in values[1..].iter().enumerate() {
+        source.push_str(&slop_cc_function(&format!("helper_{index}"), *cc));
     }
+    f.write("src/lib.rs", &source);
+    let result = audit(
+        &f,
+        &[
+            "--changed",
+            "--json",
+            "--fail-on-regression",
+            "--session",
+            "split",
+        ],
+    );
+    (start, result)
+}
+
+macro_rules! split_audits {
+    ($(($name:ident, $values:expr, $code:literal, $expected:literal)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let (start, output) = split_audit($values);
+
+            assert!(start.status.success(), "{}", stderr(&start));
+            assert_eq!(output.status.code(), Some($code), "{}", stderr(&output));
+            assert_eq!(stderr(&output).matches("cyclomatic complexity").count(), $expected);
+        }
+    )*};
+}
+
+split_audits!(
+    (
+        split_passes_when_helpers_are_within_limit,
+        &[10, 10, 10],
+        0,
+        0
+    ),
+    (split_reports_both_over_limit_helpers, &[10, 12, 12], 1, 2),
+    (split_gives_no_credit_for_parent_improvement, &[1, 21], 1, 1),
+    (
+        split_gives_no_credit_for_small_helpers,
+        &[10, 19, 1, 1, 1, 1, 1],
+        1,
+        1
+    ),
+);
+
+#[test]
+fn slop_stop_abstains_after_a_baseline_initiated_by_edit() {
+    let f = Fixture::new("slop-lazy", CLEAN_LIB);
+    f.write(".hookah.toml", "[slop]\nmode = \"block\"\n");
+    f.write("src/lib.rs", "pub fn value() -> u32 { 2 }\n");
+    let edit = f.hookah(
+        &["hook", "claude"],
+        &f.session_edit_payload("src/lib.rs", "lazy"),
+    );
+    let payload = serde_json::json!({
+        "cwd": f.root, "hook_event_name": "Stop", "stop_hook_active": false, "session_id": "lazy"
+    });
+
+    let output = f.hookah(&["hook", "claude"], &payload.to_string());
+
+    assert!(edit.status.success(), "{}", stderr(&edit));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Absent: no session evidence baseline"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 #[test]
@@ -621,24 +657,41 @@ fn slop_legacy_disk_records_fail_open_without_synthesizing_evidence() {
 }
 
 #[test]
-fn slop_json_marks_empty_test_only_unsupported_and_partial_observations() {
+fn slop_json_keeps_test_only_changes_out_of_production_evidence() {
     let f = Fixture::new("slop-coverage", CLEAN_LIB);
     f.write("tests/calibration.rs", &slop_cc_function("calibration", 24));
     let test_scope = audit_json(&audit(&f, &["--changed", "--json"]), 0);
     assert_eq!(test_scope["files"][0]["is_test"], true);
     assert_eq!(test_scope["summary"]["structural_excess"], 0);
-    for family in test_scope["families"].as_array().unwrap() {
-        assert_eq!(family["status"], "empty");
-    }
+    assert_eq!(
+        test_scope["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|family| &family["status"])
+            .collect::<Vec<_>>(),
+        [&serde_json::json!("empty"); 3]
+    );
     assert!(test_scope["families"][0]["context"]["cc_p90"].is_null());
     assert!(test_scope["families"][1]["context"]["duplicated_fraction"].is_null());
     assert!(test_scope["families"][2]["context"]["sites_per_ksloc"].is_null());
+}
+
+#[test]
+fn slop_json_marks_unsupported_language() {
+    let f = Fixture::new("slop-unsupported", CLEAN_LIB);
     f.write("message.txt", "unsupported");
+
     let unsupported = audit_json(&audit(&f, &["message.txt", "--json"]), 0);
     assert_eq!(unsupported["files"][0]["status"], "unsupported");
     assert_eq!(unsupported["families"][0]["status"], "unsupported");
+}
 
+#[test]
+fn slop_json_explains_incomplete_source() {
+    let f = Fixture::new("slop-partial", CLEAN_LIB);
     f.write("src/partial.rs", "/* unterminated");
+
     let partial = audit_json(&audit(&f, &["--json"]), 0);
     assert_eq!(partial["partial"], true);
     assert_eq!(partial["summary"]["partial"], true);

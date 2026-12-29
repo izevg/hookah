@@ -19,7 +19,7 @@
 //! - The session id becomes the file name when it is short and made of `[A-Za-z0-9_-]`; any other
 //!   id is replaced by `h` and a hash of it, so an id can never escape the directory.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use hookah_application::error::PortError;
 use hookah_application::ports::{BaselineClaim, BaselineState, BaselineStore};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
-use hookah_domain::slop::{FunctionKey, FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
+use hookah_domain::slop::SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
 
 use super::cache_dir::project_cache_dir;
@@ -84,100 +84,9 @@ impl StoredClaim {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredSlopSnapshot {
-    schema_version: String,
-    rule_version: String,
-    scope: String,
-    policy: String,
-    functions: Vec<StoredFunctionSnapshot>,
-    ambiguous: BTreeSet<FunctionKey>,
-    file_sloc: BTreeMap<PathBuf, u32>,
-    incomplete_files: BTreeSet<PathBuf>,
-    test_files: BTreeSet<PathBuf>,
-    population_complete: bool,
-}
+mod snapshot;
 
-#[derive(Serialize, Deserialize)]
-struct StoredFunctionSnapshot {
-    path: PathBuf,
-    name: String,
-    cc: u32,
-    max_nesting: u32,
-    sloc: u32,
-    param_count: u32,
-}
-
-impl From<&SlopSnapshot> for StoredSlopSnapshot {
-    fn from(snapshot: &SlopSnapshot) -> Self {
-        Self {
-            schema_version: snapshot.schema_version.clone(),
-            rule_version: snapshot.rule_version.clone(),
-            scope: snapshot.scope.clone(),
-            policy: snapshot.policy.clone(),
-            functions: snapshot
-                .functions
-                .iter()
-                .map(|((path, name), metrics)| StoredFunctionSnapshot {
-                    path: path.clone(),
-                    name: name.clone(),
-                    cc: metrics.cc,
-                    max_nesting: metrics.max_nesting,
-                    sloc: metrics.sloc,
-                    param_count: metrics.param_count,
-                })
-                .collect(),
-            ambiguous: snapshot.ambiguous.clone(),
-            file_sloc: snapshot.file_sloc.clone(),
-            incomplete_files: snapshot.incomplete_files.clone(),
-            test_files: snapshot.test_files.clone(),
-            population_complete: snapshot.population_complete,
-        }
-    }
-}
-
-impl From<StoredSlopSnapshot> for SlopSnapshot {
-    fn from(stored: StoredSlopSnapshot) -> Self {
-        Self {
-            schema_version: stored.schema_version,
-            rule_version: stored.rule_version,
-            scope: stored.scope,
-            policy: stored.policy,
-            functions: stored
-                .functions
-                .into_iter()
-                .map(|function| {
-                    (
-                        (function.path, function.name),
-                        FunctionSnapshot {
-                            cc: function.cc,
-                            max_nesting: function.max_nesting,
-                            sloc: function.sloc,
-                            param_count: function.param_count,
-                        },
-                    )
-                })
-                .collect(),
-            ambiguous: stored.ambiguous,
-            file_sloc: stored.file_sloc,
-            incomplete_files: stored.incomplete_files,
-            test_files: stored.test_files,
-            population_complete: stored.population_complete,
-        }
-    }
-}
-
-impl StoredSlopSnapshot {
-    fn has_unique_entities(&self) -> bool {
-        let mut keys = BTreeSet::new();
-        self.functions.iter().all(|entry| {
-            let key = (entry.path.clone(), entry.name.clone());
-            self.file_sloc.contains_key(&entry.path)
-                && !self.ambiguous.contains(&key)
-                && keys.insert(key)
-        })
-    }
-}
+use snapshot::StoredSlopSnapshot;
 
 /// Stores baselines as files in the project cache directory.
 #[derive(Debug, Clone, Default)]
@@ -236,7 +145,8 @@ impl BaselineStore for FileBaselineStore {
         result: &Result<Baseline, String>,
     ) -> Result<(), PortError> {
         let dir = self.dir(root)?;
-        let _lock = lock(&dir)?.ok_or_else(|| PortError::new("baseline publication is busy"))?;
+        let _lock =
+            lock(&dir, 40)?.ok_or_else(|| PortError::new("baseline publication is busy"))?;
         let current = active_claim(&dir, root, session);
         let path = dir.join(file_name(session));
         let owns_slot = match claim {
@@ -375,7 +285,7 @@ fn create_dir(dir: &Path) -> Result<(), PortError> {
         .map_err(|e| PortError::new(format!("cannot create {}: {e}", dir.display())))
 }
 
-fn lock(dir: &Path) -> Result<Option<File>, PortError> {
+fn lock(dir: &Path, attempts: usize) -> Result<Option<File>, PortError> {
     create_dir(dir)?;
     let path = dir.join(".lock");
     let file = OpenOptions::new()
@@ -384,14 +294,22 @@ fn lock(dir: &Path) -> Result<Option<File>, PortError> {
         .write(true)
         .open(&path)
         .map_err(|e| PortError::new(format!("cannot open {}: {e}", path.display())))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(PortError::new(format!(
-            "cannot lock {}: {e}",
-            path.display()
-        ))),
+    for attempt in 0..attempts {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if attempt + 1 < attempts => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => {
+                return Err(PortError::new(format!(
+                    "cannot lock {}: {e}",
+                    path.display()
+                )));
+            }
+        }
     }
+    Ok(None)
 }
 
 fn active_claim(dir: &Path, root: &Path, session: &str) -> Option<BaselineClaim> {
@@ -416,7 +334,7 @@ fn active_claim(dir: &Path, root: &Path, session: &str) -> Option<BaselineClaim>
 /// Serializes claim replacement and publication. An expired claim keeps its original epoch.
 fn begin_in(dir: &Path, root: &Path, session: &str, pre_edit: bool) -> Result<bool, PortError> {
     let now = SystemTime::now();
-    let Some(_lock) = lock(dir)? else {
+    let Some(_lock) = lock(dir, 1)? else {
         return Ok(false);
     };
     prune_in(dir, now, MAX_AGE);
@@ -511,6 +429,7 @@ mod tests {
     use hookah_domain::toolchain::CheckKind;
 
     use super::*;
+    use std::collections::BTreeSet;
 
     struct Temp(PathBuf);
 
@@ -829,6 +748,56 @@ mod tests {
         names.sort();
         assert_eq!(names, [".lock", "s.json"]);
     }
+
+    #[test]
+    fn lazy_claim_has_no_pre_edit_epoch() {
+        let dir = Temp::new("lazy-claim");
+        let store = FileBaselineStore::in_dir(&dir.0);
+
+        let claimed = store.begin_after_edit(root(), "s").unwrap();
+        let claim = store.claim(root(), "s").unwrap().unwrap();
+
+        assert!(claimed);
+        assert_eq!(claim.pre_edit_at, None);
+    }
+
+    macro_rules! invalid_entities {
+        ($(($name:ident, $files:expr, $ambiguous:expr)),* $(,)?) => {$(
+            #[test]
+            fn $name() {
+                use hookah_domain::slop::{FunctionSnapshot, SlopSnapshot};
+
+                let dir = Temp::new(stringify!($name));
+                let store = FileBaselineStore::in_dir(&dir.0);
+                let key = (PathBuf::from("src/lib.rs"), String::from("parse"));
+                let slop = SlopSnapshot {
+                    schema_version: SCHEMA_VERSION.into(),
+                    functions: BTreeMap::from([(key, FunctionSnapshot::default())]),
+                    file_sloc: $files,
+                    ambiguous: $ambiguous,
+                    ..Default::default()
+                };
+                store.save(root(), "s", &Baseline::default().with_slop(slop)).unwrap();
+
+                let state = store.state(root(), "s");
+
+                assert_eq!(state, BaselineState::Schema);
+            }
+        )*};
+    }
+
+    invalid_entities!(
+        (
+            rejects_function_without_measured_source,
+            BTreeMap::new(),
+            BTreeSet::new()
+        ),
+        (
+            rejects_function_that_overlaps_ambiguous_identity,
+            BTreeMap::from([(PathBuf::from("src/lib.rs"), 10)]),
+            BTreeSet::from([(PathBuf::from("src/lib.rs"), String::from("parse"))])
+        ),
+    );
 
     #[test]
     fn replaced_claim_cannot_publish_even_if_the_old_worker_finishes_late() {

@@ -48,126 +48,225 @@ fn compare_project(
     )
 }
 
-#[test]
-fn hinge_matches_unsigned_reference_at_boundaries() {
-    for value in [0, 1, 9, 10, 11, 100, u32::MAX] {
-        for limit in [0, 1, 10, 100, u32::MAX] {
-            let expected = (i64::from(value) - i64::from(limit)).max(0) as u32;
-            assert_eq!(excess(value, limit), expected);
+macro_rules! hinge_cases {
+    ($(($name:ident, $value:expr, $limit:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let expected = (i64::from($value as u32) - i64::from($limit as u32)).max(0) as u32;
+            let actual = excess($value, $limit);
+            assert_eq!(actual, expected);
         }
-    }
+    )*};
 }
 
-#[test]
-fn split_witnesses_compare_each_helper_independently() {
-    let config = SlopConfig::default();
-    let path = "dispatch.rs";
-    let before = snapshot(vec![file(path, &[("dispatch", 22)])], &config);
-    for (functions, count) in [
-        (vec![("dispatch", 10), ("scan", 10), ("parse", 10)], 0),
-        (vec![("dispatch", 10), ("scan", 12), ("parse", 12)], 2),
-        (vec![("dispatch", 1), ("scan", 21)], 1),
-        (
-            vec![
-                ("dispatch", 10),
-                ("scan", 19),
-                ("a", 1),
-                ("b", 1),
-                ("c", 1),
-                ("d", 1),
-                ("e", 1),
-            ],
-            1,
-        ),
-        (vec![("dispatch", 22)], 0),
-        (vec![("dispatch", 23)], 1),
-        (Vec::new(), 0),
-    ] {
-        let result = compare_project(&before, &[file(path, &functions)], &config);
-        assert!(result.compared);
-        assert!(result.diagnostics.is_empty());
-        assert_eq!(result.findings.len(), count, "{functions:?}");
-        assert!(
-            result
-                .findings
-                .iter()
-                .all(|f| f.rule.as_deref() == Some("slop/complexity"))
-        );
-    }
+hinge_cases!(
+    (value_0_limit_0, 0, 0),
+    (value_0_limit_1, 0, 1),
+    (value_0_limit_9, 0, 9),
+    (value_0_limit_10, 0, 10),
+    (value_0_limit_11, 0, 11),
+    (value_0_limit_100, 0, 100),
+    (value_0_limit_max, 0, u32::MAX),
+    (value_1_limit_0, 1, 0),
+    (value_1_limit_1, 1, 1),
+    (value_1_limit_9, 1, 9),
+    (value_1_limit_10, 1, 10),
+    (value_1_limit_11, 1, 11),
+    (value_1_limit_100, 1, 100),
+    (value_1_limit_max, 1, u32::MAX),
+    (value_9_limit_0, 9, 0),
+    (value_9_limit_1, 9, 1),
+    (value_9_limit_9, 9, 9),
+    (value_9_limit_10, 9, 10),
+    (value_9_limit_11, 9, 11),
+    (value_9_limit_100, 9, 100),
+    (value_9_limit_max, 9, u32::MAX),
+    (value_10_limit_0, 10, 0),
+    (value_10_limit_1, 10, 1),
+    (value_10_limit_9, 10, 9),
+    (value_10_limit_10, 10, 10),
+    (value_10_limit_11, 10, 11),
+    (value_10_limit_100, 10, 100),
+    (value_10_limit_max, 10, u32::MAX),
+    (value_11_limit_0, 11, 0),
+    (value_11_limit_1, 11, 1),
+    (value_11_limit_9, 11, 9),
+    (value_11_limit_10, 11, 10),
+    (value_11_limit_11, 11, 11),
+    (value_11_limit_100, 11, 100),
+    (value_11_limit_max, 11, u32::MAX),
+    (value_100_limit_0, 100, 0),
+    (value_100_limit_1, 100, 1),
+    (value_100_limit_9, 100, 9),
+    (value_100_limit_10, 100, 10),
+    (value_100_limit_11, 100, 11),
+    (value_100_limit_100, 100, 100),
+    (value_100_limit_max, 100, u32::MAX),
+    (value_max_limit_0, u32::MAX, 0),
+    (value_max_limit_1, u32::MAX, 1),
+    (value_max_limit_9, u32::MAX, 9),
+    (value_max_limit_10, u32::MAX, 10),
+    (value_max_limit_11, u32::MAX, 11),
+    (value_max_limit_100, u32::MAX, 100),
+    (value_max_limit_max, u32::MAX, u32::MAX),
+);
+
+macro_rules! split_cases {
+    ($(($name:ident, $functions:expr, $count:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let config = SlopConfig::default();
+            let path = "dispatch.rs";
+            let before = snapshot(vec![file(path, &[("dispatch", 22)])], &config);
+            let after = file(path, $functions);
+
+            let result = compare_project(&before, &[after], &config);
+
+            assert!(result.compared && result.diagnostics.is_empty());
+            assert_eq!(result.findings.len(), $count);
+            assert!(result.findings.iter().all(|f| f.rule.as_deref() == Some("slop/complexity")));
+        }
+    )*};
 }
 
-#[test]
-fn comparison_enforces_mode_status_schema_scope_and_policy_in_order() {
-    let config = SlopConfig::default();
-    let files = [file("dispatch.rs", &[("dispatch", 20)])];
-    let native = NativeEvidence::new();
-    for (reason, label) in [
-        (ComparisonReason::Absent, "Absent:"),
-        (ComparisonReason::Failed, "Failed:"),
-        (ComparisonReason::InProgress, "InProgress:"),
-        (ComparisonReason::Schema, "Schema:"),
-    ] {
-        let unavailable = PriorEvidence::Unavailable(reason);
-        let off = compare(
-            unavailable,
-            &files,
-            &native,
-            &config,
-            "other",
-            SlopMode::Off,
-        );
-        assert!(!off.compared && off.diagnostics.is_empty() && off.findings.is_empty());
-        let result = compare(
-            unavailable,
-            &files,
-            &native,
-            &config,
-            "other",
-            SlopMode::Warn,
-        );
-        assert!(!result.compared && result.findings.is_empty());
-        assert_eq!(result.diagnostics, [(reason, None)]);
-        assert!(reason.message().starts_with(label));
-    }
-    let ready = snapshot(Vec::new(), &config);
-    let mut before = ready.clone();
-    before.schema_version = "1".into();
-    before.rule_version = "1".into();
-    before.scope = "other".into();
-    before.policy = "other".into();
-    for reason in [
-        ComparisonReason::Schema,
-        ComparisonReason::Schema,
-        ComparisonReason::Scope,
-        ComparisonReason::Policy,
-    ] {
-        let result = compare_project(&before, &files, &config);
-        assert!(!result.compared && result.findings.is_empty());
-        assert_eq!(result.diagnostics, [(reason, None)]);
-        match reason {
-            ComparisonReason::Schema if before.schema_version != ready.schema_version => {
-                before.schema_version.clone_from(&ready.schema_version)
-            }
-            ComparisonReason::Schema => before.rule_version.clone_from(&ready.rule_version),
-            ComparisonReason::Scope => before.scope.clone_from(&ready.scope),
-            ComparisonReason::Policy => before.policy.clone_from(&ready.policy),
-            _ => unreachable!(),
+split_cases!(
+    (
+        within_limit_helpers,
+        &[("dispatch", 10), ("scan", 10), ("parse", 10)],
+        0
+    ),
+    (
+        both_over_limit_helpers,
+        &[("dispatch", 10), ("scan", 12), ("parse", 12)],
+        2
+    ),
+    (
+        parent_improvement_does_not_credit_helper,
+        &[("dispatch", 1), ("scan", 21)],
+        1
+    ),
+    (
+        small_helpers_do_not_credit_large_helper,
+        &[
+            ("dispatch", 10),
+            ("scan", 19),
+            ("a", 1),
+            ("b", 1),
+            ("c", 1),
+            ("d", 1),
+            ("e", 1)
+        ],
+        1
+    ),
+    (unchanged_entity, &[("dispatch", 22)], 0),
+    (regressed_entity, &[("dispatch", 23)], 1),
+    (deleted_entity, &[], 0),
+);
+
+macro_rules! unavailable_cases {
+    ($(($name:ident, $reason:ident, $mode:ident, $diagnostics:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let reason = ComparisonReason::$reason;
+            let current = [file("dispatch.rs", &[("dispatch", 20)])];
+
+            let result = compare(PriorEvidence::Unavailable(reason), &current, &NativeEvidence::new(),
+                &SlopConfig::default(), "other", SlopMode::$mode);
+            let message = reason.message();
+
+            assert!(!result.compared && result.findings.is_empty());
+            assert_eq!(result.diagnostics, $diagnostics);
+            assert!(message.starts_with(concat!(stringify!($reason), ":")));
         }
-    }
-    let changed = SlopConfig {
+    )*};
+}
+
+unavailable_cases!(
+    (off_suppresses_absence, Absent, Off, []),
+    (
+        warn_explains_absence,
+        Absent,
+        Warn,
+        [(ComparisonReason::Absent, None)]
+    ),
+    (
+        warn_explains_failure,
+        Failed,
+        Warn,
+        [(ComparisonReason::Failed, None)]
+    ),
+    (
+        warn_explains_in_progress,
+        InProgress,
+        Warn,
+        [(ComparisonReason::InProgress, None)]
+    ),
+    (
+        warn_explains_schema,
+        Schema,
+        Warn,
+        [(ComparisonReason::Schema, None)]
+    ),
+);
+
+macro_rules! precedence_cases {
+    ($(($name:ident, $reason:ident, [$($field:ident),*])),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let config = SlopConfig::default();
+            let before = SlopSnapshot { $($field: "other".into(),)* ..snapshot(Vec::new(), &config) };
+            let current = [file("dispatch.rs", &[("dispatch", 20)])];
+
+            let result = compare_project(&before, &current, &config);
+
+            assert!(!result.compared && result.findings.is_empty());
+            assert_eq!(result.diagnostics, [(ComparisonReason::$reason, None)]);
+        }
+    )*};
+}
+
+precedence_cases!(
+    (
+        schema_precedes_rule_scope_and_policy,
+        Schema,
+        [schema_version, rule_version, scope, policy]
+    ),
+    (
+        rule_version_precedes_scope_and_policy,
+        Schema,
+        [rule_version, scope, policy]
+    ),
+    (scope_precedes_policy, Scope, [scope, policy]),
+    (policy_mismatch_abstains, Policy, [policy]),
+);
+
+#[test]
+fn threshold_change_invalidates_policy() {
+    let before = snapshot(Vec::new(), &SlopConfig::default());
+    let config = SlopConfig {
         thresholds: SlopThresholds {
             max_cc: 11,
             ..Default::default()
         },
-        ..config
+        ..Default::default()
     };
-    assert_eq!(
-        compare_project(&ready, &files, &changed).diagnostics,
-        [(ComparisonReason::Policy, None)]
-    );
-    let incoherent = compare_project(&unavailable_snapshot(&changed), &files, &changed);
-    assert!(!incoherent.compared && incoherent.findings.is_empty());
-    assert_eq!(incoherent.diagnostics, [(ComparisonReason::Partial, None)]);
+    let current = [file("dispatch.rs", &[("dispatch", 20)])];
+
+    let result = compare_project(&before, &current, &config);
+
+    assert_eq!(result.diagnostics, [(ComparisonReason::Policy, None)]);
+}
+
+#[test]
+fn incomplete_population_abstains() {
+    let config = SlopConfig::default();
+    let before = unavailable_snapshot(&config);
+    let current = [file("dispatch.rs", &[("dispatch", 20)])];
+
+    let result = compare_project(&before, &current, &config);
+
+    assert!(!result.compared && result.findings.is_empty());
+    assert_eq!(result.diagnostics, [(ComparisonReason::Partial, None)]);
 }
 
 #[test]

@@ -371,9 +371,10 @@ fn begin_in(
     pre_edit: bool,
     attempts: usize,
 ) -> Result<bool, PortError> {
-    let claim_time = SystemTime::now();
     let owner_root = canonical_root(root);
-    let capture = pre_edit.then(|| (claim_time, hookah_slop::directory_identity(&owner_root)));
+    let root_id = pre_edit.then(|| hookah_slop::directory_identity(&owner_root));
+    let claim_time = SystemTime::now();
+    let capture = root_id.map(|id| (claim_time, id));
     let Some(_lock) = lock(dir, session, attempts)? else {
         return Err(PortError::new("baseline lock is busy"));
     };

@@ -4,6 +4,7 @@
 //! empty, option-like, and broad pseudo-targets. Invalid values emit warnings and are ignored
 //! to preserve the fail-open invariant.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -206,16 +207,22 @@ impl CppSection {
         );
         if let Some(entries) = self.test {
             let mut accepted: Vec<CppTestMapping> = Vec::new();
+            let mut owners: HashMap<String, (String, Option<PathBuf>)> = HashMap::new();
             for entry in entries {
                 let Some(mapping) = validate_test_mapping(entry, source, warnings) else {
                     continue;
                 };
-                if let Some(conflict) = conflicting_test_name(&accepted, &mapping) {
+                if let Some(conflict) = conflicting_test_name(&owners, &mapping) {
                     warnings.push(format!(
                         "{source}: conflicting [[cpp.test]] owner for CTest name {conflict:?} (target {:?}); skipping mapping",
                         mapping.target
                     ));
                     continue;
+                }
+                for name in &mapping.names {
+                    owners
+                        .entry(name.clone())
+                        .or_insert_with(|| (mapping.target.clone(), mapping.executable.clone()));
                 }
                 accepted.push(mapping);
             }
@@ -227,15 +234,13 @@ impl CppSection {
 }
 
 fn conflicting_test_name<'a>(
-    existing: &[CppTestMapping],
+    owners: &HashMap<String, (String, Option<PathBuf>)>,
     candidate: &'a CppTestMapping,
 ) -> Option<&'a str> {
     for name in &candidate.names {
-        let conflict = existing.iter().any(|prev| {
-            prev.names.iter().any(|n| n == name)
-                && (prev.target != candidate.target || prev.executable != candidate.executable)
-        });
-        if conflict {
+        if let Some((prev_target, prev_exe)) = owners.get(name)
+            && (prev_target != &candidate.target || prev_exe != &candidate.executable)
+        {
             return Some(name.as_str());
         }
     }
@@ -264,8 +269,9 @@ pub fn is_safe_relative_path(path: &Path) -> bool {
 
 /// Returns `true` when `target` is a single concrete build target token (non-empty, no
 /// whitespace, control characters, path separators, or CMake list separators `;`, not starting
-/// with `-`, and not a CMake/generator pseudo-target such as `all`, `ALL_BUILD`, `help`, `test`,
-/// `install`, `clean`, or `edit_cache`).
+/// with `-`, not an intermediate object/assembly/preprocessed output such as `*.o` or `*.obj`,
+/// and not a CMake/generator pseudo-target or housekeeping rule such as `all`, `ALL_BUILD`,
+/// `help`, `test`, `install`, `clean`, `edit_cache`, or `cmake_check_build_system`).
 pub fn is_safe_build_target(target: &str) -> bool {
     if target.is_empty()
         || target.starts_with('-')
@@ -275,7 +281,7 @@ pub fn is_safe_build_target(target: &str) -> bool {
     {
         return false;
     }
-    !is_cmake_pseudo_target(target)
+    !is_cmake_pseudo_target(target) && !is_intermediate_artifact_target(target)
 }
 
 const CMAKE_PSEUDO_TARGETS: &[&str] = &[
@@ -283,6 +289,7 @@ const CMAKE_PSEUDO_TARGETS: &[&str] = &[
     "all_build",
     "build_all",
     "clean",
+    "default_target",
     "help",
     "test",
     "run_tests",
@@ -295,6 +302,8 @@ const CMAKE_PSEUDO_TARGETS: &[&str] = &[
     "package",
     "package_source",
     "zero_check",
+    "cmake_check_build_system",
+    "cmake_force",
     "continuous",
     "experimental",
     "nightly",
@@ -325,9 +334,22 @@ const CMAKE_PSEUDO_TARGETS: &[&str] = &[
     "nightlyupdate",
 ];
 
+const INTERMEDIATE_TARGET_SUFFIXES: &[&str] = &[
+    ".o", ".obj", ".s", ".i", ".ii", ".d", ".lo", ".bc", ".pch", ".gch",
+];
+
 fn is_cmake_pseudo_target(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
-    lower.starts_with("cmakefiles") || CMAKE_PSEUDO_TARGETS.contains(&lower.as_str())
+    lower.starts_with("cmakefiles")
+        || lower.starts_with("cmake_")
+        || CMAKE_PSEUDO_TARGETS.contains(&lower.as_str())
+}
+
+fn is_intermediate_artifact_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    INTERMEDIATE_TARGET_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 /// Returns `true` when `path` is a readable TOML file containing a `[cpp]` table.

@@ -173,7 +173,7 @@ fn targets_for_engine(
                 {
                     for rel in supported_files_in_dir(
                         ctx.audit_root,
-                        &project.root,
+                        project,
                         dir,
                         ExternalSlopEngine::Polyscan,
                         ctx.discovered_files,
@@ -181,19 +181,15 @@ fn targets_for_engine(
                         push_unique(&mut out, rel);
                     }
                 } else if engine.is_none_or(|eng| {
-                    dir_has_supported_file(
-                        ctx.audit_root,
-                        &project.root,
-                        dir,
-                        eng,
-                        ctx.discovered_files,
-                    )
+                    dir_has_supported_file(ctx.audit_root, project, dir, eng, ctx.discovered_files)
                 }) {
                     push_unique(&mut out, dir.clone());
                 }
             }
             GroupedTarget::File(file)
-                if engine.is_none_or(|eng| eng.supports_file(Path::new(file))) =>
+                if engine.is_none_or(|eng| {
+                    file_supported_for(project.ecosystem, eng, Path::new(file))
+                }) =>
             {
                 push_unique(&mut out, file.clone());
             }
@@ -203,27 +199,31 @@ fn targets_for_engine(
     out
 }
 
+fn file_supported_for(ecosystem: Ecosystem, engine: ExternalSlopEngine, path: &Path) -> bool {
+    ecosystem.can_check(path) && engine.supports_file(path)
+}
+
 fn supported_files_in_dir(
     audit_root: &Path,
-    project_root: &Path,
+    project: &Project,
     dir: &str,
     engine: ExternalSlopEngine,
     discovered_files: &[PathBuf],
 ) -> Vec<String> {
     let target_abs = if dir == "." {
-        project_root.to_path_buf()
+        project.root.clone()
     } else {
-        project_root.join(dir)
+        project.root.join(dir)
     };
     let mut files: Vec<String> = discovered_files
         .iter()
-        .filter(|rel| engine.supports_file(rel))
+        .filter(|rel| file_supported_for(project.ecosystem, engine, rel))
         .filter_map(|rel| {
             let abs = audit_root.join(rel);
             if !abs.starts_with(&target_abs) {
                 return None;
             }
-            let proj_rel = abs.strip_prefix(project_root).ok()?;
+            let proj_rel = abs.strip_prefix(&project.root).ok()?;
             Some(proj_rel.to_string_lossy().replace('\\', "/"))
         })
         .collect();
@@ -233,19 +233,20 @@ fn supported_files_in_dir(
 
 fn dir_has_supported_file(
     audit_root: &Path,
-    project_root: &Path,
+    project: &Project,
     dir: &str,
     engine: ExternalSlopEngine,
     discovered_files: &[PathBuf],
 ) -> bool {
     let target_abs = if dir == "." {
-        project_root.to_path_buf()
+        project.root.clone()
     } else {
-        project_root.join(dir)
+        project.root.join(dir)
     };
-    discovered_files
-        .iter()
-        .any(|rel| engine.supports_file(rel) && audit_root.join(rel).starts_with(&target_abs))
+    discovered_files.iter().any(|rel| {
+        file_supported_for(project.ecosystem, engine, rel)
+            && audit_root.join(rel).starts_with(&target_abs)
+    })
 }
 
 fn rebase_findings(findings: &mut [Finding], project_root: &Path, audit_root: &Path) {

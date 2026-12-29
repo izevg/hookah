@@ -1,26 +1,48 @@
 //! C/C++ literal scanners: raw strings, prefixed strings/chars, and C++14 digit-separated numbers.
 
+use super::{line_splice_len_bytes, skip_splices_bytes};
+
 /// Scans a C/C++ string or character literal (including raw and prefixed forms).
+///
+/// Handles logical line splicing (`\<LF>` / `\<CRLF>`) inside literal prefixes and ordinary
+/// quoted literal escapes while preserving physical byte spans and verbatim raw-string bodies.
 ///
 /// Returns `(byte_len, closed)` when `input` starts a literal, or `None` otherwise.
 pub(super) fn scan_literal(input: &str) -> Option<(usize, bool)> {
-    let prefix = literal_prefix_len(input);
-    let rest = &input[prefix..];
-    if let Some(after_r) = rest.strip_prefix("R\"") {
-        let (raw_len, closed) = scan_raw_string(after_r);
-        return Some((prefix + 2 + raw_len, closed));
-    }
-    match rest.as_bytes().first()? {
-        b'"' => {
-            let (len, closed) = scan_quoted(rest, b'"');
-            Some((prefix + len, closed))
+    let bytes = input.as_bytes();
+    for raw_open in [b"u8R\"".as_slice(), b"uR\"", b"UR\"", b"LR\"", b"R\""] {
+        if let Some(after_open) = match_logical_bytes(bytes, raw_open) {
+            let (raw_len, closed) = scan_raw_string(&input[after_open..]);
+            return Some((after_open + raw_len, closed));
         }
-        b'\'' => {
-            let (len, closed) = scan_quoted(rest, b'\'');
-            Some((prefix + len, closed))
-        }
-        _ => None,
     }
+    for str_open in [b"u8\"".as_slice(), b"u\"", b"U\"", b"L\"", b"\""] {
+        if let Some(after_open) = match_logical_bytes(bytes, str_open) {
+            let (body_len, closed) = scan_quoted_body(&input[after_open..], b'"');
+            return Some((after_open + body_len, closed));
+        }
+    }
+    for chr_open in [b"u8'".as_slice(), b"u'", b"U'", b"L'", b"'"] {
+        if let Some(after_open) = match_logical_bytes(bytes, chr_open) {
+            let (body_len, closed) = scan_quoted_body(&input[after_open..], b'\'');
+            return Some((after_open + body_len, closed));
+        }
+    }
+    None
+}
+
+fn match_logical_bytes(bytes: &[u8], expected: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    for (idx, &want) in expected.iter().enumerate() {
+        if idx > 0 {
+            pos = skip_splices_bytes(bytes, pos);
+        }
+        if bytes.get(pos) != Some(&want) {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(pos)
 }
 
 /// Returns the byte length of a C/C++ numeric literal starting at `input`, supporting C++14
@@ -88,17 +110,6 @@ fn is_number_continuation(bytes: &[u8], end: usize, is_hex: bool) -> bool {
         || (byte == b'\'' && bytes.get(end + 1).is_some_and(u8::is_ascii_alphanumeric))
 }
 
-fn literal_prefix_len(input: &str) -> usize {
-    for prefix in ["u8", "u", "U", "L"] {
-        if let Some(rest) = input.strip_prefix(prefix)
-            && (rest.starts_with('"') || rest.starts_with('\'') || rest.starts_with("R\""))
-        {
-            return prefix.len();
-        }
-    }
-    0
-}
-
 fn scan_raw_string(after_open_quote: &str) -> (usize, bool) {
     let Some((delim, body)) = after_open_quote.split_once('(') else {
         return (after_open_quote.len(), false);
@@ -120,24 +131,33 @@ fn is_raw_delim_char(byte: u8) -> bool {
     )
 }
 
-fn scan_quoted(input: &str, quote: u8) -> (usize, bool) {
-    let bytes = input.as_bytes();
-    let mut i = 1;
+fn scan_quoted_body(after_open_quote: &str, quote: u8) -> (usize, bool) {
+    let bytes = after_open_quote.as_bytes();
+    let mut i = 0;
     while i < bytes.len() {
+        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
+            i += splice;
+            continue;
+        }
         match bytes[i] {
-            b'\\' => i += escape_len(bytes, i),
+            b'\\' => {
+                let escaped = skip_splices_bytes(bytes, i + 1);
+                if escaped >= bytes.len() {
+                    return (bytes.len(), false);
+                }
+                if bytes[escaped] == b'\n' {
+                    return (escaped, false);
+                }
+                let char_len = after_open_quote[escaped..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                i = escaped + char_len;
+            }
             b if b == quote => return (i + 1, true),
             b'\n' => return (i, false),
             _ => i += 1,
         }
     }
     (bytes.len(), false)
-}
-
-fn escape_len(bytes: &[u8], backslash_at: usize) -> usize {
-    match bytes.get(backslash_at + 1) {
-        Some(b'\r') if bytes.get(backslash_at + 2) == Some(&b'\n') => 3,
-        Some(_) => 2,
-        None => 1,
-    }
 }

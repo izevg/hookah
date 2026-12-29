@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ProcessOutput, ToolchainDetector};
+use hookah_application::ports::{ParseOutcome, ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::session::{ChangedLines, FileRole};
@@ -32,7 +32,7 @@ use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
 use compilation::headers::{TargetResolution, is_header, resolve_target};
-use detect::{CLANG, CLANG_TIDY};
+use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
 const BASELINE_TU_LIMIT: usize = 32;
 
@@ -40,6 +40,7 @@ const BASELINE_TU_LIMIT: usize = 32;
 pub struct CppEcosystem {
     host: Arc<Host>,
     snapshots: tests::TestConfigSnapshots,
+    role_cache: tests::TestRoleCache,
 }
 
 impl std::fmt::Debug for CppEcosystem {
@@ -65,6 +66,7 @@ impl CppEcosystem {
         Self {
             host,
             snapshots: tests::TestConfigSnapshots::default(),
+            role_cache: tests::TestRoleCache::default(),
         }
     }
 
@@ -97,7 +99,8 @@ impl CppEcosystem {
             return Vec::new();
         };
         if tool.name == CLANG_TIDY && !tus.is_empty() {
-            append_resolvable_project_headers(&project.root, &cfg, &db, &mut tus);
+            let path_dirs = path_dirs_from_host(host);
+            append_resolvable_project_headers(&project.root, &cfg, &db, &path_dirs, &mut tus);
         }
         tus
     }
@@ -107,6 +110,7 @@ fn append_resolvable_project_headers(
     root: &Path,
     cfg: &CppConfig,
     db: &CompilationDatabase,
+    path_dirs: &[PathBuf],
     targets: &mut Vec<String>,
 ) {
     let tu_keys: BTreeSet<PathBuf> = targets
@@ -118,7 +122,7 @@ fn append_resolvable_project_headers(
         if !is_header(Path::new(&rel)) || targets.contains(&rel) {
             continue;
         }
-        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db)
+        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db, path_dirs)
             && tu_keys.contains(&canonical_key(&resolved.tu_path))
         {
             targets.push(rel);
@@ -126,15 +130,21 @@ fn append_resolvable_project_headers(
     }
 }
 
+/// Returns `true` when `path` belongs to the C/C++ ecosystem AND is supported by Polyscan.
+pub(crate) fn is_polyscan_cpp_file(path: &Path) -> bool {
+    hookah_domain::project::Ecosystem::Cpp.can_check(path)
+        && ExternalSlopEngine::Polyscan.supports_file(path)
+}
+
 fn discover_polyscan_cpp_files(root: &Path, cfg: &CppConfig) -> Vec<String> {
     let excluded = excluded_build_key(root, cfg);
     discover_project_files(root, excluded.as_deref())
         .into_iter()
-        .filter(|rel| ExternalSlopEngine::Polyscan.supports_file(Path::new(rel)))
+        .filter(|rel| is_polyscan_cpp_file(Path::new(rel)))
         .collect()
 }
 
-fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf> {
+pub(crate) fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf> {
     let build = cfg.build_dir.as_deref()?;
     let root_key = canonical_key(root);
     let build_key = canonical_key(&root.join(build));
@@ -188,7 +198,7 @@ impl ToolchainDetector for CppEcosystem {
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
-        tests::classify_with_host(project, file, &self.host)
+        tests::classify_with_cache(project, file, &self.host, &self.role_cache)
     }
 
     fn select_tests(
@@ -257,12 +267,29 @@ impl ToolchainDetector for CppEcosystem {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        output::parse_with_host(project, tool, output, &self.host)
+        output::parse_with_host(project, tool, output, &self.host, Some(&self.snapshots))
+    }
+
+    fn parse_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
+    ) -> Result<ParseOutcome, PortError> {
+        output::parse_with_coverage_and_host(
+            project,
+            tool,
+            output,
+            &self.host,
+            Some(&self.snapshots),
+        )
     }
 
     fn cleanup_tool(&self, project: &Project, tool: &Tool) {
         if tool.name == detect::CTEST {
             output::ctest::cleanup_junit_file(&project.root, tool);
+        } else if tool.name == detect::CLANG_TIDY {
+            specialize::cleanup_tidy_db(&project.root, tool);
         }
     }
 }

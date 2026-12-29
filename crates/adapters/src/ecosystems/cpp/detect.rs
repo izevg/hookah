@@ -43,7 +43,11 @@ pub(crate) fn detect_with_host_and_path(
 ) -> Toolchain {
     let (cfg, cfg_warnings) = env::resolve_cpp(&project.root, host);
     let mut state = DetectState::default();
+    let mut skipped_test_mapping = false;
     for warning in cfg_warnings {
+        if warning.contains("skipping mapping") {
+            skipped_test_mapping = true;
+        }
         let note = ToolNote::new(CheckKind::Lint, warning);
         if !state.notes.contains(&note) {
             state.notes.push(note);
@@ -51,7 +55,13 @@ pub(crate) fn detect_with_host_and_path(
     }
     detect_format(&project.root, path_dirs, &mut state);
     detect_semantic(&project.root, &cfg, path_dirs, &mut state);
-    detect_ctest(&project.root, &cfg, path_dirs, &mut state);
+    detect_ctest(
+        &project.root,
+        &cfg,
+        skipped_test_mapping,
+        path_dirs,
+        &mut state,
+    );
     Toolchain::new(state.tools)
         .with_missing(state.missing)
         .with_notes(state.notes)
@@ -238,7 +248,7 @@ fn detect_clang_driver_for_db(db: &CompilationDatabase, path_dirs: &[PathBuf]) -
             continue;
         }
         saw_clang = true;
-        if let Some(resolved) = resolve_clang_driver(prog, path_dirs) {
+        if let Some(resolved) = resolve_clang_driver(prog, &entry.directory, path_dirs) {
             return ClangDriverProbe::Ready(resolved);
         }
     }
@@ -249,8 +259,24 @@ fn detect_clang_driver_for_db(db: &CompilationDatabase, path_dirs: &[PathBuf]) -
     }
 }
 
-fn detect_ctest(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &mut DetectState) {
-    if cfg.tests != Some(CppTestRunner::Ctest) || cfg.test.is_empty() {
+fn detect_ctest(
+    root: &Path,
+    cfg: &CppConfig,
+    skipped_test_mapping: bool,
+    path_dirs: &[PathBuf],
+    state: &mut DetectState,
+) {
+    if cfg.tests != Some(CppTestRunner::Ctest) {
+        return;
+    }
+    if cfg.test.is_empty() {
+        if skipped_test_mapping {
+            state.notes.push(ToolNote::skipped_tool(
+                CheckKind::Test,
+                CTEST,
+                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
+            ));
+        }
         return;
     }
     let cmake = find_on_path(path_dirs, CMAKE);

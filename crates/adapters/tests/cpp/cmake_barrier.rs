@@ -544,4 +544,276 @@ names = ["CaseC"]
             "expected unmapped fixture setup/cleanup to be rejected before ctest runs, got: {run:?}"
         );
     }
+
+    #[test]
+    fn real_cmake_rejects_makefile_helper_and_object_targets_without_stale_green() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        use hookah_application::ports::Ports;
+        use hookah_application::usecases::check_session::CheckSession;
+        use hookah_application::usecases::request::StopRequest;
+        use hookah_domain::light::CheckPolicy;
+        use hookah_domain::toolchain::CheckKind;
+
+        let build_stale_project = |label: &str, target: &str| {
+            let tree = Tree::new(label);
+            tree.write(
+                "CMakeLists.txt",
+                concat!(
+                    "cmake_minimum_required(VERSION 3.21)\n",
+                    "project(stale_helper LANGUAGES CXX)\n",
+                    "enable_testing()\n",
+                    "add_executable(unit a.cpp)\n",
+                    "add_test(NAME One COMMAND unit)\n",
+                ),
+            );
+            let src = tree.write("a.cpp", "int main() { return 0; }\n");
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\"]\ntarget = \"{target}\"\nexecutable = \"build/unit\"\nnames = [\"One\"]\n"
+                ),
+            );
+            run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+            run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+            let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3);
+            for rel in ["build/unit", "build/CMakeFiles/unit.dir/a.cpp.o"] {
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(tree.0.join(rel)) {
+                    let _ = file.set_modified(past);
+                }
+            }
+            fs::write(&src, "int main() { return 1; }\n").unwrap();
+            let locator = FsLocator::with_home(None);
+            let detector = Ecosystems::from_env();
+            let changes = crate::StaticChanges { files: vec![src] };
+            let noop = crate::NoopPorts;
+            let ports = Ports {
+                locator: &locator,
+                detector: &detector,
+                runner: &ProcessRunner,
+                changes: &changes,
+                hasher: &noop,
+                baselines: &noop,
+                spawner: &noop,
+                statuses: &noop,
+                slop: &noop,
+            };
+            let mut strict = CheckPolicy::strict();
+            strict.required_checks = vec![CheckKind::Test];
+            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+        };
+
+        let helper_run = build_stale_project("stale-helper-rule", "cmake_check_build_system");
+        let obj_run = build_stale_project("stale-obj-rule", "a.o");
+        let real_run = build_stale_project("stale-real-unit", "unit");
+
+        assert!(
+            matches!(helper_run.outcome.verdict, Verdict::Fail(_)),
+            "cmake_check_build_system must fail closed under strict policy: {helper_run:?}"
+        );
+        assert!(
+            matches!(obj_run.outcome.verdict, Verdict::Fail(_)),
+            "a.o object rule must fail closed under strict policy: {obj_run:?}"
+        );
+        assert!(
+            matches!(
+                real_run.outcome.verdict,
+                Verdict::Fail(ref r) if r.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            ),
+            "concrete target unit must rebuild and expose failing One: {real_run:?}"
+        );
+    }
+
+    #[test]
+    fn real_ctest_preserves_failure_finding_when_sibling_test_is_disabled_under_both_policies() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        use hookah_application::ports::Ports;
+        use hookah_application::usecases::check_session::CheckSession;
+        use hookah_application::usecases::request::StopRequest;
+        use hookah_domain::light::CheckPolicy;
+        use hookah_domain::toolchain::CheckKind;
+        use hookah_domain::verdict::CheckStatus;
+
+        let tree = Tree::new("real-partial-fail");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.21)\n",
+                "project(partial_fail LANGUAGES CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+                "add_test(NAME Two COMMAND unit)\n",
+                "set_tests_properties(Two PROPERTIES DISABLED TRUE)\n",
+            ),
+        );
+        let src = tree.write("a.cpp", "int main() { return 1; }\n");
+        tree.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["a.cpp"]
+test_sources = ["tests/unit_test.cpp"]
+target = "unit"
+executable = "build/unit"
+names = ["One", "Two"]
+"#,
+        );
+        tree.write("tests/unit_test.cpp", "// test source\n");
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+        let locator = FsLocator::with_home(None);
+        let detector = Ecosystems::from_env();
+        let changes = crate::StaticChanges { files: vec![src] };
+        let noop = crate::NoopPorts;
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &ProcessRunner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &noop,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &noop,
+        };
+        let assist = CheckSession::new(ports, 20)
+            .run_detailed(&StopRequest::new(&tree.0), &CheckPolicy::assist());
+        let mut strict_policy = CheckPolicy::strict();
+        strict_policy.required_checks = vec![CheckKind::Test];
+        let strict =
+            CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict_policy);
+
+        for (label, run) in [("assist", assist), ("strict", strict)] {
+            assert!(
+                matches!(
+                    run.outcome.verdict,
+                    Verdict::Fail(ref r) if r.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+                ),
+                "{label}: real failure ctest/One must survive disabled sibling Two: {run:?}"
+            );
+            assert!(
+                run.checks.iter().any(|c| c.status == CheckStatus::Skipped
+                    && c.reason.as_deref().is_some_and(|r| r.contains("Two"))),
+                "{label}: missing incomplete-coverage skipped record for Two: {:?}",
+                run.checks
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_equivalent_test_name_attributes_failure_to_selected_mapping_or_neutral() {
+        let tree = Tree::new("dup-name-attr");
+        tree.write("CMakeLists.txt", "project(dup)\n");
+        let exe = tree.write("build/unit", "");
+        tree.write(
+            "build/CMakeCache.txt",
+            &format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", tree.0.display()),
+        );
+        tree.write(
+            ".hookah.toml",
+            r#"
+[cpp]
+build_dir = "build"
+tests = "ctest"
+[[cpp.test]]
+sources = ["unrelated.cpp"]
+test_sources = ["tests/other.cpp"]
+target = "unit"
+executable = "build/unit"
+names = ["One"]
+[[cpp.test]]
+sources = ["a.cpp"]
+test_sources = ["tests/relevant.cpp"]
+target = "unit"
+executable = "build/unit"
+names = ["One"]
+"#,
+        );
+        let unrelated = tree.write("unrelated.cpp", "int u() { return 0; }\n");
+        let a = tree.write("a.cpp", "int a() { return 1; }\n");
+
+        let make_runner = || {
+            let show_only = serde_json::json!({
+                "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
+            })
+            .to_string();
+            KeyedBarrierRunner::new(BTreeMap::from([
+                (
+                    "build",
+                    ScriptedStep {
+                        output: ProcessOutput {
+                            exit_code: Some(0),
+                            ..ProcessOutput::default()
+                        },
+                        junit_xml: None,
+                    },
+                ),
+                (
+                    "inspect",
+                    ScriptedStep {
+                        output: ProcessOutput {
+                            exit_code: Some(0),
+                            stdout: show_only,
+                            ..ProcessOutput::default()
+                        },
+                        junit_xml: None,
+                    },
+                ),
+                (
+                    "run",
+                    ScriptedStep {
+                        output: ProcessOutput {
+                            exit_code: Some(8),
+                            ..ProcessOutput::default()
+                        },
+                        junit_xml: Some(
+                            r#"<testsuite tests="1" failures="1"><testcase name="One" status="fail"><failure message="Failed">assertion failed</failure></testcase></testsuite>"#
+                                .into(),
+                        ),
+                    },
+                ),
+            ]))
+        };
+
+        let locator = FsLocator::with_home(None);
+        let runner_single = make_runner();
+        let det_single = injected_detector();
+        let verdict_single = run_session(
+            &locator,
+            &det_single,
+            &runner_single,
+            vec![a.clone()],
+            &tree.0,
+        );
+        assert!(runner_single.args_for(0).contains(&"unit".to_owned()));
+        assert!(matches!(
+            verdict_single,
+            Verdict::Fail(ref r)
+                if r.findings().len() == 1
+                    && r.findings()[0].location.path == Path::new("tests/relevant.cpp")
+        ));
+
+        let runner_both = make_runner();
+        let det_both = injected_detector();
+        let verdict_both = run_session(
+            &locator,
+            &det_both,
+            &runner_both,
+            vec![unrelated, a],
+            &tree.0,
+        );
+        assert!(matches!(
+            verdict_both,
+            Verdict::Fail(ref r)
+                if r.findings().len() == 1 && r.findings()[0].location.path == Path::new(".")
+        ));
+    }
 }

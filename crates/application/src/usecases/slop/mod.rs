@@ -2,6 +2,7 @@
 
 mod external;
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,48 @@ pub struct SlopAudit {
     pub external: Vec<ExternalSlopReport>,
     pub previous_index: Option<u8>,
     pub gate_failures: Vec<String>,
+}
+
+/// Resolves each file's nearest owning project (cached per parent directory) and classifies the
+/// file using that project's relative path and resolved configuration. Shared by `AuditSlop`,
+/// stop-phase slop, and `ComputeBaseline` so nested projects never lose explicit test roles.
+pub(crate) struct ProjectRoleClassifier<'a> {
+    ports: &'a Ports<'a>,
+    fallback: &'a Project,
+    by_dir: RefCell<BTreeMap<PathBuf, Project>>,
+}
+
+impl<'a> ProjectRoleClassifier<'a> {
+    pub(crate) fn new(ports: &'a Ports<'a>, fallback: &'a Project) -> Self {
+        Self {
+            ports,
+            fallback,
+            by_dir: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn is_test(&self, rel: &Path) -> bool {
+        let abs = self.fallback.root.join(rel);
+        let dir = abs.parent().unwrap_or(&self.fallback.root).to_path_buf();
+        let owner = {
+            let mut cache = self.by_dir.borrow_mut();
+            cache
+                .entry(dir)
+                .or_insert_with(|| {
+                    self.ports
+                        .locator
+                        .manifests_above(&abs)
+                        .ok()
+                        .and_then(|manifests| locate_project(&abs, &manifests))
+                        .unwrap_or_else(|| self.fallback.clone())
+                })
+                .clone()
+        };
+        self.ports
+            .detector
+            .classify(&owner, &abs, &ChangedLines::All)
+            == FileRole::Test
+    }
 }
 
 pub struct AuditSlop<'a> {
@@ -160,12 +203,8 @@ impl<'a> AuditSlop<'a> {
                 .collect()
         };
         if let [SlopTarget::File { path, is_test }] = targets.as_slice() {
-            let effective_is_test = *is_test
-                || self.ports.detector.classify(
-                    project,
-                    &project.root.join(path),
-                    &ChangedLines::All,
-                ) == FileRole::Test;
+            let classifier = ProjectRoleClassifier::new(&self.ports, project);
+            let effective_is_test = *is_test || classifier.is_test(path);
             let file = self
                 .ports
                 .slop
@@ -208,14 +247,10 @@ impl<'a> AuditSlop<'a> {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError> {
+        let classifier = ProjectRoleClassifier::new(&self.ports, project);
         self.ports
             .slop
-            .analyze_project_with_roles(project, config, &|rel| {
-                self.ports
-                    .detector
-                    .classify(project, &project.root.join(rel), &ChangedLines::All)
-                    == FileRole::Test
-            })
+            .analyze_project_with_roles(project, config, &|rel| classifier.is_test(rel))
     }
 }
 

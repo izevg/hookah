@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
-use hookah_domain::session::{ChangedLines, FileRole, Phase};
+use hookah_domain::session::Phase;
 use hookah_domain::slop::{ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project};
 use hookah_domain::toolchain::CheckKind;
 
@@ -21,6 +21,7 @@ use super::probe;
 use crate::error::PortError;
 use crate::ports::Ports;
 use crate::usecases::request::RunLog;
+use crate::usecases::slop::ProjectRoleClassifier;
 
 /// The kinds a baseline covers, in the order they run.
 const KINDS: [CheckKind; 4] = [
@@ -73,6 +74,16 @@ impl<'a> ComputeBaseline<'a> {
         let mut log = RunLog::default();
         let mut ran = false;
         let mut uncovered_kinds = BTreeSet::new();
+        for missing in toolchain.missing() {
+            if KINDS.contains(&missing.kind) {
+                uncovered_kinds.insert(missing.kind);
+            }
+        }
+        for note in toolchain.notes() {
+            if note.skipped_tool.is_some() && KINDS.contains(&note.kind) {
+                uncovered_kinds.insert(note.kind);
+            }
+        }
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
                 let targets = self.ports.detector.baseline_targets(&project, tool);
@@ -120,15 +131,12 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut slop_snapshot = None;
         let mut discovered_files = Vec::new();
+        let classifier = ProjectRoleClassifier::new(&self.ports, project);
         match self
             .ports
             .slop
-            .analyze_project_with_roles(project, &slop_config, &|rel| {
-                self.ports
-                    .detector
-                    .classify(project, &project.root.join(rel), &ChangedLines::All)
-                    == FileRole::Test
-            }) {
+            .analyze_project_with_roles(project, &slop_config, &|rel| classifier.is_test(rel))
+        {
             Ok(project_slop) => {
                 *ran = true;
                 discovered_files = project_slop
@@ -172,20 +180,41 @@ impl<'a> ComputeBaseline<'a> {
             };
             match self.ports.detector.detect_external_slop(&eco_project) {
                 Ok(external) => {
+                    for missing in external.missing() {
+                        if missing.kind == CheckKind::Slop
+                            && has_supported_file(ecosystem, &missing.name, discovered_files)
+                        {
+                            uncovered_kinds.insert(CheckKind::Slop);
+                        }
+                    }
+                    for note in external.notes() {
+                        if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
+                            uncovered_kinds.insert(CheckKind::Slop);
+                        }
+                    }
                     for tool in external.of_kind(CheckKind::Slop) {
-                        if !has_supported_file(&tool.name, discovered_files)
+                        if !has_supported_file(ecosystem, &tool.name, discovered_files)
                             || !seen.insert(tool.name.clone())
                         {
                             continue;
                         }
                         let targets = self.ports.detector.baseline_targets(&eco_project, tool);
+                        if targets.is_empty() && ecosystem == Ecosystem::Cpp {
+                            continue;
+                        }
                         let scoped = tool.for_phase(Phase::Stop);
                         let spec = self.ports.detector.specialize_with_coverage(
                             &eco_project,
                             &scoped,
                             &targets,
                         );
-                        if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                        if spec.commands.is_empty() {
+                            if !spec.skipped.is_empty() {
+                                uncovered_kinds.insert(CheckKind::Slop);
+                            }
+                            continue;
+                        }
+                        if !spec.skipped.is_empty() {
                             uncovered_kinds.insert(CheckKind::Slop);
                             continue;
                         }
@@ -206,9 +235,12 @@ impl<'a> ComputeBaseline<'a> {
     }
 }
 
-fn has_supported_file(tool_name: &str, files: &[PathBuf]) -> bool {
-    ExternalSlopEngine::from_name(tool_name)
-        .is_none_or(|engine| files.iter().any(|path| engine.supports_file(path)))
+fn has_supported_file(ecosystem: Ecosystem, tool_name: &str, files: &[PathBuf]) -> bool {
+    ExternalSlopEngine::from_name(tool_name).is_none_or(|engine| {
+        files
+            .iter()
+            .any(|path| ecosystem.can_check(path) && engine.supports_file(path))
+    })
 }
 
 fn root_ecosystems(project: &Project) -> Vec<Ecosystem> {

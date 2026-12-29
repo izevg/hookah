@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ProcessOutput, ToolchainDetector};
+use hookah_application::ports::{ParseOutcome, ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
@@ -237,6 +237,22 @@ impl ToolchainDetector for Ecosystems {
         }
         self.detector(project.ecosystem)
             .parse(project, tool, output)
+    }
+
+    fn parse_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
+    ) -> Result<ParseOutcome, PortError> {
+        if tool.kind == CheckKind::Slop && external_slop::is_external_tool(&tool.name) {
+            return Ok(ParseOutcome {
+                findings: external_slop::parse(project, tool, output)?,
+                incomplete: None,
+            });
+        }
+        self.detector(project.ecosystem)
+            .parse_with_coverage(project, tool, output)
     }
 
     fn cleanup_tool(&self, project: &Project, tool: &Tool) {

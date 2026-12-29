@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use hookah_domain::project::{Ecosystem, Manifest, Project, locate_project};
+use hookah_domain::slop::ExternalSlopEngine;
 
 use crate::Ports;
 
@@ -85,11 +86,14 @@ fn add_dir_targets(
         let Some(file_eco) = file_ecosystem(file_rel) else {
             continue;
         };
-        let (project, target) = resolve_discovered_dir(&ctx, file_rel, file_eco, &mut caches);
-        push_unique(
-            groups.entry(project).or_default(),
-            GroupedTarget::Dir(target),
-        );
+        if let Some((project, target)) =
+            resolve_discovered_dir(&ctx, file_rel, file_eco, &mut caches)
+        {
+            push_unique(
+                groups.entry(project).or_default(),
+                GroupedTarget::Dir(target),
+            );
+        }
     }
 }
 
@@ -98,7 +102,7 @@ fn resolve_discovered_dir(
     file_rel: &Path,
     file_eco: Ecosystem,
     caches: &mut ResolveCaches,
-) -> (Project, String) {
+) -> Option<(Project, String)> {
     let abs_file = ctx.root_project.root.join(file_rel);
     let manifests = manifests_for_file(ctx.ports, &abs_file, &mut caches.manifests);
     let Some(located) = locate_project(&abs_file, manifests) else {
@@ -107,20 +111,29 @@ fn resolve_discovered_dir(
     if located.ecosystem.can_check(file_rel) {
         if located.root.starts_with(&ctx.root_project.root) {
             let target = dir_target_for(&located.root, ctx.abs_dir, ctx.rel_str);
-            return (located, target);
+            return Some((located, target));
         }
         let scoped = Project {
             root: ctx.root_project.root.clone(),
             ecosystem: located.ecosystem,
             manifests: located.manifests,
         };
-        return (scoped, ctx.rel_str.to_owned());
+        return Some((scoped, ctx.rel_str.to_owned()));
     }
     let base_root = if located.root.starts_with(&ctx.root_project.root) {
         located.root.as_path()
     } else {
         ctx.root_project.root.as_path()
     };
+    // If `located` already manifests a different ecosystem sharing the same external engine
+    // (e.g. a CMake C++ root with `polyscan.toml` containing a stray `app.js` without
+    // `package.json`), do not invent a phantom project inside `located`'s tree for `file_eco`.
+    let manifested_at_root = located.manifests.iter().any(|m| m.ecosystem == file_eco);
+    let same_engine = ExternalSlopEngine::for_ecosystem(file_eco)
+        == ExternalSlopEngine::for_ecosystem(located.ecosystem);
+    if !manifested_at_root && same_engine {
+        return None;
+    }
     find_inferred_project(ctx, &abs_file, base_root, file_eco, caches)
 }
 
@@ -130,7 +143,7 @@ fn find_inferred_project(
     base_root: &Path,
     ecosystem: Ecosystem,
     caches: &mut ResolveCaches,
-) -> (Project, String) {
+) -> Option<(Project, String)> {
     if let Some(parent) = abs_file.parent() {
         for dir in parent.ancestors() {
             if dir == base_root || !dir.starts_with(base_root) {
@@ -142,7 +155,7 @@ fn find_inferred_project(
                     ecosystem,
                     manifests: Vec::new(),
                 };
-                return (sub, dir_target_for(dir, ctx.abs_dir, ctx.rel_str));
+                return Some((sub, dir_target_for(dir, ctx.abs_dir, ctx.rel_str)));
             }
         }
     }
@@ -151,10 +164,10 @@ fn find_inferred_project(
         ecosystem,
         manifests: Vec::new(),
     };
-    (
+    Some((
         fallback,
         dir_target_for(base_root, ctx.abs_dir, ctx.rel_str),
-    )
+    ))
 }
 
 fn has_local_external_config(
@@ -235,11 +248,11 @@ fn file_ecosystem(path: &Path) -> Option<Ecosystem> {
 }
 
 fn normalize_rel(rel: &Path) -> String {
-    let text = rel.to_string_lossy();
+    let text = rel.to_string_lossy().replace('\\', "/");
     if text.is_empty() || text == "." {
         ".".to_owned()
     } else {
-        text.into_owned()
+        text
     }
 }
 

@@ -44,16 +44,38 @@ pub(crate) fn parse_clang_format(
 }
 
 /// Parses `clang-tidy` and `clang -fsyntax-only` diagnostics from `stderr` and `stdout`.
+///
+/// For `clang-tidy`, explicit skipped-command messages (e.g. `Skipping <file>. Compile command
+/// not found.`) are treated as incomplete coverage and return an error even on exit 0.
 pub(crate) fn parse_clang_diagnostics(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
 ) -> Result<Vec<Finding>, PortError> {
+    if tool.name == "clang-tidy"
+        && let Some(skip_msg) = tidy_skipped_command_line(output)
+    {
+        return Err(PortError::new(format!("clang-tidy: {skip_msg}")));
+    }
     let findings = extract_diagnostics(project, &tool.command.cwd, tool.kind, output);
     if findings.is_empty() && output.exit_code != Some(0) {
         return Err(PortError::new(compact_tool_error(&tool.name, output)));
     }
     Ok(findings)
+}
+
+fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
+    let stderr = strip_ansi(&output.stderr).replace('\r', "");
+    let stdout = strip_ansi(&output.stdout).replace('\r', "");
+    for line in stderr.lines().chain(stdout.lines()) {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("Skipping ") && trimmed.contains("Compile command not found"))
+            || trimmed.contains("Error while trying to load a compilation database")
+        {
+            return Some(cap(trimmed, 200));
+        }
+    }
+    None
 }
 
 fn extract_diagnostics(
@@ -193,7 +215,11 @@ fn resolve_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf
     } else {
         normalize(path)
     };
-    relative(project_root, &joined.to_string_lossy())
+    let joined_text = joined.to_string_lossy();
+    if is_windows_drive_path(&joined_text) && is_windows_drive_path(&root_text) {
+        return relative_windows_paths(&root_text, &joined_text);
+    }
+    relative(project_root, &joined_text)
 }
 
 fn is_windows_drive_path(raw: &str) -> bool {
@@ -443,5 +469,21 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].location, Location::at("src/foo.cpp", 1, 14));
         assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
+    }
+
+    #[test]
+    fn clang_tidy_skipping_compile_command_not_found_is_an_error_even_on_exit_zero() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: rooted("Skipping /ws/proj/a.cpp. Compile command not found.\n"),
+            timed_out: false,
+        };
+
+        let err = parse_clang_diagnostics(&proj, &tidy, &out).unwrap_err();
+
+        assert!(err.message().contains("Compile command not found"));
     }
 }

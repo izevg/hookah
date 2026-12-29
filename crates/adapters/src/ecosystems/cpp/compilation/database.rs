@@ -38,6 +38,8 @@ pub(crate) struct CompileEntry {
     pub(crate) directory: PathBuf,
     pub(crate) file: PathBuf,
     pub(crate) arguments: Vec<String>,
+    /// True when the raw `directory` field in JSON was relative (not absolute / drive-rooted).
+    pub(crate) directory_was_relative: bool,
 }
 
 /// Outcome of looking up one translation unit in a [`CompilationDatabase`].
@@ -287,6 +289,7 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, P
     if dir_raw.is_empty() || file_raw.is_empty() {
         return Ok(None);
     }
+    let directory_was_relative = !(Path::new(dir_raw).is_absolute() || has_windows_drive(dir_raw));
     let directory = resolve_entry_file(db_dir, dir_raw);
     let file = resolve_entry_file(&directory, file_raw);
     let arguments = match item.arguments {
@@ -303,6 +306,7 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, P
         directory,
         file,
         arguments,
+        directory_was_relative,
     }))
 }
 
@@ -394,6 +398,7 @@ mod tests {
                     "-std=c++20".into(),
                     "../src/foo.cpp".into()
                 ],
+                directory_was_relative: false,
             })
         );
     }
@@ -588,6 +593,7 @@ mod tests {
                 directory: abs("/ws/proj"),
                 file: abs("/ws/proj/src/a.cpp"),
                 arguments: vec!["clang++".into(), "-c".into(), "src/a.cpp".into()],
+                directory_was_relative: true,
             })
         );
     }

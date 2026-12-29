@@ -20,6 +20,17 @@ use hookah_domain::toolchain::{
 use super::execution::ProcessOutput;
 use crate::error::PortError;
 
+/// Parsed output of one tool invocation, preserving verified findings alongside any
+/// incomplete-coverage reason (for example when one requested test failed while a sibling test
+/// was disabled or skipped).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParseOutcome {
+    /// Verified findings extracted from the tool output.
+    pub findings: Vec<Finding>,
+    /// Optional incomplete-coverage detail when requested targets were skipped or not executed.
+    pub incomplete: Option<String>,
+}
+
 /// Finds the manifests that could define the project of a file.
 pub trait ProjectLocator {
     /// All recognized manifests in the directories from `file`'s directory up to the boundary
@@ -172,6 +183,21 @@ pub trait ToolchainDetector {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError>;
+
+    /// Turns the output of `tool` into verified findings while also surfacing any
+    /// incomplete-coverage detail without discarding real findings. Default delegates to
+    /// [`ToolchainDetector::parse`] with `incomplete: None`.
+    fn parse_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
+    ) -> Result<ParseOutcome, PortError> {
+        Ok(ParseOutcome {
+            findings: self.parse(project, tool, output)?,
+            incomplete: None,
+        })
+    }
 
     /// Releases any temporary files allocated for `tool` after execution completes (including
     /// after process launch errors or timeouts when `parse` is not called). Default is a no-op.

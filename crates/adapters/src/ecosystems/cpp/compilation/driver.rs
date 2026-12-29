@@ -90,15 +90,20 @@ fn is_dotted_digits(version: &str) -> bool {
 /// Resolves the actual Clang driver executable for a `compile_commands.json` entry's program
 /// token, preserving C vs C++ driver semantics and version suffixes.
 ///
-/// If `program` contains a path separator and is directly executable, it is used verbatim.
-/// If an explicit path no longer exists (e.g. a relocated or stale build tree), or if `program`
-/// is a bare name, the driver basename is resolved on `path_dirs` (exact versioned name first,
-/// then unversioned same-family driver when a versioned name was given).
-pub(crate) fn resolve_clang_driver(program: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {
+/// If `program` contains a path separator, relative paths are resolved against the compilation
+/// row's `directory` first and returned as an absolute executable path before considering `PATH`
+/// fallback. If an explicit path no longer exists (e.g. a relocated or stale build tree), or if
+/// `program` is a bare name, the driver basename is resolved on `path_dirs` (exact versioned name
+/// first, then unversioned same-family driver when a versioned name was given).
+pub(crate) fn resolve_clang_driver(
+    program: &str,
+    directory: &Path,
+    path_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if !is_clang_driver(program) {
         return None;
     }
-    if let Some(direct) = resolve_explicit_driver_path(program) {
+    if let Some(direct) = resolve_explicit_driver_path(program, directory) {
         return Some(direct);
     }
     let base = driver_base_name(program);
@@ -112,11 +117,11 @@ pub(crate) fn resolve_clang_driver(program: &str, path_dirs: &[PathBuf]) -> Opti
     find_driver_on_path(path_dirs, fallback)
 }
 
-fn resolve_explicit_driver_path(program: &str) -> Option<PathBuf> {
+fn resolve_explicit_driver_path(program: &str, directory: &Path) -> Option<PathBuf> {
     if !program.contains(['/', '\\']) {
         return None;
     }
-    let candidate = PathBuf::from(program);
+    let candidate = resolve_entry_file(directory, program);
     if is_executable(&candidate) {
         return Some(candidate);
     }
@@ -150,6 +155,85 @@ pub(crate) fn has_unsafe_flags(args: &[String]) -> bool {
     args.iter().any(|arg| is_explicitly_unsafe(arg))
 }
 
+/// Validates that a compilation database command line has no unsafe flags and names a sole
+/// positional input that canonically resolves to `abs_tu` relative to `directory` (including
+/// inputs placed after `--`). Used by `clang-tidy` before crediting coverage.
+pub(crate) fn validate_sole_input(directory: &Path, arguments: &[String], abs_tu: &Path) -> bool {
+    let Some((_, rest)) = arguments.split_first() else {
+        return false;
+    };
+    if has_unsafe_flags(arguments) {
+        return false;
+    }
+    let Some(raw_input) = extract_sole_input(rest) else {
+        return false;
+    };
+    let resolved = resolve_entry_file(directory, raw_input);
+    canonical_key(&resolved) == canonical_key(abs_tu)
+}
+
+fn extract_sole_input(rest: &[String]) -> Option<&str> {
+    let mut input: Option<&str> = None;
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        if arg == "--" {
+            return sole_double_dash_input(&rest[idx + 1..], input);
+        }
+        if is_two_token_option(arg) {
+            idx = next_after_value(idx, rest.len())?;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            input = record_positional(input, arg)?;
+        }
+        idx += 1;
+    }
+    input
+}
+
+fn sole_double_dash_input<'a>(remaining: &'a [String], existing: Option<&str>) -> Option<&'a str> {
+    match remaining {
+        [only] if existing.is_none() && !only.is_empty() => Some(only.as_str()),
+        _ => None,
+    }
+}
+
+fn is_two_token_option(arg: &str) -> bool {
+    is_stripped_one_arg(arg) || is_allowed_two_token_flag(arg) || is_extra_two_token_flag(arg)
+}
+
+fn next_after_value(idx: usize, len: usize) -> Option<usize> {
+    (idx + 1 < len).then_some(idx + 2)
+}
+
+fn record_positional<'a>(existing: Option<&'a str>, arg: &'a str) -> Option<Option<&'a str>> {
+    (!arg.is_empty() && existing.is_none()).then_some(Some(arg))
+}
+
+fn is_extra_two_token_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-B" | "--param"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iwithprefixbefore"
+            | "-isystem-after"
+            | "-ivfsoverlay"
+            | "-fmodule-map-file"
+            | "-gcc-toolchain"
+            | "-aux-info"
+            | "-dumpbase"
+            | "-dumpdir"
+            | "-L"
+            | "-l"
+            | "-T"
+            | "-u"
+            | "-z"
+            | "-G"
+    )
+}
+
 /// Builds a sanitized `-fsyntax-only` [`CommandSpec`] from a compilation database entry using an
 /// already-resolved Clang `program`.
 pub(crate) fn build_syntax_command(
@@ -176,6 +260,34 @@ pub(crate) fn sanitize_syntax_args(
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
+    let (program, mut kept) = sanitize_base_args(directory, arguments, abs_tu)?;
+    kept.push("-fsyntax-only".into());
+    kept.push("-fno-color-diagnostics".into());
+    kept.push("-fno-caret-diagnostics".into());
+    kept.push(abs_tu.to_string_lossy().into_owned());
+    Some((program, kept))
+}
+
+/// Filters `arguments` through the positive semantic allowlist for dependency discovery
+/// (`clang -M -MT hookah.o <abs_tu>`), never emitting side outputs on disk.
+pub(crate) fn sanitize_dep_args(
+    directory: &Path,
+    arguments: &[String],
+    abs_tu: &Path,
+) -> Option<(String, Vec<String>)> {
+    let (program, mut kept) = sanitize_base_args(directory, arguments, abs_tu)?;
+    kept.push("-M".into());
+    kept.push("-MT".into());
+    kept.push("hookah.o".into());
+    kept.push(abs_tu.to_string_lossy().into_owned());
+    Some((program, kept))
+}
+
+fn sanitize_base_args(
+    directory: &Path,
+    arguments: &[String],
+    abs_tu: &Path,
+) -> Option<(String, Vec<String>)> {
     let (program, rest) = arguments.split_first()?;
     if !is_clang_driver(program) || has_unsafe_flags(arguments) {
         return None;
@@ -190,10 +302,6 @@ pub(crate) fn sanitize_syntax_args(
     if canonical_key(&resolved_input) != canonical_key(abs_tu) {
         return None;
     }
-    filter.kept.push("-fsyntax-only".into());
-    filter.kept.push("-fno-color-diagnostics".into());
-    filter.kept.push("-fno-caret-diagnostics".into());
-    filter.kept.push(abs_tu.to_string_lossy().into_owned());
     Some((program.clone(), filter.kept))
 }
 
@@ -676,6 +784,7 @@ mod tests {
             directory: abs("/ws/proj/build"),
             file: tu.clone(),
             arguments: vec_s(&["/old/clang++", "-std=c++20", "../src/a.cpp"]),
+            directory_was_relative: false,
         };
 
         let spec = build_syntax_command(
@@ -689,5 +798,84 @@ mod tests {
         assert_eq!(spec.program, "/opt/llvm/bin/clang++");
         assert_eq!(spec.cwd, abs("/ws/proj/build"));
         assert_eq!(spec.timeout, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_missing_multiple_mismatched_and_after_double_dash() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        assert!(validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "-c", "src/a.cpp"]),
+            &tu
+        ));
+        assert!(validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "--", "src/a.cpp"]),
+            &tu
+        ));
+        assert!(validate_sole_input(
+            &dir,
+            &vec_s(&["g++", "-I", "include", "-c", "src/a.cpp"]),
+            &tu
+        ));
+        assert!(!validate_sole_input(&dir, &vec_s(&["clang++"]), &tu));
+        assert!(!validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "-c", "src/bogus.cpp"]),
+            &tu
+        ));
+        assert!(!validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "--", "src/bogus.cpp"]),
+            &tu
+        ));
+        assert!(!validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]),
+            &tu
+        ));
+        assert!(!validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "src/a.cpp", "--", "src/a.cpp"]),
+            &tu
+        ));
+        assert!(!validate_sole_input(
+            &dir,
+            &vec_s(&["clang++", "--", "@flags.rsp"]),
+            &tu
+        ));
+    }
+
+    #[test]
+    fn resolve_clang_driver_anchors_relative_driver_path_against_row_directory() {
+        let base = std::env::temp_dir().join(format!("hookah-drv-rel-{}", std::process::id()));
+        let tools = base.join("tools");
+        let path_bin = base.join("path_bin");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+        let exe = if cfg!(windows) {
+            "clang++.exe"
+        } else {
+            "clang++"
+        };
+        let local_drv = tools.join(exe);
+        let path_drv = path_bin.join(exe);
+        std::fs::write(&local_drv, "").unwrap();
+        std::fs::write(&path_drv, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&local_drv, perms.clone()).unwrap();
+            std::fs::set_permissions(&path_drv, perms).unwrap();
+        }
+
+        let resolved = resolve_clang_driver("tools/clang++", &base, &[path_bin]).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved, crate::ecosystems::output::normalize(&local_drv));
     }
 }

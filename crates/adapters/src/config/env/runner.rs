@@ -44,7 +44,15 @@ impl<R> ProjectEnvRunner<R> {
 impl<R: CheckRunner> CheckRunner for ProjectEnvRunner<R> {
     fn run(&self, spec: &CommandSpec, targets: &[String]) -> Result<ProcessOutput, PortError> {
         let found = resolve(&spec.cwd, &self.host);
-        for w in self.unseen(&found.warnings) {
+        // `[cpp]` validation diagnostics are owned by C/C++ toolchain detection so they surface
+        // as structured notices once (even when no tool runs) without duplicating to stderr.
+        let runner_warnings: Vec<String> = found
+            .warnings
+            .iter()
+            .filter(|w| !found.cpp.warnings.contains(w))
+            .cloned()
+            .collect();
+        for w in self.unseen(&runner_warnings) {
             eprintln!("hookah: warning: config: {w}");
         }
         if found.entries.is_empty() {
@@ -86,6 +94,39 @@ mod tests {
         assert_eq!(runner.unseen(&[w("a"), w("b")]), [w("a"), w("b")]);
         assert_eq!(runner.unseen(&[w("b"), w("c")]), [w("c")]);
         assert!(runner.unseen(&[w("a")]).is_empty());
+    }
+
+    #[test]
+    fn cpp_config_warnings_are_not_emitted_by_env_runner() {
+        let dir = std::env::temp_dir().join(format!("hookah-runner-cpp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".hookah.toml"),
+            "[cpp]\nlint = \"cppcheck\"\n[slop]\nmode = \"bogus\"\n",
+        )
+        .unwrap();
+        let found = resolve(&dir, &quiet());
+        let runner_warnings: Vec<String> = found
+            .warnings
+            .iter()
+            .filter(|w| !found.cpp.warnings.contains(w))
+            .cloned()
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            found
+                .cpp
+                .warnings
+                .iter()
+                .any(|w| w.contains("cpp.lint") && w.contains("cppcheck"))
+        );
+        assert!(
+            !runner_warnings
+                .iter()
+                .any(|w| w.contains("cpp.lint") || w.contains("cppcheck"))
+        );
+        assert!(runner_warnings.iter().any(|w| w.contains("slop.mode")));
     }
 
     #[test]

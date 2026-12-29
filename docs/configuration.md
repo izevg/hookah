@@ -461,7 +461,10 @@ Each `[[cpp.test]]` entry maps changed files to a concrete CMake target and exac
 **Validation and fail-open behavior.** Hookah validates every `[cpp]` field before use:
 
 - All paths (`build_dir`, `executable`, `sources`, and `test_sources`) must be non-empty,
-  project-relative paths without `..` traversal, leading `/` or `\`, or Windows drive prefixes.
+  project-relative paths written with forward slashes (`/`) on every platform, including Windows
+  (for example, `build_dir = "out/debug"` and `executable = "out/debug/math_test"`, not
+  `out\debug`). Paths containing `..` traversal, leading `/`, raw backslashes `\`, NUL bytes, or
+  Windows drive prefixes (such as `C:`) are rejected.
 - `target` must be a single concrete build target: empty strings, names with leading or trailing
   whitespace, option-like strings starting with `-`, and broad pseudo-targets (`all`, `ALL_BUILD`,
   `test`, `install`, `clean`) are rejected.

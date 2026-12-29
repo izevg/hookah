@@ -4,12 +4,13 @@ pub(crate) mod clang;
 pub(crate) mod ctest;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::ProcessOutput;
+use hookah_application::ports::{ParseOutcome, ProcessOutput};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::toolchain::Tool;
 
 use crate::config::env::Host;
+use crate::ecosystems::cpp::tests::TestConfigSnapshots;
 use crate::ecosystems::output::{first_line, strip_ansi};
 
 /// Parses output from any C/C++ tool into normalized [`Finding`]s using process config.
@@ -19,7 +20,7 @@ pub(crate) fn parse(
     tool: &Tool,
     output: &ProcessOutput,
 ) -> Result<Vec<Finding>, PortError> {
-    parse_with_host(project, tool, output, &Host::from_process())
+    parse_with_host(project, tool, output, &Host::from_process(), None)
 }
 
 /// Parses output from any C/C++ tool into normalized [`Finding`]s using layered `host` config.
@@ -28,12 +29,31 @@ pub(crate) fn parse_with_host(
     tool: &Tool,
     output: &ProcessOutput,
     host: &Host,
+    snapshots: Option<&TestConfigSnapshots>,
 ) -> Result<Vec<Finding>, PortError> {
     match tool.name.as_str() {
         "clang-format" => clang::parse_clang_format(project, tool, output),
         "clang-tidy" | "clang" => clang::parse_clang_diagnostics(project, tool, output),
-        "ctest" => ctest::parse_ctest_with_host(project, tool, output, host),
+        "ctest" => ctest::parse_ctest_with_host(project, tool, output, host, snapshots),
         other => Err(PortError::new(format!("unsupported C/C++ tool: {other}"))),
+    }
+}
+
+/// Parses output from any C/C++ tool into verified [`Finding`]s plus optional incomplete-coverage
+/// detail so real test failures survive sibling disabled/skipped tests.
+pub(crate) fn parse_with_coverage_and_host(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+    host: &Host,
+    snapshots: Option<&TestConfigSnapshots>,
+) -> Result<ParseOutcome, PortError> {
+    match tool.name.as_str() {
+        "ctest" => ctest::parse_ctest_with_coverage(project, tool, output, host, snapshots),
+        _ => Ok(ParseOutcome {
+            findings: parse_with_host(project, tool, output, host, snapshots)?,
+            incomplete: None,
+        }),
     }
 }
 

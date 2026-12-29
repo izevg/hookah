@@ -1,6 +1,6 @@
 //! Explicit `[[cpp.test]]` matching, deduplication, and build target validation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
@@ -12,20 +12,31 @@ use crate::ecosystems::output::normalize;
 /// Maximum distinct CMake build targets permitted in one stop-phase barrier.
 pub(crate) const MAX_BUILD_TARGETS: usize = 16;
 
-/// Returns `true` when `rel` is a test file via explicit `[[cpp.test]]` `test_sources` or
+/// Builds a normalized lookup set of all explicit `[[cpp.test]]` `test_sources` paths so
+/// repeated classification callbacks run in O(1) per file without reparsing configuration.
+pub(crate) fn explicit_test_source_set(cfg: &CppConfig) -> HashSet<String> {
+    cfg.test
+        .iter()
+        .flat_map(|mapping| mapping.test_sources.iter())
+        .map(|src| normalized_rel(src))
+        .collect()
+}
+
+/// Returns `true` when `rel` is a test file via the prebuilt explicit `test_sources` set or
 /// conservative directory/filename conventions.
-pub(crate) fn is_test_file(rel: &Path, cfg: &CppConfig) -> bool {
-    let norm = normalized_rel(rel);
-    let explicit = cfg.test.iter().any(|mapping| {
-        mapping
-            .test_sources
-            .iter()
-            .any(|src| normalized_rel(src) == norm)
-    });
-    if explicit {
+pub(crate) fn is_test_file_with_set(rel: &Path, explicit_sources: &HashSet<String>) -> bool {
+    if is_heuristic_test_path(rel) {
         return true;
     }
-    is_heuristic_test_path(rel)
+    explicit_sources.contains(&normalized_rel(rel))
+}
+
+/// Returns `true` when `rel` is a test file via explicit `[[cpp.test]]` `test_sources` or
+/// conservative directory/filename conventions.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_test_file(rel: &Path, cfg: &CppConfig) -> bool {
+    let explicit = explicit_test_source_set(cfg);
+    is_test_file_with_set(rel, &explicit)
 }
 
 fn is_heuristic_test_path(path: &Path) -> bool {
@@ -51,43 +62,82 @@ fn is_heuristic_test_path(path: &Path) -> bool {
         || stem.ends_with("Tests")
 }
 
+/// Result of selecting related CTest names for changed files, carrying per-test attribution
+/// derived strictly from the mappings that matched `changed`.
+pub(crate) struct SelectedTests {
+    pub(crate) names: Vec<String>,
+    /// Maps each selected CTest name to its unique attributed test source path, or `None` when
+    /// none was declared or multiple matched mappings disagree (neutral location fallback).
+    pub(crate) sources_by_name: BTreeMap<String, Option<PathBuf>>,
+}
+
+/// Collects deduplicated exact CTest names mapped to `changed` files in stable order, along with
+/// per-name test-source attribution scoped to the matched mappings only.
+pub(crate) fn select_tests_with_sources(
+    project: &Project,
+    changed: &[PathBuf],
+    cfg: &CppConfig,
+) -> SelectedTests {
+    if cfg.tests != Some(CppTestRunner::Ctest) || cfg.test.is_empty() {
+        return SelectedTests {
+            names: Vec::new(),
+            sources_by_name: BTreeMap::new(),
+        };
+    }
+    let changed_rels: Vec<String> = changed
+        .iter()
+        .map(|file| {
+            let rel = project
+                .relative(file)
+                .unwrap_or_else(|_| file.to_path_buf());
+            normalized_rel(&rel)
+        })
+        .collect();
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut candidate_sources: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for mapping in &cfg.test {
+        let matched = changed_rels
+            .iter()
+            .any(|norm| mapping_matches(mapping, norm));
+        if !matched {
+            continue;
+        }
+        for name in &mapping.names {
+            if seen.insert(name.clone()) {
+                selected.push(name.clone());
+            }
+            let entry = candidate_sources.entry(name.clone()).or_default();
+            if let Some(src) = mapping.test_sources.first() {
+                entry.insert(src.clone());
+            }
+        }
+    }
+    let sources_by_name = candidate_sources
+        .into_iter()
+        .map(|(name, set)| {
+            let unique = if set.len() == 1 {
+                set.into_iter().next()
+            } else {
+                None
+            };
+            (name, unique)
+        })
+        .collect();
+    SelectedTests {
+        names: selected,
+        sources_by_name,
+    }
+}
+
 /// Collects deduplicated exact CTest names mapped to `changed` files in stable order.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_test_names(
     project: &Project,
     changed: &[PathBuf],
     cfg: &CppConfig,
 ) -> Vec<String> {
-    if cfg.tests != Some(CppTestRunner::Ctest) || cfg.test.is_empty() {
-        return Vec::new();
-    }
-    let mut selected = Vec::new();
-    let mut seen = BTreeSet::new();
-    for file in changed {
-        let rel = project
-            .relative(file)
-            .unwrap_or_else(|_| file.to_path_buf());
-        let norm = normalized_rel(&rel);
-        collect_matching_names(&norm, &cfg.test, &mut seen, &mut selected);
-    }
-    selected
-}
-
-fn collect_matching_names(
-    norm_rel: &str,
-    mappings: &[CppTestMapping],
-    seen: &mut BTreeSet<String>,
-    out: &mut Vec<String>,
-) {
-    for mapping in mappings {
-        if !mapping_matches(mapping, norm_rel) {
-            continue;
-        }
-        for name in &mapping.names {
-            if seen.insert(name.clone()) {
-                out.push(name.clone());
-            }
-        }
-    }
+    select_tests_with_sources(project, changed, cfg).names
 }
 
 fn mapping_matches(mapping: &CppTestMapping, norm_rel: &str) -> bool {

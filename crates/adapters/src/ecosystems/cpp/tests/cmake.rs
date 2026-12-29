@@ -10,10 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hookah_application::error::PortError;
 use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, Tool};
 
-use crate::config::cpp::{CppConfig, is_safe_relative_path};
+use crate::config::cpp::{CppConfig, is_safe_build_target, is_safe_relative_path};
 use crate::ecosystems::cpp::compilation::database::canonical_key;
 use crate::ecosystems::cpp::compilation::headers::escape_regex;
 use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
+use crate::ecosystems::output::normalize;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::mapping::expected_executable;
@@ -57,51 +58,238 @@ pub(crate) fn validated_build_dir(
     Ok(rel)
 }
 
-/// Verifies `target` exists in the configured generator files (`Makefile` or `build.ninja`) when
-/// present in `abs_build`.
+/// Verifies `target` has affirmative evidence of being a concrete CMake project target (never a
+/// housekeeping rule or intermediate object target) capable of producing `expected_executable`
+/// when configured in the build tree at `abs_build`.
 pub(crate) fn verify_configured_build_target(
+    project_root: &Path,
     abs_build: &Path,
     target: &str,
+    expected_executable: Option<&Path>,
+    configuration: Option<&str>,
 ) -> Result<(), PortError> {
+    if !is_safe_build_target(target) {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} is a housekeeping rule or intermediate artifact, not a buildable project target"
+        )));
+    }
+    let expected_rel = expected_executable.and_then(|rel| {
+        let abs_exe = normalize(&project_root.join(rel));
+        let norm_build = normalize(abs_build);
+        abs_exe
+            .strip_prefix(&norm_build)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+    });
+    let target_dirs_path = abs_build.join("CMakeFiles").join("TargetDirectories.txt");
+    if target_dirs_path.is_file() {
+        return verify_from_target_directories(
+            abs_build,
+            &target_dirs_path,
+            target,
+            expected_rel.as_deref(),
+            configuration,
+        );
+    }
     let makefile = abs_build.join("Makefile");
     if makefile.is_file() {
-        let text = fs::read_to_string(&makefile)
-            .map_err(|err| PortError::new(format!("cannot read Makefile: {err}")))?;
-        let rule_prefix = format!("{target}:");
-        let defined = text.lines().any(|line| line.starts_with(&rule_prefix))
-            || abs_build
-                .join("CMakeFiles")
-                .join(format!("{target}.dir"))
-                .is_dir();
-        if !defined {
+        return verify_makefile_target(abs_build, &makefile, target);
+    }
+    let ninja = ninja_manifest_path(abs_build, configuration);
+    if let Some(ninja_path) = ninja {
+        return verify_ninja_target(abs_build, &ninja_path, target, expected_rel.as_deref());
+    }
+    Ok(())
+}
+
+fn verify_from_target_directories(
+    abs_build: &Path,
+    target_dirs_path: &Path,
+    target: &str,
+    expected_rel: Option<&str>,
+    configuration: Option<&str>,
+) -> Result<(), PortError> {
+    let text = fs::read_to_string(target_dirs_path)
+        .map_err(|err| PortError::new(format!("cannot read TargetDirectories.txt: {err}")))?;
+    let wanted_dir_name = format!("{target}.dir");
+    let matched_dir = text.lines().map(str::trim).find(|line| {
+        Path::new(line)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(&wanted_dir_name)
+                } else {
+                    name == wanted_dir_name
+                }
+            })
+    });
+    let Some(target_dir_line) = matched_dir else {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} is not a concrete project target in {}",
+            abs_build.display()
+        )));
+    };
+    if let Some(expected_exe) = expected_rel {
+        let build_make = Path::new(target_dir_line).join("build.make");
+        if build_make.is_file()
+            && let Ok(make_text) = fs::read_to_string(&build_make)
+        {
+            verify_build_make_artifact(&make_text, target, expected_exe)?;
+        } else if let Some(ninja_path) = ninja_manifest_path(abs_build, configuration)
+            && let Ok(ninja_text) = fs::read_to_string(&ninja_path)
+        {
+            verify_ninja_artifact(&ninja_text, target, expected_exe)?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_build_make_artifact(
+    make_text: &str,
+    target: &str,
+    expected_exe: &str,
+) -> Result<(), PortError> {
+    let marker = format!("CMakeFiles/{target}.dir/build:");
+    for line in make_text.lines() {
+        let Some((_, rhs)) = line.split_once(&marker) else {
+            continue;
+        };
+        let outputs: Vec<&str> = rhs.split_whitespace().collect();
+        if outputs.is_empty() {
+            return Ok(());
+        }
+        let produces = outputs
+            .iter()
+            .any(|out| artifact_matches(out, expected_exe));
+        if !produces {
             return Err(PortError::new(format!(
-                "CMake target {target:?} is not defined in {}",
-                abs_build.display()
+                "CMake target {target:?} produces {} instead of mapped executable {expected_exe:?}",
+                outputs.join(", ")
             )));
         }
         return Ok(());
     }
-    let ninja = abs_build.join("build.ninja");
-    if ninja.is_file() {
-        let text = fs::read_to_string(&ninja)
-            .map_err(|err| PortError::new(format!("cannot read build.ninja: {err}")))?;
-        let phony_prefix = format!("build {target}:");
-        let defined = text.lines().any(|line| {
-            line.starts_with(&phony_prefix)
-                || line.contains(&format!(" {target}: "))
-                || line.contains(&format!("/{target}: "))
-        }) || abs_build
-            .join("CMakeFiles")
-            .join(format!("{target}.dir"))
-            .is_dir();
-        if !defined {
-            return Err(PortError::new(format!(
-                "CMake target {target:?} is not defined in {}",
-                abs_build.display()
-            )));
+    Ok(())
+}
+
+fn verify_makefile_target(
+    abs_build: &Path,
+    makefile: &Path,
+    target: &str,
+) -> Result<(), PortError> {
+    if abs_build
+        .join("CMakeFiles")
+        .join(format!("{target}.dir"))
+        .is_dir()
+    {
+        return Ok(());
+    }
+    let text = fs::read_to_string(makefile)
+        .map_err(|err| PortError::new(format!("cannot read Makefile: {err}")))?;
+    let rule_prefix = format!("{target}:");
+    let lines: Vec<&str> = text.lines().collect();
+    let has_makefile2_recipe = lines.iter().enumerate().any(|(idx, line)| {
+        if !line.starts_with(&rule_prefix) {
+            return false;
+        }
+        lines[idx + 1..]
+            .iter()
+            .take_while(|recipe| recipe.starts_with('\t'))
+            .any(|recipe| recipe.contains("CMakeFiles/Makefile2"))
+    });
+    if !has_makefile2_recipe {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} is not a verifiable project target in {}",
+            abs_build.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ninja_manifest_path(abs_build: &Path, configuration: Option<&str>) -> Option<PathBuf> {
+    if let Some(cfg) = configuration {
+        let multi = abs_build.join(format!("build-{cfg}.ninja"));
+        if multi.is_file() {
+            return Some(multi);
+        }
+    }
+    let single = abs_build.join("build.ninja");
+    single.is_file().then_some(single)
+}
+
+fn verify_ninja_target(
+    abs_build: &Path,
+    ninja_path: &Path,
+    target: &str,
+    expected_rel: Option<&str>,
+) -> Result<(), PortError> {
+    let text = fs::read_to_string(ninja_path)
+        .map_err(|err| PortError::new(format!("cannot read {}: {err}", ninja_path.display())))?;
+    let has_target_dir = abs_build
+        .join("CMakeFiles")
+        .join(format!("{target}.dir"))
+        .is_dir();
+    let has_edge = text.lines().any(|line| is_ninja_target_edge(line, target));
+    if !has_target_dir && !has_edge {
+        return Err(PortError::new(format!(
+            "CMake target {target:?} is not defined in {}",
+            ninja_path.display()
+        )));
+    }
+    if let Some(expected_exe) = expected_rel {
+        verify_ninja_artifact(&text, target, expected_exe)?;
+    }
+    Ok(())
+}
+
+fn is_ninja_target_edge(line: &str, target: &str) -> bool {
+    let Some(rest) = line.strip_prefix("build ") else {
+        return false;
+    };
+    let Some((outputs, rule_and_deps)) = rest.split_once(':') else {
+        return false;
+    };
+    let rule = rule_and_deps.split_whitespace().next().unwrap_or_default();
+    if rule.contains("_COMPILER__") {
+        return false;
+    }
+    outputs.split_whitespace().any(|out| {
+        out == target || out.ends_with(&format!("/{target}")) || out == format!("{target}.exe")
+    })
+}
+
+fn verify_ninja_artifact(
+    ninja_text: &str,
+    target: &str,
+    expected_exe: &str,
+) -> Result<(), PortError> {
+    let phony_prefix = format!("build {target}: phony ");
+    for line in ninja_text.lines() {
+        if let Some(deps) = line.strip_prefix(&phony_prefix) {
+            let items: Vec<&str> = deps.split_whitespace().collect();
+            if !items.is_empty() && !items.iter().any(|dep| artifact_matches(dep, expected_exe)) {
+                return Err(PortError::new(format!(
+                    "CMake target {target:?} produces {} instead of mapped executable {expected_exe:?}",
+                    items.join(", ")
+                )));
+            }
+            return Ok(());
         }
     }
     Ok(())
+}
+
+fn artifact_matches(actual: &str, expected: &str) -> bool {
+    let a = actual.replace('\\', "/");
+    let e = expected.replace('\\', "/");
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&e)
+            || a.eq_ignore_ascii_case(&format!("{e}.exe"))
+            || format!("{a}.exe").eq_ignore_ascii_case(&e)
+    } else {
+        a == e
+    }
 }
 
 fn verify_cmake_cache_owner(abs_build: &Path, root_key: &Path) -> Result<(), PortError> {
@@ -504,11 +692,21 @@ mod tests {
     }
 
     #[test]
-    fn verify_configured_build_target_checks_makefile_and_ninja() {
+    fn verify_configured_build_target_checks_makefile_and_ninja_and_rejects_helpers() {
         let proj = scratch_dir("gen-target");
         let make_build = proj.join("make_build");
         fs::create_dir_all(&make_build).unwrap();
-        fs::write(make_build.join("Makefile"), "math_test:\n\t@true\n").unwrap();
+        fs::write(
+            make_build.join("Makefile"),
+            concat!(
+                "math_test: cmake_check_build_system\n",
+                "\t$(MAKE) -f CMakeFiles/Makefile2 math_test\n",
+                "a.o: a.cpp.o\n",
+                "cmake_check_build_system:\n",
+                "\t@true\n",
+            ),
+        )
+        .unwrap();
         let ninja_build = proj.join("ninja_build");
         fs::create_dir_all(&ninja_build).unwrap();
         fs::write(
@@ -517,10 +715,44 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_configured_build_target(&make_build, "math_test").is_ok());
-        assert!(verify_configured_build_target(&make_build, "missing").is_err());
-        assert!(verify_configured_build_target(&ninja_build, "math_test").is_ok());
-        assert!(verify_configured_build_target(&ninja_build, "missing").is_err());
+        assert!(
+            verify_configured_build_target(&proj, &make_build, "math_test", None, None).is_ok()
+        );
+        assert!(
+            verify_configured_build_target(
+                &proj,
+                &make_build,
+                "cmake_check_build_system",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(verify_configured_build_target(&proj, &make_build, "a.o", None, None).is_err());
+        assert!(verify_configured_build_target(&proj, &make_build, "missing", None, None).is_err());
+        assert!(
+            verify_configured_build_target(
+                &proj,
+                &ninja_build,
+                "math_test",
+                Some(Path::new("ninja_build/bin/math_test")),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_configured_build_target(
+                &proj,
+                &ninja_build,
+                "math_test",
+                Some(Path::new("ninja_build/bin/other_exe")),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            verify_configured_build_target(&proj, &ninja_build, "missing", None, None).is_err()
+        );
         let _ = fs::remove_dir_all(&proj);
     }
 

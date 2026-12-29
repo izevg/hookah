@@ -7,7 +7,7 @@ use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::display_path;
 use hookah_domain::project::Project;
-use hookah_domain::session::{ChangedLines, FileRole, Phase};
+use hookah_domain::session::Phase;
 use hookah_domain::slop::{
     ProjectSlop, SlopConfig, SlopMode, clone_findings, hotspot_findings, is_hotspot_rule,
     regression_notice, score_project,
@@ -18,6 +18,7 @@ use hookah_domain::verdict::{CheckStatus, Notice};
 use super::PreparedProject;
 use crate::ports::Ports;
 use crate::usecases::request::{ExternalSlopContext, RunLog, elapsed_ms};
+use crate::usecases::slop::ProjectRoleClassifier;
 
 pub(crate) struct StopSlopInput<'a> {
     pub ports: &'a Ports<'a>,
@@ -58,17 +59,13 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<u8> {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let started = Instant::now();
+    let classifier = ProjectRoleClassifier::new(input.ports, input.project);
     let project_slop =
         match input
             .ports
             .slop
-            .analyze_project_with_roles(input.project, input.config, &|rel| {
-                input.ports.detector.classify(
-                    input.project,
-                    &input.project.root.join(rel),
-                    &ChangedLines::All,
-                ) == FileRole::Test
-            }) {
+            .analyze_project_with_roles(input.project, input.config, &|rel| classifier.is_test(rel))
+        {
             Ok(project_slop) => project_slop,
             Err(e) => {
                 log.record_slop_check(

@@ -3,9 +3,12 @@
 pub(crate) mod cmake;
 pub(crate) mod mapping;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::ProcessOutput;
@@ -20,20 +23,38 @@ use crate::ecosystems::python::detect::env::{exe_names, is_executable};
 
 use super::output::ctest::decode_show_only_json;
 
-/// Snapshots of resolved C/C++ config captured at test selection so mid-run config loss or
-/// mutation fails closed instead of bypassing the ordered build barrier.
+#[derive(Debug, Clone)]
+struct RootSnapshot {
+    config: CppConfig,
+    selected_sources: BTreeMap<String, Option<PathBuf>>,
+}
+
+/// Snapshots of resolved C/C++ config and selected mapping attribution captured at test selection
+/// so mid-run config loss or mutation fails closed and failure reporting attributes findings to
+/// the selected mapping's test source (or neutral `.` when ambiguous).
 #[derive(Default)]
 pub(crate) struct TestConfigSnapshots {
-    by_root: Mutex<BTreeMap<PathBuf, CppConfig>>,
+    by_root: Mutex<BTreeMap<PathBuf, RootSnapshot>>,
 }
 
 impl TestConfigSnapshots {
-    pub(crate) fn record(&self, root: &Path, cfg: CppConfig) {
+    pub(crate) fn record(
+        &self,
+        root: &Path,
+        cfg: CppConfig,
+        selected_sources: BTreeMap<String, Option<PathBuf>>,
+    ) {
         let mut guard = self
             .by_root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(canonical_key(root), cfg);
+        guard.insert(
+            canonical_key(root),
+            RootSnapshot {
+                config: cfg,
+                selected_sources,
+            },
+        );
     }
 
     pub(crate) fn verify_unchanged(
@@ -46,7 +67,7 @@ impl TestConfigSnapshots {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = guard.get(&canonical_key(root))
-            && previous != current
+            && &previous.config != current
         {
             return Err(PortError::new(
                 "C/C++ test configuration changed between selection and execution; refusing unguarded ctest run",
@@ -54,20 +75,106 @@ impl TestConfigSnapshots {
         }
         Ok(())
     }
+
+    /// Returns `Some(attributed_source)` when `test_name` was recorded during test selection for
+    /// `root` (`None` inner value means explicitly neutral/ambiguous). Returns `None` outer value
+    /// when no selection snapshot exists for `root` / `test_name`.
+    pub(crate) fn selected_test_source(
+        &self,
+        root: &Path,
+        test_name: &str,
+    ) -> Option<Option<PathBuf>> {
+        let guard = self
+            .by_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&canonical_key(root))
+            .and_then(|snap| snap.selected_sources.get(test_name).cloned())
+    }
 }
 
-/// Classifies a C/C++ file as test or source, consulting explicit `[[cpp.test]]` `test_sources`
-/// from the resolved layered config first and falling back to conservative naming heuristics.
-pub(crate) fn classify_with_host(project: &Project, file: &Path, host: &Host) -> FileRole {
-    let (cfg, _) = env::resolve_cpp(&project.root, host);
-    let rel = project
-        .relative(file)
-        .unwrap_or_else(|_| file.to_path_buf());
-    if mapping::is_test_file(&rel, &cfg) {
-        FileRole::Test
-    } else {
-        FileRole::Source
+type ConfigStamp = [Option<(SystemTime, u64)>; 3];
+
+/// Caches the prebuilt explicit `test_sources` set per canonical project root (invalidated only
+/// when `.hookah.toml`, `.hookah.local.toml`, or user config metadata changes) so auditing or
+/// classifying hundreds of files resolves C++ config once per project.
+#[derive(Default)]
+pub(crate) struct TestRoleCache {
+    by_root: Mutex<BTreeMap<PathBuf, (ConfigStamp, HashSet<String>)>>,
+    resolutions: AtomicUsize,
+}
+
+impl TestRoleCache {
+    pub(crate) fn classify(&self, project: &Project, file: &Path, host: &Host) -> FileRole {
+        let rel = project
+            .relative(file)
+            .unwrap_or_else(|_| file.to_path_buf());
+        let root_key = canonical_key(&project.root);
+        let stamp = config_stamp(&project.root, host);
+        let is_test = {
+            let mut guard = self
+                .by_root
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = guard.entry(root_key);
+            let explicit = match entry {
+                std::collections::btree_map::Entry::Occupied(occ) if occ.get().0 == stamp => {
+                    &occ.into_mut().1
+                }
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    self.resolutions.fetch_add(1, Ordering::Relaxed);
+                    let (cfg, _) = env::resolve_cpp(&project.root, host);
+                    let set = mapping::explicit_test_source_set(&cfg);
+                    occ.insert((stamp, set));
+                    &occ.into_mut().1
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    self.resolutions.fetch_add(1, Ordering::Relaxed);
+                    let (cfg, _) = env::resolve_cpp(&project.root, host);
+                    let set = mapping::explicit_test_source_set(&cfg);
+                    &vac.insert((stamp, set)).1
+                }
+            };
+            mapping::is_test_file_with_set(&rel, explicit)
+        };
+        if is_test {
+            FileRole::Test
+        } else {
+            FileRole::Source
+        }
     }
+
+    #[cfg(test)]
+    pub(crate) fn resolution_count(&self) -> usize {
+        self.resolutions.load(Ordering::Relaxed)
+    }
+}
+
+fn config_stamp(root: &Path, host: &Host) -> ConfigStamp {
+    let user = host.user_config();
+    [
+        file_stamp(&root.join(env::PROJECT_FILE)),
+        file_stamp(&root.join(env::LOCAL_FILE)),
+        user.as_deref().and_then(file_stamp),
+    ]
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+/// Classifies a C/C++ file as test or source using `cache` so layered config is resolved once
+/// per project instead of once per file.
+pub(crate) fn classify_with_cache(
+    project: &Project,
+    file: &Path,
+    host: &Host,
+    cache: &TestRoleCache,
+) -> FileRole {
+    cache.classify(project, file, host)
 }
 
 /// Selects exact CTest names mapped to `changed` via `[[cpp.test]]`, snapshotting the resolved
@@ -79,12 +186,12 @@ pub(crate) fn select_tests_with_host(
     snapshots: &TestConfigSnapshots,
 ) -> Result<TestSelection, PortError> {
     let (cfg, _) = env::resolve_cpp(&project.root, host);
-    let names = mapping::select_test_names(project, changed, &cfg);
-    if names.is_empty() {
+    let selected = mapping::select_tests_with_sources(project, changed, &cfg);
+    if selected.names.is_empty() {
         Ok(TestSelection::None)
     } else {
-        snapshots.record(&project.root, cfg);
-        Ok(TestSelection::Targets(names))
+        snapshots.record(&project.root, cfg, selected.sources_by_name);
+        Ok(TestSelection::Targets(selected.names))
     }
 }
 
@@ -112,13 +219,23 @@ pub(crate) fn prepare_tests_with_host(
     let abs_build = project.root.join(&build_dir);
     let mappings = mapping::mappings_for_targets(&cfg, targets)?;
     let build_targets = mapping::unique_build_targets(&mappings)?;
+    let config = cfg.configuration.as_deref();
     for target in &build_targets {
-        cmake::verify_configured_build_target(&abs_build, target)?;
+        let expected_exe = mappings
+            .iter()
+            .find(|m| m.target == *target)
+            .and_then(|m| m.executable.as_deref());
+        cmake::verify_configured_build_target(
+            &project.root,
+            &abs_build,
+            target,
+            expected_exe,
+            config,
+        )?;
     }
     let unique_names = cmake::deduplicate_targets(targets)?;
     let regex = cmake::anchored_exact_regex(&unique_names);
     let cmake_program = resolve_cmake_program(&tool.command.program, host);
-    let config = cfg.configuration.as_deref();
     let builds = build_targets
         .iter()
         .map(|target| {
@@ -295,5 +412,41 @@ mod unit_tests {
 
         assert!(drifted.unwrap_err().message().contains("changed"));
         assert!(removed.is_err());
+    }
+
+    #[test]
+    fn test_role_cache_resolves_project_config_once_across_many_files() {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-cpp-role-cache-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut toml = String::from("[cpp]\ntests = \"ctest\"\n");
+        for i in 0..50 {
+            toml.push_str(&format!(
+                "[[cpp.test]]\nsources = [\"src/s{i}.cpp\"]\ntest_sources = [\"src/t{i}.cpp\"]\ntarget = \"u{i}\"\nnames = [\"N{i}\"]\n"
+            ));
+        }
+        std::fs::write(dir.join(".hookah.toml"), toml).unwrap();
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let cache = TestRoleCache::default();
+        let host = empty_host();
+
+        for i in 0..50 {
+            assert_eq!(
+                classify_with_cache(&proj, &dir.join(format!("src/s{i}.cpp")), &host, &cache),
+                FileRole::Source
+            );
+            assert_eq!(
+                classify_with_cache(&proj, &dir.join(format!("src/t{i}.cpp")), &host, &cache),
+                FileRole::Test
+            );
+        }
+        let count = cache.resolution_count();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(count, 1);
     }
 }

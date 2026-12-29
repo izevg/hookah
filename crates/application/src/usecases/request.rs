@@ -374,7 +374,13 @@ impl RunLog {
         }
         let effective_mode = ctx.policy.effective_slop_mode(ctx.mode);
         for tool in toolchain.of_kind(CheckKind::Slop) {
-            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, ctx.targets);
+            let eco_targets: Vec<String> = ctx
+                .targets
+                .iter()
+                .filter(|rel| ctx.project.ecosystem.can_check(Path::new(rel.as_str())))
+                .cloned()
+                .collect();
+            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, &eco_targets);
             if tool_targets.is_empty() {
                 continue;
             }
@@ -432,23 +438,31 @@ impl RunLog {
         duration_ms: u64,
         result: Result<crate::ports::ProcessOutput, crate::PortError>,
     ) {
-        let Some(found) =
-            self.parse_tool_result(ports, project, tool, targets, duration_ms, result)
+        let Some(outcome) =
+            self.parse_tool_outcome(ports, project, tool, targets, duration_ms, result)
         else {
             return;
         };
-        let count = found.len();
-        let status = if count > 0 {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Pass
-        };
-        let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
-            .with_duration_ms(duration_ms)
-            .with_scope(targets.to_vec())
-            .with_findings_count(count);
-        let idx = self.push_check(rec);
-        self.push_findings(found, Some(idx));
+        let has_findings = !outcome.findings.is_empty();
+        if has_findings || outcome.incomplete.is_none() {
+            let count = outcome.findings.len();
+            let status = if count > 0 {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Pass
+            };
+            let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
+                .with_duration_ms(duration_ms)
+                .with_scope(targets.to_vec())
+                .with_findings_count(count);
+            let idx = self.push_check(rec);
+            self.push_findings(outcome.findings, Some(idx));
+        }
+        if let Some(reason) = outcome.incomplete {
+            let detail = prefixed_error(&tool.name, &reason);
+            self.fail(detail.clone());
+            self.record_skipped(tool.kind, &tool.name, targets.to_vec(), detail);
+        }
     }
 
     fn parse_tool_result(
@@ -460,6 +474,19 @@ impl RunLog {
         duration_ms: u64,
         result: Result<crate::ports::ProcessOutput, crate::PortError>,
     ) -> Option<Vec<Finding>> {
+        self.parse_tool_outcome(ports, project, tool, targets, duration_ms, result)
+            .map(|outcome| outcome.findings)
+    }
+
+    fn parse_tool_outcome(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        duration_ms: u64,
+        result: Result<crate::ports::ProcessOutput, crate::PortError>,
+    ) -> Option<crate::ports::ParseOutcome> {
         let scope = targets.to_vec();
         match result {
             Err(e) => {
@@ -486,8 +513,8 @@ impl RunLog {
                 );
                 None
             }
-            Ok(out) => match ports.detector.parse(project, tool, &out) {
-                Ok(found) => Some(found),
+            Ok(out) => match ports.detector.parse_with_coverage(project, tool, &out) {
+                Ok(outcome) => Some(outcome),
                 Err(e) => {
                     self.record_tool_problem(
                         tool,

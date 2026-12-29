@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::ProcessOutput;
+use hookah_application::ports::{ParseOutcome, ProcessOutput};
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::project::Project;
 use hookah_domain::toolchain::{Arg, CheckKind, Tool};
@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::config::cpp::CppConfig;
 use crate::config::env::{self, Host};
 use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::ecosystems::cpp::tests::TestConfigSnapshots;
 use crate::ecosystems::cpp::tests::cmake::parse_anchored_exact_regex;
 use crate::ecosystems::output::{cap, first_line, json_in};
 use crate::store::cache_dir::project_cache_dir;
@@ -77,14 +78,31 @@ pub(crate) fn cleanup_junit_file(project_root: &Path, tool: &Tool) {
 }
 
 /// Parses CTest execution results using the JUnit XML file referenced in `tool.command.args`,
-/// validating XML structure, declared counts, and exact coverage against the verified `-R`
-/// selection names.
+/// returning an error on incomplete coverage (for callers expecting `Result<Vec<Finding>>`).
 pub(crate) fn parse_ctest_with_host(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
     host: &Host,
+    snapshots: Option<&TestConfigSnapshots>,
 ) -> Result<Vec<Finding>, PortError> {
+    let outcome = parse_ctest_with_coverage(project, tool, output, host, snapshots)?;
+    if let Some(reason) = outcome.incomplete {
+        return Err(PortError::new(reason));
+    }
+    Ok(outcome.findings)
+}
+
+/// Parses CTest execution results, validating XML structure, multi-level declared counts, and
+/// exact coverage against the verified `-R` selection names while preserving real failure
+/// findings alongside any incomplete-coverage reason.
+pub(crate) fn parse_ctest_with_coverage(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+    host: &Host,
+    snapshots: Option<&TestConfigSnapshots>,
+) -> Result<ParseOutcome, PortError> {
     let Some(junit_path) = junit_path_from_args(&tool.command.args) else {
         return Err(missing_junit_error(
             output,
@@ -111,24 +129,32 @@ pub(crate) fn parse_ctest_with_host(
             ));
         }
     };
-    if let Some(verified) = verified_names_from_args(&tool.command.args) {
-        validate_verified_coverage(&verified, &summary)?;
-    } else {
+    let Some(verified) = verified_names_from_args(&tool.command.args) else {
         return Err(missing_junit_error(
             output,
             "ctest invocation missing verified -R test selection",
         ));
-    }
+    };
     let (cfg, _) = env::resolve_cpp(&project.root, host);
-    let findings = summary
+    let findings: Vec<Finding> = summary
         .failures
-        .into_iter()
-        .map(|failure| to_finding(&cfg, failure))
-        .collect::<Vec<_>>();
+        .iter()
+        .map(|failure| to_finding(&project.root, &cfg, snapshots, failure))
+        .collect();
+    let coverage_err = validate_verified_coverage(&verified, &summary).err();
+    if let Some(err) = coverage_err {
+        return Ok(ParseOutcome {
+            findings,
+            incomplete: Some(err.to_string()),
+        });
+    }
     if findings.is_empty() && output.exit_code != Some(0) {
         return Err(PortError::new(compact_tool_error("ctest", output)));
     }
-    Ok(findings)
+    Ok(ParseOutcome {
+        findings,
+        incomplete: None,
+    })
 }
 
 fn validate_verified_coverage(
@@ -209,8 +235,14 @@ fn verified_names_from_args(args: &[Arg]) -> Option<Vec<String>> {
     None
 }
 
-fn to_finding(cfg: &CppConfig, failure: TestFailure) -> Finding {
-    let rel_path = test_source_for_name(cfg, &failure.name).unwrap_or_else(|| PathBuf::from("."));
+fn to_finding(
+    project_root: &Path,
+    cfg: &CppConfig,
+    snapshots: Option<&TestConfigSnapshots>,
+    failure: &TestFailure,
+) -> Finding {
+    let rel_path = test_source_for_name(project_root, cfg, snapshots, &failure.name)
+        .unwrap_or_else(|| PathBuf::from("."));
     let msg = if failure.message.is_empty() {
         format!("test {} failed", failure.name)
     } else {
@@ -225,11 +257,30 @@ fn to_finding(cfg: &CppConfig, failure: TestFailure) -> Finding {
     .with_rule(format!("ctest/{}", failure.name))
 }
 
-fn test_source_for_name(cfg: &CppConfig, test_name: &str) -> Option<PathBuf> {
-    cfg.test
-        .iter()
-        .find(|mapping| mapping.names.iter().any(|name| name == test_name))
-        .and_then(|mapping| mapping.test_sources.first().cloned())
+fn test_source_for_name(
+    project_root: &Path,
+    cfg: &CppConfig,
+    snapshots: Option<&TestConfigSnapshots>,
+    test_name: &str,
+) -> Option<PathBuf> {
+    if let Some(selected) =
+        snapshots.and_then(|snap| snap.selected_test_source(project_root, test_name))
+    {
+        return selected;
+    }
+    let mut distinct = BTreeSet::new();
+    for mapping in &cfg.test {
+        if mapping.names.iter().any(|name| name == test_name)
+            && let Some(src) = mapping.test_sources.first()
+        {
+            distinct.insert(src.clone());
+        }
+    }
+    if distinct.len() == 1 {
+        distinct.into_iter().next()
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -258,11 +309,15 @@ struct CaseState {
 
 #[derive(Default)]
 struct SuiteCounts {
+    tag: String,
     declared_tests: Option<usize>,
     declared_failures: Option<usize>,
     declared_errors: Option<usize>,
+    declared_skipped: Option<usize>,
+    declared_disabled: Option<usize>,
     actual_cases: usize,
     actual_failures: usize,
+    actual_not_run: usize,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +341,7 @@ struct JunitParser {
 impl JunitParser {
     fn on_start(&mut self, start: &BytesStart<'_>, empty: bool) -> Result<(), String> {
         let name = local_name(start);
+        let parent_is_testsuite = self.open_tags.last().is_some_and(|tag| tag == "testsuite");
         if self.open_tags.is_empty() {
             if self.root_count > 0 {
                 return Err("multiple root elements in JUnit XML".into());
@@ -298,8 +354,8 @@ impl JunitParser {
         if !empty {
             self.open_tags.push(name.clone());
         }
-        if name == "testsuite" {
-            let counts = parse_suite_counts(start)?;
+        if matches!(name.as_str(), "testsuite" | "testsuites") {
+            let counts = parse_suite_counts(&name, start)?;
             if empty {
                 verify_suite_counts(&counts)?;
             } else {
@@ -308,6 +364,9 @@ impl JunitParser {
             return Ok(());
         }
         if name == "testcase" {
+            if !parent_is_testsuite {
+                return Err("<testcase> must appear directly inside <testsuite>".into());
+            }
             return self.start_testcase(start, empty);
         }
         if let Some(case) = self.current.as_mut() {
@@ -345,10 +404,15 @@ impl JunitParser {
                 "mismatched closing tag </{end_name}> for <{expected}>"
             ));
         }
-        if end_name == "testsuite"
+        if matches!(end_name, "testsuite" | "testsuites")
             && let Some(counts) = self.suite_stack.pop()
         {
             verify_suite_counts(&counts)?;
+            if let Some(parent_suite) = self.suite_stack.last_mut() {
+                parent_suite.actual_cases += counts.actual_cases;
+                parent_suite.actual_failures += counts.actual_failures;
+                parent_suite.actual_not_run += counts.actual_not_run;
+            }
         }
         if end_name == "testcase" {
             if let Some(case) = self.current.take() {
@@ -378,7 +442,9 @@ impl JunitParser {
         let failed = case.failed || status_kind == CaseStatusKind::Failed;
         if let Some(suite) = self.suite_stack.last_mut() {
             suite.actual_cases += 1;
-            if failed && !not_run {
+            if not_run {
+                suite.actual_not_run += 1;
+            } else if failed {
                 suite.actual_failures += 1;
             }
         }
@@ -427,32 +493,45 @@ fn classify_status(status: Option<&str>) -> Result<CaseStatusKind, String> {
     }
 }
 
-fn parse_suite_counts(start: &BytesStart<'_>) -> Result<SuiteCounts, String> {
+fn parse_suite_counts(tag: &str, start: &BytesStart<'_>) -> Result<SuiteCounts, String> {
     Ok(SuiteCounts {
-        declared_tests: parse_optional_count(start, "tests")?,
-        declared_failures: parse_optional_count(start, "failures")?,
-        declared_errors: parse_optional_count(start, "errors")?,
+        tag: tag.to_owned(),
+        declared_tests: parse_optional_count(tag, start, "tests")?,
+        declared_failures: parse_optional_count(tag, start, "failures")?,
+        declared_errors: parse_optional_count(tag, start, "errors")?,
+        declared_skipped: parse_optional_count(tag, start, "skipped")?,
+        declared_disabled: parse_optional_count(tag, start, "disabled")?,
         actual_cases: 0,
         actual_failures: 0,
+        actual_not_run: 0,
     })
 }
 
-fn parse_optional_count(start: &BytesStart<'_>, attr: &str) -> Result<Option<usize>, String> {
+fn parse_optional_count(
+    tag: &str,
+    start: &BytesStart<'_>,
+    attr: &str,
+) -> Result<Option<usize>, String> {
     let Some(raw) = attr_value(start, attr)? else {
         return Ok(None);
     };
-    raw.trim()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid {tag} {attr} count {raw:?}"));
+    }
+    trimmed
         .parse::<usize>()
         .map(Some)
-        .map_err(|_| format!("invalid testsuite {attr} count {raw:?}"))
+        .map_err(|_| format!("invalid {tag} {attr} count {raw:?}"))
 }
 
 fn verify_suite_counts(counts: &SuiteCounts) -> Result<(), String> {
+    let tag = &counts.tag;
     if let Some(declared) = counts.declared_tests
         && declared != counts.actual_cases
     {
         return Err(format!(
-            "testsuite declared tests={declared}, found {}",
+            "{tag} declared tests={declared}, found {}",
             counts.actual_cases
         ));
     }
@@ -461,8 +540,18 @@ fn verify_suite_counts(counts: &SuiteCounts) -> Result<(), String> {
             counts.declared_failures.unwrap_or(0) + counts.declared_errors.unwrap_or(0);
         if declared_bad != counts.actual_failures {
             return Err(format!(
-                "testsuite declared {declared_bad} failures/errors, found {}",
+                "{tag} declared {declared_bad} failures/errors, found {}",
                 counts.actual_failures
+            ));
+        }
+    }
+    if counts.declared_skipped.is_some() || counts.declared_disabled.is_some() {
+        let declared_not_run =
+            counts.declared_skipped.unwrap_or(0) + counts.declared_disabled.unwrap_or(0);
+        if declared_not_run != counts.actual_not_run {
+            return Err(format!(
+                "{tag} declared {declared_not_run} skipped/disabled, found {}",
+                counts.actual_not_run
             ));
         }
     }
@@ -657,7 +746,7 @@ names = ["Math.Adds"]
             ..ProcessOutput::default()
         };
 
-        let findings = parse_ctest_with_host(&proj, &tool, &out, &empty_host()).unwrap();
+        let findings = parse_ctest_with_host(&proj, &tool, &out, &empty_host(), None).unwrap();
         let cleaned = !junit.exists();
         let _ = fs::remove_dir_all(&dir);
 
@@ -706,6 +795,7 @@ names = ["Math.Adds"]
             &ctest_tool(&dir, &mixed, &["CaseA", "CaseB"]),
             &ok,
             &empty_host(),
+            None,
         )
         .unwrap_err();
         let wrong_err = parse_ctest_with_host(
@@ -713,6 +803,7 @@ names = ["Math.Adds"]
             &ctest_tool(&dir, &wrong, &["One"]),
             &ok,
             &empty_host(),
+            None,
         )
         .unwrap_err();
         let _ = fs::remove_dir_all(&dir);
@@ -750,5 +841,60 @@ names = ["Math.Adds"]
         assert_eq!(summary.executed_names, vec!["One"]);
         assert_eq!(summary.failures.len(), 1);
         assert_eq!(summary.failures[0].name, "One");
+    }
+
+    #[test]
+    fn parse_junit_reconciles_testsuites_wrapper_and_skipped_disabled_counts() {
+        let wrapper_mismatch = parse_junit_xml(
+            r#"<testsuites tests="2" failures="1"><testsuite tests="1"><testcase name="One"/></testsuite></testsuites>"#,
+        );
+        let skipped_mismatch = parse_junit_xml(
+            r#"<testsuite tests="1" skipped="1"><testcase name="One"/></testsuite>"#,
+        );
+        let disabled_mismatch = parse_junit_xml(
+            r#"<testsuite tests="1" disabled="1"><testcase name="One"/></testsuite>"#,
+        );
+        let bad_format =
+            parse_junit_xml(r#"<testsuite tests="+1"><testcase name="One"/></testsuite>"#);
+        let valid_ctest = parse_junit_xml(
+            r#"<testsuites tests="3" failures="1" disabled="1" skipped="0"><testsuite tests="3" failures="1" disabled="1" skipped="0"><testcase name="One" status="run"/><testcase name="Two" status="disabled"/><testcase name="Three" status="fail"><failure message="Failed"/></testcase></testsuite></testsuites>"#,
+        );
+
+        assert!(wrapper_mismatch.unwrap_err().contains("testsuites"));
+        assert!(skipped_mismatch.unwrap_err().contains("skipped/disabled"));
+        assert!(disabled_mismatch.unwrap_err().contains("skipped/disabled"));
+        assert!(bad_format.unwrap_err().contains("invalid testsuite tests"));
+        let ok = valid_ctest.unwrap();
+        assert_eq!(ok.executed_names, vec!["One", "Three"]);
+        assert_eq!(ok.skipped_names, vec!["Two"]);
+        assert_eq!(ok.failures.len(), 1);
+    }
+
+    #[test]
+    fn parse_ctest_with_coverage_preserves_failure_finding_alongside_disabled_sibling() {
+        let dir = scratch_dir("partial-fail");
+        let junit = dir.join("junit.xml");
+        fs::write(
+            &junit,
+            r#"<testsuite tests="2" failures="1" disabled="1" skipped="0"><testcase name="One" status="fail"><failure message="Failed">boom</failure></testcase><testcase name="Two" status="disabled"/></testsuite>"#,
+        )
+        .unwrap();
+        let proj = Project {
+            root: dir.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = ctest_tool(&dir, &junit, &["One", "Two"]);
+        let out = ProcessOutput {
+            exit_code: Some(8),
+            ..ProcessOutput::default()
+        };
+
+        let outcome = parse_ctest_with_coverage(&proj, &tool, &out, &empty_host(), None).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].rule.as_deref(), Some("ctest/One"));
+        assert!(outcome.incomplete.as_deref().unwrap().contains("Two"));
     }
 }

@@ -1,7 +1,9 @@
 //! Preprocessor directive scanner for C/C++ with backslash line continuations.
 
 use super::super::{Language, Scanner, TokenClass, symbol_class, word_class};
-use super::{comment, cpp_symbol, line_splice_len, literals, scan_spliced_word};
+use super::{
+    comment, cpp_symbol, line_splice_len, line_splice_len_bytes, literals, scan_spliced_word,
+};
 
 /// Scans one preprocessor directive beginning at `#`, continuing across `\` + newline splices
 /// until an unescaped newline or EOF.
@@ -71,7 +73,7 @@ fn scan_angle_header(input: &str) -> (usize, bool) {
     let bytes = input.as_bytes();
     let mut i = 1;
     while i < bytes.len() {
-        if let Some(splice) = line_splice_len(&input[i..]) {
+        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
             i += splice;
             continue;
         }

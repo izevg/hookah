@@ -58,11 +58,12 @@ pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, String)> {
     if first_len == 0 {
         return None;
     }
+    let bytes = input.as_bytes();
     let mut end = first_len;
     let mut logical = String::new();
     let mut spliced = false;
-    while let Some(splice) = line_splice_len(&input[end..]) {
-        let after = skip_splices(input, end + splice);
+    while let Some(splice) = line_splice_len_bytes(&bytes[end..]) {
+        let after = skip_splices_bytes(bytes, end + splice);
         let next_len = word_continue_len(&input[after..]);
         if next_len == 0 {
             break;
@@ -88,7 +89,10 @@ fn word_continue_len(input: &str) -> usize {
 }
 
 pub(super) fn line_splice_len(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
+    line_splice_len_bytes(input.as_bytes())
+}
+
+pub(super) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
     if bytes.first() != Some(&b'\\') {
         return None;
     }
@@ -99,8 +103,8 @@ pub(super) fn line_splice_len(input: &str) -> Option<usize> {
     }
 }
 
-fn skip_splices(input: &str, mut at: usize) -> usize {
-    while let Some(splice) = line_splice_len(&input[at..]) {
+pub(super) fn skip_splices_bytes(bytes: &[u8], mut at: usize) -> usize {
+    while let Some(splice) = line_splice_len_bytes(&bytes[at..]) {
         at += splice;
     }
     at
@@ -111,40 +115,31 @@ pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
     if bytes.first() != Some(&b'/') {
         return None;
     }
-    let second = skip_splices(input, 1);
+    let second = skip_splices_bytes(bytes, 1);
     match bytes.get(second) {
         Some(b'/') => {
-            let third = skip_splices(input, second + 1);
-            let fourth = third
-                .checked_add(1)
-                .filter(|&p| p <= bytes.len())
-                .map(|p| skip_splices(input, p));
+            let third = skip_splices_bytes(bytes, second + 1);
             let doc = bytes.get(third) == Some(&b'!')
                 || (bytes.get(third) == Some(&b'/')
-                    && fourth.and_then(|p| bytes.get(p)) != Some(&b'/'));
-            let end = line_comment_end_from(input, second + 1);
+                    && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'/'));
+            let end = line_comment_end_from(bytes, second + 1);
             Some((end, true, doc))
         }
         Some(b'*') => {
-            let third = skip_splices(input, second + 1);
-            let fourth = third
-                .checked_add(1)
-                .filter(|&p| p <= bytes.len())
-                .map(|p| skip_splices(input, p));
+            let third = skip_splices_bytes(bytes, second + 1);
             let doc = bytes.get(third) == Some(&b'!')
                 || (bytes.get(third) == Some(&b'*')
-                    && fourth.and_then(|p| bytes.get(p)) != Some(&b'*'));
-            let (end, closed) = block_comment_end_from(input, second + 1);
+                    && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'*'));
+            let (end, closed) = block_comment_end_from(bytes, second + 1);
             Some((end, closed, doc))
         }
         _ => None,
     }
 }
 
-fn line_comment_end_from(input: &str, mut i: usize) -> usize {
-    let bytes = input.as_bytes();
+fn line_comment_end_from(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() {
-        if let Some(splice) = line_splice_len(&input[i..]) {
+        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
             i += splice;
             continue;
         }
@@ -160,15 +155,14 @@ fn line_comment_end_from(input: &str, mut i: usize) -> usize {
     bytes.len()
 }
 
-fn block_comment_end_from(input: &str, mut i: usize) -> (usize, bool) {
-    let bytes = input.as_bytes();
+fn block_comment_end_from(bytes: &[u8], mut i: usize) -> (usize, bool) {
     while i < bytes.len() {
-        if let Some(splice) = line_splice_len(&input[i..]) {
+        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
             i += splice;
             continue;
         }
         if bytes[i] == b'*' {
-            let next = skip_splices(input, i + 1);
+            let next = skip_splices_bytes(bytes, i + 1);
             if bytes.get(next) == Some(&b'/') {
                 return (next + 1, true);
             }
@@ -733,5 +727,132 @@ mod tests {
             .collect();
         assert_eq!(lit_a, lit_b);
         assert_ne!(op_and, op_or);
+    }
+
+    #[test]
+    fn utf8_multibyte_characters_in_comments_and_angle_headers_never_panic() {
+        let line_cafe = lex("// café\nint x = 1;\n");
+        assert!(!line_cafe.incomplete);
+        assert_eq!(line_cafe.comments.len(), 1);
+        assert_eq!(line_cafe.comments[0].text, "// café");
+
+        let block_cafe = lex("/* café */\nint x = 1;\n");
+        assert!(!block_cafe.incomplete);
+        assert_eq!(block_cafe.comments.len(), 1);
+        assert_eq!(block_cafe.comments[0].text, "/* café */");
+
+        let immediate_line = lex("//é\nint x = 1;\n");
+        assert!(!immediate_line.incomplete);
+        assert_eq!(immediate_line.comments[0].text, "//é");
+        assert!(!immediate_line.comments[0].doc);
+
+        let immediate_block = lex("/*é*/\nint x = 1;\n");
+        assert!(!immediate_block.incomplete);
+        assert_eq!(immediate_block.comments[0].text, "/*é*/");
+        assert!(!immediate_block.comments[0].doc);
+
+        let doc_multibyte = lex("///é\n/**é*/\nint x = 1;\n");
+        assert!(!doc_multibyte.incomplete);
+        assert_eq!(doc_multibyte.comments.len(), 2);
+        assert!(doc_multibyte.comments[0].doc);
+        assert!(doc_multibyte.comments[1].doc);
+
+        let angle_header = lex("#include <é.h>\nint x = 1;\n");
+        assert!(!angle_header.incomplete);
+        assert!(
+            angle_header
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "<é.h>")
+        );
+
+        let quoted_multibyte = lex("auto s = \"café\\é\";\nauto r = R\"(café)\";\n");
+        assert!(!quoted_multibyte.incomplete);
+        assert_eq!(
+            quoted_multibyte
+                .tokens
+                .iter()
+                .filter(|t| t.literal())
+                .map(|t| t.text)
+                .collect::<Vec<_>>(),
+            ["\"café\\é\"", "R\"(café)\""]
+        );
+    }
+
+    #[test]
+    fn spliced_literal_prefixes_and_escapes_stay_complete_for_lf_and_crlf() {
+        let lf_raw = lex("const char* s = R\\\n\"tag(line1\\\nline2)tag\";\nint ok = 1;\n");
+        assert!(!lf_raw.incomplete);
+        assert_eq!(lf_raw.code_lines, [1, 2, 3, 4]);
+        assert!(
+            lf_raw
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "R\\\n\"tag(line1\\\nline2)tag\"")
+        );
+
+        let crlf_raw =
+            lex("const char* s = u\\\r\n8R\\\r\n\"(line1\\\r\nline2)\";\r\nint ok = 1;\r\n");
+        assert!(!crlf_raw.incomplete);
+        assert!(
+            crlf_raw
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "u\\\r\n8R\\\r\n\"(line1\\\r\nline2)\"")
+        );
+
+        // Two backslashes followed by LF + `n` splice the second backslash with LF,
+        // leaving a logical `\n` escape inside the string literal.
+        let lf_escape = lex("const char* s = \"\\\\\nn\";\nint ok = 1;\n");
+        assert!(!lf_escape.incomplete);
+        assert_eq!(
+            token_pairs(&lf_escape),
+            [
+                ("const", false),
+                ("char", false),
+                ("*", false),
+                ("s", false),
+                ("=", false),
+                ("\"\\\\\nn\"", true),
+                (";", false),
+                ("int", false),
+                ("ok", false),
+                ("=", false),
+                ("1", true),
+                (";", false),
+            ]
+        );
+
+        let crlf_escape = lex("const char* s = \"\\\\\r\nn\";\r\nint ok = 1;\r\n");
+        assert!(!crlf_escape.incomplete);
+        assert!(
+            crlf_escape
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "\"\\\\\r\nn\"")
+        );
+
+        // Three backslashes + LF + quote -> `\\` escape followed by spliced closing quote.
+        let triple_bs = lex("const char* s = \"\\\\\\\n\";\nint ok = 1;\n");
+        assert!(!triple_bs.incomplete);
+        assert!(
+            triple_bs
+                .tokens
+                .iter()
+                .any(|t| t.literal() && t.text == "\"\\\\\\\n\"")
+        );
+
+        // Prefixed ordinary string with splice between prefix and quote.
+        let prefixed_spliced = lex("auto s = u8\\\n\"hi\"; auto c = L\\\r\n'x';\n");
+        assert!(!prefixed_spliced.incomplete);
+        assert_eq!(
+            prefixed_spliced
+                .tokens
+                .iter()
+                .filter(|t| t.literal())
+                .map(|t| t.text)
+                .collect::<Vec<_>>(),
+            ["u8\\\n\"hi\"", "L\\\r\n'x'"]
+        );
     }
 }

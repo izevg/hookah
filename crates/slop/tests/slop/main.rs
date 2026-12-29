@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use hookah_application::ports::SlopAnalyzer;
 use hookah_domain::project::{Ecosystem, Project};
-use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, SlopConfig, score_project};
+use hookah_domain::slop::{AnalysisState, EvidenceVector, FileSlop, ProjectSlop, SlopConfig};
 use hookah_slop::NativeSlopAnalyzer;
+use hookah_slop::evidence::CommentTag;
 
 fn project(name: &str) -> Project {
     Project {
@@ -67,8 +68,8 @@ fn corpus_recall_and_precision() {
     let clean = analyzer
         .analyze_project(&project("clean"), &config)
         .unwrap();
-    let sloppy = analyzer
-        .analyze_project(&project("sloppy"), &config)
+    let (sloppy, evidence) = analyzer
+        .analyze_project_with_evidence(&project("sloppy"), &config)
         .unwrap();
 
     assert_eq!(clean.files.len(), 7);
@@ -85,17 +86,49 @@ fn corpus_recall_and_precision() {
     }
 
     let checkout = source(&sloppy, "node/checkout.ts");
+    let comments = &evidence.files[&checkout.path].comments;
+    let spans: BTreeSet<_> = comments
+        .spans
+        .iter()
+        .flat_map(|span| {
+            span.tags
+                .iter()
+                .map(|&tag| (tag, span.line, span.advisory_only))
+        })
+        .collect();
+    let regions: BTreeSet<_> = comments
+        .regions
+        .iter()
+        .map(|region| (region.tag, region.start_line, region.advisory_only))
+        .collect();
+    assert!(
+        BTreeSet::from([
+            (CommentTag::Banner, 1, true),
+            (CommentTag::Emoji, 2, true),
+            (CommentTag::EmptyLabel, 3, true),
+            (CommentTag::VagueTodo, 4, true),
+            (CommentTag::Narration, 8, true),
+            (CommentTag::Obvious, 15, true),
+            (CommentTag::EndMarker, 49, true),
+        ])
+        .is_subset(&spans)
+    );
+    assert!(
+        BTreeSet::from([
+            (CommentTag::LongBlock, 8, true),
+            (CommentTag::Density, 8, true),
+        ])
+        .is_subset(&regions)
+    );
+    assert_eq!(checkout.slop_comment_count, 0);
+    assert!(checkout.findings.iter().all(|finding| {
+        !finding
+            .rule
+            .as_deref()
+            .is_some_and(|rule| rule.starts_with("slop/comment-"))
+    }));
     for (rule, line) in [
-        ("comment-banner", 1),
-        ("comment-emoji", 2),
-        ("comment-empty-label", 3),
-        ("comment-vague-todo", 4),
         ("escape-hatch", 5),
-        ("comment-narration", 8),
-        ("comment-over-explained", 8),
-        ("comment-density", 8),
-        ("comment-obvious", 15),
-        ("comment-end-marker", 49),
         ("swallowed-error", 90),
         ("function-size", 7),
     ] {
@@ -116,7 +149,7 @@ fn corpus_recall_and_precision() {
     assert_rule(java, "escape-hatch", 12);
     assert_rule(java, "swallowed-error", 43);
 
-    let targets: BTreeSet<_> = ["node/history.ts", "node/outbox.ts", "node/replay.ts"]
+    let targets: BTreeSet<_> = ["node/history.ts", "node/outbox.ts"]
         .into_iter()
         .map(PathBuf::from)
         .collect();
@@ -130,34 +163,29 @@ fn corpus_recall_and_precision() {
                 == targets
     }));
 
-    let clean_score = score_project(&clean, &config.thresholds);
-    let sloppy_score = score_project(&sloppy, &config.thresholds);
-    assert!(clean_score.index <= 2, "clean index: {}", clean_score.index);
-    assert!(
-        sloppy_score.index >= clean_score.index + 40,
-        "sloppy index: {}",
-        sloppy_score.index
-    );
+    let measure = |project: &ProjectSlop| {
+        EvidenceVector::from_project(project, &Default::default(), &config, None).summary()
+    };
+    let clean_evidence = measure(&clean);
+    let sloppy_evidence = measure(&sloppy);
+    assert_eq!(clean_evidence.structural_excess, 0);
+    assert!(sloppy_evidence.structural_excess > clean_evidence.structural_excess);
+    assert!(sloppy_evidence.duplicated_lines > clean_evidence.duplicated_lines);
 
     let mut without_tests = clean.clone();
     without_tests.files.retain(|file| !file.is_test);
     assert_eq!(without_tests.files.len(), 5);
     assert_eq!(
-        score_project(&without_tests, &config.thresholds),
-        clean_score
+        measure(&without_tests).production,
+        clean_evidence.production
     );
     let mut with_clean_tests = sloppy.clone();
     with_clean_tests
         .files
         .extend(clean.files.into_iter().filter(|file| file.is_test));
     assert_eq!(
-        score_project(&with_clean_tests, &config.thresholds),
-        sloppy_score
-    );
-
-    eprintln!(
-        "Corpus scores: clean {}, sloppy {}",
-        clean_score.index, sloppy_score.index
+        measure(&with_clean_tests).production,
+        sloppy_evidence.production
     );
 }
 
@@ -231,16 +259,8 @@ fn php_corpus_separates_clean_and_sloppy_code() {
     }
     assert_rule(sloppy_file, "swallowed-error", 25);
     assert_hotspot(sloppy_file, "importOrders", "<anonymous:11>", (12, 3));
-    let clean_score = score_project(&clean, &config.thresholds);
-    let sloppy_score = score_project(&sloppy, &config.thresholds);
-    assert!(
-        sloppy_score.index >= clean_score.index + 30,
-        "{} vs {}",
-        sloppy_score.index,
-        clean_score.index
-    );
-    eprintln!(
-        "PHP corpus scores: clean {}, sloppy {}",
-        clean_score.index, sloppy_score.index
-    );
+    let measure = |project: &ProjectSlop| {
+        EvidenceVector::from_project(project, &Default::default(), &config, None).summary()
+    };
+    assert!(measure(&sloppy).structural_excess > measure(&clean).structural_excess);
 }

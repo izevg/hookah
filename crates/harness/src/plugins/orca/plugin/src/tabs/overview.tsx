@@ -1,7 +1,6 @@
 import { Box, Callout, Card, Code, Grid, Heading, Link, RelativeTime, Stack, Table, Text } from 'orca'
-import type { ToolHealthRow, WorktreeRow } from '../protocol'
-
-const DASH = '\u2014'
+import type { SlopSummary, ToolHealthRow, WorktreeRow } from '../protocol'
+import { formatEvidence, isCleanEvidence, isEmptyScope, isPartial } from '../slop/evidence'
 
 export function standing(row: WorktreeRow): string {
   if (row.statusError !== null) return 'Status unavailable'
@@ -20,11 +19,14 @@ export function standingTone(row: WorktreeRow): 'success' | 'warning' | 'danger'
   return 'neutral'
 }
 
-function slopTone(index: number): 'success' | 'neutral' | 'warning' | 'danger' {
-  if (index <= 20) return 'success'
-  if (index <= 45) return 'neutral'
-  if (index <= 70) return 'warning'
-  return 'danger'
+function slopTone(report: SlopSummary | null): 'success' | 'neutral' | 'warning' {
+  if (report === null) return 'neutral'
+  if (isPartial(report)) return 'warning'
+  return isCleanEvidence(report) ? 'success' : 'neutral'
+}
+
+function changedLabel(changed: SlopSummary): string {
+  return isEmptyScope(changed) ? 'no changes' : formatEvidence(changed)
 }
 
 function projectName(worktreePath: string, root: string): string {
@@ -88,6 +90,40 @@ function ActiveFindings({ worktree, checkError }: { worktree: WorktreeRow; check
   )
 }
 
+function SlopCard({ slop: { overall, changed }, onDetails }: { slop: WorktreeRow['slop']; onDetails: () => void }) {
+  return (
+    <Box border={slopTone(overall ?? changed)} background="card" radius="md" padding="sm" gap="xs">
+      <Text muted size="xs">Sloppiness</Text>
+      <Text size="md" weight="semibold" tone={slopTone(overall)}>
+        {overall === null ? 'Unavailable' : formatEvidence(overall)}
+      </Text>
+      {changed !== null && <Text muted size="xs">{`Changed: ${changedLabel(changed)}`}</Text>}
+      {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
+    </Box>
+  )
+}
+
+function ToolsAndHooksCards({ worktree, onConfigure }: { worktree: WorktreeRow; onConfigure: () => void }) {
+  const health = worktree.projects.flatMap((project) => project.health)
+  const missing = health.filter((tool) => tool.state === 'missing').length
+  const ready = worktree.agentHooks.filter((agent) => agent.scope === null).length
+  const needsHooks = ready < worktree.agentHooks.length
+  return (
+    <>
+      <Box border={missing > 0 ? 'warning' : 'neutral'} background="card" radius="md" padding="sm" gap="xs">
+        <Text muted size="xs">Tools</Text>
+        <Text weight="semibold">{`${health.length - missing} active`}</Text>
+        {missing > 0 && <Text tone="warning" size="xs">{`${missing} missing`}</Text>}
+      </Box>
+      <Box border={needsHooks ? 'warning' : 'neutral'} background="card" radius="md" padding="sm" gap="xs">
+        <Text muted size="xs">Hooks</Text>
+        <Text weight="semibold">{`${ready}/${worktree.agentHooks.length} ready`}</Text>
+        {needsHooks && <><Text tone="warning" size="xs">Setup needed</Text><Link onPress={onConfigure}>Configure</Link></>}
+      </Box>
+    </>
+  )
+}
+
 export default function Overview({ worktree, unavailable, checkError, onDetails, onConfigure }: {
   worktree: WorktreeRow
   unavailable: boolean
@@ -95,11 +131,6 @@ export default function Overview({ worktree, unavailable, checkError, onDetails,
   onDetails: () => void
   onConfigure: () => void
 }) {
-  const health = worktree.projects.flatMap((project) => project.health)
-  const missing = health.filter((tool) => tool.state === 'missing').length
-  const ready = worktree.agentHooks.filter((agent) => agent.scope === null).length
-  const needsHooks = ready < worktree.agentHooks.length
-  const { overall, changed } = worktree.slop
   return (
     <Stack gap="sm">
       <Grid columns={2} gap="xs">
@@ -108,24 +139,8 @@ export default function Overview({ worktree, unavailable, checkError, onDetails,
           <Text weight="semibold">{unavailable ? 'Unavailable' : standing(worktree)}</Text>
           {worktree.atMs !== null && worktree.atMs > 0 && <RelativeTime at={worktree.atMs} format="short" />}
         </Box>
-        <Box border={overall === null ? 'neutral' : slopTone(overall.index)} background="card" radius="md" padding="sm" gap="xs">
-          <Text muted size="xs">Sloppiness</Text>
-          <Text size="md" weight="semibold" tone={overall === null ? 'neutral' : slopTone(overall.index)}>
-            {overall === null ? DASH : `${overall.index}/100`}
-          </Text>
-          {changed !== null && <Text muted size="xs">{`Changed: ${changed.filesCount === 0 ? 'clean' : `${changed.index}/100`}`}</Text>}
-          {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
-        </Box>
-        <Box border={missing > 0 ? 'warning' : 'neutral'} background="card" radius="md" padding="sm" gap="xs">
-          <Text muted size="xs">Tools</Text>
-          <Text weight="semibold">{`${health.length - missing} active`}</Text>
-          {missing > 0 && <Text tone="warning" size="xs">{`${missing} missing`}</Text>}
-        </Box>
-        <Box border={needsHooks ? 'warning' : 'neutral'} background="card" radius="md" padding="sm" gap="xs">
-          <Text muted size="xs">Hooks</Text>
-          <Text weight="semibold">{`${ready}/${worktree.agentHooks.length} ready`}</Text>
-          {needsHooks && <><Text tone="warning" size="xs">Setup needed</Text><Link onPress={onConfigure}>Configure</Link></>}
-        </Box>
+        <SlopCard slop={worktree.slop} onDetails={onDetails} />
+        <ToolsAndHooksCards worktree={worktree} onConfigure={onConfigure} />
       </Grid>
       <ToolHealth worktree={worktree} />
       <ActiveFindings worktree={worktree} checkError={checkError} />

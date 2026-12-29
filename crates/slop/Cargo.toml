@@ -12,5 +12,9 @@ hookah-domain.workspace = true
 hookah-application.workspace = true
 dunce = "1"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

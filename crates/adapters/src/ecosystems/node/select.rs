@@ -37,11 +37,7 @@ pub fn classify(project: &Project, file: &Path) -> FileRole {
     let Ok(rel) = project.relative(file) else {
         return FileRole::Source;
     };
-    if file_name_marks_test(&rel) || test_dir_index(&rel).is_some() {
-        FileRole::Test
-    } else {
-        FileRole::Source
-    }
+    hookah_domain::session::classify_path(&rel, Ecosystem::Node)
 }
 
 /// A Storybook stories file: a `stories` segment between the stem and the extension
@@ -55,16 +51,6 @@ pub fn is_story(path: &Path) -> bool {
             parts.pop(); // the extension
             parts.contains(&"stories")
         })
-}
-
-/// `foo.test.ts` and `foo.spec.js`: a `test` or `spec` segment between the stem and the extension.
-fn file_name_marks_test(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let mut parts = name.split('.').skip(1).collect::<Vec<_>>();
-    parts.pop(); // the extension
-    parts.iter().any(|p| matches!(*p, "test" | "spec"))
 }
 
 /// The index, among the directory components of `rel`, of the innermost test directory.

@@ -9,6 +9,10 @@ of the harness configs (JSON, TOML, YAML, the opencode, Hermes, and OpenClaw plu
 files of a multi-file plugin (`hookah plugin orca --out`), which keeps
 config-file editing out of the crates that run on every hook call. The rules themselves are in [AGENTS.md](../AGENTS.md#architecture-ddd--clean--hexagonal).
 
+The [`formal/` directory](../formal/) contains the Z3 policy checks, independent Baker oracle,
+TLA+ models and TLC configs, and Lean 4 proofs. See [Formal verification](slop/verification.md)
+for the claims each artifact checks and the separate obligations of the Rust implementation.
+
 <!-- hookah:start architecture -->
 
 - **Agent integrations.** For example, Claude Code, Codex, Cursor, and opencode call Hookah from
@@ -133,16 +137,17 @@ shell `sed`. Format never runs at stop.
 
 `CheckKind::Slop` identifies findings from the application layer's `SlopAnalyzer` port.
 The configured adapter resolves per-project settings and delegates to a pure-Rust analyzer
-that reads and tokenizes source directly. The domain computes scores and compares numeric
-hotspots. `CheckEdit` analyzes the edited file, and `CheckSession` analyzes across files for
-production clone groups and scopes findings to the changed files. The default `warn` mode
-emits `Notice::Advisory`. In `block` mode, new sloppiness can contribute to a failing verdict.
-Analysis errors follow the hooks' normal fail-open path.
+that reads and tokenizes source directly. The domain's `evidence.rs` replaces `score.rs` and
+aggregates the structural, duplication, and review observations into an `EvidenceVector`.
+The domain's `policy.rs` compares structural excess per entity. `CheckEdit` analyzes the edited
+file. `CheckSession` analyzes the project and scopes findings to changed files. Structural
+regressions are advisory in `warn` mode and can fail a verdict in `block` mode. Native
+duplication and review findings are advisory. An unavailable comparison produces a diagnostic.
 
 `AuditSlop` runs the same port independently of hooks. It resolves explicit paths inside the
-audit root, selects the requested scope, and evaluates CLI gates. Its regression gate reads the
-latest recorded `slop_index` through `StatusStore`. The CLI handles text and versioned JSON
-rendering. See the [sloppiness reference](slop/index.md) for scoring and output details.
+audit root, selects the requested scope, and renders text or v2 JSON through the CLI. Its
+optional structural gate reads a snapshot through `BaselineStore` using the project root and
+session ID. See the [sloppiness reference](slop/index.md) for the evidence fields and gate.
 
 ### File roles and mutation testing
 
@@ -190,8 +195,12 @@ a `Status` (phase, `Standing` of `Pass`/`Degraded`/`Fail`, problem count, the fi
 the `StatusStore` port, keyed by project root; the `FileStatusStore` adapter keeps one
 `status.json` per project in the cache directory and stamps it with the time. The domain owns the
 rules: a status is derived from a `Verdict`, and the worst of several standings is their maximum.
-A failing store never changes a verdict. A stop run that measures sloppiness also records
-the project index in `slop_index`.
+A failing store never changes a verdict. A stop run that measures native sloppiness also records a role-separated `SlopSummary` in
+`Status.slop`. It contains top-level production mirror counters (`structural_excess`,
+`over_limit_entities`, `duplicated_lines`, `review_sites`, `findings_count`), uncapped
+`total_findings`, `measured_production_files`, `measured_test_files`, dedicated `production`
+and `test` role summaries, and a `partial` flag. The status envelope stays at `v: 1` and
+discards legacy score data when loading older records.
 
 - **Latest run wins.** The record is replaced on every run, so it is not a history. A stop-phase
   run in a project with no changed files records a `Pass`: a fixed problem stops showing once the
@@ -260,11 +269,29 @@ make a tool cover the whole project (`ToolchainDetector::baseline_targets`): the
 tools such as eslint, biome, and ruff; none for tools whose command is already project-wide
 (clippy, `tsc`, mypy, import-linter); `src` for dependency-cruiser when the package has one.
 
-When sloppiness analysis is enabled, `ComputeBaseline` stores discrete sloppiness fingerprints
-and a `SlopSnapshot` with the project index, file SLOC, and per-function complexity, nesting,
-size, and parameter count. Hooks compare measurements to that snapshot so existing hotspots
-surface only when they worsen. The stop hook also compares the project index to the snapshot's
-index.
+When native sloppiness analysis is enabled, session start captures a claim-bound pre-edit
+content manifest (eligible file membership, byte lengths, and SHA-256 digests, bounded by file
+and byte limits and verified for capture-window coherence) on the baseline claim. During
+`ComputeBaseline`, native analysis verifies that the discovered file set and the actual bytes
+read match that manifest, then stores discrete advisory fingerprints and a v2 `SlopSnapshot`.
+The nominal snapshot records schema and rule versions, production scope, a rules and thresholds
+fingerprint, file SLOC by path, and CC, nesting, SLOC, and parameter count by unique
+`(file, name)`, with ambiguous keys, incomplete files, and test files tracked in disjoint sets.
+
+An absent pre-edit epoch (such as a lazy first-edit claim with no `SessionStart`, or an
+unclaimed baseline job) stores a counts-only `Ready` record with no slop snapshot so structural
+regression gating visibly abstains as `Absent` (exit 0). When a pre-edit epoch is present but
+manifest capture exceeds its bounds, fails capture-window coherence (for example, a concurrent
+edit during capture), or file membership or content changes before analysis finishes,
+`ComputeBaseline` records an incomplete snapshot (`population_complete = false`) so structural
+regression gating visibly abstains as `Partial` (exit 0) rather than comparing against post-edit
+bytes. `FileBaselineStore` derives case-independent `sha-<sha256>` record and lock filenames
+from the exact raw UTF-8 session ID bytes, verifies `(root, session)` ownership on `InProgress`,
+`Ready`, and `Failed` records, requires non-empty `owner.generation` provenance on numeric
+`Ready` snapshots, and rejects legacy envelopes, incompatible snapshot schemas, duplicate entity
+keys, or contradictory measured/incomplete/test sets as `Schema`. The domain checks global
+envelope compatibility, per-file role scope, policy, and completeness before comparing excess
+for each eligible entity.
 
 Spawning: on Unix the child leads its own process group and its three standard streams are the null
 device, so a harness waiting for the hook's pipes never waits for it. On Windows the same code
@@ -310,15 +337,20 @@ Mutation findings pass through unfiltered. Without a baseline (none, still runni
 changed-lines filter described above applies. Both phases use it: the edit phase filters the
 edited file's findings, the stop phase the findings over all changed files.
 
-**Lifetime.** Baselines live in `<project cache dir>/baselines/<session>.json` (see
-`project_cache_dir`), one file per (project root, session). One JSON record holds the state:
-`in_progress`, `failed` with a reason, or `ready` with the fingerprint counts. Claiming creates the
-file exclusively, so only one job runs per pair; results are written to a temporary file and
-renamed. An unreadable or corrupt file counts as absent. An `in_progress` record older than 30
-minutes belongs to a dead job and reads as failed. Any failure of any tool fails the whole
-baseline, because a baseline missing a tool's findings would make old problems look new; so does a
-project without any static tool. Records older than 7 days are deleted whenever a baseline is
-claimed.
+**Lifetime.** Baselines live in `<project cache dir>/baselines/sha-<sha256>.json` (see
+`project_cache_dir`), where `<sha256>` is the lowercase hex SHA-256 digest of the raw UTF-8
+session ID bytes so distinct and case-differing IDs never collide on case-insensitive
+filesystems. A per-session lock file (`sha-<sha256>.lock`) fences claims and publications so
+distinct sessions do not block each other and stale workers cannot overwrite newer claims; if
+publication exhausts lock retries, a generation-bound `.failed` marker records the failure so
+the session does not stay stuck `in_progress`. One JSON record holds the state: `in_progress`,
+`failed` with a reason, or `ready` with the fingerprint counts (and optional v2 slop snapshot).
+All writes go to a temporary file in the same directory and are atomically renamed into place.
+An unreadable or corrupt file counts as absent. An `in_progress` record older than 30 minutes
+belongs to a dead job and reads as failed. Any failure of any tool fails the whole baseline,
+because a baseline missing a tool's findings would make old problems look new; so does a project
+without any static tool. Unheld records older than 7 days are pruned whenever a baseline is
+claimed; actively held lock files are never unlinked.
 
 ## Failure handling
 

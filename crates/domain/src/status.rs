@@ -5,6 +5,7 @@
 //! counts, so a stop-phase status replaces the edit-phase statuses before it.
 
 use crate::session::Phase;
+use crate::slop::SlopSummary;
 use crate::verdict::Verdict;
 
 /// At most this many report lines are kept in a status.
@@ -57,8 +58,8 @@ pub struct Status {
     pub detail: Option<String>,
     /// The first rendered report lines (`path:line: message`), at most [`STATUS_LINES`].
     pub lines: Vec<String>,
-    /// The project sloppiness index, when the run measured it.
-    pub slop_index: Option<u8>,
+    /// An evidence summary, when the run measured the project.
+    pub slop: Option<SlopSummary>,
 }
 
 impl Status {
@@ -80,13 +81,13 @@ impl Status {
             problems,
             detail,
             lines,
-            slop_index: None,
+            slop: None,
         }
     }
 
-    /// Attaches the sloppiness index measured by the run.
-    pub fn with_slop_index(mut self, index: Option<u8>) -> Self {
-        self.slop_index = index;
+    /// Attaches the evidence summary measured by the run.
+    pub fn with_slop(mut self, slop: Option<SlopSummary>) -> Self {
+        self.slop = slop;
         self
     }
 }
@@ -145,12 +146,16 @@ mod tests {
     }
 
     #[test]
-    fn recording_a_slop_index_preserves_the_rest_of_the_status() {
+    fn recording_slop_evidence_preserves_the_rest_of_the_status() {
         let status = Status::of(Phase::Stop, &Verdict::Degraded("lint timed out".into()));
-        assert_eq!(status.slop_index, None);
-        let measured = status.clone().with_slop_index(Some(0));
-        assert_eq!(measured.slop_index, Some(0));
-        assert_eq!(measured.with_slop_index(None), status);
+        assert_eq!(status.slop, None);
+        let summary = SlopSummary {
+            structural_excess: 9,
+            ..SlopSummary::default()
+        };
+        let measured = status.clone().with_slop(Some(summary));
+        assert_eq!(measured.slop, Some(summary));
+        assert_eq!(measured.with_slop(None), status);
     }
 
     #[test]

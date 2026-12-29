@@ -92,12 +92,30 @@ fn start(command: &mut Command) -> std::io::Result<std::process::Child> {
 
 impl BaselineSpawner for BackgroundSpawner {
     fn spawn(&self, root: &Path, session: &str) -> Result<(), PortError> {
-        let mut child = start(&mut self.command(root, session))
+        self.spawn_claimed(root, session, None)
+    }
+
+    fn spawn_claimed(
+        &self,
+        root: &Path,
+        session: &str,
+        generation: Option<&str>,
+    ) -> Result<(), PortError> {
+        let mut command = self.command(root, session);
+        if let Some(generation) = generation {
+            command.arg("--generation").arg(generation);
+        }
+        if self.wait {
+            command.stderr(Stdio::piped());
+        }
+        let child = start(&mut command)
             .map_err(|e| PortError::new(format!("cannot run {}: {e}", self.exe.display())))?;
         if self.wait {
-            child
-                .wait()
+            let output = child
+                .wait_with_output()
                 .map_err(|e| PortError::new(format!("cannot wait for the baseline job: {e}")))?;
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(&output.stderr);
         }
         Ok(())
     }

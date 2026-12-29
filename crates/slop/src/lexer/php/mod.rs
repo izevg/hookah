@@ -21,6 +21,9 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
                 0
             };
             php = width != 0;
+            if php && !scanner.lexed.tokens.is_empty() {
+                scanner.lexed.clone_cuts.push(scanner.lexed.tokens.len());
+            }
             scanner.advance(open + width.max(2));
         } else if text.starts_with("?>") {
             scanner.advance(2);
@@ -69,60 +72,82 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
     scanner.finish()
 }
 
+const KEYWORDS: &[&str] = &[
+    "__halt_compiler",
+    "abstract",
+    "and",
+    "array",
+    "as",
+    "break",
+    "callable",
+    "case",
+    "catch",
+    "class",
+    "clone",
+    "const",
+    "continue",
+    "declare",
+    "default",
+    "die",
+    "do",
+    "echo",
+    "else",
+    "elseif",
+    "empty",
+    "enddeclare",
+    "endfor",
+    "endforeach",
+    "endif",
+    "endswitch",
+    "endwhile",
+    "enum",
+    "eval",
+    "exit",
+    "extends",
+    "final",
+    "finally",
+    "fn",
+    "for",
+    "foreach",
+    "from",
+    "function",
+    "global",
+    "goto",
+    "if",
+    "implements",
+    "include",
+    "include_once",
+    "instanceof",
+    "insteadof",
+    "interface",
+    "isset",
+    "list",
+    "match",
+    "namespace",
+    "new",
+    "or",
+    "print",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "require",
+    "require_once",
+    "return",
+    "static",
+    "switch",
+    "throw",
+    "trait",
+    "try",
+    "unset",
+    "use",
+    "var",
+    "while",
+    "xor",
+    "yield",
+];
+
 fn word_class(word: &str) -> TokenClass {
-    const KEYWORDS: &[&str] = &[
-        "abstract",
-        "and",
-        "array",
-        "as",
-        "break",
-        "case",
-        "catch",
-        "class",
-        "clone",
-        "const",
-        "continue",
-        "declare",
-        "default",
-        "do",
-        "echo",
-        "else",
-        "elseif",
-        "enum",
-        "extends",
-        "final",
-        "finally",
-        "fn",
-        "for",
-        "foreach",
-        "function",
-        "global",
-        "if",
-        "implements",
-        "include",
-        "instanceof",
-        "interface",
-        "match",
-        "namespace",
-        "new",
-        "or",
-        "print",
-        "private",
-        "protected",
-        "public",
-        "readonly",
-        "require",
-        "return",
-        "static",
-        "switch",
-        "throw",
-        "trait",
-        "try",
-        "use",
-        "while",
-        "xor",
-        "yield",
-    ];
     let normalized = word.to_ascii_lowercase();
     if matches!(normalized.as_str(), "true" | "false" | "null") {
         TokenClass::LITERAL
@@ -215,106 +240,4 @@ fn label_byte(byte: u8) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn php_tags_attributes_and_literals_are_lexed_independently() {
-        let source = r#"<!-- // @phpstan-ignore -->
-<?php
-#[Attribute('if')]
-/** @param string $email */
-function address(string $email = "a\"b@example.org") {
-    $other = "Email: {$record["if"]} @example.org";
-    $doc = <<<"BODY"
-        if (false) { @never(); }
-        BODY;
-    $plain = <<<'TEXT'
-        /** a non-comment */
-        TEXT;
-    # True line comment
-    return $email?->value ?? $plain;
-} // end ?> <!-- # external HTML -->
-<?= '>' ?>
-"#;
-        let result = lex(source);
-        assert!(!result.incomplete);
-        assert_eq!(
-            result
-                .comments
-                .iter()
-                .map(|c| (c.line, c.doc))
-                .collect::<Vec<_>>(),
-            [(4, true), (13, false), (15, false)]
-        );
-        let tokens = result
-            .tokens
-            .iter()
-            .map(|token| token.text)
-            .collect::<Vec<_>>();
-        for expected in ["#", "[", "?->", "??", "$email", "'>'"] {
-            assert!(tokens.contains(&expected), "{tokens:?}");
-        }
-        assert!(!tokens.contains(&"@"));
-        assert!(!tokens.contains(&"if"));
-        assert_eq!(
-            result
-                .tokens
-                .iter()
-                .filter(|t| t.literal() && t.text.starts_with("<<<"))
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn non_php_tags_are_not_lexed_as_php() {
-        for source in ["<?xml version=\"1.0\"?>\n<root />", "<?phpfoo echo 1; ?>"] {
-            let result = lex(source);
-            assert!(result.tokens.is_empty(), "{source}: {:?}", result.tokens);
-            assert!(!result.incomplete, "{source}");
-        }
-    }
-
-    #[test]
-    fn unclosed_comments_strings_and_heredocs_mark_lexed_incomplete() {
-        for source in [
-            "<?php /* unclosed comment",
-            "<?php $s = \"unclosed string",
-            "<?php $s = <<<EOF\nunclosed body",
-        ] {
-            assert!(lex(source).incomplete, "{source}");
-        }
-    }
-
-    #[test]
-    fn quoted_handles_dollar_brace_nested_braces_and_inner_quotes() {
-        for (input, expected) in [
-            ("\"prefix { suffix\" + 1", "\"prefix { suffix\""),
-            ("\" $a\" + 1", "\" $a\""),
-            ("\"a{b\" + 1", "\"a{b\""),
-            ("\"a$b\" + 1", "\"a$b\""),
-            ("\"${arr[\"if\"]}\" + 1", "\"${arr[\"if\"]}\""),
-            ("\"{$a[{1}][\"if\"]}\" + 1", "\"{$a[{1}][\"if\"]}\""),
-            ("\"{$record[\"}\"]}\" + 1", "\"{$record[\"}\"]}\""),
-            ("\"{$record['}']}\";", "\"{$record['}']}\""),
-            ("`{$record[`}`]}`;", "`{$record[`}`]}`"),
-        ] {
-            let delimiter = input.as_bytes()[0];
-            assert_eq!(quoted(input, delimiter), (expected.len(), true), "{input}");
-        }
-    }
-
-    #[test]
-    fn heredoc_validates_labels_and_returns_exact_closing_offset() {
-        assert_eq!(heredoc("<<<123\n123\n"), None);
-        assert_eq!(heredoc("<<<A-B\nA-B\n"), None);
-
-        let closed = "<<<\"BODY\"\n    hello\n    BODY;\n$after = 1;";
-        let expected_len = "<<<\"BODY\"\n    hello\n    BODY".len();
-        assert_eq!(heredoc(closed), Some((expected_len, true)));
-
-        let unclosed = "<<<EOF\nhello";
-        assert_eq!(heredoc(unclosed), Some((unclosed.len(), false)));
-    }
-}
+mod tests;

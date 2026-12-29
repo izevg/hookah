@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use hookah_domain::project::locate_project;
 use hookah_domain::session::Phase;
+use hookah_domain::slop::SlopSummary;
 use hookah_domain::status::{RecordedStatus, Status};
 use hookah_domain::verdict::Verdict;
 
@@ -26,12 +27,11 @@ pub(crate) fn record(
     root: &Path,
     phase: Phase,
     verdict: &Verdict,
-    slop_index: Option<u8>,
+    slop: Option<SlopSummary>,
 ) {
-    let _ = ports.statuses.record(
-        root,
-        &Status::of(phase, verdict).with_slop_index(slop_index),
-    );
+    let _ = ports
+        .statuses
+        .record(root, &Status::of(phase, verdict).with_slop(slop));
 }
 
 /// The latest status of one project.

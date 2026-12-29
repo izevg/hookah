@@ -2,8 +2,13 @@ use std::fmt::Write;
 
 use hookah_application::{FileAudit, SlopAudit};
 use hookah_domain::path::slashed;
+use hookah_domain::slop::{
+    ANALYZER_VERSION, EvidenceVector, RULE_VERSION, SCHEMA_VERSION, SlopSummary,
+};
 use hookah_domain::verdict::Report;
-use serde_json::json;
+use serde_json::{Value, json};
+
+use super::wire;
 
 pub(super) fn report(
     audit: &SlopAudit,
@@ -12,137 +17,155 @@ pub(super) fn report(
     include_tests: bool,
     limit: usize,
 ) -> String {
-    let findings = Report::new(audit.findings.clone(), limit).map_or_else(Vec::new, |r| r.lines());
     if json {
         let row_count = top.unwrap_or(audit.files.len()).min(audit.files.len());
-        render_json(audit, &audit.files[..row_count], findings, limit)
-    } else {
-        let show_tests = include_tests || audit.files.iter().all(|file| file.is_test);
-        let files: Vec<_> = audit
-            .files
-            .iter()
-            .filter(|file| show_tests || !file.is_test)
-            .take(top.unwrap_or(10))
-            .collect();
-        render_text(audit, &files, findings, limit)
+        return format!("{}\n", document(audit, &audit.files[..row_count], limit));
     }
+    let show_tests = include_tests || audit.files.iter().all(|file| file.is_test);
+    let files: Vec<_> = audit
+        .files
+        .iter()
+        .filter(|file| show_tests || !file.is_test)
+        .take(top.unwrap_or(10))
+        .collect();
+    render_text(audit, &files, limit)
 }
 
-fn render_json(
-    audit: &SlopAudit,
-    files: &[FileAudit],
-    findings: Vec<String>,
-    limit: usize,
-) -> String {
-    let dimensions: Vec<_> = audit
-        .score
-        .dimensions
-        .iter()
-        .map(|d| {
-            json!({
-                "dimension": d.dimension,
-                "points": d.points,
-                "normalized": (d.normalized * 10.0).round() / 10.0,
-                "degraded": d.degraded,
-                "summary": d.summary,
-            })
-        })
-        .collect();
+pub(crate) fn summary_json(summary: Option<SlopSummary>) -> Value {
+    wire::summary_json(summary)
+}
+
+pub(crate) fn document(audit: &SlopAudit, files: &[FileAudit], limit: usize) -> Value {
+    let displayed_files = files.len();
     let files: Vec<_> = files
         .iter()
         .map(|f| {
             json!({
                 "path": slashed(&f.path),
-                "score": f.score,
+                "is_test": f.is_test,
+                "language": f.language,
+                "status": f.status,
                 "sloc": f.sloc,
                 "max_cc": f.max_cc,
+                "decision_load": f.decision_load,
+                "structural_excess": f.structural_excess,
+                "duplicated_lines": f.duplicated_lines,
+                "review_sites": f.review_sites,
                 "findings": f.findings,
-                "is_test": f.is_test,
             })
         })
         .collect();
+    let evidence = &audit.evidence;
+    let total_findings = audit.findings.len();
     let mut doc = json!({
-        "v": 1,
+        "v": 2,
+        "schema_version": SCHEMA_VERSION,
+        "analyzer_version": ANALYZER_VERSION,
+        "rule_version": RULE_VERSION,
         "root": slashed(&audit.root),
-        "scoring_version": audit.score.scoring_version,
-        "direction": "lower-is-better",
-        "index": audit.score.index,
-        "partial": audit.score.partial,
+        "scope": audit.scope,
         "changed_only": audit.changed_only,
-        "dimensions": dimensions,
+        "selection": wire::selection_json(
+            audit.selection.mode,
+            &audit.selection.selected_paths,
+            audit.selection.peer_universe,
+            audit.files.len(),
+            displayed_files,
+        ),
+        "partial": evidence.partial(),
+        "reasons": evidence.reasons(),
+        "summary": wire::summary_json(Some(evidence.summary())),
+        "buckets": wire::buckets_json(&evidence.buckets),
+        "families": wire::families_json(evidence, family_summaries(evidence)),
         "files": files,
-        "findings": findings,
+        "total_findings": total_findings,
+        "findings_truncated": total_findings > limit,
+        "findings": finding_lines(&audit.findings, limit),
     });
     if !audit.external.is_empty() {
-        let external: Vec<_> = audit
-            .external
-            .iter()
-            .map(|entry| {
-                let rendered =
-                    Report::new(entry.findings.clone(), limit).map_or_else(Vec::new, |r| r.lines());
-                json!({
+        doc["external"] = json!(
+            audit
+                .external
+                .iter()
+                .map(|entry| json!({
                     "engine": entry.engine,
                     "status": entry.status.name(),
                     "health_score": entry.health_score,
                     "findings_count": entry.findings_count,
-                    "findings": rendered,
+                    "findings": finding_lines(&entry.findings, limit),
                     "detail": entry.detail,
-                })
-            })
-            .collect();
-        doc["external"] = json!(external);
+                }))
+                .collect::<Vec<_>>()
+        );
     }
-    format!("{doc}\n")
+    doc
 }
 
-fn render_text(
-    audit: &SlopAudit,
-    files: &[&FileAudit],
-    findings: Vec<String>,
-    limit: usize,
-) -> String {
-    let partial = if audit.score.partial {
-        " [partial]"
-    } else {
-        ""
-    };
-    let changed = if audit.changed_only {
-        " (changed files)"
-    } else {
-        ""
-    };
-    let mut output = format!(
-        "Sloppiness index: {}/100 (lower is better){partial}{changed}\n",
-        audit.score.index
+fn family_summaries(evidence: &EvidenceVector) -> [String; 3] {
+    [
+        format!(
+            "{} excess across {} entities",
+            evidence.structural.excess.total(),
+            evidence.structural.excess.over_limit_entities
+        ),
+        format!(
+            "{} duplicated lines in {} clone groups",
+            evidence.duplication.counts.duplicated_lines, evidence.duplication.clone_groups
+        ),
+        format!("{} review sites", evidence.review.counts.sites()),
+    ]
+}
+
+fn finding_lines(findings: &[hookah_domain::finding::Finding], limit: usize) -> Vec<String> {
+    Report::new(findings.to_vec(), limit).map_or_else(Vec::new, |report| report.lines())
+}
+
+fn render_text(audit: &SlopAudit, files: &[&FileAudit], limit: usize) -> String {
+    let evidence = &audit.evidence;
+    let partial = if evidence.partial() { " [partial]" } else { "" };
+    let mut output = format!("Slop evidence ({}){partial}\n", audit.scope);
+    let [structural, duplication, review] = family_summaries(evidence);
+    let s = &evidence.structural;
+    let d = &evidence.duplication;
+    let r = &evidence.review;
+    let rate = |value: Option<f64>| value.map_or_else(|| "N/A".into(), |n| format!("{n:.1}"));
+    let _ = writeln!(
+        output,
+        "  Structural [{}] {structural}, {} excess/kSLOC",
+        s.coverage.status.name(),
+        rate(s.excess_per_ksloc())
     );
-    for d in &audit.score.dimensions {
-        let _ = writeln!(
-            output,
-            "  {:<18} {:>2} points {:>5.1}%  {}",
-            d.dimension, d.points, d.normalized, d.summary
-        );
+    let _ = writeln!(
+        output,
+        "  Duplication [{}] {duplication}, {}% of eligible lines",
+        d.coverage.status.name(),
+        rate(d.duplicated_fraction().map(|n| n * 100.0))
+    );
+    let _ = writeln!(
+        output,
+        "  Review [{}] {review}, {} sites/kSLOC",
+        r.coverage.status.name(),
+        rate(r.sites_per_ksloc())
+    );
+    for reason in evidence.reasons() {
+        let _ = writeln!(output, "  {reason}");
     }
     if !files.is_empty() {
-        let paths: Vec<_> = files.iter().map(|f| slashed(&f.path)).collect();
-        let width = paths
-            .iter()
-            .map(|p| p.chars().count())
-            .max()
-            .unwrap_or(4)
-            .max(4);
-        let _ = writeln!(
-            output,
-            "\n{:<width$} {:>5} {:>6} {:>6} {:>8}",
-            "Path", "Score", "SLOC", "Max CC", "Findings"
-        );
-        for (f, path) in files.iter().zip(paths) {
+        output.push_str("\nTop files\n");
+        for file in files {
             let _ = writeln!(
                 output,
-                "{path:<width$} {:>5} {:>6} {:>6} {:>8}",
-                f.score, f.sloc, f.max_cc, f.findings
+                "  {} [{}] {} excess, {} duplicate lines, {} review sites, {} findings",
+                slashed(&file.path),
+                file.status,
+                file.structural_excess,
+                file.duplicated_lines,
+                file.review_sites,
+                file.findings
             );
         }
     }
+    let findings = finding_lines(&audit.findings, limit);
     if !findings.is_empty() {
         output.push('\n');
         for finding in findings {
@@ -165,7 +188,7 @@ fn render_external_text(
     for entry in external {
         let score = entry
             .health_score
-            .map_or_else(String::new, |s| format!(", health {s}/100"));
+            .map_or_else(String::new, |s| format!(", health {s}"));
         let detail = entry
             .detail
             .as_deref()
@@ -189,23 +212,33 @@ fn render_external_text(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use hookah_domain::slop::{ProjectSlop, score_project, warning};
+    use hookah_domain::slop::{EvidenceStatus, warning};
     use std::path::Path;
 
     fn audit() -> SlopAudit {
-        let mut score = score_project(&ProjectSlop::default(), &Default::default());
-        score.partial = true;
-        score.dimensions[0].normalized = 26.666;
+        let mut evidence = EvidenceVector::default();
+        evidence.structural.coverage.status = EvidenceStatus::Incomplete;
         SlopAudit {
             root: "/audit".into(),
             changed_only: true,
-            score,
+            scope: "changed",
+            selection: hookah_application::SlopSelection {
+                mode: "changed",
+                selected_paths: Vec::new(),
+                peer_universe: "project",
+            },
+            evidence,
             files: (0..12)
                 .map(|n| FileAudit {
                     path: format!("src/file{n:02}.rs").into(),
-                    score: 0,
+                    language: Some("rust"),
+                    status: "complete",
+                    decision_load: 0,
+                    structural_excess: 0,
+                    duplicated_lines: 0,
+                    review_sites: 0,
                     sloc: 4,
-                    max_cc: 1,
+                    max_cc: Some(1),
                     findings: 0,
                     is_test: n == 1,
                 })
@@ -221,7 +254,7 @@ mod tests {
                 })
                 .collect(),
             external: Vec::new(),
-            previous_index: None,
+            diagnostics: Vec::new(),
             gate_failures: Vec::new(),
         }
     }
@@ -231,17 +264,13 @@ mod tests {
         let audit = audit();
         let rendered = report(&audit, false, None, false, 1);
 
-        assert!(
-            rendered.starts_with(
-                "Sloppiness index: 0/100 (lower is better) [partial] (changed files)\n"
-            )
-        );
-        assert!(rendered.contains("26.7%"));
+        assert!(rendered.starts_with("Slop evidence (changed) [partial]\n"));
+        assert!(rendered.contains("N/A excess/kSLOC"));
         assert!(!rendered.contains("src/file01.rs"));
         assert!(rendered.contains("src/file10.rs"));
         assert!(!rendered.contains("src/file11.rs"));
         assert!(rendered.ends_with("Decorative banner [slop/comment-banner]\n+2 more\n"));
-        assert!(!report(&audit, false, Some(0), false, 0).contains("Max CC"));
+        assert!(!report(&audit, false, Some(0), false, 0).contains("Top files"));
     }
 
     #[test]
@@ -263,13 +292,16 @@ mod tests {
     }
 
     #[test]
-    fn json_defaults_to_all_file_rows_and_rounds_dimension_percentages() {
+    fn json_defaults_to_all_file_rows_and_preserves_missing_exposure() {
         let audit = audit();
 
         let rendered = report(&audit, true, None, false, 1);
         let doc: serde_json::Value = serde_json::from_str(&rendered).unwrap();
 
-        assert_eq!(doc["dimensions"][0]["normalized"], 26.7);
+        assert_eq!(
+            doc["families"][0]["context"]["excess_per_ksloc"],
+            Value::Null
+        );
         assert_eq!(doc["files"].as_array().unwrap().len(), 12);
         assert_eq!(doc["files"][1]["is_test"], true);
         assert_eq!(doc["findings"].as_array().unwrap().len(), 2);
@@ -289,7 +321,9 @@ mod tests {
         assert_eq!(
             capped["files"],
             json!([{
-                "path": "src/file00.rs", "score": 0, "sloc": 4, "max_cc": 1, "findings": 0, "is_test": false
+                "path": "src/file00.rs", "language": "rust", "status": "complete", "sloc": 4,
+                "max_cc": 1, "decision_load": 0, "structural_excess": 0, "duplicated_lines": 0,
+                "review_sites": 0, "findings": 0, "is_test": false
             }])
         );
         assert_eq!(capped["findings"], default_doc["findings"]);
@@ -324,7 +358,7 @@ mod tests {
             serde_json::from_str(&report(&audit, true, None, false, 10)).unwrap();
         let text = report(&audit, false, Some(0), false, 10);
 
-        assert_eq!(doc["v"], 1);
+        assert_eq!(doc["v"], 2);
         assert_eq!(doc["external"][0]["engine"], "pyscn");
         assert_eq!(doc["external"][0]["status"], "fail");
         assert_eq!(doc["external"][0]["health_score"], 68);
@@ -334,7 +368,7 @@ mod tests {
             "pkg/a.py:3: [slop] dispatch has high complexity (21) [pyscn/complexity]"
         );
         assert!(text.contains("External analyzers:\n"));
-        assert!(text.contains("pyscn: fail, health 68/100, 1 findings"));
+        assert!(text.contains("pyscn: fail, health 68, 1 findings"));
         assert!(text.contains("[pyscn/complexity]"));
     }
 }

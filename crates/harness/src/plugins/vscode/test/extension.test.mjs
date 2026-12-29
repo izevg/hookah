@@ -80,12 +80,146 @@ test('forwards HTTP verb, path, host, and POST authorization and returns JSON ou
   ]);
 });
 
-test('formats standings and the recorded slop score in the status bar', () => {
-  assert.equal(statusText({ status: { overall: 'pass' }, slop_index: 24 }), '$(pass) Hookah · 24/100');
-  assert.equal(statusText({ status: { overall: 'fail', problems: 3 }, slop_index: 0 }), '$(error) Hookah: 3 · 0/100');
-  assert.equal(statusText({ status: { overall: 'degraded' }, slop_index: null }), '$(warning) Hookah');
-  assert.equal(statusText({ status: {}, check: { running: true } }), '$(sync~spin) Hookah');
+const emptyRole = (files = 0, measured = files) => ({
+  files, measured_files: measured, structural_excess: 0, over_limit_entities: 0,
+  duplicated_lines: 0, review_sites: 0, findings_count: 0,
 });
+function slopSummary(prod = {}, testRole = {}, extra = {}) {
+  const production = { ...emptyRole(1), ...prod };
+  const test = { ...emptyRole(0), ...testRole };
+  return {
+    structural_excess: production.structural_excess,
+    over_limit_entities: production.over_limit_entities,
+    duplicated_lines: production.duplicated_lines,
+    review_sites: production.review_sites,
+    findings_count: production.findings_count,
+    total_findings: production.findings_count + test.findings_count,
+    measured_production_files: production.measured_files,
+    measured_test_files: test.measured_files,
+    production,
+    test,
+    partial: false,
+    ...extra,
+  };
+}
+const cleanSlop = slopSummary();
+const passed = { overall: 'pass' };
+const degraded = { overall: 'degraded' };
+
+const statusCases = [
+  ['prefers measured clean production v2 evidence over a legacy score', { status: passed, slop: cleanSlop, slop_index: 24 }, '$(pass) Hookah · clean'],
+  ['formats production excess, duplicate lines, and review sites as individual units', {
+    status: { overall: 'fail', problems: 3 },
+    slop: slopSummary({ structural_excess: 2, duplicated_lines: 8, review_sites: 1 }),
+  }, '$(error) Hookah: 3 · 2 excess, 8 dup lines, 1 review'],
+  ['formats a single review site without using a debt sum', {
+    status: passed,
+    slop: slopSummary({ review_sites: 1 }),
+  }, '$(pass) Hookah · 1 review'],
+  ['marks partial measured production with zero metrics as partial', {
+    status: passed,
+    slop: slopSummary({}, {}, { partial: true }),
+  }, '$(pass) Hookah · partial'],
+  ['shows a single production finding', {
+    status: passed,
+    slop: slopSummary({ findings_count: 1 }),
+  }, '$(pass) Hookah · 1 finding'],
+  ['shows plural production findings', {
+    status: passed,
+    slop: slopSummary({ findings_count: 2 }),
+  }, '$(pass) Hookah · 2 findings'],
+  ['marks findings-only production evidence as partial', {
+    status: passed,
+    slop: slopSummary({ findings_count: 2 }, {}, { partial: true }),
+  }, '$(pass) Hookah · 2 findings (partial)'],
+  ['never labels test-only CC 13 finding as clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), { files: 1, measured_files: 1, structural_excess: 3, over_limit_entities: 1, findings_count: 1 }),
+  }, '$(pass) Hookah · test: 3 excess'],
+  ['labels test-only findings without excess as test findings', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), { files: 1, measured_files: 1, findings_count: 1 }),
+  }, '$(pass) Hookah · test: 1 finding'],
+  ['labels clean test-only scope as tests clean rather than production clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), { files: 2, measured_files: 2 }),
+  }, '$(pass) Hookah · tests clean'],
+  ['marks partial test-only scope without debt as test partial', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), { files: 1, measured_files: 1 }, { partial: true }),
+  }, '$(pass) Hookah · test (partial)'],
+  ['never labels clean production plus test finding as clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(1), { files: 1, measured_files: 1, structural_excess: 3, over_limit_entities: 1, findings_count: 1 }),
+  }, '$(pass) Hookah · test: 3 excess'],
+  ['never labels empty unmeasured exposure as clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), emptyRole(0)),
+  }, '$(pass) Hookah · unmeasured'],
+  ['never labels fully disabled rules with unmeasured files as clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(1, 0), emptyRole(1, 0)),
+  }, '$(pass) Hookah · unmeasured'],
+  ['labels empty partial exposure as partial', {
+    status: passed,
+    slop: slopSummary(emptyRole(0), emptyRole(0), { partial: true }),
+  }, '$(pass) Hookah · partial'],
+  ['accepts the u32 maximum in individual units', {
+    status: passed,
+    slop: slopSummary({ structural_excess: 0xffffffff }),
+  }, '$(pass) Hookah · 4294967295 excess'],
+  ['labels a legacy score when v2 is absent', { status: degraded, slop_index: 24 }, '$(warning) Hookah · 24/100 (v1)'],
+  ['labels a zero legacy score when v2 is null', { status: degraded, slop: null, slop_index: 0 }, '$(warning) Hookah · 0/100 (v1)'],
+  ['omits absent evidence', { status: degraded }, '$(warning) Hookah'],
+  ['omits null evidence', { status: degraded, slop: null, slop_index: null }, '$(warning) Hookah'],
+  ['shows a running check', { status: {}, check: { running: true } }, '$(sync~spin) Hookah'],
+];
+
+for (const [name, snapshot, expected] of statusCases) {
+  test(name, () => {
+    const text = statusText(snapshot);
+
+    assert.equal(text, expected);
+  });
+}
+
+const malformedSlop = [
+  ['empty summary', {}],
+  ['array summary', Object.assign([], cleanSlop)],
+  ['non-plain summary', Object.assign(new Date(0), cleanSlop)],
+  ...Object.keys(cleanSlop).map(field => [`missing ${field}`, { ...cleanSlop, [field]: undefined }]),
+  ['negative structural_excess', { ...cleanSlop, structural_excess: -5 }],
+  ['fractional over_limit_entities', { ...cleanSlop, over_limit_entities: 0.5 }],
+  ['non-numeric duplicated_lines', { ...cleanSlop, duplicated_lines: '1' }],
+  ['overflowing review_sites', { ...cleanSlop, review_sites: 0x100000000 }],
+  ['non-finite findings_count', { ...cleanSlop, findings_count: Infinity }],
+  ['negative total_findings', { ...cleanSlop, total_findings: -1 }],
+  ['fractional measured_production_files', { ...cleanSlop, measured_production_files: 0.5 }],
+  ['missing production.files', { ...cleanSlop, production: { ...cleanSlop.production, files: undefined } }],
+  ['negative test.findings_count', { ...cleanSlop, test: { ...cleanSlop.test, findings_count: -1 } }],
+  ['array production role', { ...cleanSlop, production: Object.assign([], cleanSlop.production) }],
+  ['non-boolean partial', { ...cleanSlop, partial: 0 }],
+];
+
+for (const [name, slop] of malformedSlop) {
+  test(`omits evidence for ${name} even with a legacy score present`, () => {
+    const snapshot = { status: passed, slop, slop_index: 24 };
+
+    const text = statusText(snapshot);
+
+    assert.equal(text, '$(pass) Hookah');
+  });
+}
+
+for (const [name, score] of [['non-numeric', 'bad'], ['infinite', Infinity], ['NaN', NaN]]) {
+  test(`omits the legacy score when it is ${name}`, () => {
+    const snapshot = { status: passed, slop: null, slop_index: score };
+
+    const text = statusText(snapshot);
+
+    assert.equal(text, '$(pass) Hookah');
+  });
+}
 
 test('maintains one child per workspace folder and retries an unexpected exit', () => {
   const children = [];

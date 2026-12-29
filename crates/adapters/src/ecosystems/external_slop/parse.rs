@@ -179,7 +179,7 @@ fn extract_health_score(doc: &Value) -> Option<u8> {
 
 fn exit_one_summary(engine: &str, health_score: Option<u8>) -> Finding {
     let message = match health_score {
-        Some(score) => format!("{engine} reported quality issues (health score {score}/100)"),
+        Some(score) => format!("{engine} reported quality issues (health score {score})"),
         None => format!("{engine} reported quality issues"),
     };
     Finding::new(

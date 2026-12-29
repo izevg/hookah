@@ -178,6 +178,7 @@ pub struct EvidenceVector {
     production_findings: u32,
     test_summary: RoleSlopSummary,
     test_issues: BTreeSet<String>,
+    source_issues: BTreeSet<String>,
 }
 
 impl EvidenceVector {
@@ -327,8 +328,13 @@ impl EvidenceVector {
         }
     }
 
+    pub fn record_source_issue(&mut self, reason: String) {
+        self.source_issues.insert(reason);
+    }
+
     pub fn partial(&self) -> bool {
-        !self.test_issues.is_empty()
+        !self.source_issues.is_empty()
+            || !self.test_issues.is_empty()
             || self
                 .buckets
                 .iter()
@@ -344,6 +350,7 @@ impl EvidenceVector {
             .iter()
             .flat_map(|coverage| &coverage.reasons)
             .chain(&self.test_issues)
+            .chain(&self.source_issues)
             .chain(
                 self.buckets
                     .iter()

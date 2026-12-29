@@ -207,6 +207,14 @@ pub struct SlopArgs {
     #[arg(long)]
     pub changed: bool,
 
+    /// Compare the merge base of this ref and HEAD against HEAD.
+    #[arg(long, value_name = "REF", conflicts_with_all = ["changed", "paths", "fail_on_regression"])]
+    pub base: Option<String>,
+
+    /// Include staged, unstaged and untracked files in the branch comparison.
+    #[arg(long, requires = "base")]
+    pub include_uncommitted: bool,
+
     /// The directory to audit. Defaults to the current directory.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,

@@ -204,6 +204,8 @@ and overrides.
 | `--root DIR` | Audit root, defaulting to the current directory |
 | `PATHS...` | Existing paths within the root. One file uses local analysis (`selection.peer_universe = "local"`). Directories or multiple paths select rows and findings from a project scan (`selection.peer_universe = "project"`), so clones may refer to peers outside the selection. |
 | `--changed` | Report Git-changed files under the root, including staged, unstaged, and untracked files (`selection.peer_universe = "project"`). Conflicts with explicit paths. |
+| `--base REF` | Compare the merge base of REF and HEAD with HEAD, using whole files touched by the diff. Conflicts with `--changed`, explicit paths, and `--fail-on-regression`. |
+| `--include-uncommitted` | Use the working tree as the comparison target, including staged, unstaged, and untracked files. Requires `--base`. |
 | `--json` | Emit a versioned report object on stdout |
 | `--fail-on-regression` | Exit 1 for unwaived, verified structural regressions against the selected session baseline |
 | `--session SESSION` | Select the project session baseline. Requires `--fail-on-regression`. With no session or no baseline, the comparison reports `Absent`. Explicit paths use a different population scope from a project baseline. |
@@ -211,10 +213,33 @@ and overrides.
 | `--include-tests` | Include test rows in text. Text also shows them if all selected files are tests. JSON includes them regardless of this flag. |
 | `--report-limit N` | Cap finding lines per report, default 20 |
 
-With no explicit paths and no `--changed`, the audit scans the project. The audit runs even
+With no explicit paths, `--changed`, or `--base`, the audit scans the project. The audit runs even
 when hook mode is `off`. It exits 0 on completion without a gate failure, 1 on a gate failure
 or input error, and 2 on invalid arguments. Comparison diagnostics and gate failures go to
 stderr. The audit reads session baselines without updating them or the latest hook status.
+
+### Branch comparison
+
+```sh
+hookah slop --base origin/main
+hookah slop --base release/0.9.0 --include-uncommitted --json
+```
+
+Both sides use native Evidence Vector v2 over the full touched source files with the current
+root's slop configuration. Added files contribute to the target, deleted files to the merge
+base, and Git-detected renames use the path from each side. Duplication peers are the touched
+sources on that side. File counts include all Git paths, and each side's selection reports
+its analyzed file count. Binary, unreadable, and non-UTF-8 snapshots mark the relevant side
+partial. Untracked text files contribute their full line ranges.
+
+Branch JSON uses `v: 2`, `schema_version: "2.0.0-evidence"`, `scope: "branch"`, and the
+canonical `root`. The `branch` object contains `requested_base`, `resolved_base`, `merge_base`,
+`target` (`head` or `working_tree`), `include_uncommitted`, `before`, `after`, `touched_files`,
+and `changed_lines`. Each side is a full evidence report with `selection.peer_universe` set to
+`branch`, a total analyzed `files_count`, and `top_files` containing the displayed file rows.
+The `touched_files` counts are before, after, shared (modified plus renamed), added,
+modified, renamed, and deleted. `changed_lines` maps target-relative paths to pairs of 1-based
+inclusive line numbers. Whole-file findings can occur outside those ranges.
 
 ### Migration from v1
 

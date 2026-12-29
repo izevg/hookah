@@ -26,24 +26,31 @@ impl GitChanges {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Output, PortError> {
-    Command::new("git")
+pub(super) fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("--no-pager")
         .arg("--literal-pathspecs")
         .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
         .arg("-C")
         .arg(dir)
-        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<Output, PortError> {
+    git_command(dir)
+        .args(args)
         .output()
         .map_err(|e| PortError::new(format!("cannot run git: {e}")))
 }
 
 /// Runs git and returns stdout, treating a non-zero exit as an error.
-fn git_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, PortError> {
+pub(super) fn git_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, PortError> {
     let out = git(dir, args)?;
     if out.status.success() {
         Ok(out.stdout)
@@ -68,14 +75,14 @@ fn has_head(dir: &Path) -> bool {
 /// A path as git prints it. Git always writes `/` separators, which Windows accepts too. Unix
 /// keeps the raw bytes (a file name need not be UTF-8); Windows has no byte paths, so a name
 /// that is not valid UTF-8 is converted lossily.
-fn path_from_git(bytes: &[u8]) -> PathBuf {
+pub(super) fn path_from_git(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     return PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
     #[cfg(not(unix))]
     return PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
 }
 
-fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
+pub(super) fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
     bytes
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())

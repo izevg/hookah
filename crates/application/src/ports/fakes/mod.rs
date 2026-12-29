@@ -1,5 +1,6 @@
 //! One in-memory world implementing every port, configured field by field.
 
+pub(crate) mod branch;
 mod slop;
 
 use std::cell::{Cell, RefCell};

@@ -8,6 +8,7 @@ import Overview, { standing, standingTone } from './tabs/overview'
 import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
 import Worktrees from './tabs/worktrees'
+import { compareBranch, scope } from './branch/state'
 
 type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
 type ActionReport = { workspaceId: string; message: string }
@@ -39,6 +40,14 @@ function openTab(value: string): void {
   const tab = tabId(value)
   set(activeTab, tab)
   if (tab === 'settings') void refreshSettings()
+  if (tab === 'slop') loadBranch()
+}
+
+function loadBranch(force = false): void {
+  if (read(activeTab) !== 'slop' || read(scope) !== 'branch') return
+  const pick = read(selected)
+  const id = pick === null ? read(snapshot)?.focusedWorkspaceId : pick.worktree?.workspaceId
+  if (id) void compareBranch(id, force ? { refresh: true } : undefined)
 }
 
 function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeList, pick: Selection): boolean {
@@ -70,6 +79,7 @@ async function refresh(force = false): Promise<void> {
     set(snapshot, answer)
     set(requestError, null)
     if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
+    loadBranch(force)
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -181,7 +191,9 @@ function OverviewTab({ current, pick, unavailable, checkError, unsupported }: {
   if (current !== null) {
     return (
       <Overview worktree={current} unavailable={unavailable !== null} checkError={checkError}
-        onDetails={() => openTab('slop')} onConfigure={() => openTab('settings')} />
+        onDetails={() => { set(scope, 'project'); openTab('slop') }}
+        onBranch={() => { set(scope, 'branch'); openTab('slop') }}
+        onConfigure={() => openTab('settings')} />
     )
   }
   if (pick !== null) return !pick.error && unavailable === null ? <Spinner label="Inspecting worktree" /> : null
@@ -193,7 +205,7 @@ function SlopTab({ current, unsupported }: {
   unsupported: UnsupportedWorkspace | null
 }) {
   if (current === null) return <UnfocusedState unsupported={unsupported} />
-  return <Slop slop={current.slop} />
+  return <Slop worktree={current} />
 }
 
 function WorktreesTab({ worktrees, focusId, selectedId, unavailable, unsupported, onSelect }: {

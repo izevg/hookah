@@ -1,8 +1,9 @@
-import { atom, Badge, Box, Button, Card, Code, Collapsible, EmptyState, Heading, read, Row, set, Stack, Table, Text } from 'orca'
+import { Badge, Box, Button, Card, Code, Collapsible, EmptyState, Heading, read, Row, set, Stack, Table, Text } from 'orca'
 import type { CloneBucket, EvidenceFamily, SlopEvidence, SlopSummary, WorktreeRow } from '../protocol'
 import { formatEvidence, formatMetrics, isEmptyScope, isHotspot } from '../slop/evidence'
+import { compareBranch, scope } from '../branch/state'
+import BranchView from '../branch/view'
 
-const scope = atom<'project' | 'changed'>('project')
 const familyNames = { structural: 'Structural', duplication: 'Duplication', review: 'Review' }
 
 function familyExposure(entry: EvidenceFamily): string {
@@ -101,26 +102,25 @@ function changedButtonText(changed: SlopSummary): string {
   return isEmptyScope(changed) ? 'no changes' : formatEvidence(changed)
 }
 
-function ScopeControls({ overall, changed, choice, workingTreeClean }: {
+function ScopeControls({ overall, changed, choice, workingTreeClean, workspaceId }: {
   overall: SlopSummary | null
   changed: SlopSummary | null
-  choice: 'project' | 'changed'
+  choice: 'project' | 'branch' | 'changed'
   workingTreeClean: boolean
+  workspaceId: string
 }) {
-  const both = overall !== null && changed !== null
-  if (!both && !workingTreeClean) return null
   return (
     <Row wrap align="center" gap="xs">
-      {both && (
-        <>
-          <Button size="sm" variant={choice === 'project' ? 'solid' : 'outline'} onPress={() => set(scope, 'project')}>
-            {`Project (${formatEvidence(overall)})`}
-          </Button>
-          <Button size="sm" variant={choice === 'changed' ? 'solid' : 'outline'} onPress={() => set(scope, 'changed')}>
-            {`Changed (${changedButtonText(changed)})`}
-          </Button>
-        </>
-      )}
+      <Button size="sm" variant={choice === 'project' ? 'solid' : 'outline'} onPress={() => set(scope, 'project')}>
+        {overall === null ? 'Project' : `Project (${formatEvidence(overall)})`}
+      </Button>
+      <Button size="sm" variant={choice === 'branch' ? 'solid' : 'outline'}
+        onPress={() => { set(scope, 'branch'); return compareBranch(workspaceId) }}>
+        Branch
+      </Button>
+      <Button size="sm" variant={choice === 'changed' ? 'solid' : 'outline'} onPress={() => set(scope, 'changed')}>
+        {changed === null ? 'Changed' : `Changed (${changedButtonText(changed)})`}
+      </Button>
       {workingTreeClean && <Badge>Working tree clean</Badge>}
     </Row>
   )
@@ -142,17 +142,21 @@ function ReportHeader({ report, changedOnly }: { report: SlopSummary; changedOnl
   )
 }
 
-export default function Slop({ slop: { overall, changed } }: { slop: WorktreeRow['slop'] }) {
+export default function Slop({ worktree }: { worktree: WorktreeRow }) {
+  const { slop: { overall, changed }, workspaceId } = worktree
   const choice = read(scope)
   const report = choice === 'changed' ? changed ?? overall : overall ?? changed
-  if (report === null) return <EmptyState icon="bar-chart-3" title="Sloppiness data unavailable" />
   const changedOnly = overall === null || (choice === 'changed' && changed !== null)
   return (
     <Stack gap="sm">
       <ScopeControls overall={overall} changed={changed} choice={choice}
-        workingTreeClean={changed !== null && isEmptyScope(changed)} />
-      <ReportHeader report={report} changedOnly={changedOnly} />
-      {!report.legacy && <EvidenceDetails report={report} choice={choice} />}
+        workspaceId={workspaceId} workingTreeClean={changed !== null && isEmptyScope(changed)} />
+      {choice === 'branch' ? <BranchView workspaceId={workspaceId} /> : report === null
+        ? <EmptyState icon="bar-chart-3" title="Sloppiness data unavailable" />
+        : <>
+          <ReportHeader report={report} changedOnly={changedOnly} />
+          {!report.legacy && <EvidenceDetails report={report} choice={choice} />}
+        </>}
     </Stack>
   )
 }

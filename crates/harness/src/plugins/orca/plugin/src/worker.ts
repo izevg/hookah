@@ -19,7 +19,8 @@ import {
   type Label,
   type WorktreeDiffSummary
 } from './hookah'
-import type { PluginSettings, ProjectRow, UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
+import type { BranchResponse, PluginSettings, ProjectRow, UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
+import { baseRef, baseStorageKey, createBaseLookup, openLocalFinding } from './branch/worktree'
 import {
   listWslWorktrees,
   matchWslWorktree,
@@ -30,7 +31,9 @@ import {
   type WslMapping
 } from './wsl/bridge'
 import { createHostCache, type HostCache } from './remote/cache'
-import { probeRemoteHookah, resolvePairedEnvironmentFocus, resolveRemoteHost } from './remote/router'
+import {
+  environmentSelector, listEnvironmentWorktrees, probeRemoteHookah, resolvePairedEnvironmentFocus, resolveRemoteHost
+} from './remote/router'
 import { lookupRemoteHost, parseRemoteHostMapping, type RemoteHostMapping } from './remote/ssh'
 
 type Worktree = {
@@ -38,12 +41,14 @@ type Worktree = {
   projectId: string | null
   name: string
   branch: string | null
+  baseRef: string | null
   path: string
   hostId: string | null
   wslDistro: string | null
   remoteTarget: string | null
   hostKey: string | null
   hostLabel: string | null
+  pairedSelector: string | null
 }
 
 type FocusResult =
@@ -108,7 +113,7 @@ function siblingsOf(list: Worktree[], focus: Worktree): Worktree[] {
 function fromServerWorktree(entry: ServerWorktree, hostId: string | null, distro: string): Worktree {
   return {
     ...entry, hostId: hostId ?? `wsl:${distro}`, wslDistro: distro,
-    remoteTarget: null, hostKey: null, hostLabel: `WSL: ${distro}`
+    remoteTarget: null, hostKey: null, hostLabel: `WSL: ${distro}`, pairedSelector: null
   }
 }
 
@@ -121,12 +126,12 @@ function fromRemoteServerWorktree(
 ): Worktree {
   return {
     ...entry, hostId: hostId ?? hostKey, wslDistro: null,
-    remoteTarget: target, hostKey, hostLabel
+    remoteTarget: target, hostKey, hostLabel, pairedSelector: null
   }
 }
 
-function attachRemote(w: Worktree, target: string, hostKey: string, hostLabel: string): Worktree {
-  return { ...w, remoteTarget: target, hostKey, hostLabel }
+function attachRemote(w: Worktree, target: string, hostKey: string, hostLabel: string, pairedSelector: string | null): Worktree {
+  return { ...w, remoteTarget: target, hostKey, hostLabel, pairedSelector }
 }
 
 type WorkspaceInfo = {
@@ -231,10 +236,11 @@ function remoteListForRow(
   remoteRow: Worktree,
   target: string,
   hostKey: string,
-  hostLabel: string
+  hostLabel: string,
+  pairedSelector: string | null
 ): FocusResult {
   const sameHost = remoteWorktrees.filter((w) => w.hostId === remoteRow.hostId)
-  const list = siblingsOf(sameHost, remoteRow).map((w) => attachRemote(w, target, hostKey, hostLabel))
+  const list = siblingsOf(sameHost, remoteRow).map((w) => attachRemote(w, target, hostKey, hostLabel, pairedSelector))
   return { kind: 'remote', target, hostKey, focus: list[0], list }
 }
 
@@ -267,7 +273,8 @@ async function resolveRemoteRow(
 ): Promise<FocusResult> {
   const resolved = await resolveRemoteHost(runner.exec, cache, remoteMapping, info.hostId)
   if (resolved.kind === 'ssh' || resolved.kind === 'environment') {
-    return remoteListForRow(remoteWorktrees, remoteRow, resolved.target, resolved.hostKey, resolved.hostLabel)
+    const selector = resolved.kind === 'environment' ? environmentSelector(resolved.env) : null
+    return remoteListForRow(remoteWorktrees, remoteRow, resolved.target, resolved.hostKey, resolved.hostLabel, selector)
   }
   if (resolved.kind === 'disconnected') return { kind: 'unsupported', workspace: { ...info, reason: resolved.reason } }
   return unsupportedFallback(info, fallbackWorkspace, resolved.kind === 'error' ? resolved.reason : null)
@@ -385,6 +392,7 @@ function unsupportedDiffSummary(workspace: UnsupportedWorkspace): WorktreeDiffSu
 
 export default function activate(orca: OrcaWorkerApi): void {
   const hostCache = createHostCache()
+  const lookupBase = createBaseLookup((...args) => runner.exec(...args))
   const running = new Set<string>()
   const checkErrors = new Map<string, string>()
   const settingUp = new Map<string, Promise<string>>()
@@ -441,8 +449,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       .filter((w) => w.kind === 'worktree')
       .map((w) => ({
         id: w.id, projectId: w.projectId ?? null, name: w.name, branch: w.branch,
-        path: w.path, hostId: w.hostId ?? null, wslDistro: null,
-        remoteTarget: null, hostKey: null, hostLabel: null
+        baseRef: baseRef(w), path: w.path, hostId: w.hostId ?? null, wslDistro: null,
+        remoteTarget: null, hostKey: null, hostLabel: null, pairedSelector: null
       }))
     return { workspaces, worktrees }
   }
@@ -454,12 +462,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const local = onlyLocal(worktrees)
     // When Orca provides an ID, never substitute a local worktree with the same branch or name.
     const localMatch = ctx.workspaceId ? findById(local, ctx.workspaceId) : findByNameOrBranch(local, ctx.branch, ctx.displayName)
-    if (localMatch !== null) return { kind: 'local', focus: localMatch, list: siblingsOf(local, localMatch) }
+    if (localMatch !== null) {
+      localMatch.baseRef ??= baseRef(ctx)
+      return { kind: 'local', focus: localMatch, list: siblingsOf(local, localMatch) }
+    }
     if (!ctx.workspaceId) return { kind: 'none' }
     if (workspaces.some((w) => w.id === ctx.workspaceId && w.kind !== 'worktree' && isLocalHost(w.hostId))) {
       return { kind: 'none' }
     }
-    return resolveNonLocalFocus(worktrees, { ...ctx, workspaceId: ctx.workspaceId }, await settings(), hostCache)
+    const resolved = await resolveNonLocalFocus(worktrees, { ...ctx, workspaceId: ctx.workspaceId }, await settings(), hostCache)
+    if (resolved.kind === 'wsl' || resolved.kind === 'remote') resolved.focus.baseRef ??= baseRef(ctx)
+    return resolved
   }
 
   async function projectWorktree(id: string): Promise<Worktree | undefined> {
@@ -467,6 +480,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return resolved.kind === 'local' || resolved.kind === 'wsl' || resolved.kind === 'remote'
       ? resolved.list.find((w) => w.id === id)
       : undefined
+  }
+
+  async function branchBase(w: Worktree, refresh: boolean): Promise<string | null> {
+    if (w.baseRef !== null) return w.baseRef
+    if (w.pairedSelector !== null) {
+      const entries = await listEnvironmentWorktrees(runner.exec, w.pairedSelector).catch(() => [])
+      const serverId = w.projectId === null ? w.id : `${w.projectId}::${w.path}`
+      return (matchWslWorktree(entries, w.id) ?? matchWslWorktree(entries, serverId))?.focus.baseRef ?? null
+    }
+    return w.wslDistro === null && w.hostKey?.startsWith('env:') !== true ? lookupBase(w, refresh) : null
   }
 
   function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
@@ -742,6 +765,47 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { worktree: await inspect(await hookahFor(w), w), error: null }
     } catch (e) {
       return { worktree: null, error: errorMessage(e) }
+    }
+  })
+
+  orca.panels.handle('hookah.slop.branch', async (input) => {
+    const response: BranchResponse = { detectedBase: null, baseOverride: null, canOpen: false, report: null, error: null }
+    try {
+      const w = await projectWorktree(input.workspaceId)
+      if (w === undefined) return { ...response, error: OUTSIDE_PROJECT }
+      response.canOpen = isLocalHost(w.hostId) && w.wslDistro === null && w.remoteTarget === null
+      const key = await baseStorageKey(w)
+      const stored = await orca.storage.get(key)
+      response.baseOverride = typeof stored === 'string' ? stored : null
+      response.detectedBase = await branchBase(w, input.refresh === true)
+      if (input.baseOverride !== undefined) {
+        const next = input.baseOverride?.trim() || null
+        if (next !== null && (next.startsWith('-') || /[\x00-\x20\x7f]/.test(next))) {
+          return { ...response, error: 'Enter a Git base ref without spaces or a leading dash.' }
+        }
+        if (next === null) await orca.storage.delete(key)
+        else await orca.storage.set(key, next)
+        response.baseOverride = next
+      }
+      const base = response.baseOverride ?? response.detectedBase
+      if (base !== null) response.report = await (await hookahFor(w)).slopBranch(w.path, base, input.includeUncommitted)
+    } catch (e) {
+      response.error = errorMessage(e)
+    }
+    return response
+  })
+
+  orca.panels.handle('hookah.openFile', async ({ workspaceId, ...location }) => {
+    try {
+      const w = await projectWorktree(workspaceId)
+      if (w === undefined) return { error: OUTSIDE_PROJECT }
+      if (!isLocalHost(w.hostId) || w.wslDistro !== null || w.remoteTarget !== null) {
+        return { error: 'Use the displayed file and line in the remote workspace.' }
+      }
+      await openLocalFinding(runner.exec, w, location)
+      return { error: null }
+    } catch (e) {
+      return { error: errorMessage(e) }
     }
   })
 

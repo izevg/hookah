@@ -1,0 +1,224 @@
+//! Git's net diff and source snapshots, without checkout or index writes.
+
+mod contents;
+mod patch;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use hookah_application::PortError;
+use hookah_application::ports::slop::branch::{
+    BranchSnapshot, BranchSource, SourceSnapshot, TouchedFiles,
+};
+use hookah_domain::session::LineRange;
+
+use super::git::{GitChanges, git_ok, nul_paths};
+use contents::{Blobs, working_source};
+use patch::{Change, Diff, Side};
+
+impl BranchSource for GitChanges {
+    fn branch_snapshot(
+        &self,
+        root: &Path,
+        base: &str,
+        include_uncommitted: bool,
+    ) -> Result<BranchSnapshot, PortError> {
+        if base.trim().is_empty() || base.starts_with('-') {
+            return Err(PortError::new(
+                "Enter a base ref that does not start with '-'",
+            ));
+        }
+        let base_commit = revision(root, &format!("{base}^{{commit}}"))
+            .map_err(|error| PortError::new(format!("Cannot resolve base ref {base}: {error}")))?;
+        let head = revision(root, "HEAD^{commit}")?;
+        let merge_base =
+            git_text(root, &["merge-base", "--", &base_commit, &head]).map_err(|error| {
+                PortError::new(format!("No merge base found for {base} and HEAD: {error}"))
+            })?;
+        let resolved_base = resolved_name(root, base).unwrap_or(base_commit);
+        let diff = Diff::read(
+            root,
+            &merge_base,
+            (!include_uncommitted).then_some(head.as_str()),
+        )?;
+        let mut snapshot = BranchSnapshot {
+            resolved_base,
+            merge_base,
+            before: BTreeMap::new(),
+            after: BTreeMap::new(),
+            changed_lines: diff.lines,
+            changed_lines_partial: diff.lines_partial,
+            touched_files: TouchedFiles::default(),
+        };
+        let blobs = Blobs::read(
+            root,
+            diff.changes.iter().flat_map(|change| {
+                change
+                    .before
+                    .iter()
+                    .chain(change.after.iter().filter(|_| !include_uncommitted))
+                    .map(|side| &side.blob)
+            }),
+        )?;
+        if include_uncommitted {
+            record_working_tree(root, &mut snapshot, diff.changes, &blobs)?;
+        } else {
+            for change in diff.changes {
+                record_change(&mut snapshot, change, &blobs, None);
+            }
+        }
+        snapshot
+            .changed_lines
+            .retain(|path, _| snapshot.after.get(path).is_some_and(Result::is_ok));
+        snapshot.touched_files.before = snapshot.before.len();
+        snapshot.touched_files.after = snapshot.after.len();
+        snapshot.touched_files.shared =
+            snapshot.touched_files.modified + snapshot.touched_files.renamed;
+        Ok(snapshot)
+    }
+}
+
+fn resolved_name(root: &Path, base: &str) -> Option<String> {
+    let name = git_text(
+        root,
+        &[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "--end-of-options",
+            base,
+        ],
+    )
+    .ok()?;
+    if name.is_empty() {
+        return None;
+    }
+    let short = name
+        .strip_prefix("refs/heads/")
+        .or_else(|| name.strip_prefix("refs/remotes/"))
+        .or_else(|| name.strip_prefix("refs/tags/"));
+    Some(short.map_or_else(|| name.clone(), str::to_owned))
+}
+
+fn git_text(root: &Path, args: &[&str]) -> Result<String, PortError> {
+    String::from_utf8(git_ok(root, args)?)
+        .map(|text| text.trim().to_owned())
+        .map_err(|_| PortError::new("Git returned non-UTF-8 revision metadata"))
+}
+
+fn revision(root: &Path, rev: &str) -> Result<String, PortError> {
+    git_text(root, &["rev-parse", "--verify", "--end-of-options", rev])
+}
+
+fn record_change(
+    snapshot: &mut BranchSnapshot,
+    change: Change,
+    blobs: &Blobs,
+    working_root: Option<&Path>,
+) {
+    match (&change.before, &change.after) {
+        (Some(before), Some(after)) if before.path != after.path => {
+            snapshot.touched_files.renamed += 1
+        }
+        (Some(_), Some(_)) => snapshot.touched_files.modified += 1,
+        (Some(_), None) => snapshot.touched_files.deleted += 1,
+        (None, Some(_)) => snapshot.touched_files.added += 1,
+        (None, None) => {}
+    }
+    if let Some(side) = change.before {
+        let source = blobs.source(&side.path, &side.blob);
+        snapshot.before.insert(side.path, source);
+    }
+    if let Some(side) = change.after {
+        let source = working_root.map_or_else(
+            || blobs.source(&side.path, &side.blob),
+            |root| working_source(root, &side.path),
+        );
+        snapshot.after.insert(side.path, source);
+    }
+}
+
+fn record_working_tree(
+    root: &Path,
+    snapshot: &mut BranchSnapshot,
+    changes: Vec<Change>,
+    blobs: &Blobs,
+) -> Result<(), PortError> {
+    let output = git_ok(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".",
+        ],
+    )?;
+    let mut untracked: BTreeSet<PathBuf> = nul_paths(&output).collect();
+    for mut change in changes {
+        if change.before.as_ref().is_some_and(|old| {
+            change.after.as_ref().is_none_or(|new| new.path != old.path)
+                && untracked.remove(&old.path)
+        }) {
+            // A staged deletion or rename can leave an untracked file at the old path.
+            if let Some(old) = change.before.take() {
+                record_recreated(root, snapshot, blobs, old);
+            }
+            if let Some(new) = change.after.take() {
+                record_added(root, snapshot, new.path);
+            }
+        } else {
+            record_change(snapshot, change, blobs, Some(root));
+        }
+    }
+    for path in untracked {
+        if !snapshot.after.contains_key(&path) {
+            record_added(root, snapshot, path);
+        }
+    }
+    Ok(())
+}
+
+fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: Side) {
+    let before = blobs.source(&old.path, &old.blob);
+    let after = working_source(root, &old.path);
+    if before.is_ok() && before == after {
+        return;
+    }
+    snapshot.touched_files.modified += 1;
+    snapshot.before.insert(old.path.clone(), before);
+    record_full_file(
+        &mut snapshot.after,
+        &mut snapshot.changed_lines,
+        old.path,
+        after,
+    );
+}
+
+fn record_added(root: &Path, snapshot: &mut BranchSnapshot, path: PathBuf) {
+    snapshot.touched_files.added += 1;
+    let source = working_source(root, &path);
+    record_full_file(
+        &mut snapshot.after,
+        &mut snapshot.changed_lines,
+        path,
+        source,
+    );
+}
+
+fn record_full_file(
+    after: &mut SourceSnapshot,
+    changed_lines: &mut BTreeMap<PathBuf, Vec<LineRange>>,
+    path: PathBuf,
+    source: Result<String, PortError>,
+) {
+    changed_lines.remove(&path);
+    if let Ok(text) = &source
+        && let Ok(count) = u32::try_from(text.lines().count())
+        && let Some(range) = LineRange::new(1, count)
+    {
+        changed_lines.insert(path.clone(), vec![range]);
+    }
+    after.insert(path, source);
+}

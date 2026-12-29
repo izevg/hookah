@@ -13,6 +13,7 @@ export type ServerWorktree = {
   projectId: string | null
   name: string
   branch: string | null
+  baseRef: string | null
   path: string
 }
 
@@ -124,10 +125,11 @@ function toServerWorktree(raw: unknown): ServerWorktree | null {
   if (id === null || rawPath === null || !rawPath.startsWith('/')) return null
   const path = normalizePosixRoot(rawPath)
   const projectId = nonEmptyString(raw.repoId) ?? nonEmptyString(raw.projectId)
-  return { id, projectId, name: worktreeName(raw, path), branch: normalizeBranch(raw.branch), path }
+  return { id, projectId, name: worktreeName(raw, path), branch: normalizeBranch(raw.branch),
+    baseRef: nonEmptyString(raw.baseRef), path }
 }
 
-function extractWorktreeArray(doc: unknown): unknown[] {
+export function extractWorktreeArray(doc: unknown): unknown[] {
   if (!isRecord(doc)) throw new Error('unexpected `orca worktree list` output')
   if (doc.ok === false) throw new Error(nonEmptyString(doc.error) ?? 'orca worktree list failed')
   if (Array.isArray(doc.worktrees)) return doc.worktrees

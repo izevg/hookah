@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod branch;
 mod round2;
 
 use std::fs::{self, File, OpenOptions};

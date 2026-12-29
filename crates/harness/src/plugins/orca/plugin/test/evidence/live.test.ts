@@ -1,7 +1,8 @@
 // Real Rust producer -> Orca parseSlop + VS Code statusText boundary tests.
 // Registered only when a compiled hookah binary exists (HOOKAH_BIN or target/debug/hookah).
 import { assert, test } from 'orca/testing'
-import { exec, parseSlop } from '../../src/hookah'
+import { exec, hookahClient, parseSlop } from '../../src/hookah'
+import { onChangedLine, parseFinding } from '../../src/branch/report'
 import { formatEvidence, isCleanEvidence } from '../../src/slop/evidence'
 import { nativeEvidence } from '../fixtures/hookah'
 
@@ -64,6 +65,32 @@ const CC13_FN = [
 ].join('\n')
 
 if (hookahBin !== null) {
+  test('live producer: Orca reads the branch wire and locates a finding on an untracked file', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    const client = hookahClient(exec, hookahBin)
+    try {
+      const git = async (...args: string[]) => {
+        const result = await exec('git', args, { cwd: fixture.dir, timeoutMs: 10_000 })
+        assert.equal(result.code, 0, result.stderr || result.failed || 'git failed')
+      }
+      await git('init', '-q')
+      await git('add', 'package.json')
+      await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+        '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'initial tree')
+      fs.writeFileSync(path.join(fixture.dir, 'added.ts'), 'export function f(v: any) { return v; }\n')
+
+      const report = await client.slopBranch(fixture.dir, 'HEAD', true)
+      const parsed = parseFinding(report.after.findings[0], new Set(report.after.selection.selectedPaths))
+
+      assert.equal(report.before.filesCount, 0)
+      assert.equal(report.after.filesCount, 1)
+      assert.deepEqual(report.changedLines, { 'added.ts': [[1, 1]] })
+      assert.ok(parsed !== null && onChangedLine(parsed.location, report.changedLines))
+    } finally {
+      fixture.cleanup()
+    }
+  })
+
   test('live producer: repo hookah slop --json parses cleanly through Orca parseSlop including null max_cc rows (B08)', async () => {
     const stdout = await runSlop(repoRoot, ['--json', '--root', repoRoot])
     const raw = JSON.parse(stdout) as { root: string; files: { path: string; max_cc: number | null }[]; summary: unknown }

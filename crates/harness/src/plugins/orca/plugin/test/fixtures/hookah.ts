@@ -137,8 +137,8 @@ export function slopDocument(root: string, structuralExcess: number, {
   findingsCount?: number
   totalFindings?: number
   findingsTruncated?: boolean
-  scope?: 'project' | 'changed' | 'path'
-  peerUniverse?: 'project' | 'local'
+  scope?: 'project' | 'changed' | 'path' | 'branch'
+  peerUniverse?: 'project' | 'local' | 'branch'
   selectedPaths?: string[]
   buckets?: BucketStub[]
   reasons?: string[]

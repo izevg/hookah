@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::slop::branch::SourceSnapshot;
 use hookah_application::ports::{BaselineClaim, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::session::FileRole;
@@ -70,6 +71,35 @@ pub fn analyze_sources(
             .copied()
             .ok_or_else(|| PortError::new("Source input unavailable"))
     }))
+}
+
+/// Measure a snapshot with the same path classification and unreadable-peer handling as a project.
+pub fn analyze_snapshot(
+    snapshot: &SourceSnapshot,
+    config: &SlopConfig,
+) -> (ProjectSlop, NativeEvidence) {
+    let entries = snapshot.keys().filter_map(|path| {
+        if !path.parent()?.components().all(
+            |part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(walkable)),
+        ) {
+            return None;
+        }
+        let language = source_language(path, config)?;
+        Some(SourceFile {
+            path: path.clone(),
+            language,
+            is_test: is_test(path, language),
+        })
+    });
+    let (report, evidence) = analyze::scan(entries.collect(), config, |path| {
+        snapshot
+            .get(path)
+            .ok_or_else(|| PortError::new("Snapshot source unavailable"))?
+            .as_deref()
+            .map_err(Clone::clone)
+    });
+    let native = evidence.project(&report.files);
+    (report, native)
 }
 
 fn canonical_relative(path: &Path) -> Result<PathBuf, PortError> {

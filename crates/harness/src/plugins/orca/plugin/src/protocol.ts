@@ -56,9 +56,9 @@ export type EvidenceSummary = {
 }
 
 export type SlopSelection = {
-  mode: 'project' | 'changed' | 'path'
+  mode: 'project' | 'changed' | 'path' | 'branch'
   selectedPaths: string[]
-  peerUniverse: 'project' | 'local'
+  peerUniverse: 'project' | 'local' | 'branch'
   totalFiles: number
   displayedFiles: number
 }
@@ -175,6 +175,36 @@ export type LegacySlop = {
 }
 
 export type SlopSummary = SlopEvidence | LegacySlop
+
+export type FindingLocation = { path: string; line: number; column: number | null }
+export type LineInterval = [start: number, end: number]
+export type BranchReport = {
+  requestedBase: string
+  resolvedBase: string
+  mergeBase: string
+  target: 'head' | 'working_tree'
+  includeUncommitted: boolean
+  before: SlopEvidence
+  after: SlopEvidence
+  changedLines: Record<string, LineInterval[]>
+  touchedFiles: Record<'before' | 'after' | 'shared' | 'added' | 'modified' | 'renamed' | 'deleted', number>
+}
+
+export type BranchRequest = {
+  workspaceId: string
+  includeUncommitted: boolean
+  baseOverride?: string | null
+  refresh?: boolean
+}
+
+export type BranchResponse = {
+  detectedBase: string | null
+  baseOverride: string | null
+  canOpen: boolean
+  report: BranchReport | null
+  error: string | null
+}
+
 export type SlopDisplay = Pick<SlopEvidence, 'legacy' | 'summary' | 'partial' | 'filesCount'> | LegacySlop
 
 export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; health: ToolHealthRow[] }
@@ -231,6 +261,11 @@ declare module 'orca' {
     /** Worktrees in the focused project, with dashboard details on the focused row. */
     'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
+    'hookah.slop.branch': { input: BranchRequest; output: BranchResponse }
+    'hookah.openFile': {
+      input: FindingLocation & { workspaceId: string }
+      output: { error: string | null }
+    }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }
     'hookah.setup': { input: { workspaceId: string }; output: { ok: boolean; message: string } }

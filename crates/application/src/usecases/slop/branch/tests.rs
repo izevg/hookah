@@ -1,0 +1,124 @@
+use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop};
+
+use super::*;
+use crate::ports::fakes::{World, branch::BranchFixture};
+use crate::ports::slop::branch::BranchSnapshot;
+
+fn fixture() -> BranchSnapshot {
+    BranchSnapshot {
+        resolved_base: "stack".into(),
+        merge_base: "abc".into(),
+        before: BTreeMap::new(),
+        after: BTreeMap::new(),
+        changed_lines: BTreeMap::new(),
+        changed_lines_partial: false,
+        touched_files: TouchedFiles::default(),
+    }
+}
+
+#[test]
+fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side() {
+    let mut snapshot = fixture();
+    snapshot.before = BTreeMap::from([
+        ("old.rs".into(), Ok("before".into())),
+        ("deleted.rs".into(), Ok("removed".into())),
+        ("shared.rs".into(), Ok("original".into())),
+    ]);
+    snapshot.after = BTreeMap::from([
+        ("renamed.rs".into(), Ok("after".into())),
+        ("shared.rs".into(), Ok("edited".into())),
+        ("broken.bin".into(), Err(PortError::new("Binary file"))),
+    ]);
+    snapshot.changed_lines =
+        BTreeMap::from([("shared.rs".into(), vec![LineRange::new(4, 5).unwrap()])]);
+    snapshot.touched_files = TouchedFiles {
+        before: 3,
+        after: 3,
+        shared: 2,
+        added: 1,
+        modified: 1,
+        renamed: 1,
+        deleted: 1,
+    };
+    let source = BranchFixture {
+        snapshot: Ok(snapshot),
+        calls: Default::default(),
+    };
+    let mut analyzer = World::new("Cargo.toml", Vec::new());
+    analyzer.slop_project = ProjectSlop {
+        files: [
+            "old.rs",
+            "deleted.rs",
+            "shared.rs",
+            "renamed.rs",
+            "outside.rs",
+        ]
+        .map(|path| FileSlop {
+            path: path.into(),
+            state: AnalysisState::Complete,
+            ..Default::default()
+        })
+        .to_vec(),
+        ..Default::default()
+    };
+
+    let audit = AuditBranch::new(&source, &analyzer)
+        .run(Path::new("/tree"), "stack", true)
+        .unwrap();
+
+    assert_eq!(
+        *source.calls.borrow(),
+        [(PathBuf::from("/tree"), "stack".into(), true)]
+    );
+    assert_eq!(analyzer.slop_configs_used.borrow().len(), 2);
+    assert_eq!(audit.before.files.len(), 3);
+    assert_eq!(audit.after.files.len(), 2);
+    assert_eq!(audit.touched_files.shared, 2);
+    assert_eq!(audit.merge_base, "abc");
+    assert!(!audit.before.evidence.partial());
+    assert!(audit.after.evidence.partial());
+    assert!(
+        audit
+            .after
+            .evidence
+            .reasons()
+            .contains(&"broken.bin: Binary file")
+    );
+    assert_eq!(
+        audit.changed_lines[Path::new("shared.rs")],
+        [LineRange::new(4, 5).unwrap()]
+    );
+}
+
+#[test]
+fn returns_two_empty_complete_snapshots_for_a_clean_comparison() {
+    let source = BranchFixture {
+        snapshot: Ok(fixture()),
+        calls: Default::default(),
+    };
+    let analyzer = World::new("Cargo.toml", Vec::new());
+
+    let audit = AuditBranch::new(&source, &analyzer)
+        .run(Path::new("/tree"), "stack", false)
+        .unwrap();
+
+    assert!(audit.changed_lines.is_empty());
+    assert!(!audit.before.evidence.partial());
+    assert!(!audit.after.evidence.partial());
+    assert!(audit.before.files.is_empty());
+    assert!(audit.after.files.is_empty());
+}
+
+#[test]
+fn a_snapshot_error_stops_comparison_before_analyzing() {
+    let source = BranchFixture {
+        snapshot: Err(PortError::new("No merge base")),
+        calls: Default::default(),
+    };
+    let analyzer = World::new("Cargo.toml", Vec::new());
+
+    let result = AuditBranch::new(&source, &analyzer).run(Path::new("/tree"), "stack", false);
+
+    assert!(matches!(result, Err(error) if error.message() == "No merge base"));
+    assert!(analyzer.slop_configs_used.borrow().is_empty());
+}

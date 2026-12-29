@@ -30,7 +30,7 @@ const CLAUDE_MISSING = 'claude: installed (binary /usr/bin/claude); project: not
 
 const SERVER_WORKTREES_JSON = serverJson([
   serverRow('main', { hostId: 'local' }, 'repo-a', REPO_A_MAIN, 'refs/heads/main'),
-  serverRow('fix', { hostId: 'local' }, 'repo-a', REPO_A_FIX, 'refs/heads/fix'),
+  serverRow('fix', { hostId: 'local', baseRef: 'refs/heads/main' }, 'repo-a', REPO_A_FIX, 'refs/heads/fix'),
   serverRow('main', { hostId: 'local' }, 'repo-b', REPO_B_MAIN, 'refs/heads/main')
 ])
 
@@ -177,9 +177,9 @@ test('parseServerWorktrees normalizes wrapped orca worktree list JSON', () => {
   const entries = parseServerWorktrees(SERVER_WORKTREES_JSON)
 
   assert.deepEqual(entries, [
-    { id: 'repo-a::/home/dev/work/repo-a/main', projectId: 'repo-a', name: 'main', branch: 'main', path: '/home/dev/work/repo-a/main' },
-    { id: 'repo-a::/home/dev/work/repo-a/fix', projectId: 'repo-a', name: 'fix', branch: 'fix', path: '/home/dev/work/repo-a/fix' },
-    { id: 'repo-b::/home/dev/work/repo-b/main', projectId: 'repo-b', name: 'main', branch: 'main', path: '/home/dev/work/repo-b/main' }
+    { id: 'repo-a::/home/dev/work/repo-a/main', projectId: 'repo-a', name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-a/main' },
+    { id: 'repo-a::/home/dev/work/repo-a/fix', projectId: 'repo-a', name: 'fix', branch: 'fix', baseRef: 'refs/heads/main', path: '/home/dev/work/repo-a/fix' },
+    { id: 'repo-b::/home/dev/work/repo-b/main', projectId: 'repo-b', name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-b/main' }
   ])
 })
 

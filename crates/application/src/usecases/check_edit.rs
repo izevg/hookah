@@ -297,7 +297,7 @@ impl<'a> CheckEdit<'a> {
             PROJECT_SCOPE,
             mode,
         );
-        log.report_slop_diagnostics(&comparison);
+        log.report_slop_diagnostics(mode, &comparison);
         let findings = policy.apply_finding_waivers(Some("hookah-slop"), comparison.findings);
         let status = if findings.is_empty() {
             CheckStatus::Pass
@@ -428,9 +428,7 @@ mod tests {
         let outcome = run(&world);
 
         assert_eq!(outcome.verdict, Verdict::Pass);
-        assert!(
-            matches!(&outcome.notices[..], [Notice::Advisory(message)] if message.contains("Absent"))
-        );
+        assert!(outcome.notices.is_empty());
         assert_eq!(
             *world.slop_file_calls.borrow(),
             [(Path::new("/r/src/a.rs").to_path_buf(), true)]
@@ -518,12 +516,7 @@ mod tests {
         w.lines = ChangedLines::Ranges(vec![]);
         let warn = run(&w);
         assert_eq!(warn.verdict, Verdict::Pass);
-        assert_eq!(warn.notices.len(), 1);
-        assert!(
-            warn.notices
-                .iter()
-                .all(|notice| !notice.to_string().contains("Raw hotspot"))
-        );
+        assert!(warn.notices.is_empty());
 
         w.slop_config.rules.complexity = false;
         assert_eq!(run(&w).verdict, Verdict::Pass);
@@ -1012,7 +1005,7 @@ mod tests {
 
         assert!(w.calls().is_empty());
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
-        assert!(detailed.outcome.notices[0].to_string().contains("Absent"));
+        assert!(detailed.outcome.notices.is_empty());
         assert_eq!(detailed.checks.len(), 2);
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[1].tool, "pyscn");
@@ -1281,12 +1274,7 @@ mod tests {
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(
             detailed.outcome.notices,
-            [
-                Notice::Advisory(
-                    "slop comparison skipped: Absent: no session evidence baseline".into()
-                ),
-                Notice::MissingTool(missing_slop)
-            ]
+            [Notice::MissingTool(missing_slop)]
         );
         assert_eq!(detailed.checks[1].tool, "pyscn");
         assert_eq!(detailed.checks[1].status, CheckStatus::Skipped);

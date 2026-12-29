@@ -89,7 +89,7 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
         PROJECT_SCOPE,
         mode,
     );
-    log.report_slop_diagnostics(&comparison);
+    log.report_slop_diagnostics(mode, &comparison);
     for reason in vector.reasons() {
         log.notices
             .push(hookah_domain::verdict::Notice::Advisory(format!(

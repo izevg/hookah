@@ -138,7 +138,7 @@ fn budget_failure_is_local_and_independent_of_discovery_order() {
         legacy
             .files
             .iter()
-            .map(|file| file.path.to_str().unwrap())
+            .map(|file| file.path.to_str().unwrap().replace('\\', "/"))
             .collect::<Vec<_>>(),
         paths
     );

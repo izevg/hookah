@@ -160,6 +160,7 @@ fn capture_with_limits(
     let config = SlopConfig::default();
     let discovery = discover_bounded(root, &config, max_files).ok()??;
     let dir_stamps = stamp_directories(root, &discovery.dirs, expected_root.0, claim_time)?;
+    let initial_stamps = stamp_files(root, &discovery.files, claim_time)?;
     let mut files = BTreeMap::new();
     let mut stamps = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -168,9 +169,15 @@ fn capture_with_limits(
         if entry.language == Language::Ui {
             continue;
         }
+        let expected_stamp = *initial_stamps.get(&entry.path)?;
         let remaining = max_bytes.checked_sub(total_bytes)?;
-        let (digest, stamp) =
-            read_verified_file(&root.join(&entry.path), claim_time, remaining, &mut buf)?;
+        let (digest, stamp) = read_verified_file(
+            &root.join(&entry.path),
+            claim_time,
+            expected_stamp,
+            remaining,
+            &mut buf,
+        )?;
         total_bytes = total_bytes.checked_add(digest.len)?;
         files.insert(entry.path.clone(), digest);
         stamps.insert(entry.path, stamp);
@@ -200,14 +207,37 @@ fn stamp_directories(
     dir_stamps.contains_key(Path::new("")).then_some(dir_stamps)
 }
 
+fn stamp_files(
+    root: &Path,
+    files: &[SourceFile],
+    claim_time: SystemTime,
+) -> Option<BTreeMap<PathBuf, EntryStamp>> {
+    let mut stamps = BTreeMap::new();
+    for entry in files {
+        if entry.language == Language::Ui {
+            continue;
+        }
+        let stamp = EntryStamp::file(&fs::symlink_metadata(root.join(&entry.path)).ok()?)?;
+        if !stamp.not_after(claim_time) {
+            return None;
+        }
+        stamps.insert(entry.path.clone(), stamp);
+    }
+    Some(stamps)
+}
+
 fn read_verified_file(
     absolute: &Path,
     claim_time: SystemTime,
+    expected_stamp: EntryStamp,
     remaining: u64,
     buf: &mut [u8; STREAM_BUFFER_BYTES],
 ) -> Option<(FileDigest, EntryStamp)> {
     let stamp_before = EntryStamp::file(&fs::symlink_metadata(absolute).ok()?)?;
-    if !stamp_before.not_after(claim_time) || stamp_before.len > remaining {
+    if stamp_before != expected_stamp
+        || !stamp_before.not_after(claim_time)
+        || stamp_before.len > remaining
+    {
         return None;
     }
     let file = File::open(absolute).ok()?;

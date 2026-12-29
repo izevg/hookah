@@ -23,7 +23,7 @@ impl RunLog {
             PROJECT_SCOPE,
             mode,
         );
-        self.report_slop_diagnostics(&comparison);
+        self.report_slop_diagnostics(mode, &comparison);
         self.record_slop_check(
             CheckStatus::Error,
             duration,
@@ -33,7 +33,14 @@ impl RunLog {
         );
     }
 
-    pub fn report_slop_diagnostics(&mut self, comparison: &hookah_domain::slop::SlopComparison) {
+    pub fn report_slop_diagnostics(
+        &mut self,
+        mode: SlopMode,
+        comparison: &hookah_domain::slop::SlopComparison,
+    ) {
+        if mode != SlopMode::Block {
+            return;
+        }
         self.notices
             .extend(comparison.diagnostics.iter().map(|(reason, path)| {
                 let message = reason.message();

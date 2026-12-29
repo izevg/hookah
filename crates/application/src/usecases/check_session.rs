@@ -506,10 +506,11 @@ mod tests {
         w.slop_config.mode = SlopMode::Warn;
         let out = run(&w);
         assert_eq!(out.verdict, Verdict::Pass);
-        assert!(out.notices[0].to_string().contains("Absent"));
         assert_eq!(
-            out.notices[1].to_string(),
-            "src/a.rs:2: [slop] warning: sloppy"
+            out.notices,
+            [Notice::Advisory(
+                "src/a.rs:2: [slop] warning: sloppy".into()
+            )]
         );
         assert_eq!(w.slop_project_calls.get(), 1);
         assert!(w.statuses.borrow()[Path::new("/r")].slop.is_some());
@@ -605,23 +606,19 @@ mod tests {
         w.lines = ChangedLines::Ranges(vec![LineRange::new(9, 9).unwrap()]);
         let no_changed_lines = run(&w);
         assert_eq!(no_changed_lines.verdict, Verdict::Pass);
-        assert_eq!(no_changed_lines.notices.len(), 1);
+        assert!(no_changed_lines.notices.is_empty());
         w.lines = ChangedLines::All;
         let outcome = run(&w);
         assert_eq!(outcome.verdict, Verdict::Pass);
-        assert!(
-            matches!(&outcome.notices[..], [Notice::Advisory(_), Notice::Advisory(message)]
-            if message.starts_with("src/a.rs:4:") && message.contains("120 duplicated tokens"))
-        );
+        assert!(matches!(&outcome.notices[..], [Notice::Advisory(message)]
+            if message.starts_with("src/a.rs:4:") && message.contains("120 duplicated tokens")));
 
         let known = clone_findings(&w.slop_project.production_clones, None);
         w.set_baseline("s", BaselineState::Ready(Baseline::from_findings(&known)));
         let request = StopRequest::new("/r").with_session(Some("s".into()));
         let known = CheckSession::new(w.ports(), 20).run(&request);
         assert_eq!(known.verdict, Verdict::Pass);
-        assert!(
-            matches!(&known.notices[..], [Notice::Advisory(message)] if message.contains("Absent"))
-        );
+        assert!(known.notices.is_empty());
     }
 
     #[test]
@@ -1640,14 +1637,9 @@ mod tests {
         assert_eq!(detailed.checks[1].status, CheckStatus::Fail);
         assert_eq!(
             detailed.outcome.notices,
-            [
-                Notice::Advisory(
-                    "slop comparison skipped: Absent: no session evidence baseline".into()
-                ),
-                Notice::Advisory(
-                    "src/a.rs:9: [slop] run has high complexity (24) [polyscan/complexity]".into()
-                )
-            ]
+            [Notice::Advisory(
+                "src/a.rs:9: [slop] run has high complexity (24) [polyscan/complexity]".into()
+            )]
         );
     }
 
@@ -2274,9 +2266,7 @@ mod tests {
             .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(run.outcome.verdict, Verdict::Pass);
-        assert!(
-            matches!(&run.outcome.notices[..], [Notice::Advisory(message)] if message.contains("Absent"))
-        );
+        assert!(run.outcome.notices.is_empty());
         assert_eq!(run.checks.len(), 1);
         assert_eq!(run.checks[0].tool, "hookah-slop");
     }
@@ -2294,15 +2284,7 @@ mod tests {
             .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
         assert_eq!(run.outcome.verdict, Verdict::Pass);
-        assert_eq!(
-            run.outcome.notices,
-            [
-                Notice::MissingTool(missing),
-                Notice::Advisory(
-                    "slop comparison skipped: Absent: no session evidence baseline".into()
-                )
-            ]
-        );
+        assert_eq!(run.outcome.notices, [Notice::MissingTool(missing)]);
         assert_eq!(run.checks[0].tool, "pyscn");
         assert_eq!(run.checks[0].status, CheckStatus::Skipped);
     }

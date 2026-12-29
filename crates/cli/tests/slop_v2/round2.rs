@@ -118,6 +118,7 @@ fn run_capture_race_scenario(tag: &str, restore_mtime: bool) -> CaptureRaceOutco
         wait_for_lock_busy(&lock_path, Duration::from_secs(5)),
         "active session lock was never observed busy during capture"
     );
+    std::thread::sleep(Duration::from_millis(15));
     project.write("z_target.js", &js_cc("calc", 1));
     if restore_mtime {
         File::options()

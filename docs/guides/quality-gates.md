@@ -86,13 +86,16 @@ In CI checks, never treat `skipped`, `timeout`, or `error` as equivalent to `pas
 
 ## Native sloppiness gate
 
-You can pair `hookah check` with an explicit sloppiness audit in CI:
+Use `hookah slop --changed --json` to collect the v2 Evidence Vector in CI. Add the
+standalone structural gate when a pre-edit baseline exists for the same root and session.
+For a baseline captured under session ID `review`, run
+`hookah slop --changed --json --fail-on-regression --session review`.
 
-```sh
-hookah slop --changed --json --max-score 30
-```
-
-See [Sloppiness analysis](../slop/index.md#cli-reference) for `--fail-on-regression`, exit codes, and JSON v1 fields.
+The gate fails only when an unwaived, comparable production function or file gains
+structural excess. Display rates, clone counts, and review sites cannot trigger it.
+A missing or incompatible baseline produces a diagnostic and leaves the gate open.
+See [Sloppiness analysis](../slop/index.md#standalone-regression-gating) for the gate
+and [Formal verification](../slop/verification.md) for its checked properties and bounds.
 
 ## Limitations
 

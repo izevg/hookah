@@ -67,7 +67,7 @@ In `assist` mode, `skipped`, `timeout`, and `error` never block the agent. In `s
 
 - When `required_checks` is empty (`[]`, default), every incomplete check (`skipped`, `timeout`, `error`) fails closed unless it has a matching entry in `[[policy.waivers]]`.
 - When `required_checks` is non-empty, `strict` mode enforces only the listed check kinds. Unlisted incomplete checks are reported in `checks` without failing closed, and every listed kind applicable to the active phase must pass or have a valid waiver (absent ones get a `skipped` record).
-- Non-waived slop findings in `warn` mode escalate to blocking findings (`block`) under `strict` mode (`[slop].mode = "off"` stays disabled).
+- Under `strict` mode, unwaived native structural regressions can block even when `[slop].mode` is `"warn"`. Native duplication and review findings stay advisory. `[slop].mode = "off"` disables hook analysis.
 
 Always record a concrete `reason` in every check waiver. An invalid waiver entry (missing `check` and finding criteria, unknown check kind, or empty `reason` on a check waiver) logs a warning and is ignored without dropping the rest of `[policy]`.
 
@@ -349,8 +349,9 @@ decision: skip (does not match configured models: claude-sonnet-*, gpt-5*)
 ## The slop table for native analysis
 
 Set `[slop]` in the user config, `.hookah.toml`, or `.hookah.local.toml`. Choose `warn` for
-non-blocking hook advisories (the default), `block` to treat new sloppiness as hook findings,
-or `off` to disable hook analysis. The explicit `hookah slop` audit runs in all three modes.
+non-blocking native guidance (the default under assist policy), `block` to enforce verified
+structural regressions, or `off` to disable hook analysis. The explicit `hookah slop` audit
+runs in all three modes.
 
 ```toml
 [slop]
@@ -359,16 +360,23 @@ profile = "strict"
 
 [slop.thresholds]
 max_cc = 12
-max_index_delta = 5
+min_clone_tokens = 140
 
 [slop.rules]
 ui_a11y = true
 ```
 
-`[slop.thresholds]` overrides measurement limits and duplication budgets individually.
-`[slop.rules]` takes the boolean keys `complexity`, `duplication`, `comments`, `escapes`, and
-`ui_a11y`. See [Sloppiness analysis](slop/index.md#rules-and-default-thresholds) for the full
-threshold list, rule families, and the `minimal`, `default`, and `strict` profiles.
+`[slop.thresholds]` overrides structural limits, clone size minima, clone search budgets,
+and comment heuristics individually. `[slop.rules]` takes the boolean keys `complexity`,
+`duplication`, `comments`, `escapes`, and `ui_a11y`. The `complexity` rule controls structural
+measurement and the standalone regression gate. `escapes` enables suppression and handler
+observations and source placeholders. `comments` enables advisory prose indicators.
+See [Rules and default thresholds](slop/index.md#rules-and-default-thresholds) for the full
+list and the `minimal`, `default`, and `strict` profiles.
+
+If a config layer still contains `slop.thresholds.max_index_delta`, Hookah ignores that
+setting and keeps the rest of the layer. The warning, prefixed by the config source, reads
+`slop.thresholds.max_index_delta was retired with the composite score in v2 and is ignored`.
 
 Use `[project.slop]` in a matching `[[project]]` user-config section for directory-specific
 settings. The nested `[project.slop.thresholds]` and `[project.slop.rules]` also work there.

@@ -17,7 +17,11 @@ If a formatter rewrites the file during `edit`, Hookah includes a notice telling
 
 ## Session baselines
 
-At session start (`SessionStart`, `session.created`, `on_session_start`, or lazily on the first edit if the harness sends no start event), Hookah spawns a detached background job (`hookah baseline --session=<id> --root <project>`). It records multiset fingerprints of pre-existing static findings (`kind | path | rule | normalized message`) plus a numeric `SlopSnapshot`.
+At session start (`SessionStart`, `session.created`, or `on_session_start`), Hookah spawns a
+detached baseline job. It records multiset fingerprints of pre-existing static findings
+(`kind | path | rule | normalized message`) and a v2 `SlopSnapshot` when native analysis is
+enabled. For harnesses without a start event, the first edit can start a static baseline
+lazily. A claim made after the edit provides no comparable pre-edit structural snapshot.
 
 With a ready baseline:
 
@@ -25,6 +29,13 @@ With a ready baseline:
 - Unrelated edits that shift line numbers do not turn old findings into new failures.
 - When no baseline is ready (missing, in progress, or failed), Hookah falls back to reporting errors anywhere and warnings on changed lines only.
 - Test and mutation findings are never baseline-filtered because their selection is already scoped to changed code and related tests.
+
+The native [Evidence Vector v2](../slop/index.md#evidence-vector-v2) describes structural
+excess, duplication, and review sites. A structural regression requires excess to grow for
+the same unique function or file. New entities start at zero excess, and unrelated repairs
+give no credit. If the snapshot or an entity is incomparable, Hookah reports the reason and
+skips that comparison. [Formal verification](../slop/verification.md) documents the gate and
+session protocol properties checked in the models.
 
 ## Assist vs Strict policies
 

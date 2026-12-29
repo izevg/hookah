@@ -5,9 +5,10 @@
 //! `-M -MT probe -MF -`. Any probe failure, missing compile command, or budget exhaustion fails
 //! closed.
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use hookah_application::error::PortError;
 use hookah_domain::toolchain::{Arg, CommandSpec};
@@ -15,6 +16,7 @@ use hookah_domain::toolchain::{Arg, CommandSpec};
 use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
 use crate::ecosystems::cpp::compilation::driver::has_unsafe_flags;
 use crate::ecosystems::cpp::compilation::parse_command_string;
+use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
 use super::{
@@ -31,48 +33,61 @@ pub(super) enum ProbeCommand {
     Argv { cwd: PathBuf, argv: Vec<String> },
 }
 
+struct ProbeDepEntry {
+    lexical_key: PathBuf,
+    symlink_mtime: Option<SystemTime>,
+}
+
+/// Request context for verifying an unmatched compiled object against a changed input.
+pub(super) struct ObjectProbeRequest<'a> {
+    pub(super) obj_path: &'a Path,
+    pub(super) obj_mtime: SystemTime,
+    pub(super) input: &'a Path,
+    pub(super) input_key: &'a Path,
+    pub(super) input_mtime: SystemTime,
+    pub(super) historical_deps: Option<&'a BTreeSet<PathBuf>>,
+    pub(super) test_name: &'a str,
+}
+
 /// Per-verification bounded cache of real compiler `-M` dependency probes keyed by canonical
 /// compiled object path.
 #[derive(Default)]
 pub(super) struct ObjectDepProbeCache {
-    results: HashMap<PathBuf, Result<BTreeSet<PathBuf>, String>>,
+    results: HashMap<PathBuf, Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String>>,
     probes_run: usize,
     deadline: Option<Instant>,
 }
 
 impl ObjectDepProbeCache {
-    /// Verifies that `obj_path` does NOT depend on `input_key` under its current real compile
-    /// command. Fails closed when the compile command cannot be obtained, is unsafe, fails, times
-    /// out, exceeds the probe budget, or proves that `obj_path` currently depends on `input_key`.
+    /// Verifies that `req.obj_path` does NOT depend on `req.input_key` under its current real
+    /// compile command, or (when a symlink traversal was lexically collapsed into
+    /// `req.historical_deps`) proves that `req.obj_mtime` is fresh relative to both `req.input_mtime`
+    /// and any traversed symlink. Returns `Ok(true)` when a symlink-alias match was proven fresh
+    /// (so the caller can verify downstream link artifacts), `Ok(false)` when `obj_path` does not
+    /// depend on `input_key`, and `Err` otherwise.
     pub(super) fn verify_object_excludes_input(
         &mut self,
-        obj_path: &Path,
-        input: &Path,
-        input_key: &Path,
-        test_name: &str,
+        req: &ObjectProbeRequest<'_>,
         command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
-    ) -> Result<(), PortError> {
-        let obj_key = canonical_key(obj_path);
+    ) -> Result<bool, PortError> {
+        let obj_key = canonical_key(req.obj_path);
         if !self.results.contains_key(&obj_key) {
-            let outcome = self.run_probe_for_object(obj_path, test_name, command_lookup);
+            let outcome = self.run_probe_for_object(req.obj_path, req.test_name, command_lookup);
             self.results.insert(obj_key.clone(), outcome);
         }
         match self.results.get(&obj_key) {
-            Some(Ok(deps)) if deps.contains(input_key) => Err(PortError::new(format!(
-                "built artifact {} for ctest {test_name:?} predates changed input {}; compiler dependency verification proved the older object depends on it",
-                obj_path.display(),
-                input.display()
-            ))),
-            Some(Ok(_)) => Ok(()),
+            Some(Ok(deps)) => evaluate_probe_match(req, deps),
             Some(Err(reason)) => Err(PortError::new(format!(
-                "built artifact {} for ctest {test_name:?} predates changed input {}; cannot prove freshness: {reason}",
-                obj_path.display(),
-                input.display()
+                "built artifact {} for ctest {:?} predates changed input {}; cannot prove freshness: {reason}",
+                req.obj_path.display(),
+                req.test_name,
+                req.input.display()
             ))),
             None => Err(PortError::new(format!(
-                "built artifact {} for ctest {test_name:?} predates changed input {}; compiler dependency probe result unavailable",
-                obj_path.display(),
-                input.display()
+                "built artifact {} for ctest {:?} predates changed input {}; compiler dependency probe result unavailable",
+                req.obj_path.display(),
+                req.test_name,
+                req.input.display()
             ))),
         }
     }
@@ -82,7 +97,7 @@ impl ObjectDepProbeCache {
         obj_path: &Path,
         test_name: &str,
         command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
-    ) -> Result<BTreeSet<PathBuf>, String> {
+    ) -> Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String> {
         if self.probes_run >= MAX_SUSPECT_PROBES {
             return Err(format!(
                 "older object dependency probe budget ({MAX_SUSPECT_PROBES}) exhausted for ctest {test_name:?}"
@@ -219,8 +234,38 @@ fn has_joined_output_prefix(arg: &str) -> bool {
         .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
 }
 
-fn parse_dep_probe_output(cwd: &Path, stdout: &str) -> Result<BTreeSet<PathBuf>, String> {
-    let mut deps = BTreeSet::new();
+fn evaluate_probe_match(
+    req: &ObjectProbeRequest<'_>,
+    deps: &BTreeMap<PathBuf, Vec<ProbeDepEntry>>,
+) -> Result<bool, PortError> {
+    let Some(entries) = deps.get(req.input_key) else {
+        return Ok(false);
+    };
+    let collapsed_alias = req.historical_deps.is_some_and(|hist| {
+        entries
+            .iter()
+            .any(|entry| hist.contains(&entry.lexical_key))
+    });
+    let effective_time = entries
+        .iter()
+        .filter_map(|entry| entry.symlink_mtime)
+        .fold(req.input_mtime, SystemTime::max);
+    if !collapsed_alias || effective_time > req.obj_mtime {
+        return Err(PortError::new(format!(
+            "built artifact {} for ctest {:?} predates changed input {}; compiler dependency verification proved the older object depends on it",
+            req.obj_path.display(),
+            req.test_name,
+            req.input.display()
+        )));
+    }
+    Ok(true)
+}
+
+fn parse_dep_probe_output(
+    cwd: &Path,
+    stdout: &str,
+) -> Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String> {
+    let mut deps: BTreeMap<PathBuf, Vec<ProbeDepEntry>> = BTreeMap::new();
     let mut saw_probe = false;
     for line in join_make_continuations(stdout) {
         let trimmed = line.trim_matches(is_make_ascii_whitespace);
@@ -246,13 +291,37 @@ fn parse_dep_probe_output(cwd: &Path, stdout: &str) -> Result<BTreeSet<PathBuf>,
                     cwd.display()
                 )
             })?;
-            deps.insert(canonical_key_from_canonical(canon));
+            let entry = ProbeDepEntry {
+                lexical_key: canonical_key(&normalize(&candidate)),
+                symlink_mtime: latest_symlink_mtime_along(&candidate),
+            };
+            deps.entry(canonical_key_from_canonical(canon))
+                .or_default()
+                .push(entry);
         }
     }
     if !saw_probe || deps.is_empty() {
         return Err("compiler -M output produced no resolved dependencies".into());
     }
     Ok(deps)
+}
+
+fn latest_symlink_mtime_along(path: &Path) -> Option<SystemTime> {
+    let mut cur = PathBuf::new();
+    let mut latest: Option<SystemTime> = None;
+    for comp in path.components() {
+        cur.push(comp);
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+            && let Ok(mt) = meta.modified()
+        {
+            latest = Some(latest.map_or(mt, |prev| prev.max(mt)));
+        }
+    }
+    latest
 }
 
 fn split_probe_colon(line: &str) -> Option<(&str, &str)> {

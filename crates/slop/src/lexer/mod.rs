@@ -4,6 +4,7 @@ mod php;
 mod python;
 mod types;
 
+pub(crate) use cpp::{is_cpp_splice_ws, unsplice_cpp};
 pub use types::Language;
 pub(super) use types::{Comment, Lexed, Token};
 use types::{Scanner, TokenClass, symbol_class, word_class};

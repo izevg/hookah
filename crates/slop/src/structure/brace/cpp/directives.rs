@@ -5,6 +5,7 @@
 //! delimiter-unbalanced non-literal conditionals incomplete.
 
 use super::super::super::{Lexed, Token};
+use super::expr::{CondEval, eval_cpp_cond};
 
 enum CondFrame {
     DeadParent,
@@ -126,7 +127,7 @@ fn apply_cond_directive(dir: &[Token<'_>], stack: &mut Vec<CondFrame>, incomplet
         return;
     };
     match kw {
-        "if" => push_if_frame(&dir[2..], stack),
+        "if" => push_if_frame(&dir[2..], stack, incomplete),
         "ifdef" | "ifndef" => {
             stack.push(if is_cond_active(stack) {
                 CondFrame::unknown()
@@ -141,16 +142,21 @@ fn apply_cond_directive(dir: &[Token<'_>], stack: &mut Vec<CondFrame>, incomplet
     }
 }
 
-fn push_if_frame(expr: &[Token<'_>], stack: &mut Vec<CondFrame>) {
+fn push_if_frame(expr: &[Token<'_>], stack: &mut Vec<CondFrame>, incomplete: &mut bool) {
     if !is_cond_active(stack) {
         stack.push(CondFrame::DeadParent);
-    } else if let Some(val) = eval_literal_cond(expr) {
-        stack.push(CondFrame::Literal {
+        return;
+    }
+    match eval_cpp_cond(expr) {
+        CondEval::Known(val) => stack.push(CondFrame::Literal {
             taken: val,
             active: val,
-        });
-    } else {
-        stack.push(CondFrame::unknown());
+        }),
+        CondEval::MacroGuard => stack.push(CondFrame::unknown()),
+        CondEval::Unsupported => {
+            *incomplete = true;
+            stack.push(CondFrame::unknown());
+        }
     }
 }
 
@@ -161,19 +167,36 @@ fn apply_elif_frame(kw: &str, expr: &[Token<'_>], stack: &mut [CondFrame], incom
     };
     match top {
         CondFrame::DeadParent => {}
-        CondFrame::Literal { taken, active } => {
-            if *taken {
-                *active = false;
-            } else if kw == "elif"
-                && let Some(val) = eval_literal_cond(expr)
-            {
-                *taken = val;
-                *active = val;
-            } else {
-                *top = CondFrame::unknown();
-            }
+        CondFrame::Literal {
+            taken: true,
+            active,
+        } => *active = false,
+        CondFrame::Literal { taken: false, .. } => {
+            *top = eval_elif_branch(kw, expr, incomplete);
         }
-        CondFrame::Unknown { .. } => top.finish_branch(),
+        CondFrame::Unknown { .. } => {
+            if kw == "elif" && matches!(eval_cpp_cond(expr), CondEval::Unsupported) {
+                *incomplete = true;
+            }
+            top.finish_branch();
+        }
+    }
+}
+
+fn eval_elif_branch(kw: &str, expr: &[Token<'_>], incomplete: &mut bool) -> CondFrame {
+    if kw != "elif" {
+        return CondFrame::unknown();
+    }
+    match eval_cpp_cond(expr) {
+        CondEval::Known(val) => CondFrame::Literal {
+            taken: val,
+            active: val,
+        },
+        CondEval::MacroGuard => CondFrame::unknown(),
+        CondEval::Unsupported => {
+            *incomplete = true;
+            CondFrame::unknown()
+        }
     }
 }
 
@@ -206,123 +229,5 @@ fn apply_endif_frame(stack: &mut Vec<CondFrame>, incomplete: &mut bool) {
         && (branches_with_code >= 2 || unbalanced)
     {
         *incomplete = true;
-    }
-}
-
-fn eval_literal_cond(tokens: &[Token<'_>]) -> Option<bool> {
-    let mut pos = 0usize;
-    let val = parse_or(tokens, &mut pos)?;
-    (pos == tokens.len()).then_some(val != 0)
-}
-
-fn parse_or(tokens: &[Token<'_>], pos: &mut usize) -> Option<i128> {
-    let mut left = parse_and(tokens, pos)?;
-    while tokens
-        .get(*pos)
-        .is_some_and(|t| matches!(t.spelling(), "||" | "or"))
-    {
-        *pos += 1;
-        let right = parse_and(tokens, pos)?;
-        left = i128::from(left != 0 || right != 0);
-    }
-    Some(left)
-}
-
-fn parse_and(tokens: &[Token<'_>], pos: &mut usize) -> Option<i128> {
-    let mut left = parse_cmp(tokens, pos)?;
-    while tokens
-        .get(*pos)
-        .is_some_and(|t| matches!(t.spelling(), "&&" | "and"))
-    {
-        *pos += 1;
-        let right = parse_cmp(tokens, pos)?;
-        left = i128::from(left != 0 && right != 0);
-    }
-    Some(left)
-}
-
-fn parse_cmp(tokens: &[Token<'_>], pos: &mut usize) -> Option<i128> {
-    let mut left = parse_unary(tokens, pos)?;
-    while let Some(op) = tokens.get(*pos).map(Token::spelling) {
-        let cmp = match op {
-            "==" | "!=" | "<" | "<=" | ">" | ">=" => op,
-            _ => break,
-        };
-        *pos += 1;
-        let right = parse_unary(tokens, pos)?;
-        left = i128::from(match cmp {
-            "==" => left == right,
-            "!=" => left != right,
-            "<" => left < right,
-            "<=" => left <= right,
-            ">" => left > right,
-            _ => left >= right,
-        });
-    }
-    Some(left)
-}
-
-fn parse_unary(tokens: &[Token<'_>], pos: &mut usize) -> Option<i128> {
-    let tok = tokens.get(*pos)?;
-    if !tok.literal() {
-        match tok.spelling() {
-            "!" | "not" => {
-                *pos += 1;
-                return Some(i128::from(parse_unary(tokens, pos)? == 0));
-            }
-            "+" => {
-                *pos += 1;
-                return parse_unary(tokens, pos);
-            }
-            "-" => {
-                *pos += 1;
-                return Some(parse_unary(tokens, pos)?.wrapping_neg());
-            }
-            "~" => {
-                *pos += 1;
-                return Some(!parse_unary(tokens, pos)?);
-            }
-            "(" => {
-                *pos += 1;
-                let val = parse_or(tokens, pos)?;
-                if tokens.get(*pos).is_some_and(|t| t.is(")")) {
-                    *pos += 1;
-                    return Some(val);
-                }
-                return None;
-            }
-            _ => return None,
-        }
-    }
-    *pos += 1;
-    parse_cpp_int_literal(tok.spelling())
-}
-
-fn parse_cpp_int_literal(raw: &str) -> Option<i128> {
-    if raw == "true" {
-        return Some(1);
-    }
-    if raw == "false" {
-        return Some(0);
-    }
-    let clean: String = raw
-        .trim_end_matches(['u', 'U', 'l', 'L', 'z', 'Z'])
-        .chars()
-        .filter(|&c| c != '\'')
-        .collect();
-    if let Some(hex) = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-    {
-        i128::from_str_radix(hex, 16).ok()
-    } else if let Some(bin) = clean
-        .strip_prefix("0b")
-        .or_else(|| clean.strip_prefix("0B"))
-    {
-        i128::from_str_radix(bin, 2).ok()
-    } else if clean.len() > 1 && clean.starts_with('0') {
-        i128::from_str_radix(&clean[1..], 8).ok()
-    } else {
-        clean.parse::<i128>().ok()
     }
 }

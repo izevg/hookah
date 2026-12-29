@@ -113,16 +113,36 @@ fn word_continue_len(input: &str) -> usize {
         .map_or(input.len(), |(i, _)| i)
 }
 
+pub(crate) fn is_cpp_splice_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | 0x0b | 0x0c)
+}
+
+pub(crate) fn unsplice_cpp(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
+            i += splice;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub(super) fn line_splice_len(input: &str) -> Option<usize> {
     line_splice_len_bytes(input.as_bytes())
 }
 
-pub(super) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
     if bytes.first() != Some(&b'\\') {
         return None;
     }
     let mut i = 1usize;
-    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+    while bytes.get(i).copied().is_some_and(is_cpp_splice_ws) {
         i += 1;
     }
     match bytes.get(i) {

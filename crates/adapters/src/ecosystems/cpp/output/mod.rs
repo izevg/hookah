@@ -1,6 +1,7 @@
 //! Output parsers for C/C++ tools (`clang-format`, `clang-tidy`, `clang`, `ctest`).
 
 pub(crate) mod clang;
+mod clang_path;
 pub(crate) mod ctest;
 
 use hookah_application::error::PortError;

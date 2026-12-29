@@ -15,10 +15,10 @@ use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key
 use crate::ecosystems::output::normalize;
 use crate::process::ProcessRunner;
 
-use super::probe::{ObjectDepProbeCache, ProbeCommand};
+use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
 use super::{
-    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, effective_input_change_time,
-    has_drive_prefix, is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
+    FreshnessCheck, INSPECT_TIMEOUT, artifact_matches_abs, has_drive_prefix, input_modified_time,
+    is_make_ascii_whitespace, parse_cmake_cache_value, resolve_build_artifact,
     resolve_existing_executable, same_target_token,
 };
 
@@ -691,7 +691,7 @@ fn verify_ninja_input_freshness(
     input: &Path,
     probe_cache: &mut ObjectDepProbeCache,
 ) -> Result<(), PortError> {
-    let Some(input_mtime) = effective_input_change_time(req.project_root, input) else {
+    let Some(input_mtime) = input_modified_time(input) else {
         return Ok(());
     };
     let input_key = canonical_key(input);
@@ -717,7 +717,7 @@ fn verify_ninja_input_freshness(
             verify_ninja_edge_and_consumers_fresh(&ctx, ei, input, input_mtime)?;
         }
     }
-    verify_unmatched_ninja_objects(
+    matched_any_edge |= verify_unmatched_ninja_objects(
         req,
         snap,
         graph,
@@ -736,18 +736,13 @@ fn verify_unmatched_ninja_objects(
     graph: &NinjaFreshnessGraph<'_>,
     changed: (&Path, &Path, SystemTime),
     probe_cache: &mut ObjectDepProbeCache,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     let (input, input_key, input_mtime) = changed;
     let name = req.name;
+    let mut matched_alias = false;
     for &(ei, ref artifact_path, artifact_mtime) in graph.required_artifacts {
-        if input_mtime <= artifact_mtime {
-            continue;
-        }
-        if graph
-            .edge_dep_keys
-            .get(&ei)
-            .is_some_and(|deps| deps.contains(input_key))
-        {
+        let historical_deps = graph.edge_dep_keys.get(&ei);
+        if historical_deps.is_some_and(|deps| deps.contains(input_key)) {
             continue;
         }
         let has_depfile = snap.edges[ei].has_depfile;
@@ -767,7 +762,16 @@ fn verify_unmatched_ninja_objects(
                 "Ninja dependency record for {primary_out} (ctest {name:?}) is missing after build; cannot prove freshness"
             )));
         }
-        probe_cache.verify_object_excludes_input(artifact_path, input, input_key, name, || {
+        let probe_req = ObjectProbeRequest {
+            obj_path: artifact_path,
+            obj_mtime: artifact_mtime,
+            input,
+            input_key,
+            input_mtime,
+            historical_deps,
+            test_name: name,
+        };
+        if probe_cache.verify_object_excludes_input(&probe_req, || {
             let compdb = snap.ensure_compdb(req.abs_build)?;
             let (cwd, command) = compdb.get(&primary_key).cloned().ok_or_else(|| {
                 PortError::new(format!(
@@ -775,9 +779,20 @@ fn verify_unmatched_ninja_objects(
                 ))
             })?;
             Ok(ProbeCommand::Raw { cwd, command })
-        })?;
+        })? {
+            matched_alias = true;
+            let ctx = NinjaFreshnessCtx {
+                abs_build: req.abs_build,
+                edges: &snap.edges,
+                data_flow_consumers: graph.data_flow_consumers,
+                resolved_exe: graph.resolved_exe,
+                exe_mtime: graph.exe_mtime,
+                name,
+            };
+            verify_ninja_downstream_fresh(&ctx, ei, artifact_mtime, input)?;
+        }
     }
-    Ok(())
+    Ok(matched_alias)
 }
 
 fn verify_unmatched_ninja_artifacts(

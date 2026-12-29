@@ -1,9 +1,14 @@
 //! C/C++ ecosystem integration tests through the registry, filesystem locator, and CheckSession.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod baseline;
 mod cmake_barrier;
 mod compilation;
 mod diagnostics;
+#[cfg(unix)]
+mod freshness;
+
+use baseline::require_live_clangxx;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,7 +119,7 @@ impl ChangeSource for StaticChanges {
     }
 }
 
-struct NoopPorts;
+pub(crate) struct NoopPorts;
 
 impl ContentHasher for NoopPorts {
     fn content_hash(&self, _: &Path) -> Result<u64, PortError> {
@@ -746,9 +751,9 @@ fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
     );
 }
 
-struct SingleLineChanges {
-    files: Vec<PathBuf>,
-    line: u32,
+pub(crate) struct SingleLineChanges {
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) line: u32,
 }
 impl ChangeSource for SingleLineChanges {
     fn changed_lines(&self, _: &Path, _: &Path) -> Result<ChangedLines, PortError> {
@@ -762,235 +767,6 @@ impl ChangeSource for SingleLineChanges {
     fn changed_files(&self, _: &Path) -> Result<Vec<PathBuf>, PortError> {
         Ok(self.files.clone())
     }
-}
-
-struct FixedTidyRunner {
-    extra_new_warning: std::cell::RefCell<bool>,
-    calls: std::cell::RefCell<Vec<Vec<String>>>,
-    header: PathBuf,
-}
-impl CheckRunner for FixedTidyRunner {
-    fn run(
-        &self,
-        spec: &CommandSpec,
-        targets: &[String],
-    ) -> Result<hookah_application::ports::ProcessOutput, PortError> {
-        let args = spec.expand_args(targets);
-        self.calls.borrow_mut().push(args.clone());
-        let mut stdout = String::new();
-        if let Some(tu) = args.last() {
-            stdout.push_str(&format!(
-                "{tu}:10:5: warning: use nullptr [modernize-use-nullptr]\n"
-            ));
-            stdout.push_str(&format!(
-                "{}:10:5: warning: use nullptr [modernize-use-nullptr]\n",
-                self.header.display()
-            ));
-            if *self.extra_new_warning.borrow() {
-                stdout.push_str(&format!(
-                    "{}:15:5: warning: use nullptr [modernize-use-nullptr]\n",
-                    self.header.display()
-                ));
-            }
-        }
-        Ok(hookah_application::ports::ProcessOutput {
-            exit_code: Some(0),
-            stdout,
-            stderr: String::new(),
-            timed_out: false,
-            output_incomplete: false,
-        })
-    }
-}
-
-#[test]
-fn baseline_at_33_tus_skips_clang_tidy_keeps_slop_snapshot_and_uses_changed_lines() {
-    use std::cell::RefCell;
-
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_application::usecases::baseline::ComputeBaseline;
-    use hookah_application::usecases::check_edit::CheckEdit;
-    use hookah_application::usecases::request::EditRequest;
-
-    let tree33 = build_tu_baseline_project("tu-33", 33, "clang++");
-    let bin33 = tree33.0.join("bin").to_string_lossy().into_owned();
-    let detector33 = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| bin33.clone())),
-            windows: cfg!(windows),
-        },
-    );
-    let slop33 = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(|_| None),
-        windows: cfg!(windows),
-    });
-    let baselines33 = FileBaselineStore::in_dir(tree33.0.join(".cache"));
-    let locator = FsLocator::with_home(None);
-    let f0_33 = tree33.0.join("src/f0.cpp");
-    let changes33 = SingleLineChanges {
-        files: vec![f0_33.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let runner33 = FixedTidyRunner {
-        extra_new_warning: RefCell::new(false),
-        calls: RefCell::new(Vec::new()),
-        header: tree33.0.join("include/f0.hpp"),
-    };
-    let ports33 = Ports {
-        locator: &locator,
-        detector: &detector33,
-        runner: &runner33,
-        changes: &changes33,
-        hasher: &noop,
-        baselines: &baselines33,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop33,
-    };
-    assert!(baselines33.begin(&tree33.0, "s33").unwrap());
-    let claim33 = baselines33
-        .claim(&tree33.0, "s33")
-        .unwrap()
-        .expect("pre-edit claim for s33");
-    ComputeBaseline::new(ports33)
-        .run_claimed(&tree33.0, "s33", Some(&claim33.generation))
-        .unwrap();
-    let BaselineState::Ready(base33) = baselines33.state(&tree33.0, "s33") else {
-        panic!("expected ready baseline with slop snapshot at 33 TUs");
-    };
-    assert!(!base33.covers_kind(CheckKind::Lint));
-    assert!(base33.slop().is_some());
-    let edit33 = CheckEdit::new(ports33, 20)
-        .run(&EditRequest::new(&f0_33, &tree33.0).with_session(Some("s33".into())));
-    assert_eq!(edit33.verdict, Verdict::Pass);
-}
-
-fn build_tu_baseline_project(label: &str, tu_count: usize, compiler: &str) -> Tree {
-    let tree = Tree::new(label);
-    tree.write("CMakeLists.txt", "project(bench)\n");
-    tree.write(".clang-tidy", "Checks: 'modernize-use-nullptr'\n");
-    tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
-    let _ = tree.bin("clang-tidy");
-    tree.write("include/f0.hpp", "int* hp = 0;\n");
-    let inc = tree.0.join("include");
-    let build_dir = tree.0.join("build");
-    let mut entries = Vec::new();
-    for i in 0..tu_count {
-        let content = if i == 0 {
-            "#include \"f0.hpp\"\n// line2\nint* p = 0;\n"
-        } else {
-            "int* p = 0;\n"
-        };
-        let f = tree.write(&format!("src/f{i}.cpp"), content);
-        entries.push(serde_json::json!({
-            "directory": build_dir.to_string_lossy(),
-            "file": f.to_string_lossy(),
-            "arguments": [compiler, "-I", inc.to_string_lossy(), f.to_string_lossy()]
-        }));
-    }
-    tree.write(
-        "build/compile_commands.json",
-        &serde_json::Value::Array(entries).to_string(),
-    );
-    tree
-}
-
-fn require_live_clangxx() -> PathBuf {
-    let exe = if cfg!(windows) {
-        "clang++.exe"
-    } else {
-        "clang++"
-    };
-    std::env::var_os("PATH")
-        .and_then(|pv| {
-            std::env::split_paths(&pv)
-                .map(|d| d.join(exe))
-                .find(|p| p.is_file())
-        })
-        .expect("requires live C/C++ host tool clang++ on PATH")
-}
-
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn real_baseline_at_32_tus_dedups_source_and_header_and_reports_new_header_warning() {
-    use std::cell::RefCell;
-
-    use hookah_adapters::config::env::Host;
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::slop::ConfiguredSlopAnalyzer;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_application::usecases::baseline::ComputeBaseline;
-
-    let clangxx = require_live_clangxx();
-    let tree32 = build_tu_baseline_project("tu-32", 32, &clangxx.to_string_lossy());
-    let joined_path32 = std::env::join_paths([
-        tree32.0.join("bin"),
-        clangxx.parent().unwrap().to_path_buf(),
-    ])
-    .unwrap()
-    .to_string_lossy()
-    .into_owned();
-    let detector32 = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        Host {
-            var: Box::new(move |k| (k == "PATH").then(|| joined_path32.clone())),
-            windows: cfg!(windows),
-        },
-    );
-    let slop32 = ConfiguredSlopAnalyzer::new(Host {
-        var: Box::new(|_| None),
-        windows: cfg!(windows),
-    });
-    let baselines32 = FileBaselineStore::in_dir(tree32.0.join(".cache"));
-    let locator = FsLocator::with_home(None);
-    let f0_32 = tree32.0.join("src/f0.cpp");
-    let h0_32 = tree32.0.join("include/f0.hpp");
-    let changes32 = SingleLineChanges {
-        files: vec![f0_32, h0_32.clone()],
-        line: 1,
-    };
-    let noop = NoopPorts;
-    let runner32 = FixedTidyRunner {
-        extra_new_warning: RefCell::new(false),
-        calls: RefCell::new(Vec::new()),
-        header: h0_32,
-    };
-    let ports32 = Ports {
-        locator: &locator,
-        detector: &detector32,
-        runner: &runner32,
-        changes: &changes32,
-        hasher: &noop,
-        baselines: &baselines32,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop32,
-    };
-
-    ComputeBaseline::new(ports32).run(&tree32.0, "s32").unwrap();
-    let BaselineState::Ready(base32) = baselines32.state(&tree32.0, "s32") else {
-        panic!("expected ready baseline at 32 TUs");
-    };
-    assert!(base32.covers_kind(CheckKind::Lint));
-    runner32.calls.borrow_mut().clear();
-
-    let stop_clean = CheckSession::new(ports32, 20)
-        .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
-    assert_eq!(runner32.calls.borrow().len(), 1);
-    assert_eq!(stop_clean.verdict, Verdict::Pass);
-
-    *runner32.extra_new_warning.borrow_mut() = true;
-    let stop_new = CheckSession::new(ports32, 20)
-        .run(&StopRequest::new(&tree32.0).with_session(Some("s32".into())));
-    assert!(matches!(
-        stop_new.verdict,
-        Verdict::Fail(ref report) if report.findings().len() == 1 && report.findings()[0].location.line == Some(15)
-    ));
 }
 
 #[test]

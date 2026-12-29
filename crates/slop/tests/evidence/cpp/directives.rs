@@ -209,3 +209,240 @@ fn cpp_line_spliced_logical_operators_preserve_decisions_for_lf_and_crlf() {
     assert_eq!(project.files[2].state, AnalysisState::Complete);
     assert_eq!(project.files[2].functions[0].cc, 5);
 }
+
+fn analyze_guarded_cpp(cond: &str) -> (hookah_domain::slop::FileSlop, Option<u64>) {
+    let config = SlopConfig::default();
+    let d16 = cpp_decisions("x", 16);
+    let src = format!("int score(int x) {{\n#if {cond}\n{d16}#endif\n  return x;\n}}\n");
+    let files = [input("src/cond.cpp", Language::Cpp, &src)];
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+    let load = evidence.files[Path::new("src/cond.cpp")]
+        .decisions
+        .first()
+        .and_then(|d| d.load);
+    (project.files.into_iter().next().unwrap(), load)
+}
+
+#[test]
+fn cpp_if_precedence_eq_over_gt_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 == 2 > 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert!(!file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_precedence_eq_over_lt_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("0 == 1 < 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_signed_unsigned_promotion_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("-1 < 1U");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_char_literal_zero_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("'0'");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert!(!file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_char_literal_nul_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("'\\0'");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_arithmetic_zero_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("1 - 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_short_circuit_and_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("0 && defined(DEBUG)");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_short_circuit_or_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 || defined(DEBUG)");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert!(!file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_simple_balanced_macro_guard_stays_complete_and_active() {
+    let (file, load) = analyze_guarded_cpp("defined(X)");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_division_by_zero_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("1 / 0");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_syntax_error_marks_evidence_incomplete() {
+    let (file, _) = analyze_guarded_cpp("1 +");
+
+    assert!(matches!(file.state, AnalysisState::Incomplete(_)));
+}
+
+#[test]
+fn cpp_if_lt_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 < 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+    assert!(!file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_lt_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("2 < 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+    assert!(file.findings.is_empty());
+}
+
+#[test]
+fn cpp_if_le_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 <= 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_le_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("2 <= 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+}
+
+#[test]
+fn cpp_if_gt_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("2 > 1");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_gt_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("1 > 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+}
+
+#[test]
+fn cpp_if_ge_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("2 >= 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ge_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("1 >= 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+}
+
+#[test]
+fn cpp_if_eq_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("2 == 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ne_true_keeps_active_branch() {
+    let (file, load) = analyze_guarded_cpp("1 != 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+    assert_eq!(load, Some(16));
+}
+
+#[test]
+fn cpp_if_ne_false_drops_inactive_branch() {
+    let (file, load) = analyze_guarded_cpp("2 != 2");
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(load, Some(0));
+}

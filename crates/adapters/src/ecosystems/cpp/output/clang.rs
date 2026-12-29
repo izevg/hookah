@@ -1,6 +1,6 @@
 //! Diagnostic parsers for `clang-format`, `clang-tidy`, and `clang -fsyntax-only`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{ParseOutcome, ProcessOutput};
@@ -12,8 +12,12 @@ use crate::ecosystems::cpp::compilation::database::canonical_key;
 use crate::ecosystems::cpp::specialize::{
     TargetAliasCache, TargetRunContext, TidyHeaderFilterMode, tu_path_from_tool,
 };
-use crate::ecosystems::output::{cap, normalize, relative, strip_ansi};
+use crate::ecosystems::output::{cap, strip_ansi};
 
+use super::clang_path::{
+    CandidateRank, absolute_diag_path, candidate_path_rank, is_non_diagnostic_line,
+    is_suspicious_excerpt_prefix, resolve_diag_path,
+};
 use super::compact_tool_error;
 
 const SEVERITY_MARKERS: &[(&str, DiagSeverity)] = &[
@@ -246,7 +250,7 @@ struct ParsedCandidate<'a> {
     col_num: Option<u32>,
     diag_sev: DiagSeverity,
     rest: &'a str,
-    verified: bool,
+    rank: CandidateRank,
 }
 
 fn parse_diagnostic_line(
@@ -270,8 +274,8 @@ fn parse_diagnostic_line(
         let Some((raw_path, line_num, col_num)) = split_location(prefix) else {
             continue;
         };
-        let verified = candidate_path_is_verified(project_root, cwd, raw_path, &run_ctx.aliases);
-        if is_suspicious_excerpt_prefix(raw_path) && !verified {
+        let rank = candidate_path_rank(project_root, cwd, raw_path, &run_ctx.aliases);
+        if is_suspicious_excerpt_prefix(raw_path) && rank == CandidateRank::Unverified {
             continue;
         }
         candidates.push(ParsedCandidate {
@@ -280,13 +284,15 @@ fn parse_diagnostic_line(
             col_num,
             diag_sev,
             rest,
-            verified,
+            rank,
         });
     }
-    let chosen = candidates
-        .iter()
-        .find(|cand| cand.verified)
-        .or_else(|| candidates.first());
+    let mut chosen: Option<&ParsedCandidate<'_>> = None;
+    for cand in &candidates {
+        if chosen.is_none_or(|best| cand.rank > best.rank) {
+            chosen = Some(cand);
+        }
+    }
     let Some(cand) = chosen else {
         return ParsedDiagnostic::Ignored;
     };
@@ -366,50 +372,6 @@ fn filter_by_header_mode(
     (severity == Severity::Warning).then_some(ParsedDiagnostic::Ignored)
 }
 
-fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
-    raw_path.starts_with(char::is_whitespace)
-        || raw_path.starts_with(['^', '~'])
-        || raw_path.contains('|')
-        || raw_path.starts_with("In file included from ")
-        || raw_path.starts_with("In member function ")
-        || raw_path.starts_with("In function ")
-}
-
-fn candidate_path_is_verified(
-    project_root: &Path,
-    cwd: &Path,
-    raw_path: &str,
-    aliases: &[(PathBuf, PathBuf)],
-) -> bool {
-    let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
-    if abs_diag.is_file() || dunce::canonicalize(&abs_diag).is_ok_and(|canon| canon.is_file()) {
-        return true;
-    }
-    let key = canonical_key(&abs_diag);
-    aliases.iter().any(|(alias_key, _)| *alias_key == key)
-}
-
-fn is_non_diagnostic_line(line: &str) -> bool {
-    if line.is_empty() {
-        return true;
-    }
-    let trimmed = line.trim_start();
-    if trimmed.is_empty()
-        || trimmed.starts_with(['|', '^', '~'])
-        || line.starts_with("In file included from ")
-        || line.starts_with("In member function ")
-        || line.starts_with("In function ")
-    {
-        return true;
-    }
-    is_numbered_gutter(trimmed)
-}
-
-fn is_numbered_gutter(line: &str) -> bool {
-    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && line[digits..].trim_start().starts_with('|')
-}
-
 fn severity_candidates(line: &str) -> Vec<(&str, DiagSeverity, &str)> {
     let mut matches: Vec<(usize, DiagSeverity, usize)> = Vec::new();
     for &(marker, severity) in SEVERITY_MARKERS {
@@ -470,94 +432,18 @@ fn split_rule(rest: &str) -> (&str, Option<String>) {
     (message.trim_end(), Some(rule.to_owned()))
 }
 
-fn resolve_diag_path(
-    project_root: &Path,
-    cwd: &Path,
-    raw_file: &str,
-    canonical_aliases: &[(PathBuf, PathBuf)],
-) -> PathBuf {
-    if !canonical_aliases.is_empty() {
-        let abs_diag = absolute_diag_path(project_root, cwd, raw_file);
-        if dunce::canonicalize(&abs_diag).is_ok() {
-            let key = canonical_key(&abs_diag);
-            if let Some((_, mapped_rel)) = canonical_aliases
-                .iter()
-                .find(|(alias_key, _)| *alias_key == key)
-            {
-                return mapped_rel.clone();
-            }
-        }
-    }
-    let root_text = project_root.to_string_lossy();
-    if is_windows_drive_path(raw_file) && is_windows_drive_path(&root_text) {
-        return relative_windows_paths(&root_text, raw_file);
-    }
-    let path = Path::new(raw_file);
-    if path.is_absolute() {
-        return relative(project_root, raw_file);
-    }
-    if path
-        .components()
-        .any(|comp| matches!(comp, std::path::Component::ParentDir))
-    {
-        let abs_diag = absolute_diag_path(project_root, cwd, raw_file);
-        if let Ok(canon) = dunce::canonicalize(&abs_diag) {
-            return relative(project_root, &canon.to_string_lossy());
-        }
-    }
-    let joined = if !cwd.as_os_str().is_empty() && cwd != project_root {
-        normalize(&cwd.join(path))
-    } else {
-        normalize(path)
-    };
-    let joined_text = joined.to_string_lossy();
-    if is_windows_drive_path(&joined_text) && is_windows_drive_path(&root_text) {
-        return relative_windows_paths(&root_text, &joined_text);
-    }
-    relative(project_root, &joined_text)
-}
-
-fn absolute_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf {
-    let path = Path::new(raw_file);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if !cwd.as_os_str().is_empty() {
-        cwd.join(path)
-    } else {
-        project_root.join(path)
-    }
-}
-
-fn is_windows_drive_path(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-}
-
-fn relative_windows_paths(root: &str, file: &str) -> PathBuf {
-    let norm_root = root.replace('\\', "/");
-    let norm_root = norm_root.trim_end_matches('/');
-    let norm_file = file.replace('\\', "/");
-    let root_lower = norm_root.to_ascii_lowercase();
-    let file_lower = norm_file.to_ascii_lowercase();
-    if let Some(rest) = file_lower.strip_prefix(&root_lower)
-        && rest.starts_with('/')
-    {
-        return normalize(Path::new(&norm_file[norm_root.len() + 1..]));
-    }
-    normalize(Path::new(&norm_file))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use hookah_domain::project::Ecosystem;
     use hookah_domain::toolchain::{Arg, CommandSpec};
 
+    use crate::ecosystems::cpp::output::clang_path::{
+        is_windows_drive_path, relative_windows_paths,
+    };
     use crate::ecosystems::testing::{abs, rooted};
 
     use super::*;
@@ -1001,5 +887,66 @@ mod tests {
         assert_eq!(findings[2].location, Location::at("src/real.cpp", 1, 5));
         assert_eq!(findings[2].rule.as_deref(), Some("rule-msg"));
         assert!(findings[2].message.contains("fake:9: warning: detail"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ranks_known_target_alias_above_incidental_existing_root_file() {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-clang-parser-r13-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("test:1: warning: x")).unwrap();
+        std::fs::create_dir_all(dir.join("test:42:2: warning: x")).unwrap();
+        std::fs::create_dir_all(dir.join("test:1: note: x")).unwrap();
+        std::fs::write(dir.join("test"), "unrelated regular file\n").unwrap();
+        std::fs::write(dir.join("a.hpp"), "int *p = 0;\n#warning new_warning\n").unwrap();
+        let tu = dir.join("test:1: warning: x/a.cpp");
+        std::fs::write(&tu, "#include \"../a.hpp\"\n").unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let canon_tu = dunce::canonicalize(&tu).unwrap();
+        let proj = cpp_project(root.clone());
+        let tidy = Tool {
+            name: "clang-tidy".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new(
+                "clang-tidy",
+                vec![Arg::Literal(canon_tu.to_string_lossy().into_owned())],
+                &root,
+                Duration::from_secs(30),
+            ),
+        };
+        let aliases = TargetAliasCache::default();
+        aliases.record(
+            &root,
+            &canon_tu,
+            &["a.hpp".into()],
+            TidyHeaderFilterMode::OnlyCoveredAndTu,
+            Vec::new(),
+        );
+        let out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: concat!(
+                "test:1: warning: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "test:42:2: warning: x/../a.hpp:2:2: warning: new_warning [-W#warnings]\n",
+                "test:1: note: x/../a.hpp:1:10: warning: use nullptr [modernize-use-nullptr]\n",
+                "a.hpp:1:5: warning: see test:1: warning: detail [rule-msg]\n",
+            )
+            .into(),
+            stderr: String::new(),
+            timed_out: false,
+            output_incomplete: false,
+        };
+
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, Some(&aliases)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(findings.len(), 3);
+        assert_eq!(findings[0].location, Location::at("a.hpp", 1, 10));
+        assert_eq!(findings[0].rule.as_deref(), Some("modernize-use-nullptr"));
+        assert_eq!(findings[1].location, Location::at("a.hpp", 2, 2));
+        assert_eq!(findings[1].rule.as_deref(), Some("-W#warnings"));
+        assert_eq!(findings[2].location, Location::at("a.hpp", 1, 5));
+        assert_eq!(findings[2].rule.as_deref(), Some("rule-msg"));
+        assert!(findings[2].message.contains("test:1: warning: detail"));
     }
 }

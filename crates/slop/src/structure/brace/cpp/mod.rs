@@ -2,6 +2,8 @@
 //! preprocessor conditional directive helpers.
 
 mod directives;
+mod expr;
+mod literals;
 
 pub(super) use directives::filter_cpp_directives;
 

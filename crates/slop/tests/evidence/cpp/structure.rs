@@ -193,31 +193,147 @@ fn cpp_digraph_delimiters_and_spliced_digraph_braces_preserve_functions_and_cc()
     assert_eq!(summary, [("spliced", 17), ("global_scope", 1)]);
 }
 
-#[test]
-fn cpp_whitespace_padded_line_splices_match_clang_on_ops_keywords_and_macros() {
-    let config = SlopConfig::default();
-    let and_expr = format!("x{}", " &\\ \n& x".repeat(16));
-    let and_src = format!("int score(int x) {{ return {and_expr}; }}\n");
-    let kw_body: String = (0..16)
-        .map(|i| format!("  i\\ \nf (x == {i}) return {i};\n"))
+fn spliced_and_source(splice_seq: &str) -> String {
+    let chunk = format!(" &{splice_seq}& x");
+    let expr = format!("x{}", chunk.repeat(16));
+    format!("int score(int x) {{ return {expr}; }}\n")
+}
+
+fn spliced_if_source(splice_seq: &str) -> String {
+    let body: String = (0..16)
+        .map(|i| format!("  i{splice_seq}f (x == {i}) return {i};\n"))
         .collect();
-    let kw_src = format!("int score(int x) {{\n{kw_body}  return x;\n}}\n");
+    format!("int score(int x) {{\n{body}  return x;\n}}\n")
+}
+
+fn spliced_macro_source(splice_seq: &str) -> String {
     let unused_body: String = (0..16).map(|_| "if(1) return 1; ").collect();
-    let macro_src =
-        format!("int score(int x) {{\n#define UNUSED(X) \\ \n  {unused_body}\n  return x;\n}}\n");
-    let files = [
-        input("src/ws_and.cpp", Language::Cpp, &and_src),
-        input("src/ws_if.cpp", Language::Cpp, &kw_src),
-        input("src/ws_macro.cpp", Language::Cpp, &macro_src),
-    ];
+    format!("int score(int x) {{\n#define UNUSED(X) {splice_seq}  {unused_body}\n  return x;\n}}\n")
+}
 
-    let (project, _) = analyze_sources(&files, &config).unwrap();
+fn analyze_single_cpp(path: &str, src: &str) -> hookah_domain::slop::FileSlop {
+    let files = [input(path, Language::Cpp, src)];
+    let (project, _) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+    project.files.into_iter().next().unwrap()
+}
 
-    for file in &project.files {
-        assert_eq!(file.state, AnalysisState::Complete, "{:?}", file.path);
-        assert_eq!(file.functions.len(), 1, "{:?}", file.path);
-    }
-    assert_eq!(project.files[0].functions[0].cc, 17);
-    assert_eq!(project.files[1].functions[0].cc, 17);
-    assert_eq!(project.files[2].functions[0].cc, 1);
+#[test]
+fn cpp_space_padded_line_splice_operator_matches_clang() {
+    let src = spliced_and_source("\\ \n");
+
+    let file = analyze_single_cpp("src/ws_and.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_space_padded_line_splice_keyword_matches_clang() {
+    let src = spliced_if_source("\\ \n");
+
+    let file = analyze_single_cpp("src/ws_if.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_space_padded_line_splice_macro_matches_clang() {
+    let src = spliced_macro_source("\\ \n");
+
+    let file = analyze_single_cpp("src/ws_macro.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+}
+
+#[test]
+fn cpp_form_feed_lf_splice_operator_matches_clang() {
+    let src = spliced_and_source("\\\x0c\n");
+
+    let file = analyze_single_cpp("src/ff_lf_and.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_form_feed_crlf_splice_operator_matches_clang() {
+    let src = spliced_and_source("\\\x0c\r\n");
+
+    let file = analyze_single_cpp("src/ff_crlf_and.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_vertical_tab_lf_splice_operator_matches_clang() {
+    let src = spliced_and_source("\\\x0b\n");
+
+    let file = analyze_single_cpp("src/vt_lf_and.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_vertical_tab_crlf_splice_operator_matches_clang() {
+    let src = spliced_and_source("\\\x0b\r\n");
+
+    let file = analyze_single_cpp("src/vt_crlf_and.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_form_feed_lf_splice_keyword_matches_clang() {
+    let src = spliced_if_source("\\\x0c\n");
+
+    let file = analyze_single_cpp("src/ff_lf_if.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_vertical_tab_crlf_splice_keyword_matches_clang() {
+    let src = spliced_if_source("\\\x0b\r\n");
+
+    let file = analyze_single_cpp("src/vt_crlf_if.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 17);
+}
+
+#[test]
+fn cpp_form_feed_lf_splice_macro_matches_clang() {
+    let src = spliced_macro_source("\\\x0c\n");
+
+    let file = analyze_single_cpp("src/ff_lf_macro.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
+}
+
+#[test]
+fn cpp_vertical_tab_crlf_splice_macro_matches_clang() {
+    let src = spliced_macro_source("\\\x0b\r\n");
+
+    let file = analyze_single_cpp("src/vt_crlf_macro.cpp", &src);
+
+    assert_eq!(file.state, AnalysisState::Complete);
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 1);
 }

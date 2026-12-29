@@ -12,9 +12,9 @@ use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key
 use crate::ecosystems::cpp::compilation::parse_command_string;
 use crate::ecosystems::output::normalize;
 
-use super::probe::{ObjectDepProbeCache, ProbeCommand};
+use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeCommand};
 use super::{
-    artifact_matches_abs, effective_input_change_time, has_drive_prefix, is_make_ascii_whitespace,
+    artifact_matches_abs, has_drive_prefix, input_modified_time, is_make_ascii_whitespace,
     join_make_continuations, paths_match_executable, resolve_build_artifact,
     resolve_existing_executable, same_target_token, split_make_dep_words,
 };
@@ -40,7 +40,13 @@ const MAKE_SPECIAL_TARGETS: &[&str] = &[
     ".MAKE",
 ];
 
-const SENSITIVE_MAKE_VARS: &[&str] = &["MAKESILENT", "MAKE", "MAKEFLAGS", "GNUMAKEFLAGS"];
+const SENSITIVE_MAKE_VARS: &[&str] = &[
+    "MAKESILENT",
+    "MAKE",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MAKEFILES",
+];
 
 pub(super) struct Makefile2 {
     deps: HashMap<String, Vec<String>>,
@@ -106,7 +112,7 @@ pub(super) fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> 
     let mut makesilent_safe = true;
     let mut current_targets: Vec<String> = Vec::new();
     for line in join_make_continuations(&text) {
-        if line.starts_with('\t') {
+        if line.starts_with('\t') && !current_targets.is_empty() {
             for rule_target in &current_targets {
                 recipes
                     .entry(rule_target.clone())
@@ -117,6 +123,10 @@ pub(super) fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> 
         }
         let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if matches!(trimmed, "$(VERBOSE).SILENT:" | "${VERBOSE}.SILENT:") {
+            current_targets.clear();
             continue;
         }
         match inspect_makefile2_assignment(trimmed) {
@@ -131,7 +141,12 @@ pub(super) fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> 
             }
             AssignmentDisposition::NotAssignment => {}
         }
-        if let Some((lhs, rhs)) = split_make_rule_header(&line) {
+        if let Some((lhs, rhs)) = split_make_rule_header(trimmed) {
+            if contains_make_expansion(lhs) || contains_make_expansion(rhs) {
+                makesilent_safe = false;
+                current_targets.clear();
+                continue;
+            }
             let lhs_keys: Vec<String> = split_make_words(lhs)
                 .into_iter()
                 .map(|tok| make_target_lookup_key(&tok))
@@ -144,6 +159,9 @@ pub(super) fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> 
             }
             current_targets = lhs_keys;
         } else {
+            if trimmed.contains('$') {
+                makesilent_safe = false;
+            }
             current_targets.clear();
         }
     }
@@ -160,15 +178,12 @@ enum AssignmentDisposition {
     NotAssignment,
 }
 
-/// Inspects a non-recipe `Makefile2` line for any `include` directive, assignment, `define`,
-/// `eval`, qualifier-prefixed assignment (`override`, `export`, `private`), target-specific
-/// assignment, or computed variable name affecting `MAKESILENT`, `MAKE`, `MAKEFLAGS`, or
-/// `GNUMAKEFLAGS`.
+/// Inspects a non-recipe `Makefile2` line for any `include` directive, computed Make function
+/// expansion, assignment, `define`, qualifier-prefixed assignment (`override`, `export`,
+/// `private`), target-specific assignment, or computed variable name affecting `MAKESILENT`,
+/// `MAKE`, `MAKEFLAGS`, `GNUMAKEFLAGS`, or `MAKEFILES`.
 fn inspect_makefile2_assignment(trimmed: &str) -> AssignmentDisposition {
-    if is_make_include_directive(trimmed)
-        || trimmed.contains("$(eval")
-        || trimmed.contains("${eval")
-    {
+    if is_make_include_directive(trimmed) || has_make_function_call(trimmed) {
         return AssignmentDisposition::UnsafeSensitive;
     }
     if let Some(defined_var) = parse_define_directive_var(trimmed) {
@@ -394,12 +409,63 @@ fn is_safe_makesilent_value(val: &str) -> bool {
     })
 }
 
-fn is_safe_make_override(var_name: &str, val: &str) -> bool {
-    if var_name == "MAKE" {
-        let tokens = split_recipe_tokens(val);
-        return tokens.len() == 1 && recipe_is_recursive_make(&tokens);
+fn has_make_function_call(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes[i + 1] == b'$' {
+                i += 2;
+                continue;
+            }
+            if matches!(bytes[i + 1], b'(' | b'{') && is_make_func_open(&bytes[i + 2..]) {
+                return true;
+            }
+        }
+        i += 1;
     }
-    is_safe_makesilent_value(val)
+    false
+}
+
+fn is_make_func_open(rest: &[u8]) -> bool {
+    let name_len = rest
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count();
+    if name_len == 0 {
+        return false;
+    }
+    let name = &rest[..name_len];
+    let after = rest.get(name_len).copied();
+    matches!(after, Some(b' ' | b'\t'))
+        || (name == b"eval" && matches!(after, Some(b',' | b')' | b'}')))
+}
+
+fn contains_make_expansion(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_safe_make_override(var_name: &str, val: &str) -> bool {
+    match var_name {
+        "MAKE" => {
+            let tokens = split_recipe_tokens(val);
+            tokens.len() == 1 && recipe_is_recursive_make(&tokens)
+        }
+        "MAKEFILES" => val.is_empty(),
+        _ => is_safe_makesilent_value(val),
+    }
 }
 
 fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
@@ -413,6 +479,9 @@ fn verify_makefile2_rule_dispatch(mf2: &Makefile2, dir_token: &str) -> bool {
     let expected_all = format!("{dir_token}/all");
     let mut saw_expected = false;
     for recipe in lines {
+        if has_make_function_call(recipe) {
+            return false;
+        }
         let tokens = split_recipe_tokens(recipe);
         if !recipe_is_recursive_make(&tokens) {
             if recipe_mentions_make_anywhere(&tokens) {
@@ -542,6 +611,9 @@ fn verify_makefile2_all_dispatch(abs_build: &Path, mf2: &Makefile2, dir_token: &
     };
     let mut saw_build_goal = false;
     for recipe in lines {
+        if has_make_function_call(recipe) {
+            return false;
+        }
         let tokens = split_recipe_tokens(recipe);
         if !recipe_is_recursive_make(&tokens) {
             if recipe_mentions_make_anywhere(&tokens) {
@@ -814,7 +886,6 @@ struct MakeTargetGraph {
 }
 
 struct MakeFreshnessCtx<'a> {
-    project_root: &'a Path,
     abs_build: &'a Path,
     graphs: &'a [MakeTargetGraph],
     resolved_exe: &'a Path,
@@ -850,7 +921,6 @@ pub(super) fn verify_unix_makefiles_freshness(
         )?);
     }
     let ctx = MakeFreshnessCtx {
-        project_root: req.project_root,
         abs_build: req.abs_build,
         graphs: &graphs,
         resolved_exe,
@@ -869,11 +939,11 @@ fn verify_make_input_freshness(
     input: &Path,
     probe_cache: &mut ObjectDepProbeCache,
 ) -> Result<(), PortError> {
-    let Some(input_mtime) = effective_input_change_time(ctx.project_root, input) else {
+    let Some(input_mtime) = input_modified_time(input) else {
         return Ok(());
     };
     let input_key = canonical_key(input);
-    let (matched_any_object, refreshed_deps) =
+    let (mut matched_any_object, refreshed_deps) =
         verify_make_direct_objects(ctx.graphs, input, &input_key, input_mtime, ctx.name)?;
     verify_make_consumer_link_freshness(
         ctx.graphs,
@@ -883,7 +953,8 @@ fn verify_make_input_freshness(
         input,
         ctx.name,
     )?;
-    verify_unmatched_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
+    matched_any_object |=
+        verify_unmatched_make_objects(ctx, input, &input_key, input_mtime, probe_cache)?;
     if !matched_any_object {
         verify_unmatched_make_artifacts(
             ctx.graphs,
@@ -968,34 +1039,54 @@ fn verify_unmatched_make_objects(
     input_key: &Path,
     input_mtime: SystemTime,
     probe_cache: &mut ObjectDepProbeCache,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
+    let mut matched_alias = false;
     for graph in ctx.graphs {
         for obj in &graph.objects {
             if obj.deps.contains(input_key) {
                 continue;
             }
             let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
-            if input_mtime <= obj_mtime {
-                continue;
-            }
-            probe_cache.verify_object_excludes_input(
-                &obj.path,
+            let probe_req = ObjectProbeRequest {
+                obj_path: &obj.path,
+                obj_mtime,
                 input,
                 input_key,
-                ctx.name,
-                || {
-                    let raw = obj.compile_command.as_deref().ok_or_else(|| {
-                        PortError::new(format!(
-                            "cannot locate compile command in build.make for {}",
-                            obj.path.display()
-                        ))
-                    })?;
-                    parse_make_probe_command(ctx.abs_build, raw)
-                },
-            )?;
+                input_mtime,
+                historical_deps: Some(&obj.deps),
+                test_name: ctx.name,
+            };
+            if probe_cache.verify_object_excludes_input(&probe_req, || {
+                let raw = obj.compile_command.as_deref().ok_or_else(|| {
+                    PortError::new(format!(
+                        "cannot locate compile command in build.make for {}",
+                        obj.path.display()
+                    ))
+                })?;
+                parse_make_probe_command(ctx.abs_build, raw)
+            })? {
+                matched_alias = true;
+                let mut refreshed = VecDeque::new();
+                refreshed.push_back((canonical_key(&obj.path), obj_mtime));
+                verify_graph_outputs_after_object(
+                    graph,
+                    obj_mtime,
+                    input,
+                    ctx.name,
+                    &mut refreshed,
+                )?;
+                verify_make_consumer_link_freshness(
+                    ctx.graphs,
+                    refreshed,
+                    ctx.resolved_exe,
+                    ctx.exe_mtime,
+                    input,
+                    ctx.name,
+                )?;
+            }
         }
     }
-    Ok(())
+    Ok(matched_alias)
 }
 
 /// Parses a `build.make` compile recipe into an explicit `(cwd, argv)` without invoking a shell.

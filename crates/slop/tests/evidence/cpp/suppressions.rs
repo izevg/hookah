@@ -112,3 +112,56 @@ fn cpp_multiline_doc_comment_nolintnextline_targets_directive_line_plus_one() {
     assert_eq!(single_sites[0].line, 1);
     assert_eq!(single_sites[0].scope, SuppressionScope::Line(2));
 }
+
+#[test]
+fn cpp_spliced_block_comment_nolintnextline_targets_directive_line_plus_one() {
+    let source = concat!(
+        "/** NOLINTNEXTLINE(modernize-use-nullptr) \\\n",
+        " */ int *p = 0;\n",
+        "int *q = 0;\n",
+    );
+    let files = [input("src/spliced_block.cpp", Language::Cpp, source)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    let sites = &evidence.files[Path::new("src/spliced_block.cpp")]
+        .suppressions
+        .sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].line, 1);
+    assert_eq!(sites[0].scope, SuppressionScope::Line(2));
+}
+
+#[test]
+fn cpp_spliced_line_comment_nolintnextline_targets_continuation_line_not_next_code() {
+    let source = concat!(
+        "// NOLINTNEXTLINE(modernize-use-nullptr) \\\n",
+        " note\n",
+        "int *q = 0;\n",
+    );
+    let files = [input("src/spliced_line.cpp", Language::Cpp, source)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    let sites = &evidence.files[Path::new("src/spliced_line.cpp")]
+        .suppressions
+        .sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].line, 1);
+    assert_eq!(sites[0].scope, SuppressionScope::Line(2));
+}
+
+#[test]
+fn cpp_form_feed_spliced_comment_nolint_preserves_directive_physical_line() {
+    let source = "// NOLINT\\\x0c\nNEXTLINE(modernize-use-nullptr)\nint *p = 0;\n";
+    let files = [input("src/spliced_ff.cpp", Language::Cpp, source)];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    let sites = &evidence.files[Path::new("src/spliced_ff.cpp")]
+        .suppressions
+        .sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].line, 1);
+    assert_eq!(sites[0].scope, SuppressionScope::Line(2));
+}

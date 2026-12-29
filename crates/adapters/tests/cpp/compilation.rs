@@ -4232,9 +4232,10 @@ fn real_clang_retains_duplicate_command_spellings_before_later_conflict() {
 }
 
 #[cfg(unix)]
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn real_clang_rejects_imacros_coverage_while_preserving_include() {
+fn run_imacros_or_include_case(
+    label: &str,
+    flag_arg: &[&str],
+) -> hookah_application::usecases::request::CheckRun {
     let clangxx_bin = require_llvm_bin("clang++");
     let tidy_bin = require_llvm_bin("clang-tidy");
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -4244,90 +4245,118 @@ fn real_clang_rejects_imacros_coverage_while_preserving_include() {
     use hookah_application::usecases::check_session::CheckSession;
     use hookah_application::usecases::request::StopRequest;
     use hookah_domain::light::CheckPolicy;
+
+    let tree = Tree::new(label);
+    tree.write("CMakeLists.txt", "project(r7m4)\n");
+    tree.write(".clang-tidy", "Checks: '-*,bugprone-*'\n");
+    tree.write(
+        ".hookah.toml",
+        "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
+    );
+    let hdr = tree.write("a.hpp", "int x = missing;\n");
+    tree.write("pre.h", "#include \"a.hpp\"\n");
+    let tu = tree.write("a.cpp", "int a;\n");
+    let mut args = vec![clangxx_bin.to_string_lossy().into_owned()];
+    args.extend(flag_arg.iter().copied().map(str::to_owned));
+    args.extend(["-c".into(), "a.cpp".into()]);
+    tree.write(
+        "compile_commands.json",
+        &serde_json::json!([{
+            "directory": tree.0.to_string_lossy(),
+            "file": tu.to_string_lossy(),
+            "arguments": args
+        }])
+        .to_string(),
+    );
+
+    let detector = Ecosystems::with_cache_and_host(
+        CacheConfig::from_lookup(|_| Some("1".into())),
+        llvm_host_path(&tidy_bin),
+    );
+    let locator = FsLocator::with_home(None);
+    let changes = super::StaticChanges { files: vec![hdr] };
+    let noop = super::NoopPorts;
+    let ports = Ports {
+        locator: &locator,
+        detector: &detector,
+        runner: &ProcessRunner,
+        changes: &changes,
+        hasher: &noop,
+        baselines: &noop,
+        spawner: &noop,
+        statuses: &noop,
+        slop: &noop,
+    };
+    let mut strict = CheckPolicy::strict();
+    strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
+    CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict)
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_rejects_direct_imacros_coverage() {
     use hookah_domain::verdict::{CheckStatus, Verdict};
 
-    for (label, flag_arg, expect_error_diag) in [
-        ("r7-m4-imacros-direct", vec!["-imacros", "a.hpp"], false),
-        ("r7-m4-imacros-transitive", vec!["-imacros", "pre.h"], false),
-        ("r7-m4-include-control", vec!["-include", "a.hpp"], true),
-    ] {
-        let tree = Tree::new(label);
-        tree.write("CMakeLists.txt", "project(r7m4)\n");
-        tree.write(".clang-tidy", "Checks: '-*,bugprone-*'\n");
-        tree.write(
-            ".hookah.toml",
-            "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
-        );
-        let hdr = tree.write("a.hpp", "int x = missing;\n");
-        tree.write("pre.h", "#include \"a.hpp\"\n");
-        let tu = tree.write("a.cpp", "int a;\n");
-        let mut args = vec![clangxx_bin.to_string_lossy().into_owned()];
-        args.extend(flag_arg.into_iter().map(str::to_owned));
-        args.extend(["-c".into(), "a.cpp".into()]);
-        tree.write(
-            "compile_commands.json",
-            &serde_json::json!([{
-                "directory": tree.0.to_string_lossy(),
-                "file": tu.to_string_lossy(),
-                "arguments": args
-            }])
-            .to_string(),
-        );
+    let run = run_imacros_or_include_case("r7-m4-imacros-direct", &["-imacros", "a.hpp"]);
 
-        let detector = Ecosystems::with_cache_and_host(
-            CacheConfig::from_lookup(|_| Some("1".into())),
-            llvm_host_path(&tidy_bin),
-        );
-        let locator = FsLocator::with_home(None);
-        let changes = super::StaticChanges { files: vec![hdr] };
-        let noop = super::NoopPorts;
-        let ports = Ports {
-            locator: &locator,
-            detector: &detector,
-            runner: &ProcessRunner,
-            changes: &changes,
-            hasher: &noop,
-            baselines: &noop,
-            spawner: &noop,
-            statuses: &noop,
-            slop: &noop,
-        };
-        let mut strict = CheckPolicy::strict();
-        strict.required_checks = vec![CheckKind::Lint, CheckKind::Typecheck];
-        let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+    assert!(matches!(run.outcome.verdict, Verdict::Fail(_)));
+    assert!(
+        run.checks
+            .iter()
+            .any(|c| c.kind == CheckKind::Lint && c.status == CheckStatus::Skipped)
+    );
+    assert!(
+        run.checks
+            .iter()
+            .any(|c| c.kind == CheckKind::Typecheck && c.status == CheckStatus::Skipped)
+    );
+}
 
-        assert!(
-            matches!(run.outcome.verdict, Verdict::Fail(_)),
-            "R7-M4 ({label}): strict run must fail (skipped or error): {run:?}"
-        );
-        if expect_error_diag {
-            let Verdict::Fail(ref rep) = run.outcome.verdict else {
-                unreachable!()
-            };
-            for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-                assert!(
-                    rep.findings().iter().any(|f| {
-                        f.kind == kind
-                            && f.location.path == std::path::Path::new("a.hpp")
-                            && f.location.line == Some(1)
-                            && f.location.column == Some(9)
-                    }),
-                    "R7-M4 ({label}): expected {kind:?} finding at a.hpp:1:9, got: {:?}",
-                    rep.findings()
-                );
-            }
-        } else {
-            for kind in [CheckKind::Lint, CheckKind::Typecheck] {
-                assert!(
-                    run.checks
-                        .iter()
-                        .any(|c| c.kind == kind && c.status == CheckStatus::Skipped),
-                    "R7-M4 ({label}): -imacros must leave {kind:?} skipped/uncovered, got: {:?}",
-                    run.checks
-                );
-            }
-        }
-    }
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_rejects_transitive_imacros_coverage() {
+    use hookah_domain::verdict::{CheckStatus, Verdict};
+
+    let run = run_imacros_or_include_case("r7-m4-imacros-transitive", &["-imacros", "pre.h"]);
+
+    assert!(matches!(run.outcome.verdict, Verdict::Fail(_)));
+    assert!(
+        run.checks
+            .iter()
+            .any(|c| c.kind == CheckKind::Lint && c.status == CheckStatus::Skipped)
+    );
+    assert!(
+        run.checks
+            .iter()
+            .any(|c| c.kind == CheckKind::Typecheck && c.status == CheckStatus::Skipped)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_clang_preserves_include_flag_coverage() {
+    use hookah_domain::verdict::Verdict;
+
+    let run = run_imacros_or_include_case("r7-m4-include-control", &["-include", "a.hpp"]);
+
+    let Verdict::Fail(ref rep) = run.outcome.verdict else {
+        panic!("expected strict failure for -include control: {run:?}");
+    };
+    assert!(rep.findings().iter().any(|f| {
+        f.kind == CheckKind::Lint
+            && f.location.path == std::path::Path::new("a.hpp")
+            && f.location.line == Some(1)
+            && f.location.column == Some(9)
+    }));
+    assert!(rep.findings().iter().any(|f| {
+        f.kind == CheckKind::Typecheck
+            && f.location.path == std::path::Path::new("a.hpp")
+            && f.location.line == Some(1)
+            && f.location.column == Some(9)
+    }));
 }
 
 #[cfg(unix)]
@@ -6990,6 +7019,14 @@ fn real_r9_m7_unmatched_trace_with_missing_depfile_key_skips() {
 
 #[cfg(unix)]
 fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
+    run_relative_dir_diagnostic_preservation_with_decoy(label, dir_name, None);
+}
+
+fn run_relative_dir_diagnostic_preservation_with_decoy(
+    label: &str,
+    dir_name: &str,
+    decoy_file: Option<&str>,
+) {
     let clangxx_bin = require_llvm_tool(label, "clang++");
     let tidy_bin = require_llvm_tool(label, "clang-tidy");
     use hookah_domain::verdict::Verdict;
@@ -7002,6 +7039,9 @@ fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
         ".hookah.toml",
         "[cpp]\nlint = \"clang-tidy\"\ntypecheck = \"clang\"\n",
     );
+    if let Some(decoy) = decoy_file {
+        fx.tree.write(decoy, "unrelated regular file\n");
+    }
     let hdr = fx
         .tree
         .write("a.hpp", "int *p = 0;\n#warning new_warning\n");
@@ -7450,4 +7490,37 @@ fn real_r12_m1_line_col_warning_dir_preserves_clang_and_tidy_warnings() {
 #[ignore = "requires live C/C++ host tools"]
 fn real_r12_m1_numeric_note_dir_preserves_clang_and_tidy_warnings() {
     run_relative_dir_diagnostic_preservation_case("r12-m1-num-note", "test:1: note: x");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r13_m2_numeric_warning_dir_with_existing_test_file_preserves_warnings() {
+    run_relative_dir_diagnostic_preservation_with_decoy(
+        "r13-m2-num-warn-decoy",
+        "test:1: warning: x",
+        Some("test"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r13_m2_line_col_warning_dir_with_existing_test_file_preserves_warnings() {
+    run_relative_dir_diagnostic_preservation_with_decoy(
+        "r13-m2-line-col-warn-decoy",
+        "test:42:2: warning: x",
+        Some("test"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r13_m2_numeric_note_dir_with_existing_test_file_preserves_warnings() {
+    run_relative_dir_diagnostic_preservation_with_decoy(
+        "r13-m2-num-note-decoy",
+        "test:1: note: x",
+        Some("test"),
+    );
 }

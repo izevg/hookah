@@ -34,7 +34,8 @@ use super::compilation::driver::{
     build_syntax_command, has_unsafe_flags, resolve_clang_driver, validate_sole_input,
 };
 use super::compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, TargetResolution, TidyProbeConfig, resolve_target,
+    HeaderProbeCache, HeaderProbeContext, ProbeBudget, RequestProbeCache, TargetResolution,
+    TidyProbeConfig, resolve_target,
 };
 use super::detect::{
     CLANG, CLANG_FORMAT, CLANG_TIDY, CTEST, ValidatedDb, find_on_path, path_dirs_from_host,
@@ -57,11 +58,13 @@ pub(crate) enum TidyHeaderFilterMode {
     OnlyCoveredAndTu,
 }
 
-/// Per-invocation alias attribution and post-parse header filtering policy for a specialized TU.
+/// Per-invocation alias attribution, post-parse header filtering policy, and uncertified-probe
+/// header list for a specialized TU.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TargetRunContext {
     pub(crate) aliases: Vec<(PathBuf, PathBuf)>,
     pub(crate) filter_mode: TidyHeaderFilterMode,
+    pub(crate) uncertified_targets: Vec<String>,
 }
 
 /// Maps each specialized TU invocation's canonical TU key to the canonical-path -> project-relative
@@ -80,6 +83,7 @@ impl TargetAliasCache {
         tu_path: &Path,
         covered: &[String],
         filter_mode: TidyHeaderFilterMode,
+        uncertified_targets: Vec<String>,
     ) {
         let mut pairs: Vec<(PathBuf, PathBuf)> = covered
             .iter()
@@ -107,6 +111,7 @@ impl TargetAliasCache {
             TargetRunContext {
                 aliases: pairs,
                 filter_mode,
+                uncertified_targets,
             },
         );
     }
@@ -160,36 +165,74 @@ pub(crate) struct EffectiveTidyConfig {
     pub(crate) extra_args: Vec<String>,
 }
 
-/// Caches `clang-tidy --dump-config` lookups (`HeaderFilterRegex`, `ExtraArgsBefore`,
-/// `ExtraArgs`) per TU directory, program, `.clang-tidy` file stamps, and effective environment.
+/// Caches **verified** `clang-tidy --dump-config` successes (`HeaderFilterRegex`,
+/// `ExtraArgsBefore`, `ExtraArgs`) per TU directory, program, `.clang-tidy` file stamps, and
+/// effective environment. Failed or timed-out lookups are NEVER stored here so distinct edit
+/// requests retry cleanly on a fresh budget.
 #[derive(Default)]
 pub(crate) struct TidyConfigCache {
-    by_key: Mutex<BTreeMap<TidyConfigKey, Result<EffectiveTidyConfig, String>>>,
+    by_key: Mutex<BTreeMap<TidyConfigKey, EffectiveTidyConfig>>,
 }
 
 impl TidyConfigCache {
-    fn get_or_resolve(
-        &self,
-        key: TidyConfigKey,
-        compute: impl FnOnce() -> Result<EffectiveTidyConfig, String>,
-    ) -> Result<EffectiveTidyConfig, String> {
-        {
-            let guard = self
-                .by_key
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = guard.get(&key) {
-                return cached.clone();
-            }
-        }
-        let computed = compute();
+    fn get(&self, key: &TidyConfigKey) -> Option<EffectiveTidyConfig> {
+        let guard = self
+            .by_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    fn insert(&self, key: TidyConfigKey, value: EffectiveTidyConfig) {
         let mut guard = self
             .by_key
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(key, computed.clone());
-        computed
+        guard.insert(key, value);
     }
+}
+
+/// Request-local cache for failed or timed-out `clang-tidy --dump-config` queries, cleared at the
+/// start of every new logical check request.
+#[derive(Default)]
+pub(crate) struct RequestTidyFailureCache {
+    by_key: Mutex<BTreeMap<TidyConfigKey, String>>,
+}
+
+impl RequestTidyFailureCache {
+    pub(crate) fn clear(&self) {
+        let mut guard = self
+            .by_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    fn get(&self, key: &TidyConfigKey) -> Option<String> {
+        let guard = self
+            .by_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(key).cloned()
+    }
+
+    fn insert(&self, key: TidyConfigKey, reason: String) {
+        let mut guard = self
+            .by_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, reason);
+    }
+}
+
+/// Shared and request-local C/C++ specialization caches bundled for clean plumbing.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CppCaches<'a> {
+    pub(crate) aliases: Option<&'a TargetAliasCache>,
+    pub(crate) probe_cache: Option<&'a HeaderProbeCache>,
+    pub(crate) tidy_configs: Option<&'a TidyConfigCache>,
+    pub(crate) request_probes: Option<&'a RequestProbeCache>,
+    pub(crate) request_tidy_failures: Option<&'a RequestTidyFailureCache>,
 }
 
 pub(crate) fn tu_path_from_tool(tool: &Tool) -> Option<PathBuf> {
@@ -215,24 +258,12 @@ pub(crate) fn specialize_with_coverage(
     host: &Host,
     tool: &Tool,
     targets: &[String],
-    aliases: Option<&TargetAliasCache>,
-    probe_cache: Option<&HeaderProbeCache>,
-    tidy_configs: Option<&TidyConfigCache>,
+    caches: CppCaches<'_>,
 ) -> Specialization {
     match (tool.name.as_str(), tool.kind) {
         (CLANG_FORMAT, CheckKind::Format) => specialize_format(project, tool, targets),
-        (CLANG_TIDY, CheckKind::Lint) => specialize_tidy(
-            project,
-            host,
-            tool,
-            targets,
-            aliases,
-            probe_cache,
-            tidy_configs,
-        ),
-        (CLANG, CheckKind::Typecheck) => {
-            specialize_clang(project, host, tool, targets, aliases, probe_cache)
-        }
+        (CLANG_TIDY, CheckKind::Lint) => specialize_tidy(project, host, tool, targets, caches),
+        (CLANG, CheckKind::Typecheck) => specialize_clang(project, host, tool, targets, caches),
         (CTEST, CheckKind::Test) => all_skipped(
             targets,
             "ctest requires the ordered build and registration barrier".into(),
@@ -413,12 +444,11 @@ struct TidyGroup {
     entry: CompileEntry,
     covered: Vec<String>,
     header_filters: BTreeSet<String>,
+    uncertified_targets: Vec<String>,
 }
 
 struct TidyServices<'a> {
-    aliases: Option<&'a TargetAliasCache>,
-    probe_cache: Option<&'a HeaderProbeCache>,
-    tidy_configs: Option<&'a TidyConfigCache>,
+    caches: CppCaches<'a>,
     probe_runner: &'a dyn CheckRunner,
 }
 
@@ -427,14 +457,10 @@ fn specialize_tidy(
     host: &Host,
     tool: &Tool,
     targets: &[String],
-    aliases: Option<&TargetAliasCache>,
-    probe_cache: Option<&HeaderProbeCache>,
-    tidy_configs: Option<&TidyConfigCache>,
+    caches: CppCaches<'_>,
 ) -> Specialization {
     let services = TidyServices {
-        aliases,
-        probe_cache,
-        tidy_configs,
+        caches,
         probe_runner: &ProcessRunner,
     };
     specialize_tidy_with_services(project, host, tool, targets, &services)
@@ -455,17 +481,24 @@ fn specialize_tidy_with_services(
         Err(reason) => return all_skipped(targets, reason),
     };
     let path_dirs = path_dirs_from_host(host);
+    let local_tidy_failures = RequestTidyFailureCache::default();
+    let request_tidy_failures = services
+        .caches
+        .request_tidy_failures
+        .unwrap_or(&local_tidy_failures);
     let probe = HeaderProbeContext::new(
         &project.root,
         host,
         &path_dirs,
         &tool.command.env,
         tool.command.timeout,
-        services.probe_cache,
+        services.caches.probe_cache,
     )
+    .with_request_cache(services.caches.request_probes)
     .with_tidy_config(TidyProbeConfig {
         tool,
-        cache: services.tidy_configs,
+        cache: services.caches.tidy_configs,
+        request_failures: Some(request_tidy_failures),
     })
     .with_runner(services.probe_runner);
     let mut groups: Vec<TidyGroup> = Vec::new();
@@ -516,6 +549,7 @@ fn specialize_tidy_with_services(
                     entry: entry.clone(),
                     covered: Vec::new(),
                     header_filters: BTreeSet::new(),
+                    uncertified_targets: Vec::new(),
                 });
                 idx
             }
@@ -527,18 +561,24 @@ fn specialize_tidy_with_services(
         if let Some(filter) = resolved.header_filter {
             group.header_filters.insert(filter);
         }
+        if resolved.uncertified_probe && !group.uncertified_targets.contains(target) {
+            group.uncertified_targets.push(target.clone());
+        }
     }
 
+    let budget = probe.budget();
+    let config_ctx = TidyConfigLookup {
+        project_root: &project.root,
+        tool,
+        host,
+        path_dirs: &path_dirs,
+        tidy_configs: services.caches.tidy_configs,
+        request_failures: Some(request_tidy_failures),
+        budget: Some(&budget),
+    };
     let mut commands = Vec::with_capacity(groups.len());
     for group in groups {
-        let header_plan = match resolve_tidy_header_plan(
-            &project.root,
-            &group,
-            tool,
-            host,
-            &path_dirs,
-            services.tidy_configs,
-        ) {
+        let header_plan = match resolve_tidy_header_plan(&group, &config_ctx) {
             Ok(plan) => plan,
             Err(reason) => {
                 for covered_target in group.covered {
@@ -557,12 +597,13 @@ fn specialize_tidy_with_services(
                     continue;
                 }
             };
-        if let Some(cache) = services.aliases {
+        if let Some(cache) = services.caches.aliases {
             cache.record(
                 &project.root,
                 Path::new(&tu_arg),
                 &group.covered,
                 header_plan.filter_mode,
+                group.uncertified_targets,
             );
         }
         let mut args = vec![Arg::Literal("-p".into()), Arg::Literal(db_dir_arg)];
@@ -584,13 +625,20 @@ struct TidyHeaderPlan {
     filter_mode: TidyHeaderFilterMode,
 }
 
+/// Context for bounded, cached `clang-tidy --dump-config` resolution.
+pub(crate) struct TidyConfigLookup<'a> {
+    pub(crate) project_root: &'a Path,
+    pub(crate) tool: &'a Tool,
+    pub(crate) host: &'a Host,
+    pub(crate) path_dirs: &'a [PathBuf],
+    pub(crate) tidy_configs: Option<&'a TidyConfigCache>,
+    pub(crate) request_failures: Option<&'a RequestTidyFailureCache>,
+    pub(crate) budget: Option<&'a ProbeBudget<'a>>,
+}
+
 fn resolve_tidy_header_plan(
-    project_root: &Path,
     group: &TidyGroup,
-    tool: &Tool,
-    host: &Host,
-    path_dirs: &[PathBuf],
-    tidy_configs: Option<&TidyConfigCache>,
+    ctx: &TidyConfigLookup<'_>,
 ) -> Result<TidyHeaderPlan, String> {
     if group.header_filters.is_empty() {
         return Ok(TidyHeaderPlan {
@@ -598,14 +646,7 @@ fn resolve_tidy_header_plan(
             filter_mode: TidyHeaderFilterMode::Passthrough,
         });
     }
-    let effective = resolve_effective_tidy_config(
-        project_root,
-        &group.tu_path,
-        tool,
-        host,
-        path_dirs,
-        tidy_configs,
-    )?;
+    let effective = resolve_effective_tidy_config(&group.tu_path, ctx)?;
     match effective.header_filter {
         EffectiveHeaderFilter::All => Ok(TidyHeaderPlan {
             header_filter_arg: Some(".*".into()),
@@ -718,15 +759,11 @@ fn collect_clang_tidy_configs(project_root: &Path, tu_path: &Path) -> Vec<PathBu
 }
 
 pub(crate) fn resolve_effective_tidy_config(
-    project_root: &Path,
     tu_path: &Path,
-    tool: &Tool,
-    host: &Host,
-    path_dirs: &[PathBuf],
-    tidy_configs: Option<&TidyConfigCache>,
+    ctx: &TidyConfigLookup<'_>,
 ) -> Result<EffectiveTidyConfig, String> {
-    let config_files = collect_clang_tidy_configs(project_root, tu_path);
-    let tu_dir = tu_path.parent().unwrap_or(project_root);
+    let config_files = collect_clang_tidy_configs(ctx.project_root, tu_path);
+    let tu_dir = tu_path.parent().unwrap_or(ctx.project_root);
     let stamps: ConfigStamps = config_files
         .iter()
         .map(|p| {
@@ -737,29 +774,62 @@ pub(crate) fn resolve_effective_tidy_config(
         })
         .collect();
     let mut env_map: BTreeMap<String, String> = BTreeMap::new();
-    for (k, v) in &tool.command.env {
+    for (k, v) in &ctx.tool.command.env {
         env_map.insert(k.clone(), v.clone());
     }
-    for (k, v) in env::resolve(tu_dir, host).pairs() {
+    for (k, v) in env::resolve(tu_dir, ctx.host).pairs() {
         env_map.insert(k, v);
     }
     let effective_env: Vec<(String, String)> = env_map.into_iter().collect();
     let key = TidyConfigKey {
         tu_dir: canonical_key(tu_dir),
-        program: tool.command.program.clone(),
+        program: ctx.tool.command.program.clone(),
         stamps,
         effective_env: effective_env.clone(),
     };
-    let compute = || {
-        if let Some(real_program) = resolve_nonempty_tidy_program(&tool.command.program, path_dirs)
-        {
-            return query_clang_tidy_dump_config(&real_program, tu_path, tu_dir, effective_env);
-        }
-        read_project_tidy_config_fallback(project_root, tu_path)
+    if let Some(cached) = ctx.tidy_configs.and_then(|cache| cache.get(&key)) {
+        return Ok(cached);
+    }
+    if let Some(reason) = ctx.request_failures.and_then(|cache| cache.get(&key)) {
+        return Err(reason);
+    }
+    let result = if let Some(real_program) =
+        resolve_nonempty_tidy_program(&ctx.tool.command.program, ctx.path_dirs)
+    {
+        let timeout = match ctx.budget {
+            Some(b) => {
+                let remaining = b.remaining();
+                if remaining.is_zero() {
+                    let msg =
+                        "header discovery budget exhausted before clang-tidy --dump-config".into();
+                    if let Some(fail_cache) = ctx.request_failures {
+                        fail_cache.insert(key, String::clone(&msg));
+                    }
+                    return Err(msg);
+                }
+                remaining
+                    .min(b.per_probe_timeout())
+                    .min(DUMP_CONFIG_TIMEOUT)
+            }
+            None => DUMP_CONFIG_TIMEOUT,
+        };
+        query_clang_tidy_dump_config(&real_program, tu_path, tu_dir, effective_env, timeout)
+    } else {
+        read_project_tidy_config_fallback(ctx.project_root, tu_path)
     };
-    match tidy_configs {
-        Some(cache) => cache.get_or_resolve(key, compute),
-        None => compute(),
+    match result {
+        Ok(cfg) => {
+            if let Some(cache) = ctx.tidy_configs {
+                cache.insert(key, cfg.clone());
+            }
+            Ok(cfg)
+        }
+        Err(reason) => {
+            if let Some(fail_cache) = ctx.request_failures {
+                fail_cache.insert(key, reason.clone());
+            }
+            Err(reason)
+        }
     }
 }
 
@@ -779,6 +849,7 @@ fn query_clang_tidy_dump_config(
     tu_path: &Path,
     tu_dir: &Path,
     effective_env: Vec<(String, String)>,
+    timeout: Duration,
 ) -> Result<EffectiveTidyConfig, String> {
     let cwd = if tu_dir.is_dir() {
         tu_dir
@@ -793,14 +864,14 @@ fn query_clang_tidy_dump_config(
             Arg::Literal("--".into()),
         ],
         cwd,
-        DUMP_CONFIG_TIMEOUT,
+        timeout,
     )
     .with_env(effective_env);
     let output = ProcessRunner
         .run(&spec, &[])
         .map_err(|err| format!("clang-tidy --dump-config failed: {err}"))?;
-    if output.timed_out {
-        return Err("clang-tidy --dump-config timed out".into());
+    if output.timed_out || output.output_incomplete {
+        return Err("clang-tidy --dump-config timed out or returned incomplete output".into());
     }
     if output.exit_code != Some(0) {
         return Err(format!(
@@ -1235,6 +1306,7 @@ struct ClangGroup {
     tu_path: PathBuf,
     cmd: CommandSpec,
     covered: Vec<String>,
+    uncertified_targets: Vec<String>,
 }
 
 fn specialize_clang(
@@ -1242,8 +1314,7 @@ fn specialize_clang(
     host: &Host,
     tool: &Tool,
     targets: &[String],
-    aliases: Option<&TargetAliasCache>,
-    probe_cache: Option<&HeaderProbeCache>,
+    caches: CppCaches<'_>,
 ) -> Specialization {
     if targets.is_empty() {
         return Specialization::default();
@@ -1259,8 +1330,9 @@ fn specialize_clang(
         &path_dirs,
         &tool.command.env,
         tool.command.timeout,
-        probe_cache,
-    );
+        caches.probe_cache,
+    )
+    .with_request_cache(caches.request_probes);
     let mut groups: Vec<ClangGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -1277,6 +1349,9 @@ fn specialize_clang(
         if let Some(&idx) = index_by_tu.get(&tu_key) {
             if !groups[idx].covered.contains(target) {
                 groups[idx].covered.push(target.clone());
+            }
+            if resolved.uncertified_probe && !groups[idx].uncertified_targets.contains(target) {
+                groups[idx].uncertified_targets.push(target.clone());
             }
             continue;
         }
@@ -1318,18 +1393,24 @@ fn specialize_clang(
             tu_path: resolved.tu_path,
             cmd: cmd.with_env(tool.command.env.clone()),
             covered: vec![target.clone()],
+            uncertified_targets: if resolved.uncertified_probe {
+                vec![target.clone()]
+            } else {
+                Vec::new()
+            },
         });
     }
 
     let commands = groups
         .into_iter()
         .map(|group| {
-            if let Some(cache) = aliases {
+            if let Some(cache) = caches.aliases {
                 cache.record(
                     &project.root,
                     &group.tu_path,
                     &group.covered,
                     TidyHeaderFilterMode::Passthrough,
+                    group.uncertified_targets,
                 );
             }
             SpecializedTool {
@@ -1688,9 +1769,7 @@ mod tests {
                 "src/test.cpp".into(),
                 "src/other.cpp".into(),
             ],
-            None,
-            None,
-            None,
+            CppCaches::default(),
         );
 
         let covered: Vec<String> = spec
@@ -1731,9 +1810,7 @@ mod tests {
             &dir.host_with_bin(),
             &tidy,
             &["src/a.cpp".into(), "src/bad.cpp".into()],
-            None,
-            None,
-            None,
+            CppCaches::default(),
         );
 
         assert_eq!(spec.commands.len(), 1);
@@ -1749,14 +1826,25 @@ mod tests {
         use hookah_application::error::PortError;
         use hookah_application::ports::ProcessOutput;
 
-        struct FixedDepRunner(String);
+        struct FixedDepRunner(String, PathBuf);
         impl CheckRunner for FixedDepRunner {
-            fn run(&self, _: &CommandSpec, _: &[String]) -> Result<ProcessOutput, PortError> {
+            fn run(
+                &self,
+                spec: &CommandSpec,
+                targets: &[String],
+            ) -> Result<ProcessOutput, PortError> {
+                let args = spec.expand_args(targets);
+                if let Some(mf_idx) = args.iter().position(|a| a == "-MF")
+                    && let Some(mf_path) = args.get(mf_idx + 1)
+                {
+                    let _ = fs::write(mf_path, format!("probe: {}\n", self.1.display()));
+                }
                 Ok(ProcessOutput {
                     exit_code: Some(0),
                     stdout: String::new(),
                     stderr: self.0.clone(),
                     timed_out: false,
+                    output_incomplete: false,
                 })
             }
         }
@@ -1785,12 +1873,10 @@ mod tests {
                 Duration::from_secs(30),
             ),
         };
-        let runner = FixedDepRunner(format!(". {}\n", hdr.display()));
+        let runner = FixedDepRunner(format!(". {}\n", hdr.display()), hdr);
 
         let services = TidyServices {
-            aliases: None,
-            probe_cache: None,
-            tidy_configs: None,
+            caches: CppCaches::default(),
             probe_runner: &runner,
         };
         let spec = specialize_tidy_with_services(
@@ -1849,9 +1935,7 @@ mod tests {
                 "src/cpp_unit.cpp".into(),
                 "src/uncovered.cpp".into(),
             ],
-            None,
-            None,
-            None,
+            CppCaches::default(),
         );
 
         assert_eq!(spec.commands.len(), 2);

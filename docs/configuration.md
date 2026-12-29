@@ -442,11 +442,11 @@ names = ["Math.Add"]
 
 | Field | Accepted values | Meaning |
 | --- | --- | --- |
-| `build_dir` | Project-relative path | Directory containing the preconfigured build tree and `compile_commands.json` |
-| `configuration` | Non-empty name (no leading `-`, `/`, `\`, or NUL) | Generator configuration for multi-config CMake builds (such as `Debug` or `Release`) |
+| `build_dir` | Project-relative path | Directory containing the preconfigured build tree (`CMakeCache.txt` using `Unix Makefiles`, `Ninja`, or `Ninja Multi-Config`) and `compile_commands.json` |
+| `configuration` | Non-empty name (no leading `-`, `/`, `\`, or NUL) | Generator configuration for multi-config CMake builds (such as `Debug` or `Release` under `Ninja Multi-Config`) |
 | `lint` | `"clang-tidy"` | Enables `clang-tidy` single-TU linting |
 | `typecheck` | `"clang"` | Opts into `clang -fsyntax-only` syntax and type checking |
-| `tests` | `"ctest"` | Enables the ordered CMake rebuild barrier and CTest runner at stop |
+| `tests` | `"ctest"` | Enables the ordered CMake rebuild barrier and CTest runner at stop (requires a verified active build graph for `Unix Makefiles`, `Ninja`, or `Ninja Multi-Config`; unsupported or unverifiable generators such as Xcode report incomplete coverage instead of running unverified CTest binaries) |
 
 Each `[[cpp.test]]` entry maps changed files to a concrete CMake target and exact CTest names:
 

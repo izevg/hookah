@@ -20,6 +20,8 @@ pub struct ProcessOutput {
     pub stderr: String,
     /// The process ran out of time and its process group was killed.
     pub timed_out: bool,
+    /// Stdout or stderr pipe capture failed or hit the drain grace timeout before EOF.
+    pub output_incomplete: bool,
 }
 
 impl ProcessOutput {

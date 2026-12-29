@@ -597,6 +597,7 @@ fn polyscan_receives_only_supported_cpp_files_in_audit_changed_and_baseline() {
                 stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }
@@ -817,6 +818,7 @@ fn baseline_at_32_vs_33_tus_with_slop_and_source_header_session_dedup() {
                 stdout,
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }
@@ -1022,6 +1024,7 @@ fn missing_then_restored_database_marks_lint_uncovered_until_complete_baseline()
                 stdout: format!("{tu}:2:5: warning: use nullptr [modernize-use-nullptr]\n"),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }
@@ -1591,6 +1594,7 @@ fn colocated_cmake_and_node_root_preserves_node_polyscan_baseline() {
                 stdout: r#"{"summary":{"health_score":100},"findings":[]}"#.into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }
@@ -1698,6 +1702,7 @@ fn parent_with_source_and_generated_only_child_excludes_child_generated_in_all_m
                 stdout: r#"{"summary":{"health_score":100},"findings":[]}"#.into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }
@@ -1853,6 +1858,7 @@ fn colocated_node_and_cmake_stop_runs_both_ecosystems_in_both_filename_orders() 
                     stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
                     stderr: String::new(),
                     timed_out: false,
+                    output_incomplete: false,
                 });
             }
             self.clang_calls.borrow_mut().push(args);
@@ -1997,6 +2003,7 @@ fn polyscan_ownership_matches_fs_locator_for_standalone_child_and_build_fragment
                 stdout: r#"{"summary":{"health_score":100},"files":[]}"#.into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             })
         }
     }

@@ -45,31 +45,38 @@ impl CheckRunner for ProcessRunner {
         let (status, timed_out) = wait(&mut child, tree, spec.timeout)
             .map_err(|e| PortError::new(format!("waiting for `{}`: {e}", spec.program)))?;
 
+        let (stdout, out_incomplete) = collect(out);
+        let (stderr, err_incomplete) = collect(err);
+
         Ok(ProcessOutput {
             exit_code: if timed_out { None } else { status },
-            stdout: collect(out),
-            stderr: collect(err),
+            stdout,
+            stderr,
             timed_out,
+            output_incomplete: out_incomplete || err_incomplete,
         })
     }
 }
 
-/// Reads a pipe to the end on its own thread.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+/// Reads a pipe to the end on its own thread, tracking any read error.
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<(Vec<u8>, bool)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        let _ = tx.send(buf);
+        let read_failed = match pipe {
+            Some(mut p) => p.read_to_end(&mut buf).is_err(),
+            None => false,
+        };
+        let _ = tx.send((buf, read_failed));
     });
     rx
 }
 
-fn collect(rx: mpsc::Receiver<Vec<u8>>) -> String {
-    let bytes = rx.recv_timeout(DRAIN_GRACE).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
+fn collect(rx: mpsc::Receiver<(Vec<u8>, bool)>) -> (String, bool) {
+    match rx.recv_timeout(DRAIN_GRACE) {
+        Ok((bytes, read_failed)) => (String::from_utf8_lossy(&bytes).into_owned(), read_failed),
+        Err(_) => (String::new(), true),
+    }
 }
 
 /// Waits for the child; kills its process tree when `timeout` passes. Returns the exit code and

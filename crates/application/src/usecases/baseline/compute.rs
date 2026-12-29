@@ -55,6 +55,7 @@ impl<'a> ComputeBaseline<'a> {
     }
 
     fn compute(&self, root: &Path) -> Result<Baseline, String> {
+        self.ports.detector.begin_request();
         let file = probe(root);
         let manifests = self
             .ports
@@ -73,6 +74,7 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut log = RunLog::default();
         let mut ran = false;
+        let mut incomplete_discovery = false;
         let mut uncovered_kinds = BTreeSet::new();
         for missing in toolchain.missing() {
             if KINDS.contains(&missing.kind) {
@@ -91,6 +93,7 @@ impl<'a> ComputeBaseline<'a> {
                     .detector
                     .baseline_targets_with_coverage(&project, tool);
                 if plan.incomplete {
+                    incomplete_discovery = true;
                     uncovered_kinds.insert(kind);
                     continue;
                 }
@@ -104,6 +107,7 @@ impl<'a> ComputeBaseline<'a> {
                     for item in &spec.commands {
                         self.ports.detector.cleanup_tool(&project, &item.tool);
                     }
+                    incomplete_discovery = true;
                     uncovered_kinds.insert(kind);
                     continue;
                 }
@@ -119,6 +123,15 @@ impl<'a> ComputeBaseline<'a> {
             return Err(log.failures().join("; "));
         }
         if !ran {
+            if !uncovered_kinds.is_empty() {
+                let kinds: Vec<&str> = uncovered_kinds.iter().map(|k| k.name()).collect();
+                let detail = if incomplete_discovery {
+                    format!("baseline discovery was incomplete for {}", kinds.join(", "))
+                } else {
+                    format!("baseline coverage unavailable for {}", kinds.join(", "))
+                };
+                return Err(detail);
+            }
             return Err("the project has no static check tools".into());
         }
         log.dedup_cross_check_findings();
@@ -861,5 +874,57 @@ mod tests {
             base.uncovered_kinds().collect::<Vec<_>>(),
             vec![CheckKind::Lint]
         );
+    }
+
+    #[test]
+    fn incomplete_baseline_discovery_as_sole_tool_does_not_claim_no_static_tools() {
+        use crate::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct IncompleteSoleLint<'a>(&'a World);
+        impl ToolchainDetector for IncompleteSoleLint<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.0.detect(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets_with_coverage(&self, _: &Project, tool: &Tool) -> BaselineTargets {
+                BaselineTargets {
+                    targets: vec!["a.cpp".into()],
+                    incomplete: tool.kind == CheckKind::Lint,
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.0.parse(project, tool, out)
+            }
+        }
+
+        let mut w = World::new(
+            "/r/CMakeLists.txt",
+            vec![tool("clang-tidy", CheckKind::Lint)],
+        );
+        w.slop_config.mode = SlopMode::Off;
+        let det = IncompleteSoleLint(&w);
+        let mut ports = w.ports();
+        ports.detector = &det;
+
+        let err = ComputeBaseline::new(ports)
+            .run(Path::new("/r"), "s-r7n3")
+            .unwrap_err();
+        let BaselineState::Failed(saved_reason) = w.baseline_state("s-r7n3") else {
+            panic!("expected failed baseline state");
+        };
+
+        assert!(!saved_reason.contains("no static check tools"));
+        assert!(saved_reason.contains("incomplete"));
+        assert!(saved_reason.contains("lint"));
+        assert_eq!(err.message(), saved_reason);
     }
 }

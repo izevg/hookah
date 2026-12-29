@@ -151,6 +151,7 @@ impl<'a> CheckSession<'a> {
         request: &StopRequest,
         policy_for: &dyn Fn(&Path) -> CheckPolicy,
     ) -> CheckRun {
+        self.ports.detector.begin_request();
         let root_policy = policy_for(&request.root);
         let found = match self.collect_changed_files(&request.root) {
             Ok(found) => found,

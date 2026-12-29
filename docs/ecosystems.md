@@ -797,24 +797,32 @@ by name alone. Generated build directories are skipped during nested project dis
 **Single-TU checks and compilation database.** Semantic tools read an existing
 `compile_commands.json` (for example from `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
 Hookah expects a preconfigured build tree and never runs `cmake -S ... -B ...` to configure from
-scratch or install packages. During stop-phase test runs, Hookah invokes
-`cmake --build <build_dir> --target <target>` for mapped targets; CMake delegates that build to
-the tree's configured generator (such as Ninja or Make), which may also run CMake regeneration
-steps if build files changed. When `compile_commands.json` is missing or stale, semantic checks
-skip cleanly instead of guessing flags or synthesizing a fake command line. Single-TU tools
+scratch or install packages. During stop-phase test runs, Hookah reads `CMAKE_GENERATOR` from
+`CMakeCache.txt` and verifies an active build graph for the supported generators (`Unix Makefiles`,
+`Ninja`, and `Ninja Multi-Config`) before invoking `cmake --build <build_dir> --target <target>`
+for mapped targets. Unsupported or unverifiable generators (such as Xcode, or a build tree missing
+its active `CMakeFiles/Makefile2` or `build.ninja` manifest) report incomplete coverage instead of
+running unverified CTest binaries. When `compile_commands.json` is missing or stale, semantic
+checks skip cleanly instead of guessing flags or synthesizing a fake command line. Single-TU tools
 (`clang-tidy`, `clang`) never receive `.` as a session baseline target.
 
 **Ordered test barrier.** C/C++ tests run only at `stop` and only for explicit `[[cpp.test]]`
 mappings (see [configuration](configuration.md#the-cpp-table-and-test-mappings)). Hookah never
-guesses a build target from a file name. Before executing CTest, Hookah runs prerequisite steps in
-order:
+guesses a build target from a file name. The barrier supports `Unix Makefiles`, `Ninja`, and
+`Ninja Multi-Config` trees with an active verified build graph in `CMakeCache.txt`; any other
+generator or missing/mismatched active build graph reports incomplete coverage rather than running
+unverified CTest binaries. Before executing CTest, Hookah runs prerequisite steps in order:
 
-1. Build each distinct mapped CMake target (`cmake --build <build_dir> --target <target>`).
-2. Re-list registered tests with CTest after the build succeeds and verify the mapped names.
-3. Run only the verified exact test names through CTest.
+1. Verify `CMakeCache.txt` ownership, supported generator, and active target-to-artifact rules
+   (`CMakeFiles/Makefile2` + `build.make` for `Unix Makefiles`, or `build.ninja` /
+   `build-<config>.ninja` for Ninja generators).
+2. Build each distinct mapped CMake target (`cmake --build <build_dir> --target <target>`).
+3. Re-list registered tests with CTest after the build succeeds, re-verify the active build graph
+   and per-object/executable freshness, and confirm the mapped names.
+4. Run only the verified exact test names through CTest.
 
-If a build or inspection step fails, Hookah records a `test` error immediately and never runs a
-stale test executable.
+If a build, graph verification, freshness check, or inspection step fails, Hookah records a `test`
+error immediately and never runs a stale or unverified test executable.
 
 **File roles.** Explicit `test_sources` entries in `[[cpp.test]]` classify files as tests first.
 Otherwise Hookah classifies files under `tests/`, `test/`, or `__tests__/`, and files matching

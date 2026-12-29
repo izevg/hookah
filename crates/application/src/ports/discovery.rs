@@ -259,6 +259,11 @@ pub trait ToolchainDetector {
     fn cleanup_tool(&self, project: &Project, tool: &Tool) {
         let _ = (project, tool);
     }
+
+    /// Resets request-local failure caches at the start of a new logical check request
+    /// (`CheckEdit`, `CheckSession`, or `ComputeBaseline`) while keeping verified cross-request
+    /// caches intact. Default is a no-op.
+    fn begin_request(&self) {}
 }
 
 /// Reports what changed since the last commit, including untracked files.

@@ -123,6 +123,7 @@ mod tests {
                 stderr: "\u{1b}[31merr line\u{1b}[0m\r\nsecond".into(),
                 stdout: "out line".into(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         let from_stdout = compact_tool_error(
@@ -132,6 +133,7 @@ mod tests {
                 stderr: "   \n".into(),
                 stdout: "out line\r\nmore".into(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         let from_code = compact_tool_error(
@@ -141,6 +143,7 @@ mod tests {
                 stderr: String::new(),
                 stdout: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         let from_signal = compact_tool_error(
@@ -150,6 +153,7 @@ mod tests {
                 stderr: String::new(),
                 stdout: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
 

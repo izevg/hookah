@@ -114,6 +114,7 @@ mod tests {
             stdout: "a.py:3: error: bad type  [assignment]\n".into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         let findings = eco.parse(&p, tool, &out).unwrap();
         assert_eq!(findings.len(), 1);

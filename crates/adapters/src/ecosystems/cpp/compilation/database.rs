@@ -50,16 +50,23 @@ pub(crate) enum LookupResult<'a> {
     NotFound,
 }
 
-/// One database entry yielded during candidate discovery, preserving conflicting TUs.
+/// One database entry yielded during candidate discovery, preserving conflicting TUs and all
+/// lexical spellings registered for each canonical translation unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CandidateEntry<'a> {
-    Unique(&'a CompileEntry),
+    Unique {
+        entry: &'a CompileEntry,
+        spellings: &'a [PathBuf],
+    },
     Ambiguous(&'a [PathBuf]),
 }
 
 #[derive(Debug, Clone)]
 enum TuRecord {
-    Unique(CompileEntry),
+    Unique {
+        entry: CompileEntry,
+        spellings: Vec<PathBuf>,
+    },
     Ambiguous(Vec<PathBuf>),
 }
 
@@ -182,10 +189,23 @@ impl CompilationDatabase {
     /// Looks up `abs_file` in the compilation database.
     pub(crate) fn lookup(&self, abs_file: &Path) -> LookupResult<'_> {
         match self.records.get(&canonical_key(abs_file)) {
-            Some(TuRecord::Unique(entry)) => LookupResult::Unique(entry),
+            Some(TuRecord::Unique { entry, .. }) => LookupResult::Unique(entry),
             Some(TuRecord::Ambiguous(_)) => LookupResult::Ambiguous,
             None => LookupResult::NotFound,
         }
+    }
+
+    /// Looks up `abs_file` along with all lexical spellings recorded for that canonical TU.
+    pub(crate) fn lookup_with_spellings(&self, abs_file: &Path) -> Option<CandidateEntry<'_>> {
+        self.records
+            .get(&canonical_key(abs_file))
+            .map(|record| match record {
+                TuRecord::Unique { entry, spellings } => CandidateEntry::Unique {
+                    entry,
+                    spellings: spellings.as_slice(),
+                },
+                TuRecord::Ambiguous(paths) => CandidateEntry::Ambiguous(paths.as_slice()),
+            })
     }
 
     /// Returns all unique (non-ambiguous) entries in deterministic order.
@@ -193,7 +213,7 @@ impl CompilationDatabase {
         self.records
             .values()
             .filter_map(|record| match record {
-                TuRecord::Unique(entry) => Some(entry),
+                TuRecord::Unique { entry, .. } => Some(entry),
                 TuRecord::Ambiguous(_) => None,
             })
             .collect()
@@ -204,7 +224,10 @@ impl CompilationDatabase {
         self.records
             .values()
             .map(|record| match record {
-                TuRecord::Unique(entry) => CandidateEntry::Unique(entry),
+                TuRecord::Unique { entry, spellings } => CandidateEntry::Unique {
+                    entry,
+                    spellings: spellings.as_slice(),
+                },
                 TuRecord::Ambiguous(paths) => CandidateEntry::Ambiguous(paths.as_slice()),
             })
             .collect()
@@ -258,20 +281,26 @@ fn insert_entry(records: &mut BTreeMap<PathBuf, TuRecord>, entry: CompileEntry) 
     let key = canonical_key(&entry.file);
     match records.get_mut(&key) {
         None => {
-            records.insert(key, TuRecord::Unique(entry));
+            let spellings = vec![entry.file.clone()];
+            records.insert(key, TuRecord::Unique { entry, spellings });
         }
-        Some(TuRecord::Unique(existing)) if !same_effective_command(existing, &entry) => {
-            let mut paths = vec![existing.file.clone()];
+        Some(TuRecord::Unique {
+            entry: existing,
+            spellings,
+        }) if !same_effective_command(existing, &entry) => {
+            let mut paths = std::mem::take(spellings);
             push_unique_path(&mut paths, entry.file);
             if let Ok(canon) = dunce::canonicalize(&key) {
                 push_unique_path(&mut paths, canon);
             }
             records.insert(key, TuRecord::Ambiguous(paths));
         }
+        Some(TuRecord::Unique { spellings, .. }) => {
+            push_unique_path(spellings, entry.file);
+        }
         Some(TuRecord::Ambiguous(paths)) => {
             push_unique_path(paths, entry.file);
         }
-        Some(_) => {}
     }
 }
 
@@ -322,7 +351,9 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, P
         return Ok(None);
     }
     let directory_was_relative = !(Path::new(dir_raw).is_absolute() || has_windows_drive(dir_raw));
-    let directory = resolve_entry_file(db_dir, dir_raw);
+    let Some(directory) = resolve_entry_directory(db_dir, dir_raw) else {
+        return Ok(None);
+    };
     let file = resolve_entry_file(&directory, file_raw);
     let arguments = match item.arguments {
         Some(args) if !args.is_empty() => args,
@@ -340,6 +371,22 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<Option<CompileEntry>, P
         arguments,
         directory_was_relative,
     }))
+}
+
+fn resolve_entry_directory(db_dir: &Path, dir_raw: &str) -> Option<PathBuf> {
+    let joined = join_entry_path(db_dir, dir_raw);
+    if let Ok(canon) = dunce::canonicalize(&joined) {
+        return Some(canon);
+    }
+    // Never lexically collapse `..` when filesystem canonicalization fails, because a path ending
+    // in `<root>/link/..` would silently point to the wrong directory instead of failing closed.
+    if joined
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return None;
+    }
+    Some(normalize(&joined))
 }
 
 fn same_effective_command(a: &CompileEntry, b: &CompileEntry) -> bool {

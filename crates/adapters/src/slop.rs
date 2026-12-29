@@ -177,6 +177,7 @@ mod tests {
             stdout: stdout.into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         analyzer.external_health_score(&tool, &output)
     }

@@ -406,6 +406,7 @@ mod tests {
             stdout: rooted(stdout),
             stderr: rooted(stderr),
             timed_out: false,
+            output_incomplete: false,
         }
     }
 
@@ -703,6 +704,7 @@ mod tests {
             stdout: "no json here".into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         assert!(jest(Path::new(WS), &ok).unwrap().is_empty());
     }

@@ -165,19 +165,8 @@ fn verify_unix_makefiles_target(
     target: &str,
     expected_abs: Option<&Path>,
 ) -> Result<(), PortError> {
-    let target_dirs_path = abs_build.join("CMakeFiles").join("TargetDirectories.txt");
-    let target_dir = if target_dirs_path.is_file() {
-        find_target_dir_in_list(abs_build, &target_dirs_path, target)?
-    } else {
-        let makefile = abs_build.join("Makefile");
-        if !makefile.is_file() {
-            return Err(PortError::new(format!(
-                "active Unix Makefiles build at {} is missing TargetDirectories.txt and Makefile",
-                abs_build.display()
-            )));
-        }
-        verify_makefile_declares_target(abs_build, &makefile, target)?
-    };
+    let mf2 = parse_makefile2(abs_build)?;
+    let (_, target_dir) = resolve_makefile2_target_dir(abs_build, &mf2, target)?;
     if let Some(expected_exe) = expected_abs {
         let build_make = target_dir.join("build.make");
         if !build_make.is_file() {
@@ -201,63 +190,168 @@ fn verify_unix_makefiles_target(
     Ok(())
 }
 
-fn find_target_dir_in_list(
-    abs_build: &Path,
-    target_dirs_path: &Path,
-    target: &str,
-) -> Result<PathBuf, PortError> {
-    let text = fs::read_to_string(target_dirs_path)
-        .map_err(|err| PortError::new(format!("cannot read TargetDirectories.txt: {err}")))?;
-    let wanted_dir_name = format!("{target}.dir");
-    let matched_dir = text.lines().map(str::trim).find(|line| {
-        Path::new(line)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| {
-                if cfg!(windows) {
-                    name.eq_ignore_ascii_case(&wanted_dir_name)
-                } else {
-                    name == wanted_dir_name
-                }
-            })
-    });
-    let Some(target_dir_line) = matched_dir else {
-        return Err(PortError::new(format!(
-            "CMake target {target:?} is not a concrete project target in {}",
-            abs_build.display()
-        )));
-    };
-    Ok(resolve_build_artifact(abs_build, target_dir_line))
+struct Makefile2 {
+    deps: BTreeMap<String, Vec<String>>,
+    recipes: BTreeMap<String, Vec<String>>,
 }
 
-fn verify_makefile_declares_target(
-    abs_build: &Path,
-    makefile: &Path,
-    target: &str,
-) -> Result<PathBuf, PortError> {
-    let target_dir = abs_build.join("CMakeFiles").join(format!("{target}.dir"));
-    let exists = if target_dir.is_dir() {
-        true
-    } else {
-        let text = fs::read_to_string(makefile)
-            .map_err(|err| PortError::new(format!("cannot read Makefile: {err}")))?;
-        let rule_prefix = format!("{target}:");
-        let lines: Vec<&str> = text.lines().collect();
-        lines.iter().enumerate().any(|(idx, line)| {
-            line.starts_with(&rule_prefix)
-                && lines[idx + 1..]
-                    .iter()
-                    .take_while(|recipe| recipe.starts_with('\t'))
-                    .any(|recipe| recipe.contains("CMakeFiles/Makefile2"))
-        })
-    };
-    if !exists {
+fn parse_makefile2(abs_build: &Path) -> Result<Makefile2, PortError> {
+    let mf2_path = abs_build.join("CMakeFiles").join("Makefile2");
+    if !mf2_path.is_file() {
         return Err(PortError::new(format!(
-            "CMake target {target:?} is not a verifiable project target in {}",
+            "active Unix Makefiles build at {} is missing CMakeFiles/Makefile2; cannot verify target dispatch",
             abs_build.display()
         )));
     }
-    Ok(target_dir)
+    let text = fs::read_to_string(&mf2_path)
+        .map_err(|err| PortError::new(format!("cannot read {}: {err}", mf2_path.display())))?;
+    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut recipes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current_targets: Vec<String> = Vec::new();
+    for line in join_make_continuations(&text) {
+        if line.starts_with('\t') {
+            for rule_target in &current_targets {
+                recipes
+                    .entry(rule_target.clone())
+                    .or_default()
+                    .push(line.clone());
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_make_rule_header(&line) {
+            let lhs_words = split_make_words(lhs);
+            let rhs_words = split_make_words(rhs);
+            for rule_target in &lhs_words {
+                deps.entry(rule_target.clone())
+                    .or_default()
+                    .extend(rhs_words.iter().cloned());
+            }
+            current_targets = lhs_words;
+        } else {
+            current_targets.clear();
+        }
+    }
+    Ok(Makefile2 { deps, recipes })
+}
+
+fn resolve_makefile2_target_dir(
+    abs_build: &Path,
+    mf2: &Makefile2,
+    target: &str,
+) -> Result<(String, PathBuf), PortError> {
+    let target_norm = target.replace('\\', "/");
+    let rule_prereqs: Vec<String> = mf2
+        .deps
+        .iter()
+        .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &target_norm))
+        .flat_map(|(_, prereqs)| prereqs.iter().cloned())
+        .collect();
+    for prereq in rule_prereqs {
+        let norm_prereq = prereq.replace('\\', "/");
+        let Some(dir_token) = norm_prereq.strip_suffix("/rule") else {
+            continue;
+        };
+        if verify_makefile2_all_dispatch(abs_build, mf2, dir_token) {
+            let target_dir = resolve_build_artifact(abs_build, dir_token);
+            return Ok((dir_token.to_owned(), target_dir));
+        }
+    }
+    Err(PortError::new(format!(
+        "CMake target {target:?} has no verifiable active build.make dispatch in CMakeFiles/Makefile2 at {}",
+        abs_build.display()
+    )))
+}
+
+fn verify_makefile2_all_dispatch(abs_build: &Path, mf2: &Makefile2, dir_token: &str) -> bool {
+    let all_key = format!("{dir_token}/all");
+    let expected_build_make = format!("{dir_token}/build.make");
+    let expected_build_goal = format!("{dir_token}/build");
+    let has_recipe = mf2
+        .recipes
+        .iter()
+        .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &all_key))
+        .flat_map(|(_, lines)| lines.iter())
+        .any(|recipe| {
+            recipe_dispatches_build_make(recipe, &expected_build_make, &expected_build_goal)
+        });
+    if !has_recipe {
+        return false;
+    }
+    resolve_build_artifact(abs_build, &expected_build_make).is_file()
+}
+
+fn recipe_dispatches_build_make(
+    recipe: &str,
+    expected_build_make: &str,
+    expected_build_goal: &str,
+) -> bool {
+    let tokens = split_recipe_tokens(recipe);
+    let mut has_build_make = false;
+    let mut has_build_goal = false;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "-f"
+            && let Some(next) = tokens.get(idx + 1)
+        {
+            if same_target_token(&next.replace('\\', "/"), expected_build_make) {
+                has_build_make = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("-f")
+            && !rest.is_empty()
+            && same_target_token(&rest.replace('\\', "/"), expected_build_make)
+        {
+            has_build_make = true;
+        }
+        if same_target_token(&tok.replace('\\', "/"), expected_build_goal) {
+            has_build_goal = true;
+        }
+        idx += 1;
+    }
+    has_build_make && has_build_goal
+}
+
+fn split_recipe_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                if let Some(esc) = chars.next() {
+                    cur.push(esc);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                cur.push(esc);
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn verify_build_make_artifact(
@@ -1094,13 +1188,15 @@ pub(crate) fn verify_registrations(
             candidate_abs
         };
         if let Some(inputs) = matched_inputs.get(name) {
-            verify_executable_freshness(name, &verified_exe, inputs)?;
+            verify_post_build_freshness(abs_build, &mapping.target, name, &verified_exe, inputs)?;
         }
     }
     Ok(unique)
 }
 
-fn verify_executable_freshness(
+fn verify_post_build_freshness(
+    abs_build: &Path,
+    target: &str,
     name: &str,
     exe_path: &Path,
     matched_inputs: &[PathBuf],
@@ -1114,7 +1210,37 @@ fn verify_executable_freshness(
             exe_path.display()
         ))
     })?;
-    let exe_mtime = fs::metadata(&resolved_exe)
+    match read_active_generator(abs_build)? {
+        ActiveGenerator::UnixMakefiles => {
+            verify_unix_makefiles_freshness(abs_build, target, name, &resolved_exe, matched_inputs)
+        }
+        // Ninja and Ninja Multi-Config track subsecond timestamps natively and support runtime
+        // dependencies (such as `add_library(plugin MODULE)` + `add_dependencies(unit plugin)`)
+        // that rebuild without relinking the test harness executable.
+        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => Ok(()),
+    }
+}
+
+struct MakeObjectNode {
+    path: PathBuf,
+    deps: BTreeSet<PathBuf>,
+}
+
+struct MakeTargetGraph {
+    is_root: bool,
+    concrete_outputs: Vec<PathBuf>,
+    objects: Vec<MakeObjectNode>,
+    exe_link_deps: BTreeSet<PathBuf>,
+}
+
+fn verify_unix_makefiles_freshness(
+    abs_build: &Path,
+    target: &str,
+    name: &str,
+    resolved_exe: &Path,
+    matched_inputs: &[PathBuf],
+) -> Result<(), PortError> {
+    let exe_mtime = fs::metadata(resolved_exe)
         .and_then(|meta| meta.modified())
         .map_err(|err| {
             PortError::new(format!(
@@ -1122,11 +1248,86 @@ fn verify_executable_freshness(
                 resolved_exe.display()
             ))
         })?;
+    let mf2 = parse_makefile2(abs_build)?;
+    let (root_dir_token, _) = resolve_makefile2_target_dir(abs_build, &mf2, target)?;
+    let closure = collect_makefile2_closure(abs_build, &mf2, &root_dir_token);
+    let mut graphs = Vec::with_capacity(closure.len());
+    for dir_token in closure {
+        let is_root = dir_token == root_dir_token;
+        let graph = parse_make_target_graph(abs_build, &dir_token, is_root, resolved_exe)?;
+        graphs.push(graph);
+    }
+    let root_link_deps: BTreeSet<PathBuf> = graphs
+        .iter()
+        .find(|g| g.is_root)
+        .map(|g| g.exe_link_deps.clone())
+        .unwrap_or_default();
+
     for input in matched_inputs {
         let Ok(input_mtime) = fs::metadata(input).and_then(|meta| meta.modified()) else {
             continue;
         };
-        if input_mtime > exe_mtime {
+        let input_key = canonical_key(input);
+        let mut matched_any_object = false;
+        for graph in &graphs {
+            for obj in &graph.objects {
+                if !obj.deps.contains(&input_key) {
+                    continue;
+                }
+                matched_any_object = true;
+                let obj_mtime = fs::metadata(&obj.path)
+                    .and_then(|meta| meta.modified())
+                    .map_err(|_| {
+                        PortError::new(format!(
+                            "built object {} for ctest {name:?} predates changed input {}; object is missing after build",
+                            obj.path.display(),
+                            input.display()
+                        ))
+                    })?;
+                if input_mtime > obj_mtime {
+                    return Err(PortError::new(format!(
+                        "built object {} for ctest {name:?} predates changed input {}; rebuild did not refresh the object",
+                        obj.path.display(),
+                        input.display()
+                    )));
+                }
+                for artifact in &graph.concrete_outputs {
+                    let existing = resolve_existing_executable(artifact).ok_or_else(|| {
+                        PortError::new(format!(
+                            "built artifact {} for ctest {name:?} predates changed input {}; artifact is missing after build",
+                            artifact.display(),
+                            input.display()
+                        ))
+                    })?;
+                    let artifact_mtime = fs::metadata(&existing)
+                        .and_then(|meta| meta.modified())
+                        .map_err(|err| {
+                        PortError::new(format!(
+                            "cannot read timestamp of built artifact {} for ctest {name:?}: {err}",
+                            existing.display()
+                        ))
+                    })?;
+                    if obj_mtime > artifact_mtime {
+                        return Err(PortError::new(format!(
+                            "built artifact {} for ctest {name:?} predates changed input {}; rebuild did not refresh the artifact",
+                            existing.display(),
+                            input.display()
+                        )));
+                    }
+                    if !graph.is_root
+                        && root_link_deps.contains(&canonical_key(&existing))
+                        && artifact_mtime > exe_mtime
+                    {
+                        return Err(PortError::new(format!(
+                            "built executable {} for ctest {name:?} predates changed input {}; rebuild did not relink the binary",
+                            resolved_exe.display(),
+                            input.display()
+                        )));
+                    }
+                }
+            }
+        }
+        if !matched_any_object && input_mtime > exe_mtime {
             return Err(PortError::new(format!(
                 "built executable {} for ctest {name:?} predates changed input {}; rebuild did not refresh the binary",
                 resolved_exe.display(),
@@ -1135,6 +1336,289 @@ fn verify_executable_freshness(
         }
     }
     Ok(())
+}
+
+fn collect_makefile2_closure(
+    abs_build: &Path,
+    mf2: &Makefile2,
+    root_dir_token: &str,
+) -> Vec<String> {
+    const MAX_MAKE_TARGETS: usize = 64;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    let mut out = Vec::new();
+    visited.insert(root_dir_token.to_owned());
+    queue.push_back(root_dir_token.to_owned());
+    while let Some(dir_token) = queue.pop_front() {
+        out.push(dir_token.clone());
+        if out.len() >= MAX_MAKE_TARGETS {
+            break;
+        }
+        let all_key = format!("{dir_token}/all");
+        let prereqs: Vec<String> = mf2
+            .deps
+            .iter()
+            .filter(|(lhs, _)| same_target_token(&lhs.replace('\\', "/"), &all_key))
+            .flat_map(|(_, list)| list.iter().cloned())
+            .collect();
+        for prereq in prereqs {
+            let norm = prereq.replace('\\', "/");
+            let Some(dep_dir_token) = norm.strip_suffix("/all") else {
+                continue;
+            };
+            if !visited.contains(dep_dir_token)
+                && verify_makefile2_all_dispatch(abs_build, mf2, dep_dir_token)
+            {
+                visited.insert(dep_dir_token.to_owned());
+                queue.push_back(dep_dir_token.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_make_target_graph(
+    abs_build: &Path,
+    dir_token: &str,
+    is_root: bool,
+    resolved_exe: &Path,
+) -> Result<MakeTargetGraph, PortError> {
+    let target_dir = resolve_build_artifact(abs_build, dir_token);
+    let build_make = target_dir.join("build.make");
+    let make_text = fs::read_to_string(&build_make)
+        .map_err(|err| PortError::new(format!("cannot read {}: {err}", build_make.display())))?;
+    let build_marker = format!("{dir_token}/build");
+    let canon_build = canonical_key(abs_build);
+    let subdir_base = target_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(abs_build);
+
+    let mut phony_targets: Vec<String> = Vec::new();
+    let mut recipe_targets: Vec<String> = Vec::new();
+    let mut candidate_outputs: Vec<String> = Vec::new();
+    let mut rule_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current_rule_targets: Vec<String> = Vec::new();
+
+    for line in join_make_continuations(&make_text) {
+        if line.starts_with('\t') {
+            for rule_target in &current_rule_targets {
+                if !recipe_targets.contains(rule_target) {
+                    recipe_targets.push(rule_target.clone());
+                }
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(after_phony) = trimmed.strip_prefix(".PHONY")
+            && let Some(rhs) = after_phony.trim_start().strip_prefix(':')
+        {
+            phony_targets.extend(split_make_words(rhs));
+            current_rule_targets.clear();
+            continue;
+        }
+        if let Some((lhs, rhs)) = split_make_rule_header(&line) {
+            let lhs_words = split_make_words(lhs);
+            let rhs_words = split_make_words(rhs);
+            if lhs_words
+                .iter()
+                .any(|word| same_target_token(&word.replace('\\', "/"), &build_marker))
+            {
+                candidate_outputs.extend(rhs_words.iter().cloned());
+            }
+            for rule_target in &lhs_words {
+                rule_deps
+                    .entry(rule_target.clone())
+                    .or_default()
+                    .extend(rhs_words.iter().cloned());
+            }
+            current_rule_targets = lhs_words;
+        } else {
+            current_rule_targets.clear();
+        }
+    }
+
+    let concrete_outputs: Vec<PathBuf> = candidate_outputs
+        .into_iter()
+        .filter(|out| {
+            !make_token_matches_any(abs_build, &canon_build, out, &phony_targets)
+                && make_token_matches_any(abs_build, &canon_build, out, &recipe_targets)
+        })
+        .map(|out| resolve_build_artifact(abs_build, &out))
+        .collect();
+
+    let mut extra_obj_deps: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    for dep_file in [
+        target_dir.join("compiler_depend.make"),
+        target_dir.join("depend.make"),
+    ] {
+        if let Ok(text) = fs::read_to_string(&dep_file) {
+            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut extra_obj_deps);
+        }
+    }
+
+    let mut objects = Vec::new();
+    for (rule_target, prereqs) in &rule_deps {
+        if !is_object_target(rule_target) || !recipe_targets.contains(rule_target) {
+            continue;
+        }
+        let obj_path = resolve_build_artifact(abs_build, rule_target);
+        let obj_key = canonical_key(&obj_path);
+        let mut deps = BTreeSet::new();
+        for prereq in prereqs {
+            deps.insert(canonical_key(&resolve_make_dep_path(
+                abs_build,
+                subdir_base,
+                prereq,
+            )));
+        }
+        if let Some(from_depend_make) = extra_obj_deps.get(&obj_key) {
+            deps.extend(from_depend_make.iter().cloned());
+        }
+        let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
+        if let Ok(text) = fs::read_to_string(&dot_d) {
+            let mut per_obj = BTreeMap::new();
+            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj);
+            for dep_set in per_obj.into_values() {
+                deps.extend(dep_set);
+            }
+        }
+        objects.push(MakeObjectNode {
+            path: obj_path,
+            deps,
+        });
+    }
+
+    let mut exe_link_deps = BTreeSet::new();
+    if is_root {
+        for (rule_target, prereqs) in &rule_deps {
+            if artifact_matches_abs(abs_build, rule_target, resolved_exe) {
+                for prereq in prereqs {
+                    exe_link_deps.insert(canonical_key(&resolve_make_dep_path(
+                        abs_build,
+                        subdir_base,
+                        prereq,
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(MakeTargetGraph {
+        is_root,
+        concrete_outputs,
+        objects,
+        exe_link_deps,
+    })
+}
+
+fn is_object_target(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.ends_with(".o") || lower.ends_with(".obj")
+}
+
+fn resolve_make_dep_path(abs_build: &Path, subdir_base: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() || has_drive_prefix(raw) {
+        return normalize(path);
+    }
+    let from_build = normalize(&abs_build.join(path));
+    if from_build.exists() {
+        return from_build;
+    }
+    let from_subdir = normalize(&subdir_base.join(path));
+    if from_subdir.exists() {
+        return from_subdir;
+    }
+    from_build
+}
+
+fn collect_make_depfile_edges(
+    abs_build: &Path,
+    subdir_base: &Path,
+    text: &str,
+    out: &mut BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+) {
+    for line in join_make_continuations(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = split_make_rule_header(&line) else {
+            continue;
+        };
+        let lhs_words = split_make_dep_words(lhs);
+        let rhs_words = split_make_dep_words(rhs);
+        if rhs_words.is_empty() {
+            continue;
+        }
+        let rhs_keys: Vec<PathBuf> = rhs_words
+            .iter()
+            .map(|dep| canonical_key(&resolve_make_dep_path(abs_build, subdir_base, dep)))
+            .collect();
+        for target in lhs_words {
+            let target_path = resolve_make_dep_path(abs_build, subdir_base, &target);
+            out.entry(canonical_key(&target_path))
+                .or_default()
+                .extend(rhs_keys.iter().cloned());
+        }
+    }
+}
+
+/// Splits Make dependency-file tokens, unescaping `$$` -> `$`, `\ ` -> ` `, `\#` -> `#`, and
+/// doubled backslashes preceding whitespace or `#` per GNU Make / Clang `DependencyFile` rules.
+pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '$' && chars.get(i + 1) == Some(&'$') {
+            cur.push('$');
+            i += 2;
+            continue;
+        }
+        if ch == '\\' {
+            let start = i;
+            while i < chars.len() && chars[i] == '\\' {
+                i += 1;
+            }
+            let count = i - start;
+            if let Some(&next) = chars.get(i)
+                && (next.is_whitespace() || next == '#')
+            {
+                for _ in 0..(count / 2) {
+                    cur.push('\\');
+                }
+                if count % 2 == 1 {
+                    cur.push(next);
+                    i += 1;
+                }
+            } else {
+                for _ in 0..count {
+                    cur.push('\\');
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn resolve_existing_executable(exe_path: &Path) -> Option<PathBuf> {
@@ -1399,20 +1883,28 @@ mod tests {
     fn verify_configured_build_target_checks_makefile_and_ninja_and_rejects_helpers() {
         let proj = scratch_dir("gen-target");
         let make_build = proj.join("make_build");
-        fs::create_dir_all(&make_build).unwrap();
+        fs::create_dir_all(make_build.join("CMakeFiles/math_test.dir")).unwrap();
         fs::write(
             make_build.join("CMakeCache.txt"),
             "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n",
         )
         .unwrap();
         fs::write(
-            make_build.join("Makefile"),
+            make_build.join("CMakeFiles/Makefile2"),
             concat!(
-                "math_test: cmake_check_build_system\n",
-                "\t$(MAKE) -f CMakeFiles/Makefile2 math_test\n",
-                "a.o: a.cpp.o\n",
-                "cmake_check_build_system:\n",
-                "\t@true\n",
+                "CMakeFiles/math_test.dir/all:\n",
+                "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/depend\n",
+                "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/build\n",
+                "math_test: CMakeFiles/math_test.dir/rule\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            make_build.join("CMakeFiles/math_test.dir/build.make"),
+            concat!(
+                "math_test: CMakeFiles/math_test.dir/a.cpp.o\n",
+                "\t$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/math_test.dir/link.txt\n",
+                "CMakeFiles/math_test.dir/build: math_test\n",
             ),
         )
         .unwrap();
@@ -1593,8 +2085,17 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            make_build.join("CMakeFiles/TargetDirectories.txt"),
-            format!("{}\n{}\n", unit_dir.display(), noop_dir.display()),
+            make_build.join("CMakeFiles/Makefile2"),
+            concat!(
+                "CMakeFiles/unit.dir/all:\n",
+                "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/depend\n",
+                "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/build\n",
+                "unit: CMakeFiles/unit.dir/rule\n",
+                "CMakeFiles/noop.dir/all:\n",
+                "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/depend\n",
+                "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/build\n",
+                "noop: CMakeFiles/noop.dir/rule\n",
+            ),
         )
         .unwrap();
         fs::write(

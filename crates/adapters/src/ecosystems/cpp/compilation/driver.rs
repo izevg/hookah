@@ -263,24 +263,35 @@ pub(crate) fn sanitize_syntax_args(
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, mut kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let base = sanitize_base_args(directory, arguments, abs_tu)?;
+    if has_language_flag(&base.kept_after) {
+        return None;
+    }
+    let mut kept = Vec::with_capacity(base.kept_before.len() + base.kept_after.len() + 5);
+    kept.extend(base.kept_before);
+    kept.extend(base.kept_after);
     kept.push("-fsyntax-only".into());
     kept.push("-fno-color-diagnostics".into());
     kept.push("-fno-caret-diagnostics".into());
     kept.push("--".into());
-    kept.push(raw_input);
-    Some((program, kept))
+    kept.push(base.raw_input);
+    Some((base.program, kept))
 }
 
 /// Filters `arguments` (plus optional effective `.clang-tidy` `extra_args_before` and
 /// `extra_args`) through the positive semantic allowlist for include-trace discovery
-/// (`clang -E -H`), preserving the exact validated `raw_input` spelling and `--` option
-/// terminator so quoted-include search matches syntax checking and `clang-tidy` verbatim.
+/// (`clang -E -H`), preserving the exact validated `raw_input` spelling and option order around
+/// the operand so quoted-include search and positional language flags (`-x`) match syntax
+/// checking and `clang-tidy` verbatim.
+///
+/// Rejects `-imacros` (macro-only inputs must not certify normal header syntax/lint coverage) and
+/// rejects order-sensitive trailing `-x` flags when the input starts with `-` (where `--` cannot
+/// be omitted).
 ///
 /// Returns `(program, args, uses_forced_include)`. When `uses_forced_include` is `false`, `-o`
 /// redirects preprocessed output to the platform null device so only `-H` stderr lines are
-/// produced; when `-include` or `-imacros` is present, stdout is kept so linemarkers capture
-/// command-line forced includes too.
+/// produced; when `-include` is present, stdout is kept so linemarkers capture command-line
+/// forced includes too.
 pub(crate) fn sanitize_dep_args_with_extra(
     directory: &Path,
     arguments: &[String],
@@ -288,14 +299,32 @@ pub(crate) fn sanitize_dep_args_with_extra(
     extra_before: &[String],
     extra_after: &[String],
 ) -> Option<(String, Vec<String>, bool)> {
-    let (program, base_kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let base = sanitize_base_args(directory, arguments, abs_tu)?;
     let before_kept = sanitize_extra_args(extra_before)?;
     let after_kept = sanitize_extra_args(extra_after)?;
-    let mut kept = Vec::with_capacity(before_kept.len() + base_kept.len() + after_kept.len() + 8);
+    let mut trailing = Vec::with_capacity(base.kept_after.len() + after_kept.len());
+    trailing.extend(base.kept_after);
+    trailing.extend(after_kept);
+    if has_imacros_flag(&before_kept)
+        || has_imacros_flag(&base.kept_before)
+        || has_imacros_flag(&trailing)
+    {
+        return None;
+    }
+    let uses_forced_include = has_forced_include_flag(&before_kept)
+        || has_forced_include_flag(&base.kept_before)
+        || has_forced_include_flag(&trailing);
+    let trailing_has_lang = has_language_flag(&trailing);
+    if trailing_has_lang && base.raw_input.starts_with('-') {
+        return None;
+    }
+    let mut kept =
+        Vec::with_capacity(before_kept.len() + base.kept_before.len() + trailing.len() + 8);
     kept.extend(before_kept);
-    kept.extend(base_kept);
-    kept.extend(after_kept);
-    let uses_forced_include = has_forced_include_flag(&kept);
+    kept.extend(base.kept_before);
+    if !trailing_has_lang {
+        kept.extend(trailing.iter().cloned());
+    }
     kept.push("-E".into());
     kept.push("-H".into());
     kept.push("-fno-color-diagnostics".into());
@@ -304,9 +333,14 @@ pub(crate) fn sanitize_dep_args_with_extra(
         kept.push("-o".into());
         kept.push(null_device().into());
     }
-    kept.push("--".into());
-    kept.push(raw_input);
-    Some((program, kept, uses_forced_include))
+    if trailing_has_lang {
+        kept.push(base.raw_input);
+        kept.extend(trailing);
+    } else {
+        kept.push("--".into());
+        kept.push(base.raw_input);
+    }
+    Some((base.program, kept, uses_forced_include))
 }
 
 /// Convenience wrapper for [`sanitize_dep_args_with_extra`] with no extra `clang-tidy` arguments.
@@ -338,27 +372,42 @@ fn sanitize_extra_args(extra: &[String]) -> Option<Vec<String>> {
     if filter.input.is_some() {
         return None;
     }
-    Some(filter.kept)
+    Some(filter.kept_before)
 }
 
 fn has_forced_include_flag(args: &[String]) -> bool {
     args.iter().any(|arg| {
-        arg == "-include"
-            || arg == "-imacros"
-            || (arg.starts_with("-include") && arg.len() > "-include".len())
-            || (arg.starts_with("-imacros") && arg.len() > "-imacros".len())
+        arg == "-include" || (arg.starts_with("-include") && arg.len() > "-include".len())
     })
+}
+
+fn has_imacros_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-imacros" || (arg.starts_with("-imacros") && arg.len() > "-imacros".len())
+    })
+}
+
+fn has_language_flag(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "-x" || (arg.starts_with("-x") && arg.len() > "-x".len()))
 }
 
 fn null_device() -> &'static str {
     if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
+struct SanitizedBaseArgs {
+    program: String,
+    kept_before: Vec<String>,
+    kept_after: Vec<String>,
+    raw_input: String,
+}
+
 fn sanitize_base_args(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
-) -> Option<(String, Vec<String>, String)> {
+) -> Option<SanitizedBaseArgs> {
     let (program, rest) = arguments.split_first()?;
     if !is_clang_driver(program) || has_unsafe_flags(arguments) {
         return None;
@@ -373,16 +422,30 @@ fn sanitize_base_args(
     if canonical_key(&joined_input) != canonical_key(abs_tu) {
         return None;
     }
-    Some((program.clone(), filter.kept, raw_input))
+    Some(SanitizedBaseArgs {
+        program: program.clone(),
+        kept_before: filter.kept_before,
+        kept_after: filter.kept_after,
+        raw_input,
+    })
 }
 
 #[derive(Default)]
 struct ArgFilter {
-    kept: Vec<String>,
+    kept_before: Vec<String>,
+    kept_after: Vec<String>,
     input: Option<String>,
 }
 
 impl ArgFilter {
+    fn push_flag(&mut self, value: String) {
+        if self.input.is_some() {
+            self.kept_after.push(value);
+        } else {
+            self.kept_before.push(value);
+        }
+    }
+
     fn consume(&mut self, rest: &[String], idx: usize) -> Option<usize> {
         let arg = &rest[idx];
         if arg == "--" {
@@ -398,7 +461,7 @@ impl ArgFilter {
             return self.consume_two_token(arg, rest.get(idx + 1)?, idx);
         }
         if is_allowed_single_flag(arg) {
-            self.kept.push(arg.clone());
+            self.push_flag(arg.clone());
             return Some(idx + 1);
         }
         self.consume_positional(arg, idx)
@@ -416,8 +479,8 @@ impl ArgFilter {
         if flag == "-x" && !is_allowed_language(value) {
             return None;
         }
-        self.kept.push(flag.to_owned());
-        self.kept.push(value.to_owned());
+        self.push_flag(flag.to_owned());
+        self.push_flag(value.to_owned());
         Some(idx + 2)
     }
 

@@ -110,9 +110,35 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
             });
         }
     }
+    if !run_ctx.uncertified_targets.is_empty() {
+        let missing_error: Vec<String> = run_ctx
+            .uncertified_targets
+            .iter()
+            .filter(|target| !target_has_error_finding(&project.root, target, &extracted.findings))
+            .cloned()
+            .collect();
+        if !missing_error.is_empty() {
+            return Ok(ParseOutcome {
+                findings: extracted.findings,
+                incomplete: Some(format!(
+                    "header discovery probe exited non-zero for {}; coverage cannot be certified",
+                    missing_error.join(", ")
+                )),
+            });
+        }
+    }
     Ok(ParseOutcome {
         findings: extracted.findings,
         incomplete: None,
+    })
+}
+
+fn target_has_error_finding(project_root: &Path, target: &str, findings: &[Finding]) -> bool {
+    let target_key = canonical_key(&project_root.join(target));
+    findings.iter().any(|f| {
+        f.severity == Severity::Error
+            && (f.location.path == Path::new(target)
+                || canonical_key(&project_root.join(&f.location.path)) == target_key)
     })
 }
 
@@ -473,6 +499,7 @@ mod tests {
             ),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
@@ -504,6 +531,7 @@ mod tests {
             )
             .into(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap();
@@ -537,6 +565,7 @@ mod tests {
             stdout: String::new(),
             stderr: "../src/foo.cpp:8:3: error: undeclared identifier 'x'\n".into(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap();
@@ -554,6 +583,7 @@ mod tests {
             stdout: String::new(),
             stderr: "clang: error: unknown argument: '-bad'\n".into(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let err = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap_err();
@@ -608,6 +638,7 @@ mod tests {
             .into(),
             stdout: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
@@ -652,6 +683,7 @@ mod tests {
             )),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
@@ -670,6 +702,7 @@ mod tests {
             stdout: String::new(),
             stderr: rooted("Skipping /ws/proj/a.cpp. Compile command not found.\n"),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let err = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap_err();
@@ -690,6 +723,7 @@ mod tests {
             )),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let parsed =
@@ -706,6 +740,7 @@ mod tests {
             stdout: rooted("/ws/proj/a.cpp:1:10: warning: use nullptr [modernize-use-nullptr]\n"),
             stderr: rooted("Skipping /ws/proj/b.cpp. Compile command not found.\n"),
             timed_out: false,
+            output_incomplete: false,
         };
         let mixed = parse_clang_diagnostics_with_coverage(&proj, &tidy, &mixed_out, None).unwrap();
         assert_eq!(mixed.findings.len(), 1);
@@ -737,6 +772,7 @@ mod tests {
             &tu,
             &["a.hpp".into()],
             TidyHeaderFilterMode::OnlyCoveredAndTu,
+            Vec::new(),
         );
 
         // 1. Genuine compiler error in other.hpp MUST survive OnlyCoveredAndTu.
@@ -748,6 +784,7 @@ mod tests {
             )),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         let res_err =
             parse_clang_diagnostics_with_coverage(&proj, &tidy, &compiler_err, Some(&aliases))
@@ -767,6 +804,7 @@ mod tests {
             ),
             stderr: "1 warning generated.\n1 warning treated as error\n".into(),
             timed_out: false,
+            output_incomplete: false,
         };
         let res_promoted =
             parse_clang_diagnostics_with_coverage(&proj, &tidy, &promoted_only, Some(&aliases))
@@ -781,6 +819,7 @@ mod tests {
             stdout: rooted("/ws/proj/a.hpp:1:19: warning: use nullptr [modernize-use-nullptr]\n"),
             stderr: "LLVM ERROR: fatal failure\n".into(),
             timed_out: false,
+            output_incomplete: false,
         };
         let res_unexplained = parse_clang_diagnostics_with_coverage(
             &proj,

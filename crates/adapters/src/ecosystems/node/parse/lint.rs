@@ -264,6 +264,7 @@ mod tests {
             stdout: rooted(stdout),
             stderr: rooted(stderr),
             timed_out: false,
+            output_incomplete: false,
         }
     }
 

@@ -2279,18 +2279,27 @@ names = ["One"]
         set_mtime(&sub_src, t_src);
 
         let sub_stale = run_strict_test_session(&sub_tree, vec![sub_src.clone()], true);
+        let is_stale_or_rebuilt_failure =
+            |run: &hookah_application::usecases::request::CheckRun| {
+                let caught_stale = run.checks.iter().any(|c| {
+                    c.status == hookah_domain::verdict::CheckStatus::Error
+                        && c.reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("predates changed input"))
+                });
+                let caught_rebuilt_test = matches!(
+                    run.outcome.verdict,
+                    Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+                );
+                caught_stale || caught_rebuilt_test
+            };
         assert!(
             matches!(sub_stale.outcome.verdict, Verdict::Fail(_)),
-            "R6-B3 (subdir): same-second Make skip must fail closed rather than pass stale binary: {sub_stale:?}"
+            "R6-B3/R7-M2 (subdir): same-second Make run must never pass stale binary: {sub_stale:?}"
         );
         assert!(
-            sub_stale.checks.iter().any(|c| {
-                c.status == hookah_domain::verdict::CheckStatus::Error
-                    && c.reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("predates changed input"))
-            }),
-            "R6-B3 (subdir): expected stale-executable freshness rejection, got: {:?}",
+            is_stale_or_rebuilt_failure(&sub_stale),
+            "R6-B3/R7-M2 (subdir): expected stale rejection or real ctest/One failure, got: {:?}",
             sub_stale.checks
         );
         // Control: advancing only source timestamp to a later second rebuilds and fails ctest/One.
@@ -2338,16 +2347,11 @@ names = ["One"]
         let dot_stale = run_strict_test_session(&dot_tree, vec![dot_src.clone()], true);
         assert!(
             matches!(dot_stale.outcome.verdict, Verdict::Fail(_)),
-            "R6-B3 (dotbin): same-second Make skip must fail closed rather than pass stale binary: {dot_stale:?}"
+            "R6-B3/R7-M2 (dotbin): same-second Make run must never pass stale binary: {dot_stale:?}"
         );
         assert!(
-            dot_stale.checks.iter().any(|c| {
-                c.status == hookah_domain::verdict::CheckStatus::Error
-                    && c.reason
-                        .as_deref()
-                        .is_some_and(|r| r.contains("predates changed input"))
-            }),
-            "R6-B3 (dotbin): expected stale-executable freshness rejection, got: {:?}",
+            is_stale_or_rebuilt_failure(&dot_stale),
+            "R6-B3/R7-M2 (dotbin): expected stale rejection or real ctest/One failure, got: {:?}",
             dot_stale.checks
         );
         set_mtime(&dot_src, t_later);
@@ -2415,5 +2419,439 @@ names = ["One"]
                 matching.checks
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_makefiles_rejects_stale_root_build_make_when_target_moved_and_list_removed() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        let tree = Tree::new("r7-b1-makefile2-dispatch");
+        tree.write("old.cpp", "int main() { return 0; }\n");
+        let a_src = tree.write("a.cpp", "int main() { return 1; }\n");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r7_b1 CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit old.cpp)\n",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+        assert!(
+            tree.0
+                .join("build/CMakeFiles/unit.dir/build.make")
+                .is_file(),
+            "expected stale root build.make before moving target"
+        );
+
+        // Move `unit` to `new/CMakeLists.txt` with OUTPUT_NAME replacement, reconfigure in place,
+        // and register `One` at the stale absolute `build/unit`.
+        tree.write(
+            "new/CMakeLists.txt",
+            concat!(
+                "add_executable(unit ../a.cpp)\n",
+                "set_target_properties(unit PROPERTIES OUTPUT_NAME replacement)\n",
+            ),
+        );
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r7_b1 CXX)\n",
+                "enable_testing()\n",
+                "add_subdirectory(new)\n",
+                "add_test(NAME One COMMAND \"${CMAKE_BINARY_DIR}/unit\")\n",
+            ),
+        );
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+        // Remove TargetDirectories.txt while leaving obsolete root CMakeFiles/unit.dir/build.make.
+        let target_list = tree.0.join("build/CMakeFiles/TargetDirectories.txt");
+        if target_list.is_file() {
+            fs::remove_file(&target_list).unwrap();
+        }
+        assert!(
+            tree.0
+                .join("build/CMakeFiles/unit.dir/build.make")
+                .is_file()
+        );
+
+        for (label, exe_line) in [
+            ("explicit-exe", "executable = \"build/unit\"\n"),
+            ("omitted-exe", ""),
+        ] {
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                ),
+            );
+            let run = run_strict_test_session(&tree, vec![a_src.clone()], true);
+            assert!(
+                matches!(run.outcome.verdict, Verdict::Fail(_)),
+                "R7-B1 ({label}): stale root build.make must never certify moved target: {run:?}"
+            );
+            assert!(
+                run.checks.iter().any(|c| {
+                    c.status == hookah_domain::verdict::CheckStatus::Error
+                        && c.reason
+                            .as_deref()
+                            .is_some_and(|r| r.contains("instead of mapped executable"))
+                }),
+                "R7-B1 ({label}): expected active Makefile2 mismatch error, got: {:?}",
+                run.checks
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_makefiles_rejects_relink_hiding_stale_object_in_same_second() {
+        if !has_real_cmake_toolchain() {
+            return;
+        }
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let set_mtime = |path: &Path, time: SystemTime| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let backdate_dir_files = |dir: &Path, time: SystemTime| {
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(cur) = stack.pop() {
+                if let Ok(entries) = fs::read_dir(&cur) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else if path.is_file()
+                            && let Ok(file) = fs::OpenOptions::new().write(true).open(&path)
+                        {
+                            let _ = file.set_modified(time);
+                        }
+                    }
+                }
+            }
+        };
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base_sec = UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(3));
+        let t_earlier = base_sec - Duration::from_secs(1);
+        let t_a_obj = base_sec + Duration::from_millis(100);
+        let t_bin = base_sec + Duration::from_millis(300);
+        let t_a_src = base_sec + Duration::from_millis(800);
+        let t_b_src = base_sec + Duration::from_millis(1_010);
+
+        for (label, exe_line) in [
+            ("explicit-exe", "executable = \"build/unit\"\n"),
+            ("omitted-exe", ""),
+        ] {
+            let tree = Tree::new(&format!("r7-b2-relink-stale-obj-{label}"));
+            tree.write(
+                "CMakeLists.txt",
+                concat!(
+                    "cmake_minimum_required(VERSION 3.16)\n",
+                    "project(r7_b2 CXX)\n",
+                    "enable_testing()\n",
+                    "add_executable(unit a.cpp b.cpp)\n",
+                    "add_test(NAME One COMMAND unit)\n",
+                ),
+            );
+            let a_src = tree.write("a.cpp", "int a_val() { return 0; }\n");
+            let b_src = tree.write("b.cpp", "int a_val(); int main() { return a_val(); }\n");
+            tree.write(
+                ".hookah.toml",
+                &format!(
+                    "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\", \"b.cpp\"]\ntarget = \"unit\"\n{exe_line}names = [\"One\"]\n"
+                ),
+            );
+            run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
+            run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+            // Change a.cpp to return 1 inside the same second as a.cpp.o, and edit b.cpp in the
+            // next second so Make rebuilds b.cpp.o and relinks `unit` while leaving a.cpp.o stale.
+            fs::write(&a_src, "int a_val() { return 1; }\n").unwrap();
+            fs::write(
+                &b_src,
+                "int a_val();\n// trigger relink\nint main() { return a_val(); }\n",
+            )
+            .unwrap();
+            backdate_dir_files(&tree.0, t_earlier);
+            let a_obj = tree.0.join("build/CMakeFiles/unit.dir/a.cpp.o");
+            let bin = tree.0.join("build/unit");
+            set_mtime(&a_obj, t_a_obj);
+            set_mtime(&bin, t_bin);
+            set_mtime(&a_src, t_a_src);
+            set_mtime(&b_src, t_b_src);
+
+            let run = run_strict_test_session(&tree, vec![a_src.clone(), b_src.clone()], true);
+            assert!(
+                matches!(run.outcome.verdict, Verdict::Fail(_)),
+                "R7-B2 ({label}): relink hiding stale a.cpp.o must never pass: {run:?}"
+            );
+            let caught_stale = run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("predates changed input"))
+            });
+            let caught_rebuilt_test = matches!(
+                run.outcome.verdict,
+                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            );
+            assert!(
+                caught_stale || caught_rebuilt_test,
+                "R7-B2 ({label}): expected stale object rejection or real ctest/One failure, got: {:?}",
+                run.checks
+            );
+
+            // Control: advancing a.cpp to a later second (strictly after a.cpp.o, with unit
+            // strictly earlier than the current second so whole-second Make also relinks unit)
+            // rebuilds a.cpp.o, relinks unit, and exposes ctest/One.
+            set_mtime(&bin, base_sec + Duration::from_secs(1));
+            set_mtime(&a_src, base_sec + Duration::from_secs(2));
+            let rebuilt = run_strict_test_session(&tree, vec![a_src, b_src], true);
+            assert!(
+                matches!(
+                    rebuilt.outcome.verdict,
+                    Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+                ),
+                "R7-B2 ({label} control): later-second a.cpp must rebuild and expose ctest/One: {rebuilt:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deterministic_makefiles_stale_object_always_fails_freshness_even_after_relink() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let set_mtime = |path: &Path, time: SystemTime| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let tree = Tree::new("r7-m2-deterministic-stale-obj");
+        let a_src = tree.write("a.cpp", "int a_val() { return 1; }\n");
+        let b_src = tree.write("b.cpp", "int a_val(); int main() { return a_val(); }\n");
+        let _ = tree.bin("ctest");
+        let _ = tree.bin("cmake");
+        tree.write(
+            "build/CMakeCache.txt",
+            &format!(
+                "CMAKE_HOME_DIRECTORY:INTERNAL={}\nCMAKE_GENERATOR:INTERNAL=Unix Makefiles\n",
+                tree.0.display()
+            ),
+        );
+        tree.write(
+            "build/CMakeFiles/Makefile2",
+            concat!(
+                "CMakeFiles/unit.dir/all:\n",
+                "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/depend\n",
+                "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/build\n",
+                "unit: CMakeFiles/unit.dir/rule\n",
+            ),
+        );
+        tree.write(
+            "build/CMakeFiles/unit.dir/build.make",
+            &format!(
+                concat!(
+                    "CMakeFiles/unit.dir/a.cpp.o: {a}\n",
+                    "\t@true\n",
+                    "CMakeFiles/unit.dir/b.cpp.o: {b}\n",
+                    "\t@true\n",
+                    "unit: CMakeFiles/unit.dir/a.cpp.o CMakeFiles/unit.dir/b.cpp.o\n",
+                    "\t@true\n",
+                    "CMakeFiles/unit.dir/build: unit\n",
+                ),
+                a = a_src.display(),
+                b = b_src.display(),
+            ),
+        );
+        let a_obj = tree.write("build/CMakeFiles/unit.dir/a.cpp.o", "stale-obj");
+        let b_obj = tree.write("build/CMakeFiles/unit.dir/b.cpp.o", "fresh-obj");
+        let exe = tree.write("build/unit", "relinked-exe");
+        tree.write(
+            ".hookah.toml",
+            "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"a.cpp\", \"b.cpp\"]\ntarget = \"unit\"\nexecutable = \"build/unit\"\nnames = [\"One\"]\n",
+        );
+
+        let base = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_mtime(&a_obj, base + Duration::from_millis(100));
+        set_mtime(&a_src, base + Duration::from_millis(800));
+        set_mtime(&b_src, base + Duration::from_millis(1_010));
+        set_mtime(&b_obj, base + Duration::from_millis(1_500));
+        set_mtime(&exe, base + Duration::from_millis(1_900));
+
+        use super::super::{NoopPorts, StaticChanges};
+        use hookah_adapters::config::env::Host;
+        use hookah_adapters::ecosystems::cache::CacheConfig;
+        use hookah_application::ports::{CheckRunner, Ports};
+        use hookah_application::usecases::check_session::CheckSession;
+        use hookah_application::usecases::request::StopRequest;
+        use hookah_domain::light::CheckPolicy;
+
+        struct StaleBuildRunner(String);
+        impl CheckRunner for StaleBuildRunner {
+            fn run(
+                &self,
+                spec: &hookah_domain::toolchain::CommandSpec,
+                targets: &[String],
+            ) -> Result<ProcessOutput, hookah_application::error::PortError> {
+                let args = spec.expand_args(targets);
+                if args.iter().any(|a| a == "--show-only=json-v1") {
+                    return Ok(ProcessOutput {
+                        exit_code: Some(0),
+                        stdout: self.0.clone(),
+                        stderr: String::new(),
+                        timed_out: false,
+                        output_incomplete: false,
+                    });
+                }
+                Ok(ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    output_incomplete: false,
+                })
+            }
+        }
+
+        let runner = StaleBuildRunner(
+            serde_json::json!({
+                "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
+            })
+            .to_string(),
+        );
+
+        let bin_dir = tree.0.join("bin").to_string_lossy().into_owned();
+        let detector = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| Some("1".into())),
+            Host {
+                var: Box::new(move |k| (k == "PATH").then(|| bin_dir.clone())),
+                windows: false,
+            },
+        );
+        let locator = FsLocator::with_home(None);
+        let changes = StaticChanges {
+            files: vec![a_src, b_src],
+        };
+        let noop = NoopPorts;
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &runner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &noop,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &noop,
+        };
+        let mut strict = CheckPolicy::strict();
+        strict.required_checks = vec![hookah_domain::toolchain::CheckKind::Test];
+
+        let run = CheckSession::new(ports, 20).run_detailed(&StopRequest::new(&tree.0), &strict);
+
+        assert!(
+            matches!(run.outcome.verdict, Verdict::Fail(_)),
+            "R7-M2: deterministic stale object must fail strict stop: {run:?}"
+        );
+        assert!(
+            run.checks.iter().any(|c| {
+                c.status == hookah_domain::verdict::CheckStatus::Error
+                    && c.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("predates changed input"))
+            }),
+            "R7-M2: expected unconditional predates changed input error, got: {:?}",
+            run.checks
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_ninja_runtime_module_dependency_runs_ctest_without_relinking_harness() {
+        if !has_real_cmake_toolchain() || !has_ninja() {
+            return;
+        }
+        let tree = Tree::new("r7-m1-ninja-module-dep");
+        tree.write(
+            "CMakeLists.txt",
+            concat!(
+                "cmake_minimum_required(VERSION 3.16)\n",
+                "project(r7_m1 CXX)\n",
+                "enable_testing()\n",
+                "add_library(plugin MODULE plugin.cpp)\n",
+                "add_executable(unit main.cpp)\n",
+                "target_link_libraries(unit PRIVATE ${CMAKE_DL_LIBS})\n",
+                "add_dependencies(unit plugin)\n",
+                "add_test(NAME One COMMAND unit $<TARGET_FILE:plugin>)\n",
+            ),
+        );
+        let plugin_src = tree.write("plugin.cpp", "extern \"C\" int get() { return 0; }\n");
+        tree.write(
+            "main.cpp",
+            concat!(
+                "#include <dlfcn.h>\n",
+                "int main(int argc, char** argv) {\n",
+                "  if (argc < 2) return 2;\n",
+                "  void* h = dlopen(argv[1], RTLD_NOW);\n",
+                "  if (!h) return 3;\n",
+                "  using Fn = int(*)();\n",
+                "  auto fn = reinterpret_cast<Fn>(dlsym(h, \"get\"));\n",
+                "  if (!fn) return 4;\n",
+                "  int rc = fn();\n",
+                "  dlclose(h);\n",
+                "  return rc;\n",
+                "}\n",
+            ),
+        );
+        tree.write(
+            ".hookah.toml",
+            "[cpp]\nbuild_dir = \"build\"\ntests = \"ctest\"\n[[cpp.test]]\nsources = [\"plugin.cpp\"]\ntarget = \"unit\"\nnames = [\"One\"]\n",
+        );
+
+        run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Ninja"]);
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+
+        // 1. Initial passing run.
+        let initial = run_strict_test_session(&tree, vec![plugin_src.clone()], true);
+        assert_eq!(
+            initial.outcome.verdict,
+            Verdict::Pass,
+            "R7-M1: initial Ninja MODULE dependency run must pass: {initial:?}"
+        );
+
+        // Ensure plugin.cpp mtime is strictly newer than the un-relinked `unit` binary.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // 2. Failing plugin edit: Ninja rebuilds plugin.so without relinking `unit`; CTest fails One.
+        fs::write(&plugin_src, "extern \"C\" int get() { return 1; }\n").unwrap();
+        let failing = run_strict_test_session(&tree, vec![plugin_src.clone()], true);
+        assert!(
+            matches!(
+                failing.outcome.verdict,
+                Verdict::Fail(ref rep) if rep.findings().iter().any(|f| f.rule.as_deref() == Some("ctest/One"))
+            ),
+            "R7-M1: failing MODULE plugin must run CTest and report ctest/One (not predates): {failing:?}"
+        );
+
+        // 3. Reverting plugin back to 0: Ninja rebuilds plugin.so without relinking `unit`; CTest passes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        fs::write(&plugin_src, "extern \"C\" int get() { return 0; }\n").unwrap();
+        let passing = run_strict_test_session(&tree, vec![plugin_src], true);
+        assert_eq!(
+            passing.outcome.verdict,
+            Verdict::Pass,
+            "R7-M1: passing MODULE plugin edit must pass without predates changed input: {passing:?}"
+        );
     }
 }

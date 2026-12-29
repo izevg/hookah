@@ -280,6 +280,7 @@ mod tests {
                 stdout: r#"{"tests":[{"name":"FooTest.DoesX"}]}"#.into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         w.finalized_tests
@@ -323,6 +324,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: "\n  src/foo.cpp:10: error: undeclared identifier\nmore lines".into(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         w.finalized_tests
@@ -432,6 +434,7 @@ mod tests {
                 stdout: "No tests were found".into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
         w.finalized_tests
@@ -551,6 +554,7 @@ mod tests {
                 stdout: "   \n".into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
 
@@ -584,6 +588,7 @@ mod tests {
                         .into(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
 
@@ -614,6 +619,7 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
 
@@ -648,6 +654,7 @@ mod tests {
                 ),
                 stderr: String::new(),
                 timed_out: false,
+                output_incomplete: false,
             },
         );
 

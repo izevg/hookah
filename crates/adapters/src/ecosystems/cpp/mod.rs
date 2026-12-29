@@ -34,8 +34,8 @@ use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
 use compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, TargetResolution, TidyProbeConfig, is_header,
-    resolve_target,
+    HeaderProbeCache, HeaderProbeContext, RequestProbeCache, TargetResolution, TidyProbeConfig,
+    is_header, resolve_target,
 };
 use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
@@ -49,6 +49,8 @@ pub struct CppEcosystem {
     aliases: specialize::TargetAliasCache,
     probe_cache: HeaderProbeCache,
     tidy_configs: specialize::TidyConfigCache,
+    request_probes: RequestProbeCache,
+    request_tidy_failures: specialize::RequestTidyFailureCache,
 }
 
 impl std::fmt::Debug for CppEcosystem {
@@ -78,7 +80,16 @@ impl CppEcosystem {
             aliases: specialize::TargetAliasCache::default(),
             probe_cache: HeaderProbeCache::default(),
             tidy_configs: specialize::TidyConfigCache::default(),
+            request_probes: RequestProbeCache::default(),
+            request_tidy_failures: specialize::RequestTidyFailureCache::default(),
         }
+    }
+
+    /// Clears request-local compiler probe and `clang-tidy --dump-config` failure caches while
+    /// retaining verified cross-request caches.
+    pub(crate) fn clear_request_caches(&self) {
+        self.request_probes.clear();
+        self.request_tidy_failures.clear();
     }
 
     /// Returns bounded baseline targets while sharing this adapter's include-trace probe cache so
@@ -98,8 +109,13 @@ impl CppEcosystem {
             project,
             tool,
             &self.host,
-            Some(&self.probe_cache),
-            Some(&self.tidy_configs),
+            specialize::CppCaches {
+                aliases: Some(&self.aliases),
+                probe_cache: Some(&self.probe_cache),
+                tidy_configs: Some(&self.tidy_configs),
+                request_probes: Some(&self.request_probes),
+                request_tidy_failures: Some(&self.request_tidy_failures),
+            },
         )
     }
 
@@ -112,15 +128,14 @@ impl CppEcosystem {
         tool: &Tool,
         host: &Host,
     ) -> Vec<String> {
-        Self::baseline_targets_inner(project, tool, host, None, None).targets
+        Self::baseline_targets_inner(project, tool, host, specialize::CppCaches::default()).targets
     }
 
     fn baseline_targets_inner(
         project: &Project,
         tool: &Tool,
         host: &Host,
-        probe_cache: Option<&HeaderProbeCache>,
-        tidy_configs: Option<&specialize::TidyConfigCache>,
+        caches: specialize::CppCaches<'_>,
     ) -> BaselineTargets {
         if tool.name == ExternalSlopEngine::Polyscan.name() {
             let (cfg, _) = env::resolve_cpp(&project.root, host);
@@ -159,17 +174,22 @@ impl CppEcosystem {
         let mut incomplete = false;
         if tool.name == CLANG_TIDY && !tus.is_empty() {
             let path_dirs = path_dirs_from_host(host);
+            let local_tidy_failures = specialize::RequestTidyFailureCache::default();
+            let request_tidy_failures =
+                caches.request_tidy_failures.unwrap_or(&local_tidy_failures);
             let probe = HeaderProbeContext::for_baseline(
                 &project.root,
                 host,
                 &path_dirs,
                 &tool.command.env,
                 tool.command.timeout,
-                probe_cache,
+                caches.probe_cache,
             )
+            .with_request_cache(caches.request_probes)
             .with_tidy_config(TidyProbeConfig {
                 tool,
-                cache: tidy_configs,
+                cache: caches.tidy_configs,
+                request_failures: Some(request_tidy_failures),
             });
             incomplete =
                 append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
@@ -198,7 +218,15 @@ fn append_resolvable_project_headers(
         if !is_header(Path::new(&rel)) || targets.contains(&rel) {
             continue;
         }
+        if probe.is_budget_exhausted() {
+            incomplete = true;
+            break;
+        }
         match resolve_target(root, &rel, cfg, db, probe) {
+            TargetResolution::Resolved(resolved) if resolved.uncertified_probe => {
+                incomplete = true;
+                break;
+            }
             TargetResolution::Resolved(resolved)
                 if tu_keys.contains(&canonical_key(&resolved.tu_path)) =>
             {
@@ -206,6 +234,7 @@ fn append_resolvable_project_headers(
             }
             TargetResolution::Inconclusive(_) => {
                 incomplete = true;
+                break;
             }
             TargetResolution::Resolved(_) | TargetResolution::Uncovered(_) => {}
         }
@@ -350,10 +379,18 @@ impl ToolchainDetector for CppEcosystem {
             &self.host,
             tool,
             targets,
-            Some(&self.aliases),
-            Some(&self.probe_cache),
-            Some(&self.tidy_configs),
+            specialize::CppCaches {
+                aliases: Some(&self.aliases),
+                probe_cache: Some(&self.probe_cache),
+                tidy_configs: Some(&self.tidy_configs),
+                request_probes: Some(&self.request_probes),
+                request_tidy_failures: Some(&self.request_tidy_failures),
+            },
         )
+    }
+
+    fn begin_request(&self) {
+        self.clear_request_caches();
     }
 
     fn prepare_tests(

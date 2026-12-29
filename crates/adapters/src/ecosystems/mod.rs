@@ -282,6 +282,10 @@ impl ToolchainDetector for Ecosystems {
     fn cleanup_tool(&self, project: &Project, tool: &Tool) {
         self.detector(project.ecosystem).cleanup_tool(project, tool);
     }
+
+    fn begin_request(&self) {
+        self.cpp.clear_request_caches();
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +448,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let findings = reg.parse(&proj, &tool, &out).unwrap();
@@ -473,6 +478,7 @@ mod tests {
             stdout: r#"{"summary":{"health_score":100}}"#.into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let result = reg.parse(&proj, &tool, &out);
@@ -539,6 +545,7 @@ names = ["Math.Adds"]
             .to_string(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
 
         let prep = reg

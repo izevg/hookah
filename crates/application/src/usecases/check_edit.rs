@@ -49,6 +49,7 @@ impl<'a> CheckEdit<'a> {
 
     /// Checks `request.file` under `policy` and returns full per-check execution evidence.
     pub fn run_detailed(&self, request: &EditRequest, policy: &CheckPolicy) -> CheckRun {
+        self.ports.detector.begin_request();
         let scope = vec![request.shown_file()];
         let (project, rel, toolchain) = match self.prepare(request, policy, &scope) {
             Ok(Some(prepared)) => prepared,

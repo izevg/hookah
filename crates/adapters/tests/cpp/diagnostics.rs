@@ -43,6 +43,7 @@ fn parses_clang_tidy_diagnostics_stripping_ansi_crlf_notes_and_duplicates() {
         )),
         stderr: rooted("/ws/proj/src/a.cpp:14: error: expected ';' [clang-diagnostic-error]\r\n"),
         timed_out: false,
+        output_incomplete: false,
     };
 
     let findings = adapter.parse(&project, &tidy, &out).unwrap();
@@ -87,6 +88,7 @@ fn parses_windows_clang_diagnostics_with_drive_letters_and_relative_build_paths(
         .into(),
         stdout: String::new(),
         timed_out: false,
+        output_incomplete: false,
     };
 
     let findings = adapter.parse(&win_proj, &win_clang, &win_out).unwrap();
@@ -121,6 +123,7 @@ fn returns_port_error_when_clang_exits_nonzero_with_unparseable_output() {
         stderr: "clang: error: no such file or directory: 'missing.cpp'\n".into(),
         stdout: String::new(),
         timed_out: false,
+        output_incomplete: false,
     };
 
     let err = adapter.parse(&project, &clang, &out).unwrap_err();
@@ -169,6 +172,7 @@ names = ["Math.Adds", "Math.Subs"]
         stdout: String::new(),
         stderr: String::new(),
         timed_out: false,
+        output_incomplete: false,
     };
 
     let findings = Ecosystems::from_env()

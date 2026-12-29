@@ -100,6 +100,7 @@ export async function mountBranch(
   } }) })
   return {
     view, requests, refRequests, opened, refs,
+    setBranch: (input: BranchRequest, next: BranchResponse | Promise<BranchResponse>) => { table.set(requestKey(input), next) },
     setList: (next: WorktreeList | Promise<WorktreeList>) => { listReply = next }
   }
 }

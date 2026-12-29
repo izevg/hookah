@@ -1,8 +1,9 @@
 import { atom, Box, Button, Callout, Input, List, ListItem, plugin, read, Row, set, Spinner, Text } from 'orca'
-import { compareBranch, updateDraft, type Comparison } from '../state'
+import { compareBranch, comparison, updateDraft, type Comparison } from '../state'
 
 type RefPicker = {
   workspaceId: string
+  session: number
   open: boolean
   loading: boolean
   query: string
@@ -14,20 +15,25 @@ const picker = atom<RefPicker | null>(null)
 const maxRefs = 8
 let latestRequest = 0
 
+function matchesComparison(entry: RefPicker | null, state: Comparison | null): entry is RefPicker {
+  return entry !== null && state !== null
+    && entry.workspaceId === state.workspaceId && entry.session === state.session
+}
+
 function compactError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   return message.replace(/\s+/g, ' ').trim().slice(0, 160) || 'Could not list Git branches.'
 }
 
-async function loadRefs(workspaceId: string, query = '') {
+async function loadRefs(workspaceId: string, session: number, query = '') {
   const request = ++latestRequest
   const previous = read(picker)
-  const existing = previous?.workspaceId === workspaceId ? previous.refs : []
-  set(picker, { workspaceId, open: true, loading: true, query, refs: existing, error: null })
+  const existing = previous?.workspaceId === workspaceId && previous.session === session ? previous.refs : []
+  set(picker, { workspaceId, session, open: true, loading: true, query, refs: existing, error: null })
   const result = await plugin.request('hookah.slop.refs', { workspaceId })
     .catch((error: unknown) => ({ refs: [], error: compactError(error) }))
   const current = read(picker)
-  if (request === latestRequest && current?.workspaceId === workspaceId) {
+  if (request === latestRequest && current?.workspaceId === workspaceId && current.session === session) {
     set(picker, {
       ...current,
       refs: result.refs,
@@ -40,13 +46,17 @@ async function loadRefs(workspaceId: string, query = '') {
 export function invalidateRefs(workspaceId: string | null): void {
   const current = read(picker)
   if (current === null) return
+  if (!matchesComparison(current, read(comparison))) {
+    set(picker, null)
+    return
+  }
   if (workspaceId !== null && current.workspaceId !== workspaceId) return
-  if (current.open) void loadRefs(current.workspaceId, current.query)
+  if (current.open) void loadRefs(current.workspaceId, current.session, current.query)
   else set(picker, null)
 }
 
-function togglePicker(workspaceId: string, current: RefPicker | null) {
-  if (current === null || !current.open) return loadRefs(workspaceId, '')
+function togglePicker(workspaceId: string, session: number, current: RefPicker | null) {
+  if (current === null || !current.open) return loadRefs(workspaceId, session, '')
   set(picker, { ...current, open: false, query: '' })
 }
 
@@ -54,7 +64,7 @@ function RefOptions({ current }: { current: RefPicker }) {
   if (current.loading) return <Spinner label="Loading Git branches" />
   if (current.error !== null) return <>
     <Callout tone="warning" title="Could not list branches">{`${current.error} Retry or enter a Git ref directly.`}</Callout>
-    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId, current.query)}>Retry branches</Button>
+    <Button size="sm" variant="outline" onPress={() => loadRefs(current.workspaceId, current.session, current.query)}>Retry branches</Button>
   </>
   const query = current.query.toLowerCase()
   const matches = current.refs.filter((ref) => ref.toLowerCase().includes(query))
@@ -80,7 +90,7 @@ function PickerActions({ state, current, apply }: {
   return (
     <Row gap="xs" wrap>
       <Button size="sm" disabled={state.busy || state.draft.trim() === ''} onPress={apply}>Apply</Button>
-      <Button size="sm" variant="outline" disabled={state.busy} onPress={() => togglePicker(state.workspaceId, current)}>
+      <Button size="sm" variant="outline" disabled={state.busy} onPress={() => togglePicker(state.workspaceId, state.session, current)}>
         {current?.open ? 'Hide branches' : 'Browse branches'}
       </Button>
       {state.response?.baseOverride != null && <Button size="sm" variant="ghost" disabled={state.busy}
@@ -93,7 +103,7 @@ export function BaseControls({ state }: { state: Comparison }) {
   const { workspaceId, response, busy, draft } = state
   const detected = response?.detectedBase ?? null
   const entry = read(picker)
-  const current = entry?.workspaceId === workspaceId ? entry : null
+  const current = matchesComparison(entry, state) ? entry : null
   const apply = (value = draft) => {
     if (value.trim() === '') return
     if (current !== null) set(picker, { ...current, open: false })

@@ -183,8 +183,9 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
-    invalidateComparison(activeWorkspaceId())
-    invalidateRefs(null)
+    const activeId = activeWorkspaceId()
+    invalidateComparison(activeId, true)
+    invalidateRefs(activeId)
     return refresh(true)
   }} />
 }

@@ -56,6 +56,46 @@ test('focused hidden Refresh after a global hookah.changed still refreshes focus
   await verifyRender(view)
 })
 
+test('manual Refresh still forces focused after consuming a global hookah.changed and visiting a sibling', async () => {
+  const focusedRefresh = { ...request, refresh: true }
+  const siblingRefresh = { ...siblingRequest, refresh: true }
+  const { view, requests, setBranch } = await mountBranch([
+    [request, response('old')],
+    [focusedRefresh, response('after-global')],
+    [siblingRefresh, response('sibling-fresh', sibling.path)]
+  ])
+  await view.press(branchLink)
+  await view.post('hookah.changed', { workspaceId: null })
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: sibling.name })
+  await view.select(tabs, 'slop')
+  await view.press({ type: 'Button', text: 'Back to focused' })
+
+  setBranch(focusedRefresh, response('after-refresh'))
+  await view.press(refreshButton)
+
+  assert.deepEqual(requests, [request, focusedRefresh, siblingRefresh, request, focusedRefresh])
+  assert.ok(view.find({ text: 'Resolved base after-refresh (abcdef123456)' }))
+  await verifyRender(view)
+})
+
+test('same-workspace hookah.changed still refreshes focused after consuming a global hookah.changed', async () => {
+  const focusedRefresh = { ...request, refresh: true }
+  const { view, requests, setBranch } = await mountBranch([
+    [request, response('old')],
+    [focusedRefresh, response('after-global')]
+  ])
+  await view.press(branchLink)
+  await view.post('hookah.changed', { workspaceId: null })
+
+  setBranch(focusedRefresh, response('after-focused-event'))
+  await view.post('hookah.changed', { workspaceId })
+
+  assert.deepEqual(requests, [request, focusedRefresh, focusedRefresh])
+  assert.ok(view.find({ text: 'Resolved base after-focused-event (abcdef123456)' }))
+  await verifyRender(view)
+})
+
 test('switching to a sibling during a delayed manual Refresh list keeps refresh scoped to the focused worktree', async () => {
   const pendingList = deferred<WorktreeList>()
   const focusedRefresh = { ...request, refresh: true }
@@ -166,16 +206,21 @@ test('Retry after a failed working-tree Apply replays includeUncommitted true an
   await verifyRender(view)
 })
 
-test('returning from Settings to Slop after a failed Apply keeps the error and Retry without comparing main', async () => {
+async function mountFailedApply() {
   const applyStack = { ...request, baseOverride: 'stack' }
-  const { view, requests } = await mountBranch([
+  const mounted = await mountBranch([
     [request, response('main')],
     [applyStack, { ...empty, baseOverride: 'main', error: 'Comparison timed out' }],
     [{ ...request, refresh: true }, response('main')]
   ])
-  await view.press(branchLink)
-  await view.type(field, 'stack', { replace: true })
-  await view.press({ type: 'Button', text: 'Apply' })
+  await mounted.view.press(branchLink)
+  await mounted.view.type(field, 'stack', { replace: true })
+  await mounted.view.press({ type: 'Button', text: 'Apply' })
+  return { ...mounted, applyStack }
+}
+
+test('returning from Settings to Slop after a failed Apply keeps the error and Retry without comparing main', async () => {
+  const { view, requests, applyStack } = await mountFailedApply()
   await view.select(tabs, 'settings')
 
   await view.select(tabs, 'slop')
@@ -238,5 +283,86 @@ test('Retry success preserves a newer picker-selected draft chosen before Retry'
   assert.deepEqual(requests, [request, applyStack, retryStack])
   assert.ok(view.find({ text: 'Resolved base stack (abcdef123456)' }))
   assert.equal(view.valueOf(field), 'next-draft')
+  await verifyRender(view)
+})
+
+test('passive hookah.changed while Branch is visible preserves a failed Apply error, draft, and Retry', async () => {
+  const { view, requests, applyStack } = await mountFailedApply()
+
+  await view.post('hookah.changed', { workspaceId })
+
+  assert.deepEqual(requests, [request, applyStack])
+  assert.ok(view.find({ text: /Comparison timed out/ }))
+  assert.ok(view.find({ type: 'Button', text: 'Retry' }))
+  assert.equal(view.valueOf(field), 'stack')
+  await verifyRender(view)
+})
+
+test('passive hookah.changed while on Settings preserves a failed Apply across returning to Slop', async () => {
+  const { view, requests, applyStack } = await mountFailedApply()
+  await view.select(tabs, 'settings')
+  await view.post('hookah.changed', { workspaceId })
+
+  await view.select(tabs, 'slop')
+
+  assert.deepEqual(requests, [request, applyStack])
+  assert.ok(view.find({ text: /Comparison timed out/ }))
+  assert.ok(view.find({ type: 'Button', text: 'Retry' }))
+  assert.equal(view.valueOf(field), 'stack')
+  await verifyRender(view)
+})
+
+test('manual Refresh on sibling Slop does not reload the focused worktree branch refs', async () => {
+  const siblingRefresh = { ...siblingRequest, refresh: true }
+  const { view, requests, refRequests } = await mountBranch([
+    [request, response('main')],
+    [siblingRequest, response('sibling-base', sibling.path)],
+    [siblingRefresh, response('sibling-fresh', sibling.path)]
+  ])
+  await view.press(branchLink)
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: sibling.name })
+  await view.select(tabs, 'slop')
+
+  await view.press(refreshButton)
+
+  assert.deepEqual(requests, [request, siblingRequest, siblingRefresh])
+  assert.deepEqual(refRequests, [{ workspaceId }])
+  await verifyRender(view)
+})
+
+test('manual Refresh on sibling Overview does not reload the focused worktree branch refs', async () => {
+  const { view, refRequests } = await mountBranch([[request, response('main')]])
+  await view.press(branchLink)
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: sibling.name })
+
+  await view.press(refreshButton)
+
+  assert.deepEqual(refRequests, [{ workspaceId }])
+  await verifyRender(view)
+})
+
+test('visiting a sibling and returning to focused clears a stale picker query so main is visible on reopen', async () => {
+  const { view } = await mountBranch([
+    [request, response('main')],
+    [siblingRequest, response('sibling-base', sibling.path)]
+  ])
+  await view.press(branchLink)
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  await view.type(field, 'absent-query', { replace: true })
+  await view.select(tabs, 'worktrees')
+  await view.press({ type: 'ListItem', label: sibling.name })
+  await view.select(tabs, 'slop')
+  await view.press({ type: 'Button', text: 'Back to focused' })
+  const browseButton = view.find({ type: 'Button', text: 'Browse branches' })
+
+  await view.press({ type: 'Button', text: 'Browse branches' })
+
+  assert.ok(browseButton)
+  assert.equal(view.valueOf(field), 'main')
+  assert.ok(view.find({ type: 'ListItem', label: 'main' }))
   await verifyRender(view)
 })

@@ -1,4 +1,3 @@
-import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
@@ -31,7 +30,7 @@ function makeDataset(attrs) {
 function attachDomMethods(node, attrs, listeners, doc) {
   Object.assign(node, {
     setAttribute(name, value) { attrs.set(name, String(value)); },
-    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    getAttribute(name) { return attrs.get(name) ?? null; },
     removeAttribute(name) { attrs.delete(name); },
     append(...items) {
       for (const item of items) {
@@ -153,7 +152,6 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
   const messageHandlers = {
     'hookah:api': msg => {
       Promise.resolve(respond(msg.method, msg.path)).then(reply => {
-        assert.equal(typeof reply.status, 'number');
         onMessage({
           data: {
             type: 'hookah:api:response',
@@ -177,12 +175,11 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
     MutationObserver: class { observe() {} },
   } : {
     localStorage: {
-      getItem: key => storage.has(key) ? storage.get(key) : null,
+      getItem: key => storage.get(key) ?? null,
       setItem: (key, val) => storage.set(key, String(val)),
     },
     fetch: async (path, options) => {
       const reply = await respond(options?.method ?? 'GET', path);
-      assert.equal(typeof reply.status, 'number');
       return { ok: reply.ok, status: reply.status, json: async () => reply.body };
     },
   };

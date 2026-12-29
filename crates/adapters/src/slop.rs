@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use hookah_application::error::PortError;
-use hookah_application::ports::{ProcessOutput, SlopAnalyzer, SlopTarget};
+use hookah_application::ports::{BaselineClaim, ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
-use hookah_domain::slop::{FileSlop, ProjectSlop, SlopConfig};
+use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
 use hookah_domain::toolchain::Tool;
 pub use hookah_slop::NativeSlopAnalyzer;
 
@@ -25,6 +25,16 @@ impl ConfiguredSlopAnalyzer {
 impl SlopAnalyzer for ConfiguredSlopAnalyzer {
     fn config_for(&self, project: &Project) -> SlopConfig {
         env::resolve(&project.root, &self.host).slop.config
+    }
+
+    fn config_with_warnings(&self, project: &Project) -> (SlopConfig, Vec<String>) {
+        let resolved = env::resolve(&project.root, &self.host);
+        let warnings = resolved
+            .warnings
+            .into_iter()
+            .filter(|warning| warning.contains("slop.thresholds.max_index_delta"))
+            .collect();
+        (resolved.slop.config, warnings)
     }
 
     fn resolve_target(&self, root: &Path, path: &Path) -> Result<SlopTarget, PortError> {
@@ -51,6 +61,33 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
 
     fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
         crate::ecosystems::external_slop::health_score(tool, output)
+    }
+
+    fn analyze_file_evidence(
+        &self,
+        project: &Project,
+        path: &Path,
+        is_test: bool,
+        config: &SlopConfig,
+    ) -> Result<(FileSlop, NativeEvidence), PortError> {
+        NativeSlopAnalyzer.analyze_file_evidence(project, path, is_test, config)
+    }
+
+    fn analyze_project_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        NativeSlopAnalyzer.analyze_project_evidence(project, config)
+    }
+
+    fn analyze_baseline_evidence(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        claim: Option<&BaselineClaim>,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        NativeSlopAnalyzer.analyze_baseline_evidence(project, config, claim)
     }
 }
 
@@ -95,7 +132,7 @@ mod tests {
         let root = dunce::canonicalize(fixture.path()).unwrap();
         fs::write(
             root.join(".hookah.toml"),
-            "[slop.rules]\ncomments = false\n[slop.thresholds]\nmax_cc = 3\n",
+            "[slop.rules]\ncomments = false\n[slop.thresholds]\nmax_cc = 3\nmax_index_delta = false\n",
         )
         .unwrap();
         fs::create_dir(root.join("src")).unwrap();
@@ -115,8 +152,12 @@ mod tests {
             windows: cfg!(windows),
         });
 
-        let config = analyzer.config_for(&project);
+        let (config, warnings) = analyzer.config_with_warnings(&project);
         assert_eq!(config.thresholds.max_cc, 3);
+        assert_eq!(analyzer.config_for(&project).thresholds.max_cc, 3);
+        assert!(
+            matches!(&warnings[..], [warning] if warning.contains("max_index_delta was retired"))
+        );
         assert!(!config.rules.comments);
         assert_eq!(
             analyzer.resolve_target(&root, Path::new("src")).unwrap(),
@@ -130,10 +171,16 @@ mod tests {
             }
         );
 
-        let file = analyzer
+        let (file, file_evidence) = analyzer
+            .analyze_file_evidence(&project, path, true, &config)
+            .unwrap();
+        let (audit, project_evidence) = analyzer
+            .analyze_project_evidence(&project, &config)
+            .unwrap();
+        let legacy_file = analyzer
             .analyze_file(&project, path, true, &config)
             .unwrap();
-        let audit = analyzer.analyze_project(&project, &config).unwrap();
+        let legacy_audit = analyzer.analyze_project(&project, &config).unwrap();
 
         assert_eq!(file.path, path);
         assert!(file.is_test);
@@ -141,7 +188,17 @@ mod tests {
         assert_eq!(file.escape_count, 1);
         assert_eq!(file.slop_comment_count, 0);
         assert_eq!(file.functions[0].name, "check");
+        assert_eq!(legacy_file.functions[0].name, "check");
+        assert_eq!(legacy_audit.files.len(), 1);
         assert_eq!(audit.files, [file]);
+        assert_eq!(
+            file_evidence.get(path).and_then(|facts| facts.language),
+            Some("node")
+        );
+        assert_eq!(
+            project_evidence.get(path).and_then(|facts| facts.language),
+            Some("node")
+        );
         let missing = analyzer
             .resolve_target(&root, Path::new("missing.ts"))
             .unwrap_err();
@@ -177,6 +234,59 @@ mod tests {
         let score = polyscan_health_score(0, r#"{"summary":{"health_score":72}}"#);
 
         assert_eq!(score, Some(72));
+    }
+
+    #[test]
+    fn baseline_requires_a_verified_pre_edit_manifest_even_when_mtime_is_restored() {
+        let fixture = Fixture::new("baseline-epoch");
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let source = root.join("src.rs");
+        fs::write(&source, "pub fn parse() -> u32 { 1 }\n").unwrap();
+        let original_mtime = fs::metadata(&source).unwrap().modified().unwrap();
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Rust,
+            manifests: Vec::new(),
+        };
+        let config = SlopConfig::default();
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        });
+        let claim = BaselineClaim {
+            generation: "g1".into(),
+            pre_edit_at: Some(std::time::SystemTime::now()),
+            pre_edit_manifest: hookah_slop::capture_pre_edit_manifest(&root),
+        };
+
+        let (report, evidence, coherent) = analyzer
+            .analyze_baseline_evidence(&project, &config, Some(&claim))
+            .unwrap();
+        assert!(coherent);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(
+            evidence
+                .get(Path::new("src.rs"))
+                .and_then(|facts| facts.language),
+            Some("rust")
+        );
+        let (_, _, unclaimed) = analyzer
+            .analyze_baseline_evidence(&project, &config, None)
+            .unwrap();
+        assert!(!unclaimed);
+
+        // Edit file AND restore original mtime: content hash MUST still reject coherence!
+        fs::write(&source, "pub fn parse() -> u32 { 2 }\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        let (_, _, restored_mtime) = analyzer
+            .analyze_baseline_evidence(&project, &config, Some(&claim))
+            .unwrap();
+        assert!(!restored_mtime);
     }
 
     #[test]

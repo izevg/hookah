@@ -10,4 +10,4 @@ pub mod shell;
 
 pub use changes::{ChangeSet, ChangedLines, LineRange, ProjectChanges};
 pub use phase::{Phase, TestRun};
-pub use role::{FileRole, mutation_applies};
+pub use role::{FileRole, classify_path, is_test_path, mutation_applies};

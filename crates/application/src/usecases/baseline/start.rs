@@ -54,7 +54,7 @@ impl<'a> StartSession<'a> {
         let (mut roots, mut problem) = self.collect_roots(&request.cwd, true);
         roots.truncate(MAX_PROJECTS);
         for root in &roots {
-            if let Err(reason) = ensure(&self.ports, root, &request.session) {
+            if let Err(reason) = ensure(&self.ports, root, &request.session, true) {
                 problem = problem.or(Some(reason));
             }
         }

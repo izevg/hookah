@@ -103,7 +103,7 @@ pub fn format_advisory(bypass: &ShellBypass) -> String {
         "--changed".into()
     };
     format!(
-        "[hookah] Caught you dodging the file-edit tool via shell on {label}{more}. Because you bypassed the write tool like a coward, hookah did NOT check your changes — so NOW run 'hookah check {args}' BY HAND and fix EVERY SINGLE FINDING yourself. Use the edit tool next time."
+        "[hookah] Caught you dodging the file-edit tool via shell on {label}{more}. Because you bypassed the write tool like a coward, hookah did NOT check your changes. NOW run 'hookah check {args}' BY HAND and fix EVERY SINGLE FINDING yourself. Use the edit tool next time."
     )
 }
 
@@ -494,7 +494,7 @@ mod tests {
         });
         assert_eq!(
             msg,
-            "[hookah] Caught you dodging the file-edit tool via shell on a.rs. Because you bypassed the write tool like a coward, hookah did NOT check your changes — so NOW run 'hookah check a.rs' BY HAND and fix EVERY SINGLE FINDING yourself. Use the edit tool next time."
+            "[hookah] Caught you dodging the file-edit tool via shell on a.rs. Because you bypassed the write tool like a coward, hookah did NOT check your changes. NOW run 'hookah check a.rs' BY HAND and fix EVERY SINGLE FINDING yourself. Use the edit tool next time."
         );
         assert!(!msg.contains('\n'));
 

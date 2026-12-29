@@ -13,6 +13,7 @@ impl TokenClass {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Token<'a> {
     pub text: &'a str,
+    pub start_byte: usize,
     pub line: u32,
     pub end_line: u32,
     pub indent: u32,
@@ -32,6 +33,7 @@ impl Token<'_> {
         self.class == TokenClass::IDENT
     }
 
+    #[cfg(test)]
     pub fn clone_code(&self) -> u32 {
         self.class.0
     }
@@ -40,6 +42,7 @@ impl Token<'_> {
 #[derive(Debug)]
 pub(crate) struct Comment<'a> {
     pub text: &'a str,
+    pub start_byte: usize,
     pub line: u32,
     pub end_line: u32,
     pub doc: bool,
@@ -49,6 +52,7 @@ pub(crate) struct Comment<'a> {
 #[derive(Default)]
 pub(crate) struct Lexed<'a> {
     pub tokens: Vec<Token<'a>>,
+    pub clone_cuts: Vec<usize>,
     pub comments: Vec<Comment<'a>>,
     pub code_lines: Vec<u32>,
     pub comment_lines: u32,
@@ -60,14 +64,20 @@ impl Lexed<'_> {
         self.code_lines.clear();
         for token in &self.tokens {
             let previous = self.code_lines.last().copied().unwrap_or(0);
-            let first = token.line.max(previous.saturating_add(1));
-            self.code_lines.extend(first..=token.end_line);
+            if let Some(next) = previous.checked_add(1) {
+                self.code_lines
+                    .extend(token.line.max(next)..=token.end_line);
+            }
         }
         let mut previous = 0_u32;
         self.comment_lines = 0;
         for comment in &self.comments {
-            let first = comment.line.max(previous.saturating_add(1));
-            self.comment_lines += comment.end_line.saturating_add(1).saturating_sub(first);
+            if let Some(next) = previous.checked_add(1) {
+                let first = comment.line.max(next);
+                if first <= comment.end_line {
+                    self.comment_lines += comment.end_line - first + 1;
+                }
+            }
             previous = previous.max(comment.end_line);
         }
     }
@@ -83,11 +93,11 @@ impl Lexed<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Language {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Language {
+    Rust,
     Node,
     Python,
-    Rust,
     Java,
     Php,
     Ui,
@@ -337,20 +347,31 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn advance(&mut self, n: usize) {
-        self.line += self.rest().as_bytes()[..n]
+        let newlines = self.rest().as_bytes()[..n]
             .iter()
             .filter(|&&c| c == b'\n')
-            .count() as u32;
+            .count();
+        if let Some(line) = u32::try_from(newlines)
+            .ok()
+            .and_then(|n| self.line.checked_add(n))
+        {
+            self.line = line;
+        } else {
+            self.line = u32::MAX;
+            self.lexed.incomplete = true;
+        }
         self.at += n;
     }
 
     pub fn token(&mut self, n: usize, class: TokenClass) {
         let line = self.line;
+        let start_byte = self.at;
         let text = &self.rest()[..n];
         self.advance(n);
         let end_line = self.line - u32::from(text.ends_with('\n'));
         self.lexed.tokens.push(Token {
             text,
+            start_byte,
             line,
             end_line,
             indent: self.indent,
@@ -360,11 +381,13 @@ impl<'a> Scanner<'a> {
 
     pub fn comment(&mut self, n: usize, doc: bool) {
         let line = self.line;
+        let start_byte = self.at;
         let trailing = self.lexed.tokens.last().is_some_and(|t| t.end_line == line);
         let text = &self.rest()[..n];
         self.advance(n);
         self.lexed.comments.push(Comment {
             text,
+            start_byte,
             line,
             end_line: self.line,
             doc,

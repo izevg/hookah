@@ -28,7 +28,7 @@ use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{ChangeSet, Phase, ProjectChanges, TestRun};
 use hookah_domain::slop::SlopMode;
 use hookah_domain::toolchain::{CheckKind, Toolchain};
-use hookah_domain::verdict::Verdict;
+use hookah_domain::verdict::{Notice, Verdict};
 
 use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
@@ -273,7 +273,9 @@ impl<'a> CheckSession<'a> {
             &prep,
             &mut log,
         );
-        let slop_config = self.ports.slop.config_for(project);
+        let (slop_config, warnings) = self.ports.slop.config_with_warnings(project);
+        log.notices
+            .extend(warnings.into_iter().map(Notice::Degraded));
         log.report_missing(&toolchain, |k| match k {
             CheckKind::Format => false,
             CheckKind::Test => !test_targets.is_empty(),
@@ -302,7 +304,7 @@ impl<'a> CheckSession<'a> {
             display_root: &request.display_root,
             report_limit: self.report_limit,
         };
-        let slop_index = run_slop(&slop_input, &mut log);
+        let slop = run_slop(&slop_input, &mut log);
         log.apply_policy(policy, Phase::Stop);
         let project_outcome = log.clone().finish(self.report_limit);
         record(
@@ -310,7 +312,7 @@ impl<'a> CheckSession<'a> {
             &project.root,
             Phase::Stop,
             &project_outcome.verdict,
-            slop_index,
+            slop,
         );
         log
     }
@@ -511,16 +513,17 @@ mod tests {
             )]
         );
         assert_eq!(w.slop_project_calls.get(), 1);
-        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, Some(0));
+        assert!(w.statuses.borrow()[Path::new("/r")].slop.is_some());
 
         w.slop_config.mode = SlopMode::Block;
-        assert!(
-            matches!(run(&w).verdict, Verdict::Fail(r) if r.lines() == ["src/a.rs:2: [slop] warning: sloppy"])
-        );
+        assert_eq!(run(&w).verdict, Verdict::Pass);
 
         w.slop_fails = true;
-        assert_eq!(run(&w), Outcome::degraded("slop: analysis failed"));
-        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, None);
+        assert_eq!(
+            run(&w).verdict,
+            Outcome::degraded("slop: analysis failed").verdict
+        );
+        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop, None);
     }
 
     #[test]
@@ -536,6 +539,7 @@ mod tests {
         let file = |cc, sloc| FileSlop {
             path: "src/a.rs".into(),
             sloc,
+            state: hookah_domain::slop::AnalysisState::Complete,
             functions: vec![FunctionMetrics {
                 name: "parse".into(),
                 start_line: 4,
@@ -546,13 +550,11 @@ mod tests {
             ..Default::default()
         };
         w.slop_project.files = vec![file(16, 450)];
-        assert_eq!(
-            run(&w),
-            Outcome::pass(),
-            "legacy fallback uses changed lines"
-        );
+        let unverified = run(&w);
+        assert_eq!(unverified.verdict, Verdict::Pass);
+        assert!(unverified.notices[0].to_string().contains("Absent"));
 
-        let snapshot = snapshot_from_project(&w.slop_project, &w.slop_config.thresholds);
+        let snapshot = snapshot_from_project(&w.slop_project, &Default::default(), &w.slop_config);
         let baseline = Baseline::default().with_slop(snapshot);
         assert!(!baseline.is_empty());
         w.set_baseline("s", BaselineState::Ready(baseline));
@@ -602,7 +604,9 @@ mod tests {
             ..Default::default()
         }];
         w.lines = ChangedLines::Ranges(vec![LineRange::new(9, 9).unwrap()]);
-        assert_eq!(run(&w), Outcome::pass());
+        let no_changed_lines = run(&w);
+        assert_eq!(no_changed_lines.verdict, Verdict::Pass);
+        assert!(no_changed_lines.notices.is_empty());
         w.lines = ChangedLines::All;
         let outcome = run(&w);
         assert_eq!(outcome.verdict, Verdict::Pass);
@@ -612,47 +616,50 @@ mod tests {
         let known = clone_findings(&w.slop_project.production_clones, None);
         w.set_baseline("s", BaselineState::Ready(Baseline::from_findings(&known)));
         let request = StopRequest::new("/r").with_session(Some("s".into()));
-        assert_eq!(
-            CheckSession::new(w.ports(), 20).run(&request),
-            Outcome::pass()
-        );
+        let known = CheckSession::new(w.ports(), 20).run(&request);
+        assert_eq!(known.verdict, Verdict::Pass);
+        assert!(known.notices.is_empty());
     }
 
     #[test]
-    fn slop_stop_reports_project_index_regression_in_both_active_modes() {
+    fn slop_stop_advises_or_blocks_verified_file_growth() {
         use crate::ports::BaselineState;
         use hookah_domain::finding::baseline::Baseline;
-        use hookah_domain::slop::{FileSlop, SlopMode, SlopSnapshot, score_project};
+        use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, snapshot_from_project};
 
         let mut w = world();
-        w.slop_config.rules.complexity = false;
+        w.slop_config.mode = SlopMode::Warn;
         w.slop_project.files = vec![FileSlop {
             path: "src/a.rs".into(),
             sloc: 500,
-            escape_count: 100,
-            ..Default::default()
+            state: AnalysisState::Complete,
+            ..FileSlop::default()
         }];
-        let index = score_project(&w.slop_project, &w.slop_config.thresholds).index;
-        assert!(index > w.slop_config.thresholds.max_index_delta);
+        let before =
+            snapshot_from_project(&ProjectSlop::default(), &Default::default(), &w.slop_config);
         w.set_baseline(
             "s",
-            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+            BaselineState::Ready(Baseline::default().with_slop(before)),
         );
         let request = StopRequest::new("/r").with_session(Some("s".into()));
-        let message = format!("Sloppiness index rose from 0 to {index} (allowed increase 3)");
 
-        w.slop_config.mode = SlopMode::Warn;
         let warn = CheckSession::new(w.ports(), 20).run(&request);
         assert_eq!(warn.verdict, Verdict::Pass);
-        assert_eq!(warn.notices, [Notice::Advisory(message.clone())]);
-        assert_eq!(w.statuses.borrow()[Path::new("/r")].slop_index, Some(index));
+        assert!(
+            matches!(&warn.notices[..], [Notice::Advisory(m)] if m.contains("500 source lines"))
+        );
+        assert_eq!(
+            w.statuses.borrow()[Path::new("/r")]
+                .slop
+                .unwrap()
+                .structural_excess,
+            100
+        );
 
         w.slop_config.mode = SlopMode::Block;
         let block = CheckSession::new(w.ports(), 20).run(&request);
         assert!(matches!(block.verdict, Verdict::Fail(r)
-            if r.findings().len() == 1
-                && r.findings()[0].rule.as_deref() == Some("slop/regression")
-                && r.findings()[0].message == message));
+            if r.findings().len() == 1 && r.findings()[0].rule.as_deref() == Some("slop/file-size")));
     }
 
     fn finding(kind: CheckKind, sev: Severity, path: &str, line: u32, msg: &str) -> Finding {
@@ -1844,29 +1851,28 @@ mod tests {
     fn stop_phase_strict_policy_waiver_suppresses_native_slop_regression() {
         use crate::ports::BaselineState;
         use hookah_domain::finding::baseline::Baseline;
-        use hookah_domain::slop::{FileSlop, SlopSnapshot, score_project};
+        use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, snapshot_from_project};
 
         let mut w = world();
         w.slop_config.mode = SlopMode::Warn;
-        w.slop_config.rules.complexity = false;
-        let mut policy = CheckPolicy::strict();
-        policy.finding_waivers.push(FindingWaiver::rule("slop/*"));
         w.slop_project.files = vec![FileSlop {
             path: "src/a.rs".into(),
             sloc: 500,
-            escape_count: 100,
-            ..Default::default()
+            state: AnalysisState::Complete,
+            ..FileSlop::default()
         }];
-        let index = score_project(&w.slop_project, &w.slop_config.thresholds).index;
+        let before =
+            snapshot_from_project(&ProjectSlop::default(), &Default::default(), &w.slop_config);
         w.set_baseline(
             "s",
-            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+            BaselineState::Ready(Baseline::default().with_slop(before)),
         );
         let request = StopRequest::new("/r").with_session(Some("s".into()));
+        let mut policy = CheckPolicy::strict();
+        policy.finding_waivers.push(FindingWaiver::rule("slop/*"));
 
         let detailed = CheckSession::new(w.ports(), 20).run_detailed(&request, &policy);
 
-        assert!(index > w.slop_config.thresholds.max_index_delta);
         assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert!(detailed.outcome.notices.is_empty());
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
@@ -2259,7 +2265,8 @@ mod tests {
         let run = CheckSession::new(w.ports(), 20)
             .run_detailed(&StopRequest::new("/r"), &CheckPolicy::assist());
 
-        assert_eq!(run.outcome, Outcome::pass());
+        assert_eq!(run.outcome.verdict, Verdict::Pass);
+        assert!(run.outcome.notices.is_empty());
         assert_eq!(run.checks.len(), 1);
         assert_eq!(run.checks[0].tool, "hookah-slop");
     }
@@ -2336,29 +2343,30 @@ mod tests {
     }
 
     #[test]
-    fn stop_phase_records_failed_builtin_slop_check_for_regression_without_findings() {
+    fn stop_phase_records_verified_slop_regressions_in_warn_mode() {
         use crate::ports::BaselineState;
         use hookah_domain::finding::baseline::Baseline;
-        use hookah_domain::slop::{FileSlop, SlopSnapshot};
+        use hookah_domain::slop::{AnalysisState, FileSlop, ProjectSlop, snapshot_from_project};
 
         let mut w = world();
         w.slop_config.mode = SlopMode::Warn;
-        w.slop_config.rules.complexity = false;
         w.slop_project.files = vec![FileSlop {
             path: "src/a.rs".into(),
             sloc: 500,
-            escape_count: 100,
-            ..Default::default()
+            state: AnalysisState::Complete,
+            ..FileSlop::default()
         }];
+        let before =
+            snapshot_from_project(&ProjectSlop::default(), &Default::default(), &w.slop_config);
         w.set_baseline(
             "s",
-            BaselineState::Ready(Baseline::default().with_slop(SlopSnapshot::default())),
+            BaselineState::Ready(Baseline::default().with_slop(before)),
         );
         let request = StopRequest::new("/r").with_session(Some("s".into()));
-
         let detailed =
             CheckSession::new(w.ports(), 20).run_detailed(&request, &CheckPolicy::assist());
 
+        assert_eq!(detailed.outcome.verdict, Verdict::Pass);
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[0].status, CheckStatus::Fail);
         assert_eq!(detailed.checks[0].findings_count, 1);

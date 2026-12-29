@@ -31,33 +31,151 @@ export type ToolHealthRow = Tool & {
   hint: string | null
 }
 
-export type SlopDimensionRow = {
-  dimension: string
-  points: number
-  normalized: number
-  degraded: boolean
-  summary: string
+export type RoleEvidenceSummary = {
+  files: number
+  measuredFiles: number
+  structuralExcess: number
+  overLimitEntities: number
+  duplicatedLines: number
+  reviewSites: number
+  findingsCount: number
 }
+
+export type EvidenceSummary = {
+  structuralExcess: number
+  overLimitEntities: number
+  duplicatedLines: number
+  reviewSites: number
+  findingsCount: number
+  totalFindings: number
+  measuredProductionFiles: number
+  measuredTestFiles: number
+  production: RoleEvidenceSummary
+  test: RoleEvidenceSummary
+  partial: boolean
+}
+
+export type SlopSelection = {
+  mode: 'project' | 'changed' | 'path'
+  selectedPaths: string[]
+  peerUniverse: 'project' | 'local'
+  totalFiles: number
+  displayedFiles: number
+}
+
+export type CloneBucket = {
+  role: 'production' | 'test'
+  language: string
+  status: 'complete' | 'disabled' | 'incomplete_peer' | 'truncated'
+  cloneSearchTruncated: boolean
+  truncationReason: string | null
+  peers: string[]
+  unavailablePeers: number[]
+  eligibleTokens: number
+  eligibleLines: number
+  exactTokens: number
+  exactLines: number
+  parameterizedTokens: number
+  parameterizedLines: number
+  unionTokens: number
+  unionLines: number
+}
+
+export type MetricPopulation = {
+  excess: number
+  over_limit: number
+  n: number
+  p50: number | null
+  p90: number | null
+  max: number | null
+}
+
+export type DecisionBin = { depth: number; kind: string; count: number }
+
+export type StructuralContext = {
+  functions: number
+  files: number
+  sloc: number
+  cc_p50: number | null
+  cc_p90: number | null
+  cc_max: number | null
+  over_limit_fraction: number | null
+  excess_per_ksloc: number | null
+  metrics: Record<'cc' | 'nesting' | 'arity' | 'function_sloc' | 'file_sloc', MetricPopulation>
+  decision_histogram: DecisionBin[]
+}
+
+export type DuplicationContext = {
+  eligible_lines: number
+  eligible_tokens: number
+  duplicated_fraction: number | null
+  clone_search_truncated: boolean
+}
+
+export type ReviewSitesContext = {
+  handlers: unknown[]
+  placeholders: unknown[]
+  suppressions: unknown[]
+  comment_spans: unknown[]
+  comment_regions: unknown[]
+  omitted: number
+}
+
+export type ReviewContext = {
+  sloc: number
+  sites_per_ksloc: number | null
+  advisory_comments: number
+  sites: ReviewSitesContext
+}
+
+export type FamilyStatus = 'complete' | 'empty' | 'disabled' | 'unsupported' | 'incomplete' | 'unavailable'
+
+export type EvidenceFamily =
+  | { family: 'structural'; status: FamilyStatus; reasons: string[]; extensive: Record<string, number>; context: StructuralContext; summary: string }
+  | { family: 'duplication'; status: FamilyStatus; reasons: string[]; extensive: Record<string, number>; context: DuplicationContext; summary: string }
+  | { family: 'review'; status: FamilyStatus; reasons: string[]; extensive: Record<string, number>; context: ReviewContext; summary: string }
 
 export type SlopFileRow = {
   path: string
-  score: number
+  language: string | null
+  status: 'complete' | 'incomplete' | 'unsupported' | 'not_applicable'
   sloc: number
-  maxCc: number
+  maxCc: number | null
+  decisionLoad: number
+  structuralExcess: number
+  duplicatedLines: number
+  reviewSites: number
   findings: number
   isTest: boolean
 }
 
-export type SlopSummary = {
-  index: number
+export type SlopEvidence = {
+  version: 2
+  schemaVersion: '2.0.0-evidence'
+  legacy: false
+  selection: SlopSelection
   partial: boolean
-  scoringVersion: string
-  dimensions: SlopDimensionRow[]
+  summary: EvidenceSummary
+  buckets: CloneBucket[]
+  families: EvidenceFamily[]
+  reasons: string[]
   topFiles: SlopFileRow[]
   filesCount: number
+  totalFindings: number
+  findingsTruncated: boolean
   findings: string[]
-  findingsCount: number
 }
+
+export type LegacySlop = {
+  version: 1
+  legacy: true
+  index: number
+  partial: boolean
+  filesCount: number | null
+}
+
+export type SlopSummary = SlopEvidence | LegacySlop
+export type SlopDisplay = Pick<SlopEvidence, 'legacy' | 'summary' | 'partial' | 'filesCount'> | LegacySlop
 
 export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; health: ToolHealthRow[] }
 

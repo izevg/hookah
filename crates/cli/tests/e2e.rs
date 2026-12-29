@@ -687,6 +687,14 @@ fn slop_legacy_baseline_record_fails_open_as_schema() {
     assert!(stderr(&output).contains("Schema"));
 }
 
+fn assert_json_null(obj: &serde_json::Value, key: &str) {
+    assert_eq!(
+        obj.as_object().and_then(|map| map.get(key)),
+        Some(&serde_json::Value::Null),
+        "expected explicit null key `{key}` in {obj}"
+    );
+}
+
 #[test]
 fn slop_json_keeps_test_only_changes_out_of_production_evidence() {
     let f = Fixture::new("slop-coverage", CLEAN_LIB);
@@ -703,9 +711,9 @@ fn slop_json_keeps_test_only_changes_out_of_production_evidence() {
             .collect::<Vec<_>>(),
         [&serde_json::json!("empty"); 3]
     );
-    assert!(test_scope["families"][0]["context"]["cc_p90"].is_null());
-    assert!(test_scope["families"][1]["context"]["duplicated_fraction"].is_null());
-    assert!(test_scope["families"][2]["context"]["sites_per_ksloc"].is_null());
+    assert_json_null(&test_scope["families"][0]["context"], "cc_p90");
+    assert_json_null(&test_scope["families"][1]["context"], "duplicated_fraction");
+    assert_json_null(&test_scope["families"][2]["context"], "sites_per_ksloc");
 }
 
 #[test]
@@ -754,7 +762,7 @@ fn slop_keeps_verified_native_families_when_clone_search_truncates() {
     assert!(families[0]["extensive"]["decision_load"].as_u64().unwrap() >= 3);
     assert_eq!(families[1]["status"], "incomplete");
     assert_eq!(families[1]["context"]["clone_search_truncated"], true);
-    assert!(families[1]["context"]["duplicated_fraction"].is_null());
+    assert_json_null(&families[1]["context"], "duplicated_fraction");
     assert_eq!(families[2]["status"], "complete");
     assert_eq!(families[2]["extensive"]["handlers"], 1);
     assert_eq!(families[2]["extensive"]["placeholders"], 1);
@@ -1224,9 +1232,9 @@ fn status_follows_the_latest_check_of_the_project() {
     let f = Fixture::new("status", CLEAN_LIB);
     let doc = status_doc(&f);
     assert_eq!(doc["v"], 1);
-    assert_eq!(doc["overall"], serde_json::Value::Null);
+    assert_json_null(&doc, "overall");
     assert_eq!(doc["projects"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["projects"][0]["status"], serde_json::Value::Null);
+    assert_json_null(&doc["projects"][0], "status");
 
     f.write("src/lib.rs", "pub fn answer() -> i32 {\n    \"nope\"\n}\n");
     assert_eq!(
@@ -1665,12 +1673,15 @@ fn antigravity_warns_and_allows_progress_when_feedback_storage_fails() {
     fs::create_dir(&cache_file).unwrap();
 
     fixture.write("src/lib.rs", "pub fn answer()->i32{44}\n");
-    for fields in [edit, before] {
-        let result = invoke(fields);
-        assert!(result.status.success());
-        assert_eq!(stdout(&result).trim(), "{}");
-        assert!(stderr(&result).contains("antigravity could not relay feedback"));
-    }
+    let edit_result = invoke(edit);
+    assert!(edit_result.status.success());
+    assert_eq!(stdout(&edit_result).trim(), "{}");
+    assert!(stderr(&edit_result).contains("antigravity could not relay feedback"));
+
+    let before_result = invoke(before);
+    assert!(before_result.status.success());
+    assert_eq!(stdout(&before_result).trim(), "{}");
+    assert!(stderr(&before_result).contains("antigravity could not relay feedback"));
 
     fixture.write("src/lib.rs", FAILING_TEST_LIB);
     let result = invoke(serde_json::json!({
@@ -2343,21 +2354,7 @@ fn config_verifies_model_patterns_and_hook_payloads() {
 
     // Even with 9 sibling projects where the first 8 are disabled and the 9th is enabled,
     // Start diagnostic must NOT truncate before filtering and omit the 9th project.
-    for i in 0..9 {
-        let name = format!("p{i:02}");
-        fs::create_dir_all(f.path(&format!("{name}/src"))).unwrap();
-        f.write(
-            &format!("{name}/Cargo.toml"),
-            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
-        );
-        f.write(&format!("{name}/src/lib.rs"), CLEAN_LIB);
-        let cfg = if i < 8 {
-            "models = []\n"
-        } else {
-            "models = [\"*\"]\n"
-        };
-        f.write(&format!("{name}/.hookah.toml"), cfg);
-    }
+    seed_nine_sibling_crates(&f);
     let many_diag = stdout(&f.hookah(&["config", "--hook", "claude"], &f.start_payload("many")));
     assert!(
         many_diag.contains("p08\nmodels: all") && many_diag.contains("decision: allow"),
@@ -2984,23 +2981,7 @@ fn antigravity_pre_invocation_waiting_on_feedback_lock_does_not_overwrite_newer_
 
     // Wait until PreInvocation has recorded Gemini (the `.json` record, not just the `.lock` file)
     // and reached the feedback lock.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !fs::read_dir(f.cache())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            s.starts_with("session-model-") && s.ends_with(".json")
-        })
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for PreInvocation to write initial session-model file"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_for_session_model_file(&f.cache(), std::time::Duration::from_secs(5));
 
     // While PreInvocation is still blocked on the feedback lock, a newer artifact edit reports
     // Claude and updates the cached session model.
@@ -3341,11 +3322,51 @@ fn external_slop_exit_two_with_valid_json_reports_compact_error_in_slop() {
     assert!(slop.status.success(), "{}", stderr(&slop));
     assert_eq!(doc["external"][0]["engine"], "polyscan");
     assert_eq!(doc["external"][0]["status"], "error");
-    assert_eq!(doc["external"][0]["health_score"], serde_json::Value::Null);
+    assert_json_null(&doc["external"][0], "health_score");
     assert_eq!(
         doc["external"][0]["detail"],
         "polyscan analysis error (exit 2)"
     );
+}
+
+fn seed_nine_sibling_crates(f: &Fixture) {
+    for i in 0..9 {
+        let name = format!("p{i:02}");
+        fs::create_dir_all(f.path(&format!("{name}/src"))).unwrap();
+        f.write(
+            &format!("{name}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"
+            ),
+        );
+        f.write(&format!("{name}/src/lib.rs"), CLEAN_LIB);
+        let cfg = if i < 8 {
+            "models = []\n"
+        } else {
+            "models = [\"*\"]\n"
+        };
+        f.write(&format!("{name}/.hookah.toml"), cfg);
+    }
+}
+
+fn wait_for_session_model_file(cache: &Path, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !fs::read_dir(cache)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("session-model-") && s.ends_with(".json")
+        })
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for PreInvocation to write initial session-model file"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]

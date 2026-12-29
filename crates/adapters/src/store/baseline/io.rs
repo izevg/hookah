@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,8 +7,8 @@ use std::time::{Duration, SystemTime};
 use hookah_application::error::PortError;
 
 use super::record::{
-    CURRENT_VERSION, FailureMarker, Record, RecordOwner, failed_name, file_name, file_stem,
-    lock_name,
+    CURRENT_VERSION, FailureMarker, Record, RecordOwner, SessionFileKind, failed_name, file_name,
+    file_stem, lock_name, session_stem_of,
 };
 
 pub(super) fn create_dir(dir: &Path) -> Result<(), PortError> {
@@ -107,15 +108,38 @@ pub(super) fn write_failure_marker(
     };
     let text = serde_json::to_string(&marker)
         .map_err(|e| PortError::new(format!("cannot encode: {e}")))?;
-    write_atomic_json(dir, &failed_name(session), &text)
+    write_atomic_json(dir, &failed_name(session, generation), &text)
 }
 
-pub(super) fn clear_failure_marker(dir: &Path, session: &str) {
-    let _ = fs::remove_file(dir.join(failed_name(session)));
+pub(super) fn clear_failure_markers(dir: &Path, session: &str) {
+    let stem = file_stem(session);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if session_stem_of(name) == Some((stem.as_str(), SessionFileKind::FailureMarker)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn try_lock_existing(path: &Path) -> Option<File> {
     let file = OpenOptions::new().write(true).open(path).ok()?;
+    file.try_lock().ok()?;
+    same_lock_inode(&file, path).then_some(file)
+}
+
+fn try_lock_fence(path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
     file.try_lock().ok()?;
     same_lock_inode(&file, path).then_some(file)
 }
@@ -129,59 +153,95 @@ fn is_expired_file(path: &Path, now: SystemTime, max_age: Duration) -> bool {
         .is_some_and(|age| age > max_age)
 }
 
-/// Deletes unheld records in `dir` last modified more than `max_age` before `now`.
-/// Never unlinks a `.lock` file that is currently held or still paired with a live record.
-pub(super) fn prune_in(dir: &Path, now: SystemTime, max_age: Duration, keep_session: Option<&str>) {
+#[derive(Default)]
+pub(super) struct StemFiles {
+    data: Vec<PathBuf>,
+    has_lock: bool,
+}
+
+pub(super) fn collect_stems(dir: &Path, keep_session: Option<&str>) -> BTreeMap<String, StemFiles> {
+    let mut by_stem: BTreeMap<String, StemFiles> = BTreeMap::new();
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return by_stem;
     };
     let keep_stem = keep_session.map(file_stem);
-    let mut locks: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if keep_stem
-            .as_deref()
-            .is_some_and(|stem| path.file_stem().and_then(|s| s.to_str()) == Some(stem))
-        {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((stem, kind)) = session_stem_of(name) else {
+            continue;
+        };
+        if keep_stem.as_deref() == Some(stem) {
             continue;
         }
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("json" | "failed") => prune_record_file(&path, now, max_age),
-            Some("lock") => locks.push(path),
-            _ => {}
+        let slot = by_stem.entry(stem.to_string()).or_default();
+        match kind {
+            SessionFileKind::Record | SessionFileKind::FailureMarker => {
+                slot.data.push(entry.path())
+            }
+            SessionFileKind::Lock => slot.has_lock = true,
         }
     }
-    for lock_path in locks {
-        prune_lock_file(&lock_path, now, max_age);
+    by_stem
+}
+
+/// Deletes unheld records and markers in `dir` last modified more than `max_age` before `now`.
+/// Always acquires the session's exclusive lock BEFORE checking expiry so a concurrent takeover
+/// or fresh replacement can never be deleted. Never unlinks a held or referenced `.lock` file.
+pub(super) fn prune_in(dir: &Path, now: SystemTime, max_age: Duration, keep_session: Option<&str>) {
+    for (stem, files) in collect_stems(dir, keep_session) {
+        prune_stem(dir, &stem, &files, now, max_age);
     }
 }
 
-fn prune_record_file(path: &Path, now: SystemTime, max_age: Duration) {
-    if !is_expired_file(path, now, max_age) {
-        return;
-    }
-    let lock_path = path.with_extension("lock");
-    if lock_path.exists() {
-        let Some(_held) = try_lock_existing(&lock_path) else {
-            return;
-        };
-        let _ = fs::remove_file(path);
+pub(super) fn prune_stem(
+    dir: &Path,
+    stem: &str,
+    files: &StemFiles,
+    now: SystemTime,
+    max_age: Duration,
+) {
+    let lock_path = dir.join(format!("{stem}.lock"));
+    let Some(_held) = (if files.data.is_empty() {
+        try_lock_existing(&lock_path)
     } else {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn prune_lock_file(lock_path: &Path, now: SystemTime, max_age: Duration) {
-    if !is_expired_file(lock_path, now, max_age) {
-        return;
-    }
-    if lock_path.with_extension("json").exists() || lock_path.with_extension("failed").exists() {
-        return;
-    }
-    let Some(_held) = try_lock_existing(lock_path) else {
+        try_lock_fence(&lock_path)
+    }) else {
         return;
     };
-    if !lock_path.with_extension("json").exists() && !lock_path.with_extension("failed").exists() {
-        let _ = fs::remove_file(lock_path);
+    for path in &files.data {
+        if is_expired_file(path, now, max_age) {
+            let _ = fs::remove_file(path);
+        }
     }
+    if files.has_lock
+        && is_expired_file(&lock_path, now, max_age)
+        && !session_has_live_files(dir, stem)
+    {
+        let _ = fs::remove_file(&lock_path);
+    }
+}
+
+fn session_has_live_files(dir: &Path, stem: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if matches!(
+            session_stem_of(name),
+            Some((
+                found,
+                SessionFileKind::Record | SessionFileKind::FailureMarker
+            )) if found == stem
+        ) {
+            return true;
+        }
+    }
+    false
 }

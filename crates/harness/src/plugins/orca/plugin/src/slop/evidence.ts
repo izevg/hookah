@@ -47,7 +47,7 @@ function allFamiliesDisabled(report: SlopDisplay): boolean {
 }
 
 export function isCleanEvidence(report: SlopDisplay): boolean {
-  if (report.legacy || isPartial(report) || allFamiliesDisabled(report)) return false
+  if (report.legacy || isPartial(report)) return false
   const { summary } = report
   return summary.measuredProductionFiles > 0 && roleClean(summary.production) && summary.totalFindings === 0
 }

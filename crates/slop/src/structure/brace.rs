@@ -374,52 +374,60 @@ fn unbraced_line_continues(
     end: usize,
     language: Language,
 ) -> bool {
-    if language == Language::Java || after_control_header(tokens, pairs, end - 1, language) {
+    let close = end - 1;
+    let prev = tokens[close];
+    if language == Language::Java || continues_after_close(tokens, pairs, close, language) {
         return true;
     }
     if is_restricted_break(tokens, end, language) {
         return false;
     }
-    let prev = tokens[end - 1];
     let next = tokens[end];
-    let prev_continues =
-        !prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text));
-    let next_continues =
-        !next.literal() && (is_infix_continuation(next.text) || matches!(next.text, "(" | "["));
-    prev_continues || next_continues
+    (!prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)))
+        || (!next.literal() && is_infix_continuation(next.text))
+        || postfix_line_continues(prev, next, language)
+}
+
+fn postfix_line_continues(prev: Token<'_>, next: Token<'_>, language: Language) -> bool {
+    let callee =
+        prev.ident() || prev.literal() || matches!(prev.text, ")" | "]" | "this" | "super");
+    let opener = (!next.literal() && matches!(next.text, "(" | "["))
+        || (language == Language::Node && next.literal() && next.text.starts_with('`'));
+    callee && opener
 }
 
 fn is_restricted_break(tokens: &[Token<'_>], end: usize, language: Language) -> bool {
     let prev = tokens[end - 1];
-    let prev_is_member = end >= 2 && member_access(tokens[end - 2].text, language);
-    !prev.literal()
-        && !prev_is_member
-        && matches!(prev.text, "return" | "throw" | "break" | "continue")
+    let member = end >= 2 && member_access(tokens[end - 2].text, language);
+    !prev.literal() && !member && matches!(prev.text, "return" | "throw" | "break" | "continue")
 }
 
-fn after_control_header(
+fn continues_after_close(
     tokens: &[Token<'_>],
     pairs: &Delimiters,
     close: usize,
     language: Language,
 ) -> bool {
+    let Some(open) = pairs.partner(close) else {
+        return false;
+    };
+    if is(tokens, close, "}") && is(tokens, open, "${") {
+        return true;
+    }
     is(tokens, close, ")")
-        && pairs
-            .partner(close)
-            .and_then(|open| open.checked_sub(1))
-            .is_some_and(|kw| {
-                matches!(
-                    keyword(tokens[kw].text, language).as_ref(),
-                    "if" | "for" | "while" | "elseif" | "foreach"
-                )
-            })
+        && open.checked_sub(1).is_some_and(|kw| {
+            matches!(
+                keyword(tokens[kw].text, language).as_ref(),
+                "if" | "for" | "while" | "elseif" | "foreach"
+            )
+        })
 }
 
 fn is_prefix_continuation(text: &str) -> bool {
-    matches!(
-        text,
-        "=>" | "!" | "~" | "typeof" | "void" | "delete" | "await" | "new" | "of"
-    )
+    const OPS: &[&str] = &[
+        "=>", "!", "~", "typeof", "void", "delete", "await", "new", "of",
+    ];
+    OPS.contains(&text)
 }
 
 const INFIX_CONTINUATIONS: &str = concat!(
@@ -1639,5 +1647,32 @@ mod tests {
 
         assert_eq!(explicit, (2, 1, 0));
         assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_postfix_increment_terminates_before_next_line_paren() {
+        let explicit = js_decision_load("ready++;\n(flag && check());");
+        let implicit = js_decision_load("ready++\n(flag && check());");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_postfix_decrement_terminates_before_next_line_bracket() {
+        let explicit = js_decision_load("ready--;\n[flag && check()];");
+        let implicit = js_decision_load("ready--\n[flag && check()];");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
+    }
+
+    #[test]
+    fn unbraced_js_tagged_template_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return check`y` && flag;");
+        let wrapped = js_decision_load("return check\n`y` && flag;");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
     }
 }

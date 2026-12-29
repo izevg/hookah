@@ -96,7 +96,8 @@ pub trait BaselineStore {
         }
     }
 
-    /// Stores the finished baseline.
+    /// Stores a finished counts-only baseline. Numeric slop snapshots require a claimed
+    /// [`Self::publish`] generation.
     fn save(&self, root: &Path, session: &str, baseline: &Baseline) -> Result<(), PortError>;
 
     /// Records that computing the baseline failed.

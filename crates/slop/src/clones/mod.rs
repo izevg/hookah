@@ -344,7 +344,7 @@ impl Budget<'_> {
             .ok_or(CloneTruncation::Arithmetic)
     }
 
-    fn tree_amortized_entry_bytes<K, V>() -> Result<usize, CloneTruncation> {
+    pub(super) fn tree_amortized_entry_bytes<K, V>() -> Result<usize, CloneTruncation> {
         const CHILDREN: usize = 12;
         let leaf = Self::tree_first_node_bytes::<K, V>()?;
         let internal = CHILDREN

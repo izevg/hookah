@@ -347,18 +347,52 @@ fn b03_inconsistent_ready_snapshot_with_incomplete_and_measured_same_file_abstai
 
 // --- B04: Unified test-role classifier across Edit, Stop, Baseline, and --changed ---
 
-#[test]
-fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed() {
-    let project = NodeProject::new("b04");
+fn setup_b04_project(tag: &str) -> NodeProject {
+    let project = NodeProject::new(tag);
     project.write("test/helper.js", &js_cc("helper", 1));
     project.write("src/foo.test.util.js", &js_cc("util", 1));
     project.write("src/app.js", &js_cc("app", 1));
     project.git(&["add", "-A"]);
     project.git(&["commit", "-q", "-m", "baseline files"]);
     require_ok(&project.start_session("roles"), "start");
+    project
+}
 
+fn claude_stop_output(project: &NodeProject, session: &str) -> Output {
+    project.run(
+        &["hook", "claude"],
+        &json!({
+            "cwd": project.root,
+            "session_id": session,
+            "hook_event_name": "Stop",
+            "stop_hook_active": false
+        })
+        .to_string(),
+        true,
+    )
+}
+
+fn changed_regression_output(project: &NodeProject, session: &str) -> Output {
+    project.run(
+        &[
+            "slop",
+            "--changed",
+            "--json",
+            "--fail-on-regression",
+            "--session",
+            session,
+        ],
+        "",
+        true,
+    )
+}
+
+#[test]
+fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed() {
+    let project = setup_b04_project("b04-tests");
     project.write("test/helper.js", &js_cc("helper", 14));
     project.write("src/foo.test.util.js", &js_cc("util", 14));
+
     let edit_helper = project.run(
         &["hook", "claude"],
         &json!({
@@ -371,55 +405,9 @@ fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed
         .to_string(),
         true,
     );
-    let stop_tests_only = project.run(
-        &["hook", "claude"],
-        &json!({
-            "cwd": project.root,
-            "session_id": "roles",
-            "hook_event_name": "Stop",
-            "stop_hook_active": false
-        })
-        .to_string(),
-        true,
-    );
-    let changed_tests_only = project.run(
-        &[
-            "slop",
-            "--changed",
-            "--json",
-            "--fail-on-regression",
-            "--session",
-            "roles",
-        ],
-        "",
-        true,
-    );
+    let stop_tests_only = claude_stop_output(&project, "roles");
+    let changed_tests_only = changed_regression_output(&project, "roles");
     let changed_doc = json_out(&changed_tests_only);
-
-    project.write("src/app.js", &js_cc("app", 14));
-    let stop_with_source = project.run(
-        &["hook", "claude"],
-        &json!({
-            "cwd": project.root,
-            "session_id": "roles",
-            "hook_event_name": "Stop",
-            "stop_hook_active": false
-        })
-        .to_string(),
-        true,
-    );
-    let changed_with_source = project.run(
-        &[
-            "slop",
-            "--changed",
-            "--json",
-            "--fail-on-regression",
-            "--session",
-            "roles",
-        ],
-        "",
-        true,
-    );
 
     assert_eq!(
         edit_helper.status.code(),
@@ -445,6 +433,16 @@ fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed
             .all(|row| row["is_test"] == true),
         "{changed_doc}"
     );
+}
+
+#[test]
+fn b04_production_source_regression_blocks_stop_and_changed_alongside_test_files() {
+    let project = setup_b04_project("b04-source");
+    project.write("src/app.js", &js_cc("app", 14));
+
+    let stop_with_source = claude_stop_output(&project, "roles");
+    let changed_with_source = changed_regression_output(&project, "roles");
+
     assert_eq!(stop_with_source.status.code(), Some(2));
     assert_eq!(changed_with_source.status.code(), Some(1));
 }

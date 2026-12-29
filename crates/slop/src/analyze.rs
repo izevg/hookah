@@ -1,5 +1,6 @@
 mod bucket;
 pub(crate) mod manifest;
+mod sha256;
 
 use std::path::Path;
 

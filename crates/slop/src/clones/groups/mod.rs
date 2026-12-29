@@ -1,6 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use hookah_domain::slop::{CloneGroup, CloneMember};
+mod display;
 
 use super::baker::Encoded;
 use super::detect::{Verified, search_cost};
@@ -9,18 +7,14 @@ use crate::evidence::{
     CloneCoverage, CloneOccurrence, ClonePair, CloneTruncation, MatchClass, PeerCloneCoverage,
 };
 
-const DISPLAY_GROUPS: usize = 128;
+#[cfg(test)]
+use display::{Group, subsumed};
+pub(super) use display::{display, exact_single_pair_display_bytes};
 
 #[derive(Default)]
 struct Intervals {
     tokens: Vec<(u64, u64)>,
     lines: Vec<(u64, u64)>,
-}
-
-struct Group {
-    length: usize,
-    class: MatchClass,
-    members: BTreeSet<CloneOccurrence>,
 }
 
 /// Precharged incremental interval builder so qualified prefix coverage can always be finalized
@@ -294,160 +288,7 @@ pub(super) fn union_count(
     Ok(covered)
 }
 
-fn display(
-    inputs: &[Input<'_>],
-    encoded: &[Encoded<'_>],
-    pairs: &[Verified],
-    budget: &mut Budget<'_>,
-) -> Result<Vec<CloneGroup>, CloneTruncation> {
-    let mut by_content: BTreeMap<_, Vec<Group>> = BTreeMap::new();
-    for item in pairs {
-        let pair = item.pair;
-        // Periodic matches remain in evidence and coverage, even when omitted from the legacy view.
-        if pair.periodic {
-            continue;
-        }
-        let key = (pair.token_count, pair.class, item.seed_hash);
-        budget.work(search_cost(by_content.len()))?;
-        budget.storage(1, 224)?;
-        let candidates = by_content.entry(key).or_default();
-        let mut matching = None;
-        for (index, group) in candidates.iter().enumerate() {
-            if let Some(&sample) = group.members.first() {
-                budget.work(group.length)?;
-                if same_content(encoded, sample, pair.left, group.length, group.class) {
-                    matching = Some(index);
-                    break;
-                }
-            }
-        }
-        let group = if let Some(index) = matching {
-            &mut candidates[index]
-        } else {
-            candidates.push(Group {
-                length: pair.token_count,
-                class: pair.class,
-                members: BTreeSet::new(),
-            });
-            let last = candidates.len() - 1;
-            &mut candidates[last]
-        };
-        budget.work_product(2, search_cost(group.members.len()))?;
-        group.members.extend([pair.left, pair.right]);
-    }
-
-    let count = by_content.values().map(Vec::len).sum();
-    budget.sort(count)?;
-    budget.storage(count, size_of::<Group>())?;
-    let mut candidates: Vec<_> = by_content.into_values().flatten().collect();
-    candidates.sort_unstable_by(|a, b| {
-        b.length
-            .cmp(&a.length)
-            .then_with(|| a.members.first().cmp(&b.members.first()))
-            .then_with(|| a.class.cmp(&b.class))
-    });
-    let mut retained = Vec::new();
-    for candidate in candidates {
-        if retained.len() == DISPLAY_GROUPS {
-            break;
-        }
-        if !subsumed(&retained, &candidate, budget)? {
-            retained.push(candidate);
-        }
-    }
-    retained
-        .iter()
-        .enumerate()
-        .map(|(index, group)| {
-            budget.storage(group.members.len(), size_of::<CloneMember>() * 6)?;
-            let members = group
-                .members
-                .iter()
-                .map(|member| {
-                    let input = inputs[member.peer];
-                    budget.storage(input.path.as_os_str().len(), 6)?;
-                    budget.work_product(search_cost(input.source.code_lines.len()), 2)?;
-                    clone_member(input, member.start_token, group.length)
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(CloneGroup {
-                id: format!("clone-group-{}", index + 1),
-                token_count: group.length,
-                members,
-            })
-        })
-        .collect()
-}
-
-fn same_content(
-    encoded: &[Encoded<'_>],
-    a: CloneOccurrence,
-    b: CloneOccurrence,
-    length: usize,
-    class: MatchClass,
-) -> bool {
-    let (x, y) = (&encoded[a.peer], &encoded[b.peer]);
-    let (start, other) = (a.start_token, b.start_token);
-    match class {
-        MatchClass::Exact => x.symbols[start..start + length] == y.symbols[other..other + length],
-        MatchClass::Parameterized => x.equal(start, y, other, length),
-    }
-}
-
-fn subsumed(
-    prior: &[Group],
-    candidate: &Group,
-    budget: &mut Budget<'_>,
-) -> Result<bool, CloneTruncation> {
-    for parent in prior {
-        budget.work(1)?;
-        if parent.class != candidate.class {
-            continue;
-        }
-        let mut covers_all = true;
-        for member in &candidate.members {
-            budget.work(search_cost(parent.members.len()))?;
-            if !parent
-                .members
-                .range(..=member)
-                .next_back()
-                .is_some_and(|outer| {
-                    outer.peer == member.peer
-                        && member.start_token - outer.start_token
-                            <= parent.length - candidate.length
-                })
-            {
-                covers_all = false;
-                break;
-            }
-        }
-        if covers_all {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn clone_member(
-    input: Input<'_>,
-    start: usize,
-    length: usize,
-) -> Result<CloneMember, CloneTruncation> {
-    let source = input.source;
-    let start_line = source.lines[start].0;
-    let end_line = source.lines[start + length - 1].1;
-    let first = source.code_lines.partition_point(|&line| line < start_line);
-    let after = source.code_lines.partition_point(|&line| line <= end_line);
-    Ok(CloneMember {
-        path: input.path.into(),
-        start_line,
-        end_line,
-        token_count: length,
-        line_count: u32::try_from(after - first).map_err(|_| CloneTruncation::Arithmetic)?,
-    })
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-#[path = "tests/groups/mod.rs"]
+#[path = "../tests/groups/mod.rs"]
 mod tests;

@@ -268,6 +268,7 @@ pub(crate) fn io_error(path: &Path, error: &std::io::Error) -> PortError {
 #[derive(Default)]
 pub(crate) struct Discovery {
     pub(crate) files: Vec<SourceFile>,
+    pub(crate) dirs: Vec<PathBuf>,
 }
 
 pub(crate) fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
@@ -291,6 +292,7 @@ fn discover_with_limit(
     let mut discovery = Discovery::default();
     let mut non_ui_count = 0usize;
     while let Some(dir) = dirs.pop() {
+        discovery.dirs.push(dir.clone());
         let absolute = root.join(&dir);
         for entry in fs::read_dir(&absolute).map_err(|error| io_error(&absolute, &error))? {
             let entry = entry.map_err(|error| io_error(&absolute, &error))?;

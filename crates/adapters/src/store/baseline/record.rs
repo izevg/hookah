@@ -184,9 +184,32 @@ pub(super) fn lock_name(session: &str) -> String {
     format!("{}.lock", file_stem(session))
 }
 
-/// The generation-bound publication failure sidecar file name for a session id.
-pub(super) fn failed_name(session: &str) -> String {
-    format!("{}.failed", file_stem(session))
+/// The generation-isolated publication failure sidecar file name for a session id and generation.
+pub(super) fn failed_name(session: &str, generation: &str) -> String {
+    let gen_digest: [u8; 32] = Sha256::digest(generation.as_bytes()).into();
+    format!("{}.{}.failed", file_stem(session), to_hex(&gen_digest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionFileKind {
+    Record,
+    FailureMarker,
+    Lock,
+}
+
+/// Extracts `(session_stem, kind)` from a tracked file name in the baseline directory.
+pub(super) fn session_stem_of(file_name: &str) -> Option<(&str, SessionFileKind)> {
+    if let Some(stem) = file_name.strip_suffix(".json") {
+        return Some((stem, SessionFileKind::Record));
+    }
+    if let Some(stem) = file_name.strip_suffix(".lock") {
+        return Some((stem, SessionFileKind::Lock));
+    }
+    if let Some(rest) = file_name.strip_suffix(".failed") {
+        let stem = rest.split_once('.').map_or(rest, |(stem, _)| stem);
+        return Some((stem, SessionFileKind::FailureMarker));
+    }
+    None
 }
 
 pub(super) fn read_failure_marker(

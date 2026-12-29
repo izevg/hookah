@@ -5,7 +5,8 @@ use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::slop::{FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
 use hookah_domain::toolchain::CheckKind;
 
-use super::record::{file_name, file_stem, lock_name};
+use super::io::{collect_stems, prune_stem, write_failure_marker};
+use super::record::{failed_name, file_name, file_stem, lock_name};
 use super::*;
 
 struct Temp(PathBuf);
@@ -447,11 +448,53 @@ fn stale_worker_busy_marker_cannot_poison_newer_generation() {
         .unwrap();
     held.try_lock().unwrap();
 
-    let _ = store.publish(root(), "s1", Some(&old_claim), &Ok(sample()));
+    let stale_result = store.publish(root(), "s1", Some(&old_claim), &Ok(sample()));
     drop(held);
     let state = store.state(root(), "s1");
 
+    assert!(stale_result.is_err());
+    assert!(stale_result.unwrap_err().message().contains("busy"));
     assert_eq!(state, BaselineState::InProgress);
+}
+
+#[test]
+fn expired_worker_busy_marker_never_erases_newer_workers_failure_marker() {
+    let t = Temp::new("gen-isolated-markers");
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+    store.begin(root(), "s1").unwrap();
+    let claim_a = store.claim(root(), "s1").unwrap().unwrap();
+    age(
+        &t.0.join(file_name("s1")),
+        STALE_AFTER + Duration::from_secs(60),
+    );
+    assert!(store.begin(root(), "s1").unwrap());
+    let claim_b = store.claim(root(), "s1").unwrap().unwrap();
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("s1")))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let pub_b = store.publish(root(), "s1", Some(&claim_b), &Ok(sample()));
+    let state_after_b = store.state(root(), "s1");
+    let pub_a = store.publish(root(), "s1", Some(&claim_a), &Ok(sample()));
+    let state_after_a = store.state(root(), "s1");
+    drop(held);
+    let reclaimed = store.begin(root(), "s1").unwrap();
+
+    assert!(pub_b.is_err());
+    assert!(pub_a.is_err());
+    assert_eq!(
+        state_after_b,
+        BaselineState::Failed("baseline publication is busy".into())
+    );
+    assert_eq!(
+        state_after_a,
+        BaselineState::Failed("baseline publication is busy".into())
+    );
+    assert!(reclaimed);
 }
 
 #[test]
@@ -472,8 +515,182 @@ fn pruning_never_unlinks_an_actively_held_aged_lock() {
 
     assert!(lock_path.exists());
     drop(held);
+}
+
+#[test]
+fn pruning_unlinks_released_aged_lock_without_live_record() {
+    let t = Temp::new("prune-released-lock");
+    fs::create_dir_all(&t.0).unwrap();
+    let lock_path = t.0.join(lock_name("aged"));
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    drop(lock_file);
+    age(&lock_path, MAX_AGE + Duration::from_secs(24 * 3600));
+
     prune_in(&t.0, SystemTime::now(), MAX_AGE, Some("other"));
+
     assert!(!lock_path.exists());
+}
+
+#[test]
+fn pruning_does_not_delete_aged_record_replaced_by_fresh_ready_record() {
+    let t = Temp::new("prune-concurrent-replace-record");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.begin(root(), "s1").unwrap();
+    age(
+        &t.0.join(file_name("s1")),
+        MAX_AGE + Duration::from_secs(24 * 3600),
+    );
+    let stems = collect_stems(&t.0, Some("other"));
+    let stem = file_stem("s1");
+
+    // Concurrent takeover replaces the aged InProgress record with a fresh Ready record.
+    assert!(store.begin(root(), "s1").unwrap());
+    let claim = store.claim(root(), "s1").unwrap().unwrap();
+    store
+        .publish(root(), "s1", Some(&claim), &Ok(sample()))
+        .unwrap();
+
+    prune_stem(&t.0, &stem, &stems[&stem], SystemTime::now(), MAX_AGE);
+
+    assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
+}
+
+#[test]
+fn pruning_does_not_delete_aged_marker_replaced_by_fresh_marker() {
+    let t = Temp::new("prune-concurrent-replace-marker");
+    let owner_root = canonical_root(root());
+    write_failure_marker(&t.0, "s1", &owner_root, "gen-1", "busy").unwrap();
+    let marker_path = t.0.join(failed_name("s1", "gen-1"));
+    age(&marker_path, MAX_AGE + Duration::from_secs(24 * 3600));
+    let stems = collect_stems(&t.0, Some("other"));
+    let stem = file_stem("s1");
+
+    // Concurrent writer refreshes the same marker before pruner acquires the session fence.
+    write_failure_marker(&t.0, "s1", &owner_root, "gen-1", "busy").unwrap();
+
+    prune_stem(&t.0, &stem, &stems[&stem], SystemTime::now(), MAX_AGE);
+
+    assert!(marker_path.exists());
+}
+
+#[test]
+fn pruning_skips_expired_record_when_fence_lock_cannot_be_created() {
+    let t = Temp::new("prune-no-fence");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.save(root(), "blocked", &sample()).unwrap();
+    fs::remove_file(t.0.join(lock_name("blocked"))).unwrap();
+    fs::create_dir(t.0.join(lock_name("blocked"))).unwrap();
+    age(
+        &t.0.join(file_name("blocked")),
+        MAX_AGE + Duration::from_secs(24 * 3600),
+    );
+
+    prune_in(&t.0, SystemTime::now(), MAX_AGE, Some("other"));
+
+    assert_eq!(
+        store.state(root(), "blocked"),
+        BaselineState::Ready(sample())
+    );
+}
+
+#[test]
+fn unclaimed_save_with_numeric_slop_returns_err_and_leaves_ready_record_untouched() {
+    let t = Temp::new("save-numeric-guard");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let baseline = sample().with_slop(valid_slop_snapshot());
+    publish_claimed(&store, root(), "s1", &baseline);
+
+    let err = store.save(root(), "s1", &baseline).unwrap_err();
+    let state = store.state(root(), "s1");
+
+    assert!(err.message().contains("claimed generation"));
+    assert_eq!(state, BaselineState::Ready(baseline));
+}
+
+#[test]
+fn unclaimed_save_cannot_overwrite_active_claim_or_claimed_ready_record() {
+    let t = Temp::new("save-owner-guard");
+    let store = FileBaselineStore::in_dir(&t.0);
+    store.begin(root(), "in-flight").unwrap();
+    let claimed_baseline = sample().with_slop(valid_slop_snapshot());
+    publish_claimed(&store, root(), "claimed-ready", &claimed_baseline);
+
+    let err_in_flight = store.save(root(), "in-flight", &sample()).unwrap_err();
+    let err_ready = store.save(root(), "claimed-ready", &sample()).unwrap_err();
+
+    assert_eq!(
+        err_in_flight.message(),
+        "baseline claim is no longer current"
+    );
+    assert_eq!(err_ready.message(), "baseline claim is no longer current");
+    assert_eq!(store.state(root(), "in-flight"), BaselineState::InProgress);
+    assert_eq!(
+        store.state(root(), "claimed-ready"),
+        BaselineState::Ready(claimed_baseline)
+    );
+}
+
+#[test]
+fn unclaimed_counts_only_save_respects_session_lock() {
+    let t = Temp::new("save-lock-busy");
+    fs::create_dir_all(&t.0).unwrap();
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("busy")))
+        .unwrap();
+    held.try_lock().unwrap();
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+
+    let err = store.save(root(), "busy", &sample()).unwrap_err();
+    drop(held);
+
+    assert!(err.message().contains("busy"));
+    assert_eq!(store.state(root(), "busy"), BaselineState::Absent);
+}
+
+#[test]
+fn begin_anchors_pre_edit_epoch_before_lock_wait() {
+    let t = Temp::new("epoch-before-lock");
+    let proj = t.0.join("proj");
+    let cache = t.0.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let src = proj.join("src.js");
+    fs::write(&src, "export function calc() { return 20; }\n").unwrap();
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join(lock_name("waiter")))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let cache_for_thread = cache.clone();
+    let proj_for_thread = proj.clone();
+    let handle = std::thread::spawn(move || {
+        FileBaselineStore::in_dir(&cache_for_thread)
+            .with_lock_attempts(200)
+            .begin(&proj_for_thread, "waiter")
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&src, "export function calc() { return 1; }\n").unwrap();
+    drop(held);
+
+    let began = handle.join().unwrap().unwrap();
+    let claim = FileBaselineStore::in_dir(&cache)
+        .claim(&proj, "waiter")
+        .unwrap()
+        .unwrap();
+
+    assert!(began);
+    assert_eq!(claim.pre_edit_manifest, None);
 }
 
 #[test]
@@ -484,7 +701,10 @@ fn absent_until_claimed_then_in_progress_then_ready() {
     assert!(store.begin(root(), "s1").unwrap());
     assert_eq!(store.state(root(), "s1"), BaselineState::InProgress);
     assert!(!store.begin(root(), "s1").unwrap());
-    store.save(root(), "s1", &sample()).unwrap();
+    let claim = store.claim(root(), "s1").unwrap().unwrap();
+    store
+        .publish(root(), "s1", Some(&claim), &Ok(sample()))
+        .unwrap();
     assert_eq!(store.state(root(), "s1"), BaselineState::Ready(sample()));
     assert!(!store.begin(root(), "s1").unwrap());
     assert_eq!(store.state(root(), "s2"), BaselineState::Absent);
@@ -495,7 +715,10 @@ fn failure_is_recorded_with_its_reason() {
     let t = Temp::new("fail");
     let store = FileBaselineStore::in_dir(&t.0);
     store.begin(root(), "s").unwrap();
-    store.fail(root(), "s", "clippy timed out").unwrap();
+    let claim = store.claim(root(), "s").unwrap().unwrap();
+    store
+        .publish(root(), "s", Some(&claim), &Err("clippy timed out".into()))
+        .unwrap();
     assert_eq!(
         store.state(root(), "s"),
         BaselineState::Failed("clippy timed out".into())
@@ -509,11 +732,12 @@ fn writes_are_atomic_and_leave_no_temporary_files() {
     let store = FileBaselineStore::in_dir(&t.0);
     store.save(root(), "s", &sample()).unwrap();
     store.save(root(), "s", &Baseline::default()).unwrap();
-    let names: Vec<_> = fs::read_dir(&t.0)
+    let mut names: Vec<_> = fs::read_dir(&t.0)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(names, [file_name("s")]);
+    names.sort();
+    assert_eq!(names, [file_name("s"), lock_name("s")]);
     assert_eq!(
         store.state(root(), "s"),
         BaselineState::Ready(Baseline::default())

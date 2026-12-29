@@ -1,16 +1,17 @@
 //! Claim-bound pre-edit manifest capture and SHA-256 content verification.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{BaselineClaim, FileDigest, PreEditManifest};
 use hookah_domain::slop::{ProjectSlop, SlopConfig, SlopMode};
 
+use super::sha256::{Sha256Hasher, sha256};
 use crate::evidence::{Language, SlopEvidence};
 use crate::{SourceFile, analyze, discover, discover_bounded, io_error, read};
 
@@ -20,7 +21,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
+struct EntryStamp {
     len: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -33,17 +34,22 @@ struct FileStamp {
     dev: u64,
 }
 
-impl FileStamp {
-    fn from_metadata(meta: &Metadata) -> Option<Self> {
-        if !meta.is_file() {
-            return None;
-        }
+impl EntryStamp {
+    fn file(meta: &Metadata) -> Option<Self> {
+        meta.is_file().then(|| Self::from_meta(meta, meta.len()))?
+    }
+
+    fn dir(meta: &Metadata) -> Option<Self> {
+        meta.is_dir().then(|| Self::from_meta(meta, 0))?
+    }
+
+    fn from_meta(meta: &Metadata, len: u64) -> Option<Self> {
         let modified = meta.modified().ok()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             Some(Self {
-                len: meta.len(),
+                len,
                 modified,
                 ctime: meta.ctime(),
                 ctime_nsec: meta.ctime_nsec(),
@@ -53,32 +59,35 @@ impl FileStamp {
         }
         #[cfg(not(unix))]
         {
-            Some(Self {
-                len: meta.len(),
-                modified,
-            })
+            Some(Self { len, modified })
         }
     }
 
     fn not_after(&self, claim_time: SystemTime) -> bool {
-        if self.modified > claim_time {
-            return false;
-        }
         #[cfg(unix)]
         {
-            let Some(ctime) = ctime_as_system_time(self.ctime, self.ctime_nsec) else {
-                return false;
-            };
-            if ctime > claim_time {
-                return false;
-            }
+            self.modified <= claim_time
+                && ctime_as_system_time(self.ctime, self.ctime_nsec)
+                    .is_some_and(|ctime| ctime <= claim_time)
         }
-        true
+        #[cfg(not(unix))]
+        {
+            self.modified <= claim_time
+        }
+    }
+}
+
+fn dir_metadata(root: &Path, rel: &Path) -> Option<Metadata> {
+    if rel.as_os_str().is_empty() {
+        fs::metadata(root).ok()
+    } else {
+        fs::symlink_metadata(root.join(rel)).ok()
     }
 }
 
 #[cfg(unix)]
 fn ctime_as_system_time(secs: i64, nsec: i64) -> Option<SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
     let nsec = u32::try_from(nsec).ok()?;
     if secs >= 0 {
         UNIX_EPOCH.checked_add(Duration::new(secs as u64, nsec))
@@ -112,8 +121,13 @@ fn capture_with_limits(
     max_files: usize,
     max_bytes: u64,
 ) -> Option<PreEditManifest> {
+    let root_stamp = EntryStamp::dir(&dir_metadata(root, Path::new(""))?)?;
+    if !root_stamp.not_after(claim_time) {
+        return None;
+    }
     let config = SlopConfig::default();
     let discovery = discover_bounded(root, &config, max_files).ok()??;
+    let dir_stamps = stamp_directories(root, &discovery.dirs, root_stamp, claim_time)?;
     let mut files = BTreeMap::new();
     let mut stamps = BTreeMap::new();
     let mut total_bytes: u64 = 0;
@@ -129,8 +143,25 @@ fn capture_with_limits(
         files.insert(entry.path.clone(), digest);
         stamps.insert(entry.path, stamp);
     }
-    verify_capture_window(root, &config, claim_time, max_files, &stamps)?;
+    verify_capture_window(root, &config, claim_time, max_files, &dir_stamps, &stamps)?;
     Some(PreEditManifest { files })
+}
+
+fn stamp_directories(
+    root: &Path,
+    dirs: &[PathBuf],
+    root_stamp: EntryStamp,
+    claim_time: SystemTime,
+) -> Option<BTreeMap<PathBuf, EntryStamp>> {
+    let mut dir_stamps = BTreeMap::new();
+    for dir in dirs {
+        let stamp = EntryStamp::dir(&dir_metadata(root, dir)?)?;
+        if !stamp.not_after(claim_time) || (dir.as_os_str().is_empty() && stamp != root_stamp) {
+            return None;
+        }
+        dir_stamps.insert(dir.clone(), stamp);
+    }
+    dir_stamps.contains_key(Path::new("")).then_some(dir_stamps)
 }
 
 fn read_verified_file(
@@ -138,19 +169,18 @@ fn read_verified_file(
     claim_time: SystemTime,
     remaining: u64,
     buf: &mut [u8; STREAM_BUFFER_BYTES],
-) -> Option<(FileDigest, FileStamp)> {
-    let stamp_before = FileStamp::from_metadata(&fs::symlink_metadata(absolute).ok()?)?;
+) -> Option<(FileDigest, EntryStamp)> {
+    let stamp_before = EntryStamp::file(&fs::symlink_metadata(absolute).ok()?)?;
     if !stamp_before.not_after(claim_time) || stamp_before.len > remaining {
         return None;
     }
     let file = File::open(absolute).ok()?;
-    let fd_before = FileStamp::from_metadata(&file.metadata().ok()?)?;
-    if fd_before != stamp_before {
+    if EntryStamp::file(&file.metadata().ok()?)? != stamp_before {
         return None;
     }
     let digest = stream_digest(&file, stamp_before.len, remaining, buf)?;
-    let fd_after = FileStamp::from_metadata(&file.metadata().ok()?)?;
-    let path_after = FileStamp::from_metadata(&fs::symlink_metadata(absolute).ok()?)?;
+    let fd_after = EntryStamp::file(&file.metadata().ok()?)?;
+    let path_after = EntryStamp::file(&fs::symlink_metadata(absolute).ok()?)?;
     if fd_after != stamp_before || path_after != stamp_before || !path_after.not_after(claim_time) {
         return None;
     }
@@ -188,25 +218,61 @@ fn verify_capture_window(
     config: &SlopConfig,
     claim_time: SystemTime,
     max_files: usize,
-    stamps: &BTreeMap<PathBuf, FileStamp>,
+    dir_stamps: &BTreeMap<PathBuf, EntryStamp>,
+    stamps: &BTreeMap<PathBuf, EntryStamp>,
 ) -> Option<()> {
     let recheck = discover_bounded(root, config, max_files).ok()??;
+    verify_directories(root, &recheck.dirs, dir_stamps, claim_time)?;
+    verify_files(root, &recheck.files, stamps, claim_time)
+}
+
+fn verify_directories(
+    root: &Path,
+    dirs: &[PathBuf],
+    expected: &BTreeMap<PathBuf, EntryStamp>,
+    claim_time: SystemTime,
+) -> Option<()> {
+    let mut seen = BTreeSet::new();
+    for dir in dirs {
+        if !expected.contains_key(dir) {
+            return None;
+        }
+        seen.insert(dir);
+    }
+    if seen.len() != expected.len() {
+        return None;
+    }
+    for (dir, stamp) in expected {
+        let current = EntryStamp::dir(&dir_metadata(root, dir)?)?;
+        if current != *stamp || !current.not_after(claim_time) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn verify_files(
+    root: &Path,
+    files: &[SourceFile],
+    expected: &BTreeMap<PathBuf, EntryStamp>,
+    claim_time: SystemTime,
+) -> Option<()> {
     let mut seen = 0usize;
-    for entry in recheck.files {
+    for entry in files {
         if entry.language == Language::Ui {
             continue;
         }
-        if !stamps.contains_key(&entry.path) {
+        if !expected.contains_key(&entry.path) {
             return None;
         }
         seen += 1;
     }
-    if seen != stamps.len() {
+    if seen != expected.len() {
         return None;
     }
-    for (path, expected) in stamps {
-        let current = FileStamp::from_metadata(&fs::symlink_metadata(root.join(path)).ok()?)?;
-        if current != *expected || !current.not_after(claim_time) {
+    for (path, stamp) in expected {
+        let current = EntryStamp::file(&fs::symlink_metadata(root.join(path)).ok()?)?;
+        if current != *stamp || !current.not_after(claim_time) {
             return None;
         }
     }
@@ -278,135 +344,12 @@ fn membership_equals(files: &[SourceFile], expected: &BTreeMap<PathBuf, FileDige
     non_ui_count == expected.len()
 }
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher with O(1) memory footprint.
-struct Sha256Hasher {
-    state: [u32; 8],
-    pending: [u8; 64],
-    pending_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha256Hasher {
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            pending: [0u8; 64],
-            pending_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.pending_len > 0 {
-            let need = 64 - self.pending_len;
-            if data.len() < need {
-                self.pending[self.pending_len..self.pending_len + data.len()].copy_from_slice(data);
-                self.pending_len += data.len();
-                return;
-            }
-            self.pending[self.pending_len..64].copy_from_slice(&data[..need]);
-            compress(&mut self.state, &self.pending, &SHA256_K);
-            self.pending_len = 0;
-            data = &data[need..];
-        }
-        let (blocks, remainder) = data.as_chunks::<64>();
-        for block in blocks {
-            compress(&mut self.state, block, &SHA256_K);
-        }
-        if !remainder.is_empty() {
-            self.pending[..remainder.len()].copy_from_slice(remainder);
-            self.pending_len = remainder.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        let mut tail = [0u8; 128];
-        tail[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
-        tail[self.pending_len] = 0x80;
-        let total_tail = if self.pending_len < 56 { 64 } else { 128 };
-        tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
-        let (tail_blocks, _) = tail[..total_tail].as_chunks::<64>();
-        for block in tail_blocks {
-            compress(&mut self.state, block, &SHA256_K);
-        }
-        let mut out = [0u8; 32];
-        let (out_words, _) = out.as_chunks_mut::<4>();
-        for (chunk, word) in out_words.iter_mut().zip(self.state) {
-            *chunk = word.to_be_bytes();
-        }
-        out
-    }
-}
-
-/// Pure-Rust FIPS 180-4 SHA-256 digest over `data`.
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(data);
-    hasher.finalize()
-}
-
-fn compress(state: &mut [u32; 8], block: &[u8; 64], k: &[u32; 64]) {
-    let mut w = [0u32; 64];
-    let (words, _) = block.as_chunks::<4>();
-    for (slot, chunk) in w[..16].iter_mut().zip(words) {
-        *slot = u32::from_be_bytes(*chunk);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(k[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-    for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-        *slot = slot.wrapping_add(delta);
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     struct TempDir(PathBuf);
 
@@ -428,44 +371,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    fn hex(bytes: [u8; 32]) -> String {
-        let mut out = String::with_capacity(64);
-        for byte in bytes {
-            use std::fmt::Write;
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
-    }
-
-    #[test]
-    fn sha256_matches_fips_180_4_test_vectors() {
-        assert_eq!(
-            hex(sha256(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            hex(sha256(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            hex(sha256(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
-    fn streaming_sha256_matches_chunked_updates() {
-        let payload = b"0123456789abcdef".repeat(17);
-        let mut hasher = Sha256Hasher::new();
-        hasher.update(&payload[..13]);
-        hasher.update(&payload[13..90]);
-        hasher.update(&payload[90..]);
-
-        assert_eq!(hasher.finalize(), sha256(&payload));
     }
 
     #[test]
@@ -541,5 +446,29 @@ mod tests {
 
         assert_eq!(rejected, None);
         assert_eq!(accepted.map(|m| m.files.len()), Some(3));
+    }
+
+    #[test]
+    fn directory_swap_after_claim_time_omits_manifest_even_with_older_descendant_file() {
+        let dir = TempDir::new("dir-swap");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::create_dir_all(dir.0.join(".staged")).unwrap();
+        fs::write(
+            dir.0.join("src/calc.js"),
+            "export function calc() { return 20; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join(".staged/calc.js"),
+            "export function calc() { return 1; }\n",
+        )
+        .unwrap();
+        let claim_time = SystemTime::now() - Duration::from_secs(1);
+        fs::rename(dir.0.join("src"), dir.0.join(".old")).unwrap();
+        fs::rename(dir.0.join(".staged"), dir.0.join("src")).unwrap();
+
+        let manifest = capture_pre_edit_manifest_at(&dir.0, claim_time);
+
+        assert_eq!(manifest, None);
     }
 }

@@ -3,7 +3,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 use std::process::Output;
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(unix)]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -54,31 +56,60 @@ fn acquire_lock_with_timeout(path: &Path, timeout: Duration) -> File {
     held
 }
 
-fn run_capture_race_scenario(tag: &str, restore_mtime: bool) -> (Output, Output) {
-    let project = NodeProject::new(tag);
-    // Large first peer slows capture so the concurrent edit lands inside the capture window.
-    let padding = format!(
+struct CaptureRaceOutcomes {
+    active_14: Output,
+    control_14: Output,
+    control_21: Output,
+}
+
+fn session_start_payload(root: &Path, session: &str) -> String {
+    json!({
+        "cwd": root,
+        "session_id": session,
+        "hook_event_name": "SessionStart",
+        "source": "startup"
+    })
+    .to_string()
+}
+
+fn gate_capture_outcomes(project: &NodeProject, target: &str) -> CaptureRaceOutcomes {
+    project.write(target, &js_cc("calc", 14));
+    let active_14 = project.gate("active");
+    let control_14 = project.gate("control");
+    project.write(target, &js_cc("calc", 21));
+    let control_21 = project.gate("control");
+    CaptureRaceOutcomes {
+        active_14,
+        control_14,
+        control_21,
+    }
+}
+
+fn large_padding_peer() -> String {
+    format!(
         "/* {} */\n{}",
         "a".repeat(6 * 1024 * 1024),
         js_cc("peer", 1)
-    );
-    project.write("a_large.js", &padding);
+    )
+}
+
+fn run_capture_race_scenario(tag: &str, restore_mtime: bool) -> CaptureRaceOutcomes {
+    let project = NodeProject::new(tag);
+    // Large first peer slows capture so the concurrent edit lands inside the capture window.
+    project.write("a_large.js", &large_padding_peer());
     project.write("z_target.js", &js_cc("calc", 20));
     let target_path = project.root.join("z_target.js");
     let orig_mtime = fs::metadata(&target_path).unwrap().modified().unwrap();
 
     require_ok(&project.start_session("control"), "control");
 
-    let payload = json!({
-        "cwd": project.root,
-        "session_id": "active",
-        "hook_event_name": "SessionStart",
-        "source": "startup"
-    })
-    .to_string();
+    let payload = session_start_payload(&project.root, "active");
     let lock_path = project.lock_path("active");
     let child = project.spawn_hook(&payload, true);
-    let _ = wait_for_lock_busy(&lock_path, Duration::from_secs(5));
+    assert!(
+        wait_for_lock_busy(&lock_path, Duration::from_secs(5)),
+        "active session lock was never observed busy during capture"
+    );
     project.write("z_target.js", &js_cc("calc", 1));
     if restore_mtime {
         File::options()
@@ -89,9 +120,66 @@ fn run_capture_race_scenario(tag: &str, restore_mtime: bool) -> (Output, Output)
             .unwrap();
     }
     require_ok(&child.wait_with_output().unwrap(), "active hook");
+    gate_capture_outcomes(&project, "z_target.js")
+}
 
-    project.write("z_target.js", &js_cc("calc", 14));
-    (project.gate("active"), project.gate("control"))
+fn run_dir_swap_capture_race_scenario() -> CaptureRaceOutcomes {
+    let project = NodeProject::new("r3-b1-dir-swap");
+    project.write("pad.js", &large_padding_peer());
+    project.write("src/calc.js", &js_cc("calc", 20));
+    project.write(".staged/calc.js", &js_cc("calc", 1));
+
+    require_ok(&project.start_session("control"), "control");
+
+    let payload = session_start_payload(&project.root, "active");
+    let lock_path = project.lock_path("active");
+    let record_path = project.record_path("active");
+    let child = project.spawn_hook(&payload, true);
+    assert!(
+        wait_for_lock_busy(&lock_path, Duration::from_secs(5)),
+        "active session lock was never observed busy during capture"
+    );
+    assert!(
+        !record_path.exists(),
+        "record appeared before directory swap"
+    );
+    fs::rename(project.root.join("src"), project.root.join(".old")).unwrap();
+    fs::rename(project.root.join(".staged"), project.root.join("src")).unwrap();
+    require_ok(&child.wait_with_output().unwrap(), "active hook");
+    gate_capture_outcomes(&project, "src/calc.js")
+}
+
+fn run_lock_wait_edit_scenario() -> (Output, CaptureRaceOutcomes) {
+    let project = NodeProject::new("r3-b1-lock-wait");
+    project.write("src/calc.js", &js_cc("calc", 20));
+    require_ok(&project.start_session("control"), "control");
+
+    let lock_path = project.lock_path("active");
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let payload = session_start_payload(&project.root, "active");
+    let mut child = project.spawn_hook(&payload, true);
+    std::thread::sleep(Duration::from_millis(65));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "hook exited before lock was released"
+    );
+    project.write("src/calc.js", &js_cc("calc", 1));
+    drop(held);
+
+    let hook_out = child.wait_with_output().unwrap();
+    require_ok(&hook_out, "active hook");
+    assert!(
+        project.record_path("active").is_file(),
+        "active baseline record was not published after lock release"
+    );
+    (hook_out, gate_capture_outcomes(&project, "src/calc.js"))
 }
 
 fn setup_case_distinct_project() -> NodeProject {
@@ -176,51 +264,60 @@ fn run_foreground_contention_scenario() -> (Output, Output, Output, Output) {
 
 // --- R2-B1: Edit during manifest capture abstains (normal mtime & utime-restored mtime) ---
 
-#[test]
-fn r2_b1_edit_during_capture_normal_mtime_abstains_instead_of_false_blocking() {
-    let (active_gate, control_gate) = run_capture_race_scenario("r2-b1-normal", false);
-
+fn assert_race_abstained_and_control_stored_cc20(outcomes: &CaptureRaceOutcomes) {
     assert_eq!(
-        control_gate.status.code(),
+        outcomes.control_14.status.code(),
         Some(0),
         "{}",
-        stderr(&control_gate)
+        stderr(&outcomes.control_14)
     );
     assert_eq!(
-        active_gate.status.code(),
+        outcomes.control_21.status.code(),
+        Some(1),
+        "control must prove it stored CC 20 by rejecting CC 21: {}",
+        stderr(&outcomes.control_21)
+    );
+    assert_eq!(
+        outcomes.active_14.status.code(),
         Some(0),
         "{}",
-        stderr(&active_gate)
+        stderr(&outcomes.active_14)
     );
     assert!(
-        stderr(&active_gate).contains("Partial"),
+        stderr(&outcomes.active_14).contains("Partial"),
         "{}",
-        stderr(&active_gate)
+        stderr(&outcomes.active_14)
     );
+}
+
+#[test]
+fn r2_b1_edit_during_capture_normal_mtime_abstains_instead_of_false_blocking() {
+    let outcomes = run_capture_race_scenario("r2-b1-normal", false);
+
+    assert_race_abstained_and_control_stored_cc20(&outcomes);
 }
 
 #[cfg(unix)]
 #[test]
 fn r2_b1_edit_during_capture_restored_mtime_abstains_via_ctime() {
-    let (active_gate, control_gate) = run_capture_race_scenario("r2-b1-utime", true);
+    let outcomes = run_capture_race_scenario("r2-b1-utime", true);
 
-    assert_eq!(
-        control_gate.status.code(),
-        Some(0),
-        "{}",
-        stderr(&control_gate)
-    );
-    assert_eq!(
-        active_gate.status.code(),
-        Some(0),
-        "{}",
-        stderr(&active_gate)
-    );
-    assert!(
-        stderr(&active_gate).contains("Partial"),
-        "{}",
-        stderr(&active_gate)
-    );
+    assert_race_abstained_and_control_stored_cc20(&outcomes);
+}
+
+#[test]
+fn r3_b1_directory_swap_during_capture_abstains_instead_of_false_blocking() {
+    let outcomes = run_dir_swap_capture_race_scenario();
+
+    assert_race_abstained_and_control_stored_cc20(&outcomes);
+}
+
+#[test]
+fn r3_b1_edit_during_lock_wait_retry_abstains_instead_of_false_blocking() {
+    let (hook_out, outcomes) = run_lock_wait_edit_scenario();
+
+    assert!(!stderr(&hook_out).contains("busy"), "{}", stderr(&hook_out));
+    assert_race_abstained_and_control_stored_cc20(&outcomes);
 }
 
 // --- R2-B2: Case-distinct session IDs & generation provenance on numeric Ready snapshots ---

@@ -183,4 +183,46 @@ if (hookahBin !== null) {
       fixture.cleanup()
     }
   })
+
+  test('live producer: UI-only clean TSX agrees on isCleanEvidence and formatEvidence while dirty TSX reports finding (R3-N1)', async () => {
+    const uiOnlyToml = [
+      '[slop]',
+      'mode = "warn"',
+      '[slop.rules]',
+      'complexity = false',
+      'duplication = false',
+      'escapes = false',
+      'comments = false',
+      'ui_a11y = true'
+    ].join('\n')
+    const cleanFixture = makeFixture({
+      'package.json': '{}',
+      '.hookah.toml': uiOnlyToml,
+      'Button.tsx': 'export function Button() { return <button aria-label="Save">Save</button>; }\n'
+    })
+    const dirtyFixture = makeFixture({
+      'package.json': '{}',
+      '.hookah.toml': uiOnlyToml,
+      'Panel.tsx': 'export function Panel() { return <span className="h-screen">Hi</span>; }\n'
+    })
+    try {
+      const cleanOut = await runSlop(cleanFixture.dir, ['--json', '--root', cleanFixture.dir])
+      const dirtyOut = await runSlop(dirtyFixture.dir, ['--json', '--root', dirtyFixture.dir])
+      const cleanRaw = JSON.parse(cleanOut) as { root: string; summary: unknown }
+      const dirtyRaw = JSON.parse(dirtyOut) as { root: string; summary: unknown }
+
+      const cleanReport = nativeEvidence(parseSlop(cleanOut, cleanRaw.root))
+      const dirtyReport = nativeEvidence(parseSlop(dirtyOut, dirtyRaw.root))
+
+      assert.equal(cleanReport.summary.measuredProductionFiles, 1)
+      assert.equal(isCleanEvidence(cleanReport), true)
+      assert.equal(formatEvidence(cleanReport), 'clean')
+      assert.equal(dirtyReport.summary.measuredProductionFiles, 1)
+      assert.equal(isCleanEvidence(dirtyReport), false)
+      assert.equal(formatEvidence(dirtyReport), '1 finding')
+    } finally {
+      cleanFixture.cleanup()
+      dirtyFixture.cleanup()
+    }
+  })
 }

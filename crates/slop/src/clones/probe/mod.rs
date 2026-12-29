@@ -17,6 +17,10 @@ pub fn exact_posting_first_entry_allowance() -> usize {
     detect::posting_first_entry_bytes().unwrap_or(0)
 }
 
+pub fn exact_single_pair_display_allowance() -> usize {
+    groups::exact_single_pair_display_bytes(1, 1).unwrap_or(0)
+}
+
 pub struct CoverageFixture {
     source: Source,
     pair: ClonePair,
@@ -132,6 +136,90 @@ impl PostingFixture {
             );
             let charged = allowance.saturating_sub(resources.bytes);
             (result.truncated, charged)
+        };
+        measure(&work)
+    }
+}
+
+pub struct DisplayFixture {
+    source: Source,
+}
+
+impl DisplayFixture {
+    /// Builds two peers with `pair_count` distinct non-periodic exact width-2 clone pairs,
+    /// separated by clone cuts so each pair forms its own content group.
+    pub fn new(pair_count: usize) -> Self {
+        let mut symbols = Vec::with_capacity(pair_count * 2);
+        let mut lines = Vec::with_capacity(pair_count * 2);
+        let mut code_lines = Vec::with_capacity(pair_count * 2);
+        let mut cuts = Vec::with_capacity(pair_count.saturating_sub(1));
+        for index in 0..pair_count {
+            if index > 0 {
+                cuts.push(index * 2);
+            }
+            let base = (index * 2) as u32;
+            symbols.push(Symbol::Fixed(base));
+            symbols.push(Symbol::Fixed(base + 1));
+            lines.push((base + 1, base + 1));
+            lines.push((base + 2, base + 2));
+            code_lines.push(base + 1);
+            code_lines.push(base + 2);
+        }
+        Self {
+            source: Source {
+                symbols,
+                lines,
+                code_lines,
+                cuts,
+            },
+        }
+    }
+
+    /// Runs encoding and match verification outside `measure`, then runs `groups::display`
+    /// and drops its output strictly inside `measure`.
+    pub fn run_measured<R>(
+        &self,
+        allowance: usize,
+        measure: impl FnOnce(&dyn Fn() -> (Result<usize, CloneTruncation>, usize)) -> R,
+    ) -> R {
+        let files = [
+            Input {
+                path: Path::new("0"),
+                source: &self.source,
+            },
+            Input {
+                path: Path::new("1"),
+                source: &self.source,
+            },
+        ];
+        let mut setup = Resources::new(&SlopThresholds::default());
+        let mut setup_budget = setup.bucket();
+        let encoded = match (
+            Encoded::new(&self.source, &mut setup_budget),
+            Encoded::new(&self.source, &mut setup_budget),
+        ) {
+            (Ok(left), Ok(right)) => [left, right],
+            (Err(reason), _) | (_, Err(reason)) => return measure(&|| (Err(reason), 0)),
+        };
+        let verified = detect::matches(
+            detect::Search {
+                inputs: &files,
+                encoded: &encoded,
+                width: 2,
+                min_lines: 2,
+                base: BASE,
+            },
+            None,
+            &mut setup_budget,
+        )
+        .pairs;
+        let work = || {
+            let mut resources = Resources::new(&SlopThresholds::default());
+            resources.bytes = allowance;
+            let result = groups::display(&files, &encoded, &verified, &mut resources.bucket())
+                .map(|groups| groups.len());
+            let charged = allowance.saturating_sub(resources.bytes);
+            (result, charged)
         };
         measure(&work)
     }

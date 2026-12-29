@@ -124,3 +124,26 @@ test('formats individual units and never emits the retired debt label (M06)', ()
   assert.equal(formatEvidence(rethrow).includes('debt'), false)
   assert.equal(formatEvidence(combined).includes('debt'), false)
 })
+
+test('treats clean measured UI-only scans as clean while keeping all-disabled unmeasured (R3-N1)', () => {
+  const disableAllFamilies = (doc: ReturnType<typeof slopDocument>) => {
+    doc.families = doc.families.map((family) => ({ ...family, status: 'disabled' as const }))
+    return doc
+  }
+  const uiOnlyDoc = disableAllFamilies(slopDocument('/w', 0, {
+    files: [slopFile('src/Button.tsx', 0, { language: 'node' })]
+  }))
+  const allDisabledDoc = disableAllFamilies(slopDocument('/w', 0, {
+    files: [slopFile('src/Button.tsx', 0, { language: 'node' })]
+  }))
+  allDisabledDoc.summary.measured_production_files = 0
+  allDisabledDoc.summary.production.measured_files = 0
+
+  const uiOnly = nativeEvidence(parseSlop(JSON.stringify(uiOnlyDoc), '/w'))
+  const allDisabled = nativeEvidence(parseSlop(JSON.stringify(allDisabledDoc), '/w'))
+
+  assert.equal(isCleanEvidence(uiOnly), true)
+  assert.equal(formatEvidence(uiOnly), 'clean')
+  assert.equal(isCleanEvidence(allDisabled), false)
+  assert.equal(formatEvidence(allDisabled), 'disabled')
+})

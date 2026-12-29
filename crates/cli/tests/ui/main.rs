@@ -184,21 +184,40 @@ fn snippet(port: u16) -> Value {
     })
 }
 
+fn assert_json_null(obj: &Value, key: &str) {
+    assert_eq!(
+        obj.as_object().and_then(|map| map.get(key)),
+        Some(&Value::Null),
+        "expected explicit null key `{key}` in {obj}"
+    );
+}
+
+fn assert_asset(server: &Server, route: &str, media: &str, expected: &str) {
+    let (headers, body) = server.fetch("GET", route, "", "");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains(&format!("Content-Type: {media}; charset=utf-8\r\n")));
+    assert!(body.contains(expected));
+}
+
 #[test]
 fn ui_print_emits_only_a_t3_entry_and_accepts_an_explicit_port() {
     let fixture = Fixture::new();
-    for (args, port) in [
-        (vec!["--print-t3-json"], 43117),
-        (vec!["--print-t3-json", "--port", "4242"], 4242),
-    ] {
-        let output = fixture.run(&args);
-        assert!(output.status.success(), "{output:?}");
-        assert!(output.stderr.is_empty());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            snippet(port)
-        );
-    }
+
+    let default_out = fixture.run(&["--print-t3-json"]);
+    let explicit_out = fixture.run(&["--print-t3-json", "--port", "4242"]);
+
+    assert!(default_out.status.success(), "{default_out:?}");
+    assert!(default_out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&default_out.stdout).unwrap(),
+        snippet(43117)
+    );
+    assert!(explicit_out.status.success(), "{explicit_out:?}");
+    assert!(explicit_out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&explicit_out.stdout).unwrap(),
+        snippet(4242)
+    );
     assert!(!fixture.0.join("project/t3.json").exists());
 }
 
@@ -260,36 +279,54 @@ fn ui_install_creates_t3_config_at_root_and_updates_it_in_place() {
     assert_eq!(fs::read(&config).unwrap(), installed);
 }
 
-#[test]
-fn ui_install_leaves_malformed_config_untouched() {
-    let fixture = Fixture::new();
-    let path = fixture.0.join("project/t3.json");
-    for text in ["{ broken", "[]", "{\"scripts\":{}}"] {
-        fs::write(&path, text).unwrap();
-        let output = fixture.run(&["--install-t3"]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            String::from_utf8(output.stderr)
-                .unwrap()
-                .contains("t3.json")
-        );
-        assert_eq!(fs::read_to_string(&path).unwrap(), text);
-    }
-    assert!(!fixture.0.join("project/.t3.json.hookah.tmp").exists());
+macro_rules! malformed_t3_config_tests {
+    ($(($name:ident, $text:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("project/t3.json");
+            fs::write(&path, $text).unwrap();
+
+            let output = fixture.run(&["--install-t3"]);
+
+            assert_eq!(output.status.code(), Some(1));
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .contains("t3.json")
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), $text);
+            assert!(!fixture.0.join("project/.t3.json.hookah.tmp").exists());
+        }
+    )*};
 }
+
+malformed_t3_config_tests!(
+    (ui_install_leaves_broken_json_config_untouched, "{ broken"),
+    (ui_install_leaves_array_json_config_untouched, "[]"),
+    (
+        ui_install_leaves_object_scripts_config_untouched,
+        "{\"scripts\":{}}"
+    ),
+);
 
 #[test]
 fn ui_t3_needs_a_fixed_port_and_server_rejects_a_busy_port_or_missing_root() {
     let fixture = Fixture::new();
-    for action in ["--print-t3-json", "--install-t3"] {
-        let output = fixture.run(&[action, "--port", "0"]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            String::from_utf8(output.stderr)
-                .unwrap()
-                .contains("fixed port")
-        );
-    }
+    let print_zero = fixture.run(&["--print-t3-json", "--port", "0"]);
+    let install_zero = fixture.run(&["--install-t3", "--port", "0"]);
+    assert_eq!(print_zero.status.code(), Some(1));
+    assert!(
+        String::from_utf8(print_zero.stderr)
+            .unwrap()
+            .contains("fixed port")
+    );
+    assert_eq!(install_zero.status.code(), Some(1));
+    assert!(
+        String::from_utf8(install_zero.stderr)
+            .unwrap()
+            .contains("fixed port")
+    );
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
     let output = fixture.run(&["--port", &port]);
@@ -312,16 +349,14 @@ fn ui_t3_needs_a_fixed_port_and_server_rejects_a_busy_port_or_missing_root() {
 fn ui_serves_assets_and_refuses_bad_requests() {
     let fixture = Fixture::new();
     let server = fixture.serve();
-    for (route, media, expected) in [
-        ("/", "text/html", "<title>Hookah dashboard</title>"),
-        ("/style.css", "text/css", ".masthead"),
-        ("/app.js", "application/javascript", "/api/overview"),
-    ] {
-        let (headers, body) = server.fetch("GET", route, "", "");
-        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(headers.contains(&format!("Content-Type: {media}; charset=utf-8\r\n")));
-        assert!(body.contains(expected));
-    }
+    assert_asset(&server, "/", "text/html", "<title>Hookah dashboard</title>");
+    assert_asset(&server, "/style.css", "text/css", ".masthead");
+    assert_asset(
+        &server,
+        "/app.js",
+        "application/javascript",
+        "/api/overview",
+    );
     let (headers, _) = server.fetch("GET", "/api/check", "", "");
     assert!(headers.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
     assert!(headers.lines().any(|line| line == "Allow: POST"));
@@ -352,11 +387,11 @@ fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
     let data = overview();
     assert_eq!(data["name"], "project");
     assert!(data["root"].as_str().unwrap().ends_with("/project"));
-    assert_eq!(data["branch"], Value::Null);
+    assert_json_null(&data, "branch");
     assert_eq!(data["current"], true);
-    assert_eq!(data["status"]["overall"], Value::Null);
+    assert_json_null(&data["status"], "overall");
     assert_eq!(data["status"]["problems"], 0);
-    assert_eq!(data["status"]["at_ms"], Value::Null);
+    assert_json_null(&data["status"], "at_ms");
     assert_eq!(data["status"]["projects"], json!([]));
     assert_eq!(data["slop"]["overall"]["v"], 2);
     assert_eq!(data["slop"]["overall"]["schema_version"], "2.0.0-evidence");
@@ -382,17 +417,11 @@ fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
 
     let started = server.json("POST", "/api/check", CSRF, "{}", "202 Accepted");
     assert_eq!(started, json!({"started":true}));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let check = &overview()["check"];
-        if check["running"] == false {
-            assert!(check["last_output"].as_str().unwrap().contains("skipped"));
-            assert!(check["last_error"].is_string());
-            break;
-        }
-        assert!(Instant::now() < deadline, "check did not complete");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let completed = wait_for_ui_check(&server, Duration::from_secs(3)).expect("check completed");
+    let check = &completed["check"];
+    assert_eq!(check["running"], false);
+    assert!(check["last_output"].as_str().unwrap().contains("skipped"));
+    assert!(check["last_error"].is_string());
 }
 
 #[test]
@@ -463,24 +492,29 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
             .len(),
         3
     );
-    for path in ["", "..", "not-a-worktree"] {
-        server.json(
-            "GET",
-            &format!("/api/overview?worktree={path}"),
-            "",
-            "",
-            "403 Forbidden",
-        );
-    }
-    for endpoint in ["/api/check", "/api/setup"] {
-        server.json(
-            "POST",
-            endpoint,
-            CSRF,
-            r#"{"worktree":".."}"#,
-            "403 Forbidden",
-        );
-    }
+    server.json("GET", "/api/overview?worktree=", "", "", "403 Forbidden");
+    server.json("GET", "/api/overview?worktree=..", "", "", "403 Forbidden");
+    server.json(
+        "GET",
+        "/api/overview?worktree=not-a-worktree",
+        "",
+        "",
+        "403 Forbidden",
+    );
+    server.json(
+        "POST",
+        "/api/check",
+        CSRF,
+        r#"{"worktree":".."}"#,
+        "403 Forbidden",
+    );
+    server.json(
+        "POST",
+        "/api/setup",
+        CSRF,
+        r#"{"worktree":".."}"#,
+        "403 Forbidden",
+    );
     let setup = server.json(
         "POST",
         "/api/setup",
@@ -521,9 +555,9 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
 fn ui_setup_applies_only_project_hooks_and_reports_config_errors() {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
-    for agent in [".claude", ".zcode/cli", ".kimi-code"] {
-        fs::create_dir_all(fixture.0.join("home").join(agent)).unwrap();
-    }
+    fs::create_dir_all(fixture.0.join("home/.claude")).unwrap();
+    fs::create_dir_all(fixture.0.join("home/.zcode/cli")).unwrap();
+    fs::create_dir_all(fixture.0.join("home/.kimi-code")).unwrap();
     fs::write(
         project.join(".hookah.toml"),
         "[slop]\nmode = 'block'\nprofile = 'strict'\n",
@@ -591,7 +625,7 @@ fn ui_setup_applies_only_project_hooks_and_reports_config_errors() {
 
 #[cfg(unix)]
 #[test]
-fn ui_t3_install_and_project_setup_refuse_config_symlinks() {
+fn ui_t3_install_refuses_config_symlink() {
     use std::os::unix::fs::symlink;
 
     let fixture = Fixture::new();
@@ -599,7 +633,9 @@ fn ui_t3_install_and_project_setup_refuse_config_symlinks() {
     let external = fixture.0.join("outside.json");
     fs::write(&external, "{}").unwrap();
     symlink(&external, project.join("t3.json")).unwrap();
+
     let refused = fixture.run(&["--install-t3"]);
+
     assert_eq!(refused.status.code(), Some(1));
     assert!(
         String::from_utf8(refused.stderr)
@@ -607,28 +643,50 @@ fn ui_t3_install_and_project_setup_refuse_config_symlinks() {
             .contains("t3.json must be a regular file")
     );
     assert_eq!(fs::read_to_string(&external).unwrap(), "{}");
-
-    fs::create_dir_all(fixture.0.join("home/.claude")).unwrap();
-    fs::create_dir(project.join(".claude")).unwrap();
-    for name in [
-        "settings.json",
-        "settings.json.hookah.tmp",
-        "settings.json.hookah.bak",
-    ] {
-        let link = project.join(".claude").join(name);
-        symlink(&external, &link).unwrap();
-        let server = fixture.serve();
-        let result = server.json("POST", "/api/setup", CSRF, "", "200 OK");
-        assert_eq!(result["ok"], false, "{result}");
-        assert!(
-            result["messages"]
-                .to_string()
-                .contains("inside the worktree")
-        );
-        assert_eq!(fs::read_to_string(&external).unwrap(), "{}");
-        fs::remove_file(link).unwrap();
-    }
 }
+
+#[cfg(unix)]
+macro_rules! project_setup_symlink_tests {
+    ($(($name:ident, $target:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            use std::os::unix::fs::symlink;
+
+            let fixture = Fixture::new();
+            let project = fixture.0.join("project");
+            let external = fixture.0.join("outside.json");
+            fs::write(&external, "{}").unwrap();
+            fs::create_dir_all(fixture.0.join("home/.claude")).unwrap();
+            fs::create_dir(project.join(".claude")).unwrap();
+            let link = project.join(".claude").join($target);
+            symlink(&external, &link).unwrap();
+            let server = fixture.serve();
+
+            let result = server.json("POST", "/api/setup", CSRF, "", "200 OK");
+
+            assert_eq!(result["ok"], false, "{result}");
+            assert!(
+                result["messages"]
+                    .to_string()
+                    .contains("inside the worktree")
+            );
+            assert_eq!(fs::read_to_string(&external).unwrap(), "{}");
+        }
+    )*};
+}
+
+#[cfg(unix)]
+project_setup_symlink_tests!(
+    (ui_project_setup_refuses_settings_symlink, "settings.json"),
+    (
+        ui_project_setup_refuses_tmp_symlink,
+        "settings.json.hookah.tmp"
+    ),
+    (
+        ui_project_setup_refuses_bak_symlink,
+        "settings.json.hookah.bak"
+    ),
+);
 
 fn setup_node_ui_fixture() -> Fixture {
     let fixture = Fixture::new();

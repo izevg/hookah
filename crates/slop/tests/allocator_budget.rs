@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use hookah_slop::budget_probe::{
-    CoverageFixture, PostingFixture, exact_posting_first_entry_allowance,
-    exact_single_pair_coverage_allowance,
+    CoverageFixture, DisplayFixture, PostingFixture, exact_posting_first_entry_allowance,
+    exact_single_pair_coverage_allowance, exact_single_pair_display_allowance,
 };
 use hookah_slop::evidence::CloneTruncation;
 
@@ -212,4 +212,69 @@ fn posting_index_btree_splits_stay_within_charged_allowance() {
         m.value.1
     );
     assert_eq!(m.residual_bytes, 0);
+}
+
+fn assert_display_admitted(pairs: usize, allowance: usize, expect_exact_charge: bool) {
+    let fixture = DisplayFixture::new(pairs);
+    let m = fixture.run_measured(allowance, |work| measure(work));
+    assert_eq!(m.value.0, Ok(pairs));
+    if expect_exact_charge {
+        assert_eq!(m.value.1, allowance);
+    }
+    assert!(
+        m.peak_bytes <= m.value.1 && m.peak_bytes <= allowance,
+        "{pairs}-pair display peak {} exceeded charged {} / allowance {}",
+        m.peak_bytes,
+        m.value.1,
+        allowance
+    );
+    assert_eq!(m.residual_bytes, 0);
+}
+
+fn assert_display_rejected(pairs: usize, allowance: usize) {
+    let fixture = DisplayFixture::new(pairs);
+    let m = fixture.run_measured(allowance, |work| measure(work));
+    assert_eq!(m.value.0, Err(CloneTruncation::Memory));
+    assert!(
+        m.peak_bytes <= allowance,
+        "{pairs}-pair rejected display peak {} exceeded allowance {}",
+        m.peak_bytes,
+        allowance
+    );
+    assert_eq!(m.residual_bytes, 0);
+}
+
+#[test]
+fn display_exact_single_pair_admission_stays_within_allowance() {
+    assert_display_admitted(1, exact_single_pair_display_allowance(), true);
+}
+
+#[test]
+fn display_one_byte_short_rejection_never_exceeds_allowance() {
+    assert_display_rejected(1, exact_single_pair_display_allowance() - 1);
+}
+
+#[test]
+fn display_single_pair_rejects_at_224_bytes_without_exceeding_allowance() {
+    assert_display_rejected(1, 224);
+}
+
+#[test]
+fn display_twelve_pairs_admission_stays_within_charged_allowance() {
+    assert_display_admitted(12, 64 * 1024, false);
+}
+
+#[test]
+fn display_twelve_pairs_tight_rejection_never_exceeds_allowance() {
+    assert_display_rejected(12, 2_688);
+}
+
+#[test]
+fn display_128_pairs_admission_stays_within_charged_allowance() {
+    assert_display_admitted(128, 512 * 1024, false);
+}
+
+#[test]
+fn display_128_pairs_tight_rejection_never_exceeds_allowance() {
+    assert_display_rejected(128, 28_672);
 }

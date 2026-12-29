@@ -38,7 +38,7 @@ use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
 
 use super::cache_dir::project_cache_dir;
-use io::{clear_failure_marker, lock, prune_in, write_failure_marker, write_record};
+use io::{clear_failure_markers, lock, prune_in, write_failure_marker, write_record};
 use record::{
     CURRENT_VERSION, ReadRecord, Record, RecordOwner, StoredClaim, canonical_root, encode_manifest,
     failed_name, file_name, lock_name, read_failure_marker, read_record,
@@ -49,7 +49,7 @@ use snapshot::StoredSlopSnapshot;
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// An `in_progress` record older than this is a dead job.
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
-const BEGIN_LOCK_ATTEMPTS: usize = 20;
+const BEGIN_LOCK_ATTEMPTS: usize = 40;
 const PUBLISH_LOCK_ATTEMPTS: usize = 40;
 
 /// Stores baselines as files in the project cache directory.
@@ -142,6 +142,11 @@ impl BaselineStore for FileBaselineStore {
         claim: Option<&BaselineClaim>,
         result: &Result<Baseline, String>,
     ) -> Result<(), PortError> {
+        if claim.is_none() && result.as_ref().is_ok_and(|b| b.slop().is_some()) {
+            return Err(PortError::new(
+                "numeric slop snapshot requires a claimed generation",
+            ));
+        }
         let dir = self.dir(root)?;
         let owner_root = canonical_root(root);
         let Some(_lock) = lock(&dir, session, self.publish_attempts())? else {
@@ -150,11 +155,6 @@ impl BaselineStore for FileBaselineStore {
         };
         if !claim_owns_slot(&dir, &owner_root, session, claim) {
             return Err(PortError::new("baseline claim is no longer current"));
-        }
-        if claim.is_none() && result.as_ref().is_ok_and(|b| b.slop().is_some()) {
-            return Err(PortError::new(
-                "numeric slop snapshot requires a claimed generation",
-            ));
         }
         let owner = RecordOwner {
             root: owner_root,
@@ -180,13 +180,43 @@ impl FileBaselineStore {
         session: &str,
         result: &Result<Baseline, String>,
     ) -> Result<(), PortError> {
+        if result.as_ref().is_ok_and(|b| b.slop().is_some()) {
+            return Err(PortError::new(
+                "numeric slop snapshot requires a claimed generation",
+            ));
+        }
         let dir = self.dir(root)?;
+        let owner_root = canonical_root(root);
+        let Some(_lock) = lock(&dir, session, self.publish_attempts())? else {
+            return Err(PortError::new("baseline publication is busy"));
+        };
+        if !unclaimed_can_write(&dir, &owner_root, session) {
+            return Err(PortError::new("baseline claim is no longer current"));
+        }
         let owner = RecordOwner {
-            root: canonical_root(root),
+            root: owner_root,
             session: session.to_string(),
             generation: None,
         };
         write_outcome(&dir, session, owner, result)
+    }
+}
+
+fn unclaimed_can_write(dir: &Path, owner_root: &Path, session: &str) -> bool {
+    match read_record(&dir.join(file_name(session))) {
+        None => true,
+        Some(ReadRecord::Schema) => false,
+        Some(ReadRecord::Current(record, _)) => {
+            if !record.owns(owner_root, session) {
+                return true;
+            }
+            match *record {
+                Record::InProgress { .. } => false,
+                Record::Ready { owner, .. } | Record::Failed { owner, .. } => !owner
+                    .as_ref()
+                    .is_some_and(RecordOwner::has_valid_generation),
+            }
+        }
     }
 }
 
@@ -246,7 +276,7 @@ fn write_outcome(
         },
     };
     write_record(dir, session, &record)?;
-    clear_failure_marker(dir, session);
+    clear_failure_markers(dir, session);
     Ok(())
 }
 
@@ -286,7 +316,7 @@ fn decode_record(
         Record::InProgress { claim, .. } => {
             if let Some(claim) = claim
                 && let Some(reason) = read_failure_marker(
-                    &dir.join(failed_name(session)),
+                    &dir.join(failed_name(session, &claim.generation)),
                     owner_root,
                     session,
                     &claim.generation,
@@ -344,6 +374,7 @@ fn begin_in(
     pre_edit: bool,
     attempts: usize,
 ) -> Result<bool, PortError> {
+    let claim_time = SystemTime::now();
     let owner_root = canonical_root(root);
     let Some(_lock) = lock(dir, session, attempts)? else {
         return Err(PortError::new("baseline lock is busy"));
@@ -351,7 +382,7 @@ fn begin_in(
     let now = SystemTime::now();
     prune_in(dir, now, MAX_AGE, Some(session));
     let Some((pre_edit_ns, pre_edit_manifest)) =
-        next_pre_edit_payload(dir, &owner_root, session, now, pre_edit)
+        next_pre_edit_payload(dir, &owner_root, session, now, claim_time, pre_edit)
     else {
         return Ok(false);
     };
@@ -364,7 +395,7 @@ fn begin_in(
         pre_edit_ns,
         pre_edit_manifest,
     };
-    clear_failure_marker(dir, session);
+    clear_failure_markers(dir, session);
     write_record(
         dir,
         session,
@@ -386,12 +417,13 @@ fn next_pre_edit_payload(
     owner_root: &Path,
     session: &str,
     now: SystemTime,
+    claim_time: SystemTime,
     pre_edit: bool,
 ) -> Option<PreEditPayload> {
     match read_record(&dir.join(file_name(session))) {
         Some(ReadRecord::Current(record, modified)) => {
             if !record.owns(owner_root, session) {
-                return Some(capture_pre_edit(owner_root, now, pre_edit));
+                return Some(capture_pre_edit(owner_root, claim_time, pre_edit));
             }
             let Record::InProgress {
                 claim: Some(claim), ..
@@ -401,7 +433,7 @@ fn next_pre_edit_payload(
             };
             let expired = now.duration_since(modified).unwrap_or_default() > STALE_AFTER;
             let failed = read_failure_marker(
-                &dir.join(failed_name(session)),
+                &dir.join(failed_name(session, &claim.generation)),
                 owner_root,
                 session,
                 &claim.generation,
@@ -410,7 +442,7 @@ fn next_pre_edit_payload(
             (expired || failed).then_some((claim.pre_edit_ns, claim.pre_edit_manifest))
         }
         Some(ReadRecord::Schema) => None,
-        None => Some(capture_pre_edit(owner_root, now, pre_edit)),
+        None => Some(capture_pre_edit(owner_root, claim_time, pre_edit)),
     }
 }
 

@@ -1,8 +1,10 @@
-use super::{Group, Intervals, coverage, covered, display, subsumed};
+use super::{
+    Group, Intervals, coverage, covered, display, exact_single_pair_display_bytes, subsumed,
+};
 use crate::clones::baker::{BASE, Encoded, Symbol};
 use crate::clones::{Input, Resources, Source, detect};
 use crate::evidence::{CloneOccurrence, CloneTruncation, MatchClass, PeerCloneCoverage};
-use hookah_domain::slop::{CloneMember, SlopThresholds};
+use hookah_domain::slop::SlopThresholds;
 use std::path::Path;
 
 fn source() -> Source {
@@ -78,7 +80,7 @@ fn display_reserves_the_members_and_their_projected_copies() {
     )
     .pairs;
     let mut resources = Resources::new(&Default::default());
-    resources.bytes = 224 + size_of::<Group>() + 2 * size_of::<CloneMember>() * 6 + 12 - 1;
+    resources.bytes = exact_single_pair_display_bytes(1, 1).unwrap() - 1;
 
     let result = display(&files, &encoded, &matches, &mut resources.bucket());
 

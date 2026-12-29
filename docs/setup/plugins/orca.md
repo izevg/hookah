@@ -124,6 +124,7 @@ for:
 | `agent:read` | Learn when an agent finishes a turn, to refresh the status. |
 | `notifications:show` | Show the result of a check and the setup notices. |
 | `settings:own` | Read and save its five settings. |
+| `storage:own` | Save and reset the Git base ref override for each worktree. |
 
 It does **not** ask to type into terminals, launch agents, create or change workspaces, or read
 terminal output. It needs Orca `>= 1.4.248`.

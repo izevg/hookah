@@ -24,33 +24,49 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== ''
 }
 
-export function readBranch(doc: Record<string, unknown>, invalid: () => Error): BranchReport {
-  if (doc.v !== 2 || doc.schema_version !== EVIDENCE_SCHEMA || doc.scope !== 'branch'
-    || !isRecord(doc.branch)) throw invalid()
-  const { requested_base, resolved_base, merge_base, target, include_uncommitted, touched_files, changed_lines } = doc.branch
-  if (!nonEmpty(requested_base) || !nonEmpty(resolved_base) || !nonEmpty(merge_base)
-    || (target !== 'head' && target !== 'working_tree') || include_uncommitted !== (target === 'working_tree')
-    || !isRecord(touched_files) || !isRecord(changed_lines)) throw invalid()
+function readCounts(touchedFiles: unknown, invalid: () => Error): BranchReport['touchedFiles'] {
+  if (!isRecord(touchedFiles)) throw invalid()
   const counts = countNames.map((key) => {
-    const count = touched_files[key]
+    const count = touchedFiles[key]
     if (!isCount(count)) throw invalid()
     return [key, count]
   })
-  const lines = Object.entries(changed_lines).map(([path, ranges]) => {
+  return Object.fromEntries(counts)
+}
+
+function readLines(changedLines: unknown, invalid: () => Error): BranchReport['changedLines'] {
+  if (!isRecord(changedLines)) throw invalid()
+  const lines = Object.entries(changedLines).map(([path, ranges]) => {
     if (!nonEmpty(path) || !Array.isArray(ranges) || !ranges.every(isRange)) throw invalid()
     return [path, ranges]
   })
-  function side(raw: unknown) {
-    if (!isRecord(raw) || raw.scope !== 'branch' || raw.root !== doc.root) throw invalid()
-    const report = readEvidence(raw, invalid)
-    if (report.selection.mode !== 'branch' || report.selection.peerUniverse !== 'branch') throw invalid()
-    return report
-  }
+  return Object.fromEntries(lines)
+}
+
+function side(raw: unknown, root: unknown, invalid: () => Error) {
+  if (!isRecord(raw) || raw.v !== 2 || raw.schema_version !== EVIDENCE_SCHEMA
+    || raw.scope !== 'branch' || raw.root !== root) throw invalid()
+  const report = readEvidence(raw, invalid)
+  if (report.selection.mode !== 'branch' || report.selection.peerUniverse !== 'branch') throw invalid()
+  return report
+}
+
+function branchData(doc: Record<string, unknown>, invalid: () => Error) {
+  if (doc.v !== 2 || doc.schema_version !== EVIDENCE_SCHEMA || doc.scope !== 'branch'
+    || typeof doc.partial !== 'boolean' || !isRecord(doc.branch)) throw invalid()
+  return doc.branch
+}
+
+export function readBranch(doc: Record<string, unknown>, invalid: () => Error): BranchReport {
+  const branch = branchData(doc, invalid)
+  const { requested_base, resolved_base, merge_base, target, include_uncommitted } = branch
+  if (!nonEmpty(requested_base) || !nonEmpty(resolved_base) || !nonEmpty(merge_base)
+    || (target !== 'head' && target !== 'working_tree') || include_uncommitted !== (target === 'working_tree')) throw invalid()
   return {
     requestedBase: requested_base, resolvedBase: resolved_base, mergeBase: merge_base,
     target, includeUncommitted: include_uncommitted,
-    before: side(doc.branch.before), after: side(doc.branch.after),
-    touchedFiles: Object.fromEntries(counts), changedLines: Object.fromEntries(lines)
+    before: side(branch.before, doc.root, invalid), after: side(branch.after, doc.root, invalid),
+    touchedFiles: readCounts(branch.touched_files, invalid), changedLines: readLines(branch.changed_lines, invalid)
   }
 }
 

@@ -3,7 +3,7 @@ import {
 } from 'orca'
 import type { BranchReport, EvidenceSummary, SlopEvidence } from '../protocol'
 import { onChangedLine, parseFinding, safeLocation } from './report'
-import { changedOnly, compareBranch, comparison, openFinding, updateDraft, visibleFindings } from './state'
+import { changedOnly, compareBranch, comparison, openFinding, updateDraft, visibleFindings, type Comparison } from './state'
 
 const metrics = [
   ['Structural excess', 'structuralExcess'],
@@ -112,14 +112,12 @@ function BranchFindings({ report, workspaceId, canOpen }: { report: BranchReport
   )
 }
 
-export default function BranchView({ workspaceId }: { workspaceId: string }) {
-  const state = read(comparison)
-  if (state?.workspaceId !== workspaceId) return <Spinner label="Reading branch base" />
-  const { response, busy, draft, includeUncommitted, openError } = state
+function BaseControls({ state }: { state: Comparison }) {
+  const { workspaceId, response, busy, draft } = state
   const detected = response?.detectedBase ?? null
   const apply = () => compareBranch(workspaceId, { baseOverride: draft })
   return (
-    <Stack gap="sm">
+    <>
       {detected !== null && <Text muted size="sm">{`Orca base ${detected}`}</Text>}
       <Input label="Base ref override" value={draft} placeholder={detected ?? 'origin/main'}
         disabled={busy} onChange={(value) => updateDraft(workspaceId, value)} onSubmit={apply} />
@@ -128,22 +126,42 @@ export default function BranchView({ workspaceId }: { workspaceId: string }) {
         <Button size="sm" variant="ghost" disabled={busy || response?.baseOverride == null}
           onPress={() => compareBranch(workspaceId, { baseOverride: null })}>Reset</Button>
       </Row>
-      <Checkbox label="Include uncommitted changes" checked={includeUncommitted} disabled={busy}
+    </>
+  )
+}
+
+function ComparisonResult({ state }: { state: Comparison }) {
+  const { response, busy, workspaceId, openError } = state
+  if (busy) return <Spinner label="Comparing branch" />
+  if (response === null) return null
+  if (response.error !== null) {
+    return <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>
+  }
+  if (response.report === null) {
+    return (
+      <Callout tone="neutral" title="Choose a branch base">
+        Enter a Git base ref such as main, origin/main, or release/0.9.0.
+      </Callout>
+    )
+  }
+  return (
+    <>
+      <EvidenceComparison report={response.report} />
+      <BranchFindings report={response.report} workspaceId={workspaceId} canOpen={response.canOpen} />
+      {openError && <Callout tone="warning" title="Could not open finding">{openError}</Callout>}
+    </>
+  )
+}
+
+export default function BranchView({ workspaceId }: { workspaceId: string }) {
+  const state = read(comparison)
+  if (state?.workspaceId !== workspaceId) return <Spinner label="Reading branch base" />
+  return (
+    <Stack gap="sm">
+      <BaseControls state={state} />
+      <Checkbox label="Include uncommitted changes" checked={state.includeUncommitted} disabled={state.busy}
         onChange={(checked) => compareBranch(workspaceId, { includeUncommitted: checked })} />
-      {busy && <Spinner label="Comparing branch" />}
-      {!busy && response?.error && <Callout tone="warning" title="Branch comparison unavailable">{response.error}</Callout>}
-      {!busy && response !== null && response.error === null && response.report === null && (
-        <Callout tone="neutral" title="Choose a branch base">
-          Enter a Git base ref such as main, origin/main, or release/0.9.0.
-        </Callout>
-      )}
-      {!busy && response?.report && (
-        <>
-          <EvidenceComparison report={response.report} />
-          <BranchFindings report={response.report} workspaceId={workspaceId} canOpen={response.canOpen} />
-          {openError && <Callout tone="warning" title="Could not open finding">{openError}</Callout>}
-        </>
-      )}
+      <ComparisonResult state={state} />
     </Stack>
   )
 }

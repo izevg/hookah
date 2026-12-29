@@ -27,9 +27,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function clearSelection(): void {
+function resetSelection(): void {
   latestInspection++
   set(selected, null)
+}
+
+function clearSelection(): void {
+  resetSelection()
+  loadBranch()
 }
 
 function tabId(value: string): TabId {
@@ -56,18 +61,20 @@ function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeLis
   return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
 }
 
-async function inspect(workspaceId: string): Promise<void> {
+async function inspect(workspaceId: string, refreshBranch = false): Promise<void> {
   const id = ++latestInspection
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
   try {
     const answer = await plugin.request('hookah.inspect', { workspaceId })
-    if (id === latestInspection) set(selected, { workspaceId, ...answer })
+    if (id !== latestInspection) return
+    set(selected, { workspaceId, ...answer })
+    loadBranch(refreshBranch)
   } catch (e) {
     if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
   }
 }
 
-async function refresh(force = false): Promise<void> {
+async function refresh(force = false, refreshBranch = force): Promise<void> {
   const id = ++latestRefresh
   try {
     const answer = force
@@ -75,11 +82,11 @@ async function refresh(force = false): Promise<void> {
       : await plugin.request('hookah.list')
     if (id !== latestRefresh) return
     const pick = read(selected)
-    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) clearSelection()
+    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
     set(snapshot, answer)
     set(requestError, null)
-    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
-    loadBranch(force)
+    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId, refreshBranch)
+    else loadBranch(refreshBranch)
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -102,12 +109,12 @@ async function check(workspaceId: string): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('hookah.changed', ({ workspaceId, focusChanged }) => {
     if (focusChanged) {
-      clearSelection()
+      resetSelection()
       set(snapshot, null)
       set(requestError, null)
     }
     if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
-    void refresh()
+    void refresh(false, true)
   }))
   if (read(activeTab) === 'settings') void refreshSettings()
   void refresh()

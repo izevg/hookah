@@ -1,6 +1,9 @@
 import { assert, test } from 'orca/testing'
-import type { Exec } from '../../src/hookah'
-import { keyedExec, mountHookahWorker, okResult, sshKey, workspaceCtx } from '../fixtures/hookah'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { baseStorageKey } from '../../src/branch/worktree'
+import { hookahStubEntries, keyedExec, mountHookahWorker, okResult, sshKey, workspaceCtx } from '../fixtures/hookah'
 import { mountRemoteWorker, REMOTE_FIX, remoteTable, SSH_MAIN_WS } from '../fixtures/remote'
 import { branchDocument, branchFlags } from './fixture'
 
@@ -11,26 +14,27 @@ const desktop = {
 
 test('the local branch request loads Orca metadata, persists an override per worktree, and resets it', async () => {
   const sibling = { ...desktop, id: 'w2', path: '/worktree/two' }
-  const calls: string[][] = []
-  const exec: Exec = async (file, args, { cwd }) => {
-    calls.push([file, ...args, cwd])
-    if (file === 'orca' && args[0] === 'worktree') {
-      return okResult(JSON.stringify({ result: { worktrees: [{ ...desktop, baseRef: 'orca-base' }] } }))
-    }
-    if (args[0] === 'slop' && args[1] === '--base') {
-      return okResult(JSON.stringify(branchDocument(cwd, args[2], args.includes('--include-uncommitted'))))
-    }
-    return okResult('')
-  }
+  const calls: string[] = []
+  const command = (...args: string[]) => args.join(' ')
+  const stack = command('hookah', ...branchFlags(desktop.path, 'stack', true))
+  const metadata = 'orca worktree list --environment local --repo id:repo --json'
+  const table = new Map([
+    ...[desktop, sibling].flatMap(({ path }) => hookahStubEntries((_cwd, ...args) => command(...args), { path })),
+    ['hookah --version', okResult('hookah 0.9.0')],
+    [metadata, okResult(JSON.stringify({ result: { worktrees: [{ ...desktop, baseRef: 'orca-base' }] } }))],
+    [command('hookah', ...branchFlags(desktop.path, 'orca-base')), okResult(JSON.stringify(branchDocument(desktop.path, 'orca-base')))],
+    [command('hookah', ...branchFlags(desktop.path, 'stack')), okResult(JSON.stringify(branchDocument(desktop.path, 'stack')))],
+    [stack, okResult(JSON.stringify(branchDocument(desktop.path, 'stack', true)))]
+  ] as const)
   const { worker } = await mountHookahWorker({
-    exec, listing: { truncated: false, workspaces: [desktop, sibling] },
+    exec: keyedExec(table, calls, (key, cwd) => `${key} @ ${cwd}`), listing: { truncated: false, workspaces: [desktop, sibling] },
     readContext: workspaceCtx(desktop.id, desktop.branch, desktop.name)
   })
   const request = { workspaceId: desktop.id, includeUncommitted: false }
 
   await worker.request('hookah.list')
   assert.equal(calls.some((args) => args.includes('--base')), false)
-  assert.equal(calls.some((args) => args[0] === 'orca' && args[1] === 'worktree'), false)
+  assert.equal(calls.some((call) => call.startsWith('orca worktree list')), false)
   const automatic = await worker.request('hookah.slop.branch', request)
   const manual = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack', includeUncommitted: true })
   const saved = await worker.request('hookah.slop.branch', request)
@@ -42,12 +46,86 @@ test('the local branch request loads Orca metadata, persists an override per wor
   assert.equal(saved.report?.requestedBase, 'stack')
   assert.deepEqual([other.detectedBase, other.baseOverride, other.report, other.error], [null, null, null, null])
   assert.equal(reset.report?.requestedBase, 'orca-base')
-  assert.equal(calls.filter((args) => args[0] === 'orca' && args[1] === 'worktree').length, 1)
-  assert.ok(calls.some((args) => args.join(' ') === ['hookah', ...branchFlags(desktop.path, 'stack', true), desktop.path].join(' ')))
+  assert.deepEqual(calls.filter((call) => call.startsWith('orca worktree list')), [`${metadata} @ .`])
+  assert.ok(calls.includes(`${stack} @ ${desktop.path}`))
   await worker.deactivate()
 })
 
-test('the WSL branch request takes the server base and runs Hookah from the Linux path', async () => {
+test('invalid branch overrides leave the saved ref intact', async () => {
+  const calls: string[] = []
+  const branch = ['hookah', ...branchFlags(desktop.path, 'saved')].join(' ')
+  const table = new Map([
+    ['hookah --version', okResult('hookah 0.9.0')],
+    [branch, okResult(JSON.stringify(branchDocument(desktop.path, 'saved')))]
+  ])
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(table, calls), listing: { truncated: false, workspaces: [{ ...desktop, baseRef: 'main' }] },
+    readContext: workspaceCtx(desktop.id)
+  })
+  const request = { workspaceId: desktop.id, includeUncommitted: false }
+  await worker.request('hookah.slop.branch', { ...request, baseOverride: 'saved' })
+
+  const invalid = await worker.request('hookah.slop.branch', { ...request, baseOverride: '--upload-pack' })
+
+  assert.match(invalid.error ?? '', /without spaces or a leading dash/)
+  assert.equal(invalid.baseOverride, 'saved')
+  assert.equal(invalid.report, null)
+  assert.equal((await worker.request('hookah.slop.branch', request)).baseOverride, 'saved')
+  assert.deepEqual(calls.filter((call) => call.includes('--base')), [branch, branch])
+  await worker.deactivate()
+})
+
+test('identical workspace IDs on different hosts have separate override storage keys', async () => {
+  const remote = { ...desktop, hostId: 'ssh:remote' }
+
+  const [localKey, remoteKey, implicitLocal] = await Promise.all([
+    baseStorageKey(desktop), baseStorageKey(remote), baseStorageKey({ ...desktop, hostId: null })
+  ])
+
+  assert.equal(implicitLocal, localKey)
+  assert.ok(localKey !== remoteKey)
+})
+
+test('the local openFile handler passes the complete Orca worktree ID and exact location', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'hookah-worker-open-'))
+  try {
+    const root = await realpath(temp)
+    const file = join(root, 'source.rs')
+    await writeFile(file, 'fn run() {}')
+    const workspace = { ...desktop, path: root, id: `repo-id::${root}::workspace:abc`, projectId: 'github:izevg/hookah' }
+    const command = `orca file open --path ${file} --worktree id:${workspace.id} --line 7 --column 3 --environment local --focus --json`
+    const calls: string[] = []
+    const { worker } = await mountHookahWorker({
+      exec: keyedExec(new Map([[command, okResult('')]]), calls),
+      listing: { truncated: false, workspaces: [workspace] }, readContext: workspaceCtx(workspace.id)
+    })
+
+    const result = await worker.request('hookah.openFile', { workspaceId: workspace.id, path: 'source.rs', line: 7, column: 3 })
+
+    assert.deepEqual(result, { error: null })
+    assert.deepEqual(calls.filter((call) => call.startsWith('orca file')), [command])
+    await worker.deactivate()
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+})
+
+test('the openFile handler refuses a worktree from another project before navigation', async () => {
+  const outside = { ...desktop, id: 'outside', projectId: 'other' }
+  const calls: string[] = []
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(new Map(), calls), listing: { truncated: false, workspaces: [desktop, outside] },
+    readContext: workspaceCtx(desktop.id)
+  })
+
+  const result = await worker.request('hookah.openFile', { workspaceId: outside.id, path: 'source.rs', line: 7, column: null })
+
+  assert.match(result.error ?? '', /outside the focused project/)
+  assert.deepEqual(calls.filter((call) => call.startsWith('orca ')), [])
+  await worker.deactivate()
+})
+
+async function wslBranchWorker() {
   const root = '/srv/work/main'
   const workspaceId = `repo::${root}`
   const calls: string[] = []
@@ -67,29 +145,39 @@ test('the WSL branch request takes the server base and runs Hookah from the Linu
     exec: keyedExec(table, calls), listing: { truncated: false, workspaces: [] },
     readContext: workspaceCtx(workspaceId, 'feature', 'feature'), settings: { wslDistro: 'Ubuntu' }
   })
+  return { worker, calls, workspaceId, command: key }
+}
 
+test('the WSL branch request takes the server base and runs Hookah from the Linux path', async () => {
+  const { worker, calls, workspaceId, command } = await wslBranchWorker()
   const result = await worker.request('hookah.slop.branch', { workspaceId, includeUncommitted: false })
 
   assert.deepEqual([result.detectedBase, result.report?.requestedBase, result.canOpen, result.error],
     ['origin/main', 'origin/main', false, null])
-  assert.deepEqual(calls.filter((call) => call.includes('--base')), [key])
+  assert.deepEqual(calls.filter((call) => call.includes('--base')), [command])
   await worker.deactivate()
 })
 
-test('the paired environment branch request carries baseRef through SSH and checks its root', async () => {
-  const target = 'strana-immers'
-  const workspaceId = `repo-a::${REMOTE_FIX}`
-  const command = sshKey(target, REMOTE_FIX, 'hookah', ...branchFlags(REMOTE_FIX, 'stack', true))
-  const table = remoteTable(target, [{ path: REMOTE_FIX }], [
-    ['orca worktree list --environment strana-immers --json', okResult(JSON.stringify({ result: { worktrees: [
-      { id: workspaceId, repoId: 'repo-a', path: REMOTE_FIX, branch: 'fix', baseRef: 'stack', hostId: 'local' }
-    ] } }))],
-    [command, okResult(JSON.stringify(branchDocument(REMOTE_FIX, 'stack', true)))]
-  ])
-  const { worker, calls } = await mountRemoteWorker({
-    table, workspaces: [SSH_MAIN_WS], readContext: workspaceCtx(workspaceId, 'fix', 'fix')
-  })
+const serverId = `repo-a::${REMOTE_FIX}`
 
+async function pairedBranchWorker(workspaceId: string, workspace: typeof SSH_MAIN_WS, working: boolean) {
+  const target = 'strana-immers'
+  const command = sshKey(target, REMOTE_FIX, 'hookah', ...branchFlags(REMOTE_FIX, 'stack', working))
+  const metadata = 'orca worktree list --environment strana-immers --json'
+  const table = remoteTable(target, [{ path: REMOTE_FIX }], [
+    [metadata, okResult(JSON.stringify({ result: { worktrees: [
+      { id: serverId, repoId: 'repo-a', path: REMOTE_FIX, branch: 'fix', baseRef: 'stack', hostId: 'local' }
+    ] } }))],
+    [command, okResult(JSON.stringify(branchDocument(REMOTE_FIX, 'stack', working)))]
+  ])
+  const mounted = await mountRemoteWorker({
+    table, workspaces: [workspace], readContext: workspaceCtx(workspaceId, 'fix', 'fix')
+  })
+  return { ...mounted, workspaceId, command, metadata }
+}
+
+test('the paired environment branch request carries baseRef through SSH and checks its root', async () => {
+  const { worker, calls, workspaceId, command } = await pairedBranchWorker(serverId, SSH_MAIN_WS, true)
   const result = await worker.request('hookah.slop.branch', { workspaceId, includeUncommitted: true })
 
   assert.deepEqual([result.detectedBase, result.report?.target, result.canOpen, result.error],
@@ -99,20 +187,9 @@ test('the paired environment branch request carries baseRef through SSH and chec
 })
 
 test('a paired workspace already listed by Desktop looks up its base on the paired server', async () => {
-  const target = 'strana-immers'
   const workspaceId = 'desktop-paired-workspace'
   const workspace = { ...SSH_MAIN_WS, id: workspaceId, hostId: 'runtime:env-1', path: REMOTE_FIX }
-  const command = sshKey(target, REMOTE_FIX, 'hookah', ...branchFlags(REMOTE_FIX, 'stack'))
-  const metadata = 'orca worktree list --environment strana-immers --json'
-  const table = remoteTable(target, [{ path: REMOTE_FIX }], [
-    [metadata, okResult(JSON.stringify({ result: { worktrees: [
-      { id: `repo-a::${REMOTE_FIX}`, repoId: 'repo-a', path: REMOTE_FIX, branch: 'fix', baseRef: 'stack', hostId: 'local' }
-    ] } }))],
-    [command, okResult(JSON.stringify(branchDocument(REMOTE_FIX, 'stack')))]
-  ])
-  const { worker, calls } = await mountRemoteWorker({
-    table, workspaces: [workspace], readContext: workspaceCtx(workspaceId, 'fix', 'fix')
-  })
+  const { worker, calls, command, metadata } = await pairedBranchWorker(workspaceId, workspace, false)
 
   const result = await worker.request('hookah.slop.branch', { workspaceId, includeUncommitted: false })
 
@@ -120,3 +197,19 @@ test('a paired workspace already listed by Desktop looks up its base on the pair
   assert.deepEqual(calls.filter((call) => call === metadata || call.includes('--base')), [metadata, command])
   await worker.deactivate()
 })
+
+for (const [environment, mount] of [
+  ['WSL', wslBranchWorker],
+  ['SSH', () => pairedBranchWorker(serverId, SSH_MAIN_WS, false)]
+] as const) {
+  test(`openFile refuses a ${environment} workspace without starting a process`, async () => {
+    const { worker, calls, workspaceId } = await mount()
+    const started = calls.length
+
+    const result = await worker.request('hookah.openFile', { workspaceId, path: 'source.rs', line: 7, column: null })
+
+    assert.match(result.error ?? '', /in the remote workspace/)
+    assert.deepEqual(calls.slice(started), [])
+    await worker.deactivate()
+  })
+}

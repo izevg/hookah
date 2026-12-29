@@ -79,12 +79,10 @@ pub fn analyze_snapshot(
     config: &SlopConfig,
 ) -> (ProjectSlop, NativeEvidence) {
     let entries = snapshot.keys().filter_map(|path| {
-        if !path.parent()?.components().all(
-            |part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(walkable)),
-        ) {
+        let language = snapshot_language(path)?;
+        if language == Language::Ui && !config.rules.ui_a11y {
             return None;
         }
-        let language = source_language(path, config)?;
         Some(SourceFile {
             path: path.clone(),
             language,
@@ -96,10 +94,24 @@ pub fn analyze_snapshot(
             .get(path)
             .ok_or_else(|| PortError::new("Snapshot source unavailable"))?
             .as_deref()
-            .map_err(Clone::clone)
+            .map_err(|error| {
+                PortError::new(format!("{}: {error}", hookah_domain::path::slashed(path)))
+            })
     });
     let native = evidence.project(&report.files);
     (report, native)
+}
+
+/// Classifies a branch path before the analyzer applies configured rules.
+pub fn snapshot_language(path: &Path) -> Option<Language> {
+    if !path
+        .parent()?
+        .components()
+        .all(|part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(walkable)))
+    {
+        return None;
+    }
+    language_for_path(path)
 }
 
 fn canonical_relative(path: &Path) -> Result<PathBuf, PortError> {
@@ -379,6 +391,11 @@ fn walkable(name: &str) -> bool {
 }
 
 fn source_language(path: &Path, config: &SlopConfig) -> Option<Language> {
+    let language = language_for_path(path)?;
+    (language != Language::Ui || config.rules.ui_a11y).then_some(language)
+}
+
+fn language_for_path(path: &Path) -> Option<Language> {
     let name = path.file_name()?.to_str()?;
     if name.starts_with('.')
         || name.contains(".generated.")
@@ -389,8 +406,7 @@ fn source_language(path: &Path, config: &SlopConfig) -> Option<Language> {
     {
         return None;
     }
-    let language = Language::from_extension(path.extension()?.to_str()?)?;
-    (language != Language::Ui || config.rules.ui_a11y).then_some(language)
+    Language::from_extension(path.extension()?.to_str()?)
 }
 
 fn is_test(path: &Path, language: Language) -> bool {

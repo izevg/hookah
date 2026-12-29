@@ -14,7 +14,7 @@ use hookah_domain::session::LineRange;
 
 use super::git::{GitChanges, git_ok, nul_paths};
 use contents::{Blobs, working_source};
-use patch::{Change, Diff, Side};
+use patch::{Change, Side};
 
 impl BranchSource for GitChanges {
     fn branch_snapshot(
@@ -23,6 +23,9 @@ impl BranchSource for GitChanges {
         base: &str,
         include_uncommitted: bool,
     ) -> Result<BranchSnapshot, PortError> {
+        let canonical_root = dunce::canonicalize(root)
+            .map_err(|error| PortError::new(format!("Cannot resolve worktree root: {error}")))?;
+        let root = canonical_root.as_path();
         if base.trim().is_empty() || base.starts_with('-') {
             return Err(PortError::new(
                 "Enter a base ref that does not start with '-'",
@@ -36,23 +39,20 @@ impl BranchSource for GitChanges {
                 PortError::new(format!("No merge base found for {base} and HEAD: {error}"))
             })?;
         let resolved_base = resolved_name(root, base).unwrap_or(base_commit);
-        let diff = Diff::read(
-            root,
-            &merge_base,
-            (!include_uncommitted).then_some(head.as_str()),
-        )?;
+        let target = (!include_uncommitted).then_some(head.as_str());
+        let changes = patch::list_changes(root, &merge_base, target)?;
         let mut snapshot = BranchSnapshot {
             resolved_base,
             merge_base,
             before: BTreeMap::new(),
             after: BTreeMap::new(),
-            changed_lines: diff.lines,
-            changed_lines_partial: diff.lines_partial,
+            changed_lines: BTreeMap::new(),
+            changed_lines_partial: false,
             touched_files: TouchedFiles::default(),
         };
         let blobs = Blobs::read(
             root,
-            diff.changes.iter().flat_map(|change| {
+            changes.iter().flat_map(|change| {
                 change
                     .before
                     .iter()
@@ -61,19 +61,18 @@ impl BranchSource for GitChanges {
             }),
         )?;
         if include_uncommitted {
-            record_working_tree(root, &mut snapshot, diff.changes, &blobs)?;
+            record_working_tree(root, &mut snapshot, &changes, &blobs)?;
         } else {
-            for change in diff.changes {
+            for change in &changes {
                 record_change(&mut snapshot, change, &blobs, None);
             }
         }
-        snapshot
-            .changed_lines
-            .retain(|path, _| snapshot.after.get(path).is_some_and(Result::is_ok));
-        snapshot.touched_files.before = snapshot.before.len();
-        snapshot.touched_files.after = snapshot.after.len();
+        record_patch_lines(root, target, &changes, &mut snapshot);
         snapshot.touched_files.shared =
             snapshot.touched_files.modified + snapshot.touched_files.renamed;
+        snapshot.touched_files.before =
+            snapshot.touched_files.shared + snapshot.touched_files.deleted;
+        snapshot.touched_files.after = snapshot.touched_files.shared + snapshot.touched_files.added;
         Ok(snapshot)
     }
 }
@@ -110,9 +109,56 @@ fn revision(root: &Path, rev: &str) -> Result<String, PortError> {
     git_text(root, &["rev-parse", "--verify", "--end-of-options", rev])
 }
 
+fn record_patch_lines(
+    root: &Path,
+    target: Option<&str>,
+    changes: &[Change],
+    snapshot: &mut BranchSnapshot,
+) {
+    let paths = patch_paths(changes, snapshot);
+    match patch::read_lines(root, &snapshot.merge_base, target, &paths) {
+        Ok(lines) => {
+            for (path, ranges) in lines {
+                if snapshot.after.get(&path).is_some_and(Result::is_ok) {
+                    snapshot.changed_lines.entry(path).or_insert(ranges);
+                }
+            }
+        }
+        Err(_) => snapshot.changed_lines_partial = true,
+    }
+}
+
+fn patch_paths(changes: &[Change], snapshot: &mut BranchSnapshot) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for change in changes {
+        let Some(after) = change.after.as_ref() else {
+            continue;
+        };
+        if snapshot.changed_lines.contains_key(&after.path)
+            || hookah_slop::snapshot_language(&after.path).is_none()
+            || !snapshot.after.get(&after.path).is_some_and(Result::is_ok)
+        {
+            continue;
+        }
+        if let Some(before) = change
+            .before
+            .as_ref()
+            .filter(|side| !side.blob.is_submodule())
+        {
+            if !snapshot.before.get(&before.path).is_some_and(Result::is_ok) {
+                snapshot.changed_lines_partial = true;
+                continue;
+            }
+            paths.insert(before.path.to_string_lossy().into_owned());
+        }
+        paths.insert(after.path.to_string_lossy().into_owned());
+    }
+    paths
+}
+
 fn record_change(
     snapshot: &mut BranchSnapshot,
-    change: Change,
+    change: &Change,
     blobs: &Blobs,
     working_root: Option<&Path>,
 ) {
@@ -125,23 +171,31 @@ fn record_change(
         (None, Some(_)) => snapshot.touched_files.added += 1,
         (None, None) => {}
     }
-    if let Some(side) = change.before {
+    if let Some(side) = change
+        .before
+        .as_ref()
+        .filter(|side| !side.blob.is_submodule())
+    {
         let source = blobs.source(&side.path, &side.blob);
-        snapshot.before.insert(side.path, source);
+        snapshot.before.insert(side.path.clone(), source);
     }
-    if let Some(side) = change.after {
+    if let Some(side) = change
+        .after
+        .as_ref()
+        .filter(|side| !side.blob.is_submodule())
+    {
         let source = working_root.map_or_else(
             || blobs.source(&side.path, &side.blob),
             |root| working_source(root, &side.path),
         );
-        snapshot.after.insert(side.path, source);
+        snapshot.after.insert(side.path.clone(), source);
     }
 }
 
 fn record_working_tree(
     root: &Path,
     snapshot: &mut BranchSnapshot,
-    changes: Vec<Change>,
+    changes: &[Change],
     blobs: &Blobs,
 ) -> Result<(), PortError> {
     let output = git_ok(
@@ -156,17 +210,21 @@ fn record_working_tree(
         ],
     )?;
     let mut untracked: BTreeSet<PathBuf> = nul_paths(&output).collect();
-    for mut change in changes {
+    for change in changes {
         if change.before.as_ref().is_some_and(|old| {
             change.after.as_ref().is_none_or(|new| new.path != old.path)
                 && untracked.remove(&old.path)
         }) {
             // A staged deletion or rename can leave an untracked file at the old path.
-            if let Some(old) = change.before.take() {
+            if let Some(old) = &change.before {
                 record_recreated(root, snapshot, blobs, old);
             }
-            if let Some(new) = change.after.take() {
-                record_added(root, snapshot, new.path);
+            if let Some(new) = &change.after {
+                if new.blob.is_submodule() {
+                    snapshot.touched_files.added += 1;
+                } else {
+                    record_added(root, snapshot, new.path.clone());
+                }
             }
         } else {
             record_change(snapshot, change, blobs, Some(root));
@@ -180,18 +238,20 @@ fn record_working_tree(
     Ok(())
 }
 
-fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: Side) {
-    let before = blobs.source(&old.path, &old.blob);
+fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {
+    let before = (!old.blob.is_submodule()).then(|| blobs.source(&old.path, &old.blob));
     let after = working_source(root, &old.path);
-    if before.is_ok() && before == after {
+    if after.is_ok() && before.as_ref() == Some(&after) {
         return;
     }
     snapshot.touched_files.modified += 1;
-    snapshot.before.insert(old.path.clone(), before);
+    if let Some(before) = before {
+        snapshot.before.insert(old.path.clone(), before);
+    }
     record_full_file(
         &mut snapshot.after,
         &mut snapshot.changed_lines,
-        old.path,
+        old.path.clone(),
         after,
     );
 }

@@ -27,15 +27,16 @@ fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side
     snapshot.after = BTreeMap::from([
         ("renamed.rs".into(), Ok("after".into())),
         ("shared.rs".into(), Ok("edited".into())),
+        ("broken.rs".into(), Err(PortError::new("Binary file"))),
         ("broken.bin".into(), Err(PortError::new("Binary file"))),
     ]);
     snapshot.changed_lines =
         BTreeMap::from([("shared.rs".into(), vec![LineRange::new(4, 5).unwrap()])]);
     snapshot.touched_files = TouchedFiles {
         before: 3,
-        after: 3,
+        after: 4,
         shared: 2,
-        added: 1,
+        added: 2,
         modified: 1,
         renamed: 1,
         deleted: 1,
@@ -51,6 +52,7 @@ fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side
             "deleted.rs",
             "shared.rs",
             "renamed.rs",
+            "broken.rs",
             "outside.rs",
         ]
         .map(|path| FileSlop {
@@ -72,18 +74,12 @@ fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side
     );
     assert_eq!(analyzer.slop_configs_used.borrow().len(), 2);
     assert_eq!(audit.before.files.len(), 3);
-    assert_eq!(audit.after.files.len(), 2);
+    assert_eq!(audit.after.files.len(), 3);
     assert_eq!(audit.touched_files.shared, 2);
     assert_eq!(audit.merge_base, "abc");
     assert!(!audit.before.evidence.partial());
     assert!(audit.after.evidence.partial());
-    assert!(
-        audit
-            .after
-            .evidence
-            .reasons()
-            .contains(&"broken.bin: Binary file")
-    );
+    assert_eq!(audit.after.evidence.reasons(), ["broken.rs: Binary file"]);
     assert_eq!(
         audit.changed_lines[Path::new("shared.rs")],
         [LineRange::new(4, 5).unwrap()]

@@ -83,16 +83,22 @@ impl<'a, A: SlopAnalyzer + SnapshotAnalyzer> AuditBranch<'a, A> {
         config: &SlopConfig,
     ) -> Result<SlopAudit, PortError> {
         let (report, native) = self.analyzer.analyze_snapshot(snapshot, config)?;
+        let source_issues: Vec<_> = report
+            .files
+            .iter()
+            .filter_map(|file| snapshot_issue(snapshot, &file.path))
+            .collect();
         let (mut evidence, files, findings) = Measurement {
             report,
             native,
             ..Measurement::default()
         }
         .present(config);
-        for (path, source) in snapshot {
-            if let Err(reason) = source {
-                evidence.record_source_issue(format!("{}: {reason}", slashed(path)));
-            }
+        for reason in source_issues
+            .into_iter()
+            .chain(unknown_source_issues(snapshot))
+        {
+            evidence.record_source_issue(reason);
         }
         Ok(SlopAudit {
             root: root.to_path_buf(),
@@ -111,4 +117,16 @@ impl<'a, A: SlopAnalyzer + SnapshotAnalyzer> AuditBranch<'a, A> {
             diagnostics: Vec::new(),
         })
     }
+}
+
+fn snapshot_issue(snapshot: &SourceSnapshot, path: &Path) -> Option<String> {
+    let error = snapshot.get(path)?.as_ref().err()?;
+    Some(format!("{}: {error}", slashed(path)))
+}
+
+fn unknown_source_issues(snapshot: &SourceSnapshot) -> impl Iterator<Item = String> {
+    snapshot
+        .keys()
+        .filter(|path| path.to_str().is_none())
+        .filter_map(|path| snapshot_issue(snapshot, path))
 }

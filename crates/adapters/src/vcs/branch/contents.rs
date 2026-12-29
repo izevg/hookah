@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 
 use hookah_application::PortError;
 
 use super::super::git::git_command;
+
+const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct Blob {
     pub mode: String,
@@ -15,6 +17,10 @@ pub(super) struct Blob {
 impl Blob {
     fn is_source_file(&self) -> bool {
         matches!(self.mode.as_str(), "100644" | "100755")
+    }
+
+    pub fn is_submodule(&self) -> bool {
+        self.mode == "160000"
     }
 }
 
@@ -29,16 +35,13 @@ impl Blobs {
         if ids.is_empty() {
             return Ok(Self(BTreeMap::new()));
         }
-        let input = ids
-            .iter()
-            .map(|id| id.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        let output = batch(root, input)?;
+        let (readable, mut contents) = check_blobs(root, ids)?;
+        if readable.is_empty() {
+            return Ok(Self(contents));
+        }
+        let output = batch(root, "--batch", readable.iter().copied())?;
         let mut remaining = output.as_slice();
-        let mut contents = BTreeMap::new();
-        for id in ids {
+        for id in readable {
             let (source, rest) = read_entry(id, remaining)?;
             contents.insert(id.clone(), source);
             remaining = rest;
@@ -58,9 +61,37 @@ impl Blobs {
     }
 }
 
-fn batch(root: &Path, input: String) -> Result<Vec<u8>, PortError> {
+type BlobContents = BTreeMap<String, Result<String, PortError>>;
+
+fn check_blobs<'a>(
+    root: &Path,
+    ids: BTreeSet<&'a String>,
+) -> Result<(Vec<&'a String>, BlobContents), PortError> {
+    let output = batch(root, "--batch-check", ids.iter().copied())?;
+    let text = std::str::from_utf8(&output).map_err(|_| invalid_batch())?;
+    let mut lines = text.lines();
+    let mut readable = Vec::new();
+    let mut skipped = BTreeMap::new();
+    for id in ids {
+        let length = blob_length(id, lines.next().ok_or_else(invalid_batch)?)?;
+        match length.and_then(check_size) {
+            Ok(()) => readable.push(id),
+            Err(error) => {
+                skipped.insert(id.clone(), Err(error));
+            }
+        }
+    }
+    Ok((readable, skipped))
+}
+
+fn batch<'a>(
+    root: &Path,
+    mode: &str,
+    ids: impl Iterator<Item = &'a String>,
+) -> Result<Vec<u8>, PortError> {
+    let input = ids.map(String::as_str).collect::<Vec<_>>().join("\n") + "\n";
     let mut child = git_command(root)
-        .args(["cat-file", "--batch"])
+        .args(["cat-file", mode])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -88,34 +119,42 @@ fn batch(root: &Path, input: String) -> Result<Vec<u8>, PortError> {
     Ok(output.stdout)
 }
 
+fn invalid_batch() -> PortError {
+    PortError::new("Malformed Git batch response")
+}
+
+fn blob_length(id: &str, header: &str) -> Result<Result<u64, PortError>, PortError> {
+    let (oid, detail) = header.split_once(' ').ok_or_else(invalid_batch)?;
+    if oid != id {
+        return Err(invalid_batch());
+    }
+    if detail == "missing" {
+        return Ok(Err(PortError::new("Git blob is missing")));
+    }
+    let (kind, size) = detail.split_once(' ').ok_or_else(invalid_batch)?;
+    if kind != "blob" {
+        return Ok(Err(PortError::new("Git object is not a blob")));
+    }
+    Ok(Ok(size.parse().map_err(|_| invalid_batch())?))
+}
+
 fn read_entry<'a>(
     id: &str,
     bytes: &'a [u8],
 ) -> Result<(Result<String, PortError>, &'a [u8]), PortError> {
-    let invalid = || PortError::new("Malformed Git batch response");
     let newline = bytes
         .iter()
         .position(|byte| *byte == b'\n')
-        .ok_or_else(invalid)?;
-    let header = std::str::from_utf8(&bytes[..newline]).map_err(|_| invalid())?;
+        .ok_or_else(invalid_batch)?;
+    let header = std::str::from_utf8(&bytes[..newline]).map_err(|_| invalid_batch())?;
     let rest = &bytes[newline + 1..];
-    let (oid, detail) = header.split_once(' ').ok_or_else(invalid)?;
-    if oid != id {
-        return Err(invalid());
-    }
-    if detail == "missing" {
-        return Ok((Err(PortError::new("Git blob is missing")), rest));
-    }
-    let (kind, size) = detail.split_once(' ').ok_or_else(invalid)?;
-    let size = size.parse::<usize>().map_err(|_| invalid())?;
-    let (content, tail) = rest.split_at_checked(size).ok_or_else(invalid)?;
-    let remaining = tail.strip_prefix(b"\n").ok_or_else(invalid)?;
-    let source = if kind == "blob" {
-        decode(content)
-    } else {
-        Err(PortError::new("Git object is not a blob"))
+    let size = match blob_length(id, header)? {
+        Ok(size) => usize::try_from(size).map_err(|_| invalid_batch())?,
+        Err(error) => return Ok((Err(error), rest)),
     };
-    Ok((source, remaining))
+    let (content, tail) = rest.split_at_checked(size).ok_or_else(invalid_batch)?;
+    let remaining = tail.strip_prefix(b"\n").ok_or_else(invalid_batch)?;
+    Ok((decode(content), remaining))
 }
 
 fn check_path(path: &Path) -> Result<(), PortError> {
@@ -137,16 +176,29 @@ pub(super) fn working_source(root: &Path, path: &Path) -> Result<String, PortErr
     let file = root.join(path);
     let unreadable = |error| PortError::new(format!("Cannot read working tree file: {error}"));
     let metadata = std::fs::symlink_metadata(&file).map_err(unreadable)?;
-    if !metadata.is_file()
-        || !dunce::canonicalize(&file)
-            .map_err(unreadable)?
-            .starts_with(root)
-    {
+    let resolved = dunce::canonicalize(&file).map_err(unreadable)?;
+    if !metadata.is_file() || !resolved.starts_with(root) {
         return Err(PortError::new(
             "Working tree entry is not a regular file inside the worktree",
         ));
     }
-    decode(&std::fs::read(file).map_err(unreadable)?)
+    check_size(metadata.len())?;
+    let mut file = std::fs::File::open(resolved)
+        .map_err(unreadable)?
+        .take(MAX_SOURCE_BYTES + 1);
+    let mut bytes = Vec::new();
+    let read = file.read_to_end(&mut bytes).map_err(unreadable)?;
+    check_size(read as u64)?;
+    decode(&bytes)
+}
+
+fn check_size(size: u64) -> Result<(), PortError> {
+    if size > MAX_SOURCE_BYTES {
+        return Err(PortError::new(format!(
+            "File exceeds the {MAX_SOURCE_BYTES}-byte branch source limit"
+        )));
+    }
+    Ok(())
 }
 
 fn decode(bytes: &[u8]) -> Result<String, PortError> {
@@ -156,4 +208,29 @@ fn decode(bytes: &[u8]) -> Result<String, PortError> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|_| PortError::new("File contents are not UTF-8"))
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_source_refuses_a_regular_file_through_an_outside_parent_symlink() {
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let root = dir.path("tree");
+        let outside = dir.path("tree-other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("source.rs"), "fn outside() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+
+        let error = working_source(&root, Path::new("alias/source.rs")).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Working tree entry is not a regular file inside the worktree"
+        );
+    }
 }

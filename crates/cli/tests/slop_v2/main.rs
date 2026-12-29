@@ -516,52 +516,22 @@ fn b09_outer_version_variants_fail_open_as_schema_while_intact_v2_blocks() {
     project.write("src.js", &js_cc("calc", 14));
 
     let intact_out = project.gate("intact");
-    let v1_out = project.gate("outer-v1");
-    let v3_out = project.gate("outer-v3");
-    let missing_out = project.gate("outer-missing");
-    let bad_v_out = project.gate("outer-str");
-    let bad_inner_out = project.gate("inner-bad");
-    let counts_out = project.gate("counts-only");
+    let invalid = [
+        ("outer-v1", "Schema"),
+        ("outer-v3", "Schema"),
+        ("outer-missing", "Schema"),
+        ("outer-str", "Schema"),
+        ("inner-bad", "Schema"),
+        ("counts-only", "Absent"),
+    ]
+    .map(|(name, expected)| (name, expected, project.gate(name)));
 
     assert_eq!(intact_out.status.code(), Some(1), "{}", stderr(&intact_out));
-    assert_eq!(v1_out.status.code(), Some(0), "{}", stderr(&v1_out));
-    assert!(stderr(&v1_out).contains("Schema"), "{}", stderr(&v1_out));
-    assert_eq!(v3_out.status.code(), Some(0), "{}", stderr(&v3_out));
-    assert!(stderr(&v3_out).contains("Schema"), "{}", stderr(&v3_out));
-    assert_eq!(
-        missing_out.status.code(),
-        Some(0),
-        "{}",
-        stderr(&missing_out)
-    );
-    assert!(
-        stderr(&missing_out).contains("Schema"),
-        "{}",
-        stderr(&missing_out)
-    );
-    assert_eq!(bad_v_out.status.code(), Some(0), "{}", stderr(&bad_v_out));
-    assert!(
-        stderr(&bad_v_out).contains("Schema"),
-        "{}",
-        stderr(&bad_v_out)
-    );
-    assert_eq!(
-        bad_inner_out.status.code(),
-        Some(0),
-        "{}",
-        stderr(&bad_inner_out)
-    );
-    assert!(
-        stderr(&bad_inner_out).contains("Schema"),
-        "{}",
-        stderr(&bad_inner_out)
-    );
-    assert_eq!(counts_out.status.code(), Some(0), "{}", stderr(&counts_out));
-    assert!(
-        stderr(&counts_out).contains("Absent"),
-        "{}",
-        stderr(&counts_out)
-    );
+    for (name, expected, output) in invalid {
+        let diagnostic = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{name}: {diagnostic}");
+        assert!(diagnostic.contains(expected), "{name}: {diagnostic}");
+    }
 }
 
 // --- M01: Independent-process per-session flock contention degrades visibly ---

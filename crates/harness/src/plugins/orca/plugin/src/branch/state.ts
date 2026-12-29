@@ -5,10 +5,11 @@ export const scope = atom<'project' | 'branch' | 'changed'>('project')
 export const changedOnly = atom(true)
 export const visibleFindings = atom(25)
 
-type Comparison = {
+export type Comparison = {
   workspaceId: string
   includeUncommitted: boolean
   busy: boolean
+  refreshQueued: boolean
   response: BranchResponse | null
   draft: string
   openError: string | null
@@ -22,34 +23,58 @@ export function updateDraft(workspaceId: string, draft: string): void {
   if (state?.workspaceId === workspaceId) set(comparison, { ...state, draft })
 }
 
+type Options = Partial<Omit<BranchRequest, 'workspaceId'>>
+
+function requestComparison(request: BranchRequest): Promise<BranchResponse> {
+  return plugin.request('hookah.slop.branch', request).catch((error: unknown) => ({
+    detectedBase: null, baseOverride: null, canOpen: false, report: null,
+    error: error instanceof Error ? error.message : String(error)
+  }))
+}
+
+function startComparison(workspaceId: string, previous: Comparison | null, options?: Options): Comparison {
+  return {
+    workspaceId, includeUncommitted: options?.includeUncommitted ?? previous?.includeUncommitted ?? false,
+    busy: true, refreshQueued: false, draft: previous?.draft ?? '', response: previous?.response ?? null, openError: null
+  }
+}
+
+function shouldStart(previous: Comparison | null, options?: Options): boolean {
+  if (previous?.busy) {
+    if (options?.refresh === true) set(comparison, { ...previous, refreshQueued: true })
+    return false
+  }
+  return options !== undefined || previous?.response?.error !== null
+}
+
+function retryOptions(previous: Comparison | null, options?: Options): Options | undefined {
+  if (options !== undefined || previous?.response == null || previous.response.error === null) return options
+  return { refresh: true }
+}
+
+function finishComparison(pending: Comparison, response: BranchResponse, options?: Options): boolean {
+  const refreshQueued = read(comparison)?.refreshQueued === true
+  const requestedDraft = response.error === null ? null : options?.baseOverride
+  const draft = requestedDraft ?? response.baseOverride ?? ''
+  set(comparison, { ...pending, draft, busy: false, response })
+  return refreshQueued
+}
+
 export async function compareBranch(
-  workspaceId: string, options?: Partial<Omit<BranchRequest, 'workspaceId'>>
+  workspaceId: string, options?: Options
 ): Promise<void> {
-  const previous = read(comparison)
-  const same = previous?.workspaceId === workspaceId
-  if (same && (options === undefined || previous.busy)) return
+  const current = read(comparison)
+  const previous = current?.workspaceId === workspaceId ? current : null
+  if (!shouldStart(previous, options)) return
+  options = retryOptions(previous, options)
 
   const id = ++latest
-  const includeUncommitted = options?.includeUncommitted ?? (same && previous.includeUncommitted)
-  const pending = {
-    workspaceId, includeUncommitted, busy: true,
-    draft: same ? previous.draft : '', response: same ? previous.response : null, openError: null
-  }
+  const pending = startComparison(workspaceId, previous, options)
   set(comparison, pending)
   set(visibleFindings, 25)
-  try {
-    const response = await plugin.request('hookah.slop.branch', { ...options, workspaceId, includeUncommitted })
-    if (id === latest) {
-      const draft = (response.error === null ? response.baseOverride : options?.baseOverride ?? response.baseOverride) ?? ''
-      set(comparison, { ...pending, draft, busy: false, response })
-    }
-  } catch (error) {
-    if (id !== latest) return
-    const message = error instanceof Error ? error.message : String(error)
-    set(comparison, {
-      ...pending, busy: false,
-      response: { detectedBase: null, baseOverride: null, canOpen: false, report: null, error: message }
-    })
+  const response = await requestComparison({ ...options, workspaceId, includeUncommitted: pending.includeUncommitted })
+  if (id === latest && finishComparison(pending, response, options)) {
+    await compareBranch(workspaceId, { refresh: true })
   }
 }
 

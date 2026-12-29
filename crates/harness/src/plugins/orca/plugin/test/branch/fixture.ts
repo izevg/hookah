@@ -15,7 +15,7 @@ export function branchDocument(root: string, base = 'main', working = false) {
     totalFindings: 2
   })
   return {
-    v: 2, schema_version: '2.0.0-evidence', scope: 'branch', root,
+    v: 2, schema_version: '2.0.0-evidence', scope: 'branch', root, partial: true,
     branch: {
       requested_base: base, resolved_base: base, merge_base: 'abcdef1234567890', target: working ? 'working_tree' : 'head',
       include_uncommitted: working, before, after,

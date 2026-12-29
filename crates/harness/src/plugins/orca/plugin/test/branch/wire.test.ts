@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { hookahClient, parseSlopBranch, type Exec } from '../../src/hookah'
 import { onChangedLine, parseFinding, safeLocation } from '../../src/branch/report'
 import { createBaseLookup, findWorktreeBase, openLocalFinding } from '../../src/branch/worktree'
-import { okResult } from '../fixtures/hookah'
+import { keyedExec, okResult } from '../fixtures/hookah'
 import { branchDocument, branchFlags } from './fixture'
 
 test('the branch client runs a single command and checks both remote root and comparison sides', async () => {
@@ -32,6 +32,18 @@ test('branch wire rejects malformed intervals and mismatched nested roots', () =
 
   for (const malformed of [inverted, badSide]) {
     assert.throws(() => parseSlopBranch(JSON.stringify(malformed), root), /unexpected/)
+  }
+})
+
+test('branch wire rejects invalid envelope partial and invalid versions on either side', () => {
+  const doc = branchDocument('/worktree')
+  const badSides = (['before', 'after'] as const).flatMap((side) => [
+    { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], v: 1 } } },
+    { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], schema_version: 'future' } } }
+  ])
+
+  for (const malformed of [{ ...doc, partial: undefined }, { ...doc, partial: 'yes' }, ...badSides]) {
+    assert.throws(() => parseSlopBranch(JSON.stringify(malformed)), /unexpected/)
   }
 })
 
@@ -80,7 +92,7 @@ test('CLI metadata is matched by host and worktree identity and reloaded on refr
   const lookup = createBaseLookup(async (_file, args) => {
     calls.push(args)
     return okResult(JSON.stringify({ result: { worktrees: rows } }))
-  })
+  }, () => undefined)
 
   assert.equal(findWorktreeBase(rows.slice(0, 2), workspace), null)
   assert.equal(await lookup(workspace, false), 'stack')
@@ -89,6 +101,59 @@ test('CLI metadata is matched by host and worktree identity and reloaded on refr
   assert.equal(await lookup(workspace, true), 'other-stack')
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[0], ['worktree', 'list', '--environment', 'local', '--repo', 'id:p', '--json'])
+})
+
+test('worktree identity recognizes repo IDs, canonical project IDs, and the exact multi-workspace ID', () => {
+  const path = '/w'
+  const repoId = 'repo-uuid'
+  const projectId = 'github:izevg/hookah'
+  const rows = [
+    { id: `${repoId}::${path}`, path, repoId, projectId, baseRef: 'project-base' },
+    { id: `${repoId}::${path}::workspace:uuid`, path, repoId, projectId, baseRef: 'workspace-base' }
+  ]
+  const workspace = { id: 'desktop', projectId, path, hostId: 'local' }
+
+  assert.equal(findWorktreeBase(rows, workspace), 'project-base')
+  assert.equal(findWorktreeBase(rows, { ...workspace, projectId: repoId }), 'project-base')
+  assert.equal(findWorktreeBase(rows, { ...workspace, id: rows[1].id }), 'workspace-base')
+})
+
+const unfiltered = 'orca worktree list --environment local --json'
+const filtered = 'orca worktree list --environment local --repo id:repo-uuid --json'
+const workspace = { id: 'desktop', projectId: 'github:izevg/hookah', path: '/w', hostId: 'local' }
+const metadata = okResult(JSON.stringify({ result: { worktrees: [{
+  repository: 'hookah', id: 'repo-uuid::/w', repoId: 'repo-uuid', projectId: workspace.projectId, path: '/w', baseRef: 'stack'
+}] } }))
+const missingRepo = { code: 1, stdout: '', stderr: 'repo_not_found', failed: null }
+
+test('canonical project IDs use an unfiltered worktree lookup', async () => {
+  const calls: string[] = []
+  const lookup = createBaseLookup(keyedExec(new Map([[unfiltered, metadata]]), calls), () => undefined)
+
+  assert.equal(await lookup(workspace, false), 'stack')
+  assert.deepEqual(calls, [unfiltered])
+})
+
+test('a rejected repo filter falls back to a successful unfiltered worktree lookup', async () => {
+  const calls: string[] = []
+  const logs: string[] = []
+  const lookup = createBaseLookup(keyedExec(new Map([[filtered, missingRepo], [unfiltered, metadata]]), calls),
+    (message) => { logs.push(message) })
+
+  assert.equal(await lookup({ ...workspace, projectId: 'repo-uuid' }, false), 'stack')
+  assert.deepEqual(calls, [filtered, unfiltered])
+  assert.match(logs[0], /repo_not_found/)
+})
+
+test('a failed worktree listing is logged and retried on the next lookup', async () => {
+  const calls: string[] = []
+  const logs: string[] = []
+  const lookup = createBaseLookup(keyedExec(new Map([[unfiltered, missingRepo]]), calls), (message) => { logs.push(message) })
+
+  assert.equal(await lookup(workspace, false), null)
+  assert.equal(await lookup(workspace, false), null)
+  assert.deepEqual(calls, [unfiltered, unfiltered])
+  assert.equal(logs.length, 2)
 })
 
 test('local editor navigation sends the exact position and refuses symlinks outside the worktree', async () => {
@@ -130,7 +195,7 @@ test('local editor navigation sends the exact position and refuses symlinks outs
     await assert.rejects(escaped, /inside this worktree/)
     assert.deepEqual(calls, [{
       file: 'orca', cwd: actualRoot,
-      args: ['file', 'open', '--path', actualFile, '--worktree', `id:p::${root}`,
+      args: ['file', 'open', '--path', actualFile, '--worktree', `path:${root}`,
         '--line', '17', '--column', '3', '--environment', 'local', '--focus', '--json']
     }])
   } finally {

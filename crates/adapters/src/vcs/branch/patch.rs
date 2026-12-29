@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_application::PortError;
@@ -18,83 +18,71 @@ pub(super) struct Change {
     pub after: Option<Side>,
 }
 
-pub(super) struct Diff {
-    pub changes: Vec<Change>,
-    pub lines: BTreeMap<PathBuf, Vec<LineRange>>,
-    pub lines_partial: bool,
+pub(super) fn list_changes(
+    root: &Path,
+    merge_base: &str,
+    head: Option<&str>,
+) -> Result<Vec<Change>, PortError> {
+    let bytes = raw_diff(root, merge_base, head, "--find-renames")
+        .or_else(|_| raw_diff(root, merge_base, head, "--no-renames"))?;
+    read_changes(&bytes)
 }
 
-impl Diff {
-    pub fn read(root: &Path, merge_base: &str, head: Option<&str>) -> Result<Self, PortError> {
-        let mut patch_args = vec![
-            "diff",
-            "--raw",
-            "-z",
-            "--patch",
-            "--no-abbrev",
-            "--relative",
-            "--find-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--ignore-submodules=none",
-            "--submodule=short",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--output-indicator-new=+",
-            "--output-indicator-old=-",
-            "--output-indicator-context= ",
-            "--inter-hunk-context=0",
-            "-U0",
-            merge_base,
-        ];
-        patch_args.extend(head);
-        patch_args.extend(["--", "."]);
-        match git_ok(root, &patch_args) {
-            Ok(bytes) => Self::parse_patch(&bytes),
-            Err(patch_error) => {
-                // Git can list paths and object IDs even when it cannot open a file for its patch.
-                let mut raw_args = vec![
-                    "diff",
-                    "--raw",
-                    "-z",
-                    "--no-abbrev",
-                    "--relative",
-                    "--no-renames",
-                    "--ignore-submodules=none",
-                    merge_base,
-                ];
-                raw_args.extend(head);
-                raw_args.extend(["--", "."]);
-                let bytes = git_ok(root, &raw_args).map_err(|_| patch_error)?;
-                let raw = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
-                Ok(Self {
-                    changes: read_changes(raw)?,
-                    lines: BTreeMap::new(),
-                    lines_partial: true,
-                })
-            }
-        }
-    }
+fn raw_diff(
+    root: &Path,
+    merge_base: &str,
+    head: Option<&str>,
+    renames: &str,
+) -> Result<Vec<u8>, PortError> {
+    let mut args = vec![
+        "diff",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        "--relative",
+        renames,
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        merge_base,
+    ];
+    args.extend(head);
+    args.extend(["--", "."]);
+    git_ok(root, &args)
+}
 
-    fn parse_patch(bytes: &[u8]) -> Result<Self, PortError> {
-        if bytes.is_empty() {
-            return Ok(Self {
-                changes: Vec::new(),
-                lines: BTreeMap::new(),
-                lines_partial: false,
-            });
-        }
-        let boundary = bytes
-            .windows(2)
-            .position(|pair| pair == b"\0\0")
-            .ok_or_else(invalid_diff)?;
-        Ok(Self {
-            changes: read_changes(&bytes[..boundary])?,
-            lines: changed_lines(&bytes[boundary + 2..]),
-            lines_partial: false,
-        })
+pub(super) fn read_lines(
+    root: &Path,
+    merge_base: &str,
+    head: Option<&str>,
+    paths: &BTreeSet<String>,
+) -> Result<BTreeMap<PathBuf, Vec<LineRange>>, PortError> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
     }
+    let mut args = vec![
+        "diff",
+        "--patch",
+        "--relative",
+        "--find-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=none",
+        "--submodule=short",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--output-indicator-new=+",
+        "--output-indicator-old=-",
+        "--output-indicator-context= ",
+        "--inter-hunk-context=0",
+        "-U0",
+        merge_base,
+    ];
+    args.extend(head);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    Ok(changed_lines(&git_ok(root, &args)?))
 }
 
 fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {
@@ -202,4 +190,32 @@ fn unescape(bytes: &mut impl Iterator<Item = u8>) -> Option<u8> {
 
 fn octal(byte: u8) -> Option<u8> {
     (b'0'..=b'7').contains(&byte).then(|| byte - b'0')
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoted_git_targets_decode_quotes_backslashes_tabs_and_octal_utf8() {
+        let patch = br#"diff --git a/file b/file
+--- a/file
++++ "b/quote\"backslash\\tab\tcaf\303\251.rs"
+@@ -1 +2,2 @@
+-old
++new
++another
+"#;
+
+        let paths = changed_lines(patch);
+
+        assert_eq!(
+            paths,
+            BTreeMap::from([(
+                PathBuf::from("quote\"backslash\\tab\tcaf\u{e9}.rs"),
+                vec![LineRange::new(2, 3).unwrap()],
+            )])
+        );
+    }
 }

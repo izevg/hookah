@@ -138,6 +138,84 @@ fn working_tree_diff_reads_staged_unstaged_and_untracked_sources_against_the_sta
         reasons.contains("unreadable.rs: File contents are not UTF-8"),
         "{reasons}"
     );
+    let reasons = branch["after"]["reasons"].as_array().unwrap();
+    assert!(!reasons.contains(&json!("Binary file")));
+    assert!(!reasons.contains(&json!("File contents are not UTF-8")));
+}
+
+#[test]
+fn a_binary_asset_does_not_make_branch_coverage_partial() {
+    let project = NodeProject::new("branch-asset");
+    fs::write(project.root.join("logo.png"), b"\0binary").unwrap();
+    project.git(&["add", "--", "logo.png"]);
+    project.git(&["commit", "-qm", "add logo"]);
+
+    let committed = audit(&project, "HEAD^", &[]);
+    let working = audit(&project, "HEAD^", &["--include-uncommitted"]);
+
+    for value in [committed, working] {
+        assert_eq!(value["partial"], false);
+        assert_eq!(value["branch"]["after"]["reasons"], json!([]));
+        assert_eq!(value["branch"]["touched_files"]["added"], 1);
+    }
+}
+
+#[test]
+fn a_gitlink_does_not_make_branch_coverage_partial_even_with_a_source_extension() {
+    let project = NodeProject::new("branch-gitlink");
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&project.root)
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    let oid = std::str::from_utf8(&head.stdout).unwrap().trim();
+    project.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{oid},nested.rs"),
+    ]);
+    project.git(&["commit", "-qm", "add gitlink"]);
+
+    let value = audit(&project, "HEAD^", &[]);
+
+    assert_eq!(value["partial"], false);
+    assert_eq!(value["branch"]["after"]["files_count"], 0);
+    assert_eq!(value["branch"]["after"]["reasons"], json!([]));
+    assert_eq!(value["branch"]["touched_files"]["added"], 1);
+}
+
+#[test]
+fn oversized_source_files_are_skipped_in_both_branch_targets() {
+    let project = NodeProject::new("branch-bounded");
+    let oversized = "x".repeat(1024 * 1024 + 1);
+    project.write("committed.rs", &oversized);
+    project.git(&["add", "--", "committed.rs"]);
+    project.git(&["commit", "-qm", "add large source"]);
+    project.write("working.rs", &oversized);
+
+    let committed = audit(&project, "HEAD^", &[]);
+    let working = audit(&project, "HEAD^", &["--include-uncommitted"]);
+
+    for (value, paths) in [
+        (committed, vec!["committed.rs"]),
+        (working, vec!["committed.rs", "working.rs"]),
+    ] {
+        let branch = &value["branch"];
+        assert_eq!(value["partial"], true);
+        assert_eq!(branch["after"]["summary"]["measured_production_files"], 0);
+        assert_eq!(branch["changed_lines"], json!({}));
+        let reasons = branch["after"]["reasons"].as_array().unwrap();
+        let limit = "File exceeds the 1048576-byte branch source limit";
+        assert!(!reasons.contains(&json!(limit)));
+        for path in paths {
+            assert!(
+                reasons.contains(&json!(format!("{path}: {limit}"))),
+                "{reasons:?}"
+            );
+        }
+    }
 }
 
 #[test]

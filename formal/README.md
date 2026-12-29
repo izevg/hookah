@@ -57,12 +57,17 @@ and extra output.
 | 20–22 | u32 wrap witness, valid widened span widths, and one-count union for duplicate spans at the maximum u32 endpoint | `sat unsat unsat` |
 
 In Z5, Python enumerates identifier permutation orbits independently of the
-tagged encoding and search. The oracle prints these three lines.
+tagged encoding and search. Both Z5 (`baker_oracle.py`) and L1
+(`HookahFormal.Baker`) share the same fixed-symbol hash coefficient convention
+`2^32 + sym` (`4294967296 + sym`), with distance tags encoded as their
+nonnegative distances and rolling hashes reduced modulo `2^64` at base `31`.
+The oracle prints these four lines.
 
 ```text
 406901 93025 328125 234381
 98415
 2187 7840 2880 4
+4294967299 637459092457193373 15472079738653884805
 ```
 
 - Line 1 counts encoding comparisons, full-window predecessor checks, clamped
@@ -77,18 +82,25 @@ tagged encoding and search. The oracle prints these three lines.
   cover full-length left extension, same-file touching periodic matches,
   segment cuts, and language and role partitioning under exhaustion. The
   corpus also checks repeated identifiers and exact versus renamed matches.
+- Line 4 prints deterministic cross-tier hash vectors checked identically in
+  Python `baker_oracle.py` and Lean 4 `HookahFormal.Baker` (`hash64 31`):
+  fixed-only `[.fixed 3]` (`4294967299`), and a mixed fixed/identifier
+  width-24 sliding window with modulo `2^64` wrap over
+  `([.ident 0, .fixed 3, .ident 0, .fixed 4, .ident 1, .ident 1] * 4) ++ [.ident 0]`
+  (window 0: `637459092457193373`, window 1 direct and rolled slide:
+  `15472079738653884805`).
 
 ## Tier 2 verification inventory
 
 | Model | Checked contract | Finite bounds |
 | --- | --- | --- |
-| `SlopSession` | S1 exact Stop diagnostics and visible fail-open, with silent Off mode. S2 atomic publication fenced by root, session, and generation, plus the pre-edit epoch check. S3 schema, scope, policy, and per-entity comparability. S4 repeatable verdicts for identical inputs. `ClaimSettles` checks progress separately under weak fairness of read, publish, timeout, or failure. | Two workers, two files with one edit each, generations 1–2, three root/session keys with at most one context switch, v1 and v2 snapshots, nine settings records, and three current-evidence kinds |
-| `ClonePipeline` | C1 language and role isolation and production priority. C2 retained antichain and one same-class retained parent covering each subsumed group. C3 coverage of all qualified pair members before display pruning and exclusion of non-code lines. C4 equivalent paired runs over permuted discovery, identical truncation reasons and balances, no overdraft, no cross-cut pair, and same-file nonoverlap. | Four language/role buckets, 12 file IDs, 14 seed records, three discovery orders, work limits 5/12/26, byte limits 3/7/16, posting caps 6/2/2/2, width and code-line minima of 2, and display cap 1 per bucket |
+| `SlopSession` | S1 exact Stop diagnostics with explicit deterministic precedence (`Absent`/`InProgress`/`Stale`/`Failed`, then `Schema`, `Scope`, `Policy`, `Partial`/`Ambiguous`, `Comparable`) and visible fail-open, with silent Off mode. S2 atomic publication fenced by root, session, and generation, plus the pre-edit epoch check. S3 schema, scope, policy, and per-entity comparability. S4 repeatable verdicts and excess-growth gating across both under-limit and over-limit baselines. `ClaimSettles` checks progress separately under weak fairness of read, publish, timeout, or failure. | Two workers, two files with one edit each, generations 1–2, three root/session keys with at most one context switch, baseline metrics 9 and 15 at threshold 10 (producing 9/12/15 and 15/12/18 after edits), v1 and v2 snapshots, nine settings records, and three current-evidence kinds |
+| `ClonePipeline` | C1 language and role isolation, production priority, and all buckets closed with completion or an explicit failure reason before leaving Scan. C2 retained antichain and one same-class retained parent covering each subsumed group. C3 independent expected-coverage derivation from both member spans before display pruning and exclusion of non-code lines. C4 equivalent paired runs over permuted discovery, deterministic work-before-byte budget precedence, identical truncation reasons and balances, no overdraft, no cross-cut pair, and same-file nonoverlap. | Four language/role buckets, 12 file IDs, 14 seed records, three discovery orders, work limits 5/12/26, byte limits 3/7/16, posting caps 6/2/2/2, width and code-line minima of 2, and display cap 1 per bucket |
 
-| Model | Generated states | Distinct states | Depth | Errors |
-| --- | ---: | ---: | ---: | ---: |
-| `SlopSession` | 2,928,781 | 531,740 | 25 | 0 |
-| `ClonePipeline` | 6,738 | 3,648 | 33 | 0 |
+| Model | Generated states | Distinct states | Depth | Coverage entries | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `SlopSession` | 5,857,562 | 1,063,480 | 25 | 329 (0 unhit) | 0 |
+| `ClonePipeline` | 6,738 | 3,648 | 33 | 3,143 (0 unhit) | 0 |
 
 Every reported TLC coverage entry had at least one hit in both runs.
 
@@ -103,21 +115,26 @@ violation. Counts describe the search stopped at the counterexample.
 
 | Edit in the temporary copy | Caught by | Generated | Distinct | Depth | Counterexample |
 | --- | --- | ---: | ---: | ---: | --- |
-| Remove generation equality from `OwnsSlot` | S2 | 43,089 | 13,408 | 8 | Worker 1 publishes generation 1 after timeout and worker 2's generation 2 claim. |
-| Remove key equality from `OwnsSlot` | S2 | 38,073 | 11,992 | 8 | Worker 1 publishes into another session's generation 1 claim. |
-| Replace the intended-epoch guard in `Publish` with `TRUE` | S2 | 10,047 | 3,594 | 7 | A snapshot containing file epochs `<<1, 0>>` becomes Ready. |
-| Delete the version case in `ComparisonReason` | S1 | 389 | 271 | 4 | A legacy snapshot loses its schema failure report at Stop. |
-| Change the scope reason to `Absent` | S1 | 18,024 | 6,014 | 7 | A Ready snapshot reports absence for an incompatible scope. |
-| Change the policy reason to `Absent` | S1 | 18,032 | 6,022 | 7 | A Ready snapshot reports absence for an incompatible policy. |
-| Change the partial-evidence reason to `Absent` | S1 | 18,034 | 6,024 | 7 | Stop reports absence for partial current evidence. |
-| Change the ambiguous-evidence reason to `Absent` | S1 | 18,043 | 6,033 | 7 | Stop reports absence for ambiguous current evidence. |
-| Render `Comparable` as `Absent` without changing the comparison | S1 | 18,025 | 6,015 | 7 | A numeric comparison reports absence. |
-| Render a reason in Off mode | S1 | 11 | 11 | 2 | An Off Stop emits an absence diagnostic. |
-| Permit comparison on a `Scope` mismatch | S1 | 18,024 | 6,014 | 7 | Stop compares evidence while reporting an incompatible scope. |
-| Set the reported comparison flag to `FALSE` | S3 | 18,025 | 6,015 | 7 | Stop suppresses the flag on a comparable v2 snapshot. |
-| Raise the regression threshold inside `StopResult` to 12 | S4 | 45,084 | 13,883 | 8 | One edit gives CC 12 and an incorrect Pass at threshold 10. |
-| Require `attempt = 1` in the active branch of the Stop verdict | S4 | 101,625 | 28,655 | 9 | Two Stops with identical inputs give Block then Pass. |
-| Delete `WF_vars(Settle)` from `Spec` | ClaimSettles | 16,685 | 5,675 | 7 | An in-progress claim can stutter indefinitely. |
+| Remove generation equality from `OwnsSlot` | S2 | 65,473 | 20,520 | 8 | Worker 1 publishes generation 1 after timeout and worker 2's generation 2 claim. |
+| Remove key equality from `OwnsSlot` | S2 | 60,457 | 19,104 | 8 | Worker 1 publishes into another session's generation 1 claim. |
+| Replace the intended-epoch guard in `Publish` with `TRUE` | S2 | 18,379 | 6,444 | 7 | A snapshot containing file epochs `<<1, 0>>` becomes Ready. |
+| Delete the version branch in `ComparisonReason` | S1 | 645 | 416 | 4 | A legacy snapshot loses its schema failure report at Stop. |
+| Swap version check ahead of status check in `ComparisonReason` | S1 | 6 | 6 | 2 | An absent snapshot reports `Schema` instead of `Absent` despite overlapping version mismatch. |
+| Swap scope check ahead of version check in `ComparisonReason` | S1 | 645 | 416 | 4 | A legacy snapshot with Test scope reports `Scope` instead of `Schema`. |
+| Swap evidence-kind check ahead of scope check in `ComparisonReason` | S1 | 26,365 | 8,873 | 7 | A Ready snapshot with Test scope and Partial evidence reports `Partial` instead of `Scope`. |
+| Change the scope reason to `Absent` | S1 | 26,356 | 8,864 | 7 | A Ready snapshot reports absence for an incompatible scope. |
+| Change the policy reason to `Absent` | S1 | 26,364 | 8,872 | 7 | A Ready snapshot reports absence for an incompatible policy. |
+| Change the partial-evidence reason to `Absent` | S1 | 26,366 | 8,874 | 7 | Stop reports absence for partial current evidence. |
+| Change the ambiguous-evidence reason to `Absent` | S1 | 26,375 | 8,883 | 7 | Stop reports absence for ambiguous current evidence. |
+| Render `Comparable` as `Absent` without changing the comparison | S1 | 26,357 | 8,865 | 7 | A numeric comparison reports absence. |
+| Render a reason in Off mode | S1 | 12 | 12 | 2 | An Off Stop emits an absence diagnostic. |
+| Permit comparison on a `Scope` mismatch | S1 | 26,356 | 8,864 | 7 | Stop compares evidence while reporting an incompatible scope. |
+| Set the reported comparison flag to `FALSE` | S3 | 26,357 | 8,865 | 7 | Stop suppresses the flag on a comparable v2 snapshot. |
+| Raise the regression threshold inside `StopResult` to 12 | S4 | 67,468 | 20,995 | 8 | One edit gives CC 12 and an incorrect Pass at threshold 10. |
+| Delete `evidence.metric > snapshot.payload.metric` from `StopResult` | S4 | 40,412 | 13,130 | 7 | An over-limit baseline (15) without growth (15 or 12) erroneously returns Block. |
+| Require `attempt = 1` in the active branch of the Stop verdict | S4 | 156,015 | 44,694 | 9 | Two Stops with identical inputs give Block then Pass. |
+| Delete `WF_vars(Settle)` from `Spec` | ClaimSettles | 100,778 | 30,168 | 8 | An in-progress claim can stutter indefinitely. |
+| Allow `Scan` to enter `Cover` while `slot <= Len(RoleOrder)` | C1 | 28 | 28 | 2 | The pipeline enters `Cover` with all four buckets still `Unrun`. |
 | Change the child-member quantifier in `Subsumes` from universal to existential | C2 | 3,082 | 1,801 | 12 | A group sharing just one covered member loses its independent peer. |
 | Remove the match-class check from `Subsumes` | C2 | 4,012 | 2,284 | 14 | Exact seed 1 discards the geometrically contained renamed seed 14. |
 | Move both Test buckets ahead of Source in `RoleOrder` | C1 | 28 | 28 | 2 | The Rust test bucket starts before either source bucket concludes. |
@@ -125,6 +142,9 @@ violation. Counts describe the search stopped at the counterexample.
 | Copy a later failure into the completed Rust Source status in `CloseBucket` | C1 | 1,780 | 1,108 | 9 | The Python Source budget failure relabels the completed Rust Source bucket. |
 | Overwrite `covered` in the Prune branch of `Advance` using `Coverage(Display(kept[b]))` | C3 | 3,082 | 1,801 | 12 | The display limit drops qualified peer coverage. |
 | Remove the eligible line intersection from `CodeLines` | C3 | 2,632 | 1,564 | 11 | Seed 3 counts the non-code line `<<3, 2>>` as covered. |
+| Drop the second member (`fileB`/`startB`) from `Coverage` spans | C3 | 1,162 | 757 | 8 | Published coverage omits member B points such as `<<2, 0>>` for seed 1. |
+| Replace `Coverage` spans with `{}` | C3 | 1,162 | 757 | 8 | Published coverage collapses to empty sets despite qualified pairs. |
+| Change `Position` half-open `m.lo..(m.hi - 1)` to inclusive `m.lo..m.hi` | C3 | 1,162 | 757 | 8 | Published coverage over-counts each span's exclusive end offset. |
 | Select the earliest discovered pending ID in `ScanBucket` | C4 | 87 | 86 | 3 | The two runs charge different seeds at the same step. |
 | Remove the first member's segment-end cap in `Reach` | C4 | 472 | 346 | 5 | Seed 4 emits a span across file 1's cut. |
 | Remove the same-file cap from `Reach` | C4 | 1,924 | 1,189 | 9 | Seed 6 emits overlapping spans in file 4. |
@@ -139,7 +159,7 @@ dependencies) proves the unbounded finite-sequence theorems below with zero
 
 | Module | Theorems | Contract |
 | --- | --- | --- |
-| `HookahFormal.Baker` (L1) | `length_prev`, `clamped_substring_lemma`, `left_signature_equiv`, `renaming_inverse_on_support`, `prev_eq_iff_bijection`, `rolling_hash_slide_correction`, `maximal_diagonal_completeness` | Parameterized `prev` bijection equivalence, clamped substrings, exact `k * B^(w-k)` modulo `2^64` slide correction, full-window left-signature equivalence, and maximal diagonal enumeration completeness |
+| `HookahFormal.Baker` (L1) | `length_prev`, `clamped_substring_lemma`, `left_signature_equiv`, `renaming_inverse_on_support`, `prev_eq_iff_bijection`, `rolling_hash_slide_correction`, `maximal_diagonal_completeness` | Parameterized `prev` bijection equivalence, clamped substrings, exact `k * B^(w-k)` modulo `2^64` slide correction using the shared `2^32 + sym` fixed-symbol convention, full-window left-signature equivalence, and maximal diagonal enumeration completeness |
 | `HookahFormal.Intervals` (L2) | `mem_mergeIntervals_iff`, `mergeIntervals_pairwise_disjoint_sorted`, `covered_iff`, `mergedLen_eq_card_union`, `mem_coveredEligible_iff`, `eligible_coverage_bound` | Half-open `[lo, hi)` union preservation, strict disjoint sorted output, exact union cardinality, and eligible file-tagged coverage bound `0 <= covered <= eligible` |
 | `HookahFormal.CfgKleene` (L3) | `evalKleene_sound_true`, `evalKleene_sound_false`, `evalKleene_test_always_false`, `removal_preserves_non_test_code` | Soundness of Strong Kleene 3-valued `cfg` evaluation for all fuel depths and Boolean completions with `test = false`, atomic `test` evaluation before fuel exhaustion, and non-test code retention |
 

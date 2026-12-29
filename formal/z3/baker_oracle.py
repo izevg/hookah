@@ -267,10 +267,30 @@ def check_search():
     return count, rejected, orders, 4
 
 
+def check_cross_tier_vectors():
+    """Concrete hash vectors shared with HookahFormal.Baker (fixedCode = 2^32 + sym)."""
+    fixed_only = polynomial(prev((3,)))
+    assert fixed_only == 4294967299, fixed_only
+
+    mixed_wrap = (0, 3, 0, 4, 1, 1) * 4 + (0,)
+    width = 24
+    raw = prev(mixed_wrap)
+    w0_tags = prev(mixed_wrap[0:width])
+    assert sum(tag * BASE ** (width - 1 - i) for i, tag in enumerate(w0_tags)) > MASK
+    w0 = polynomial(w0_tags)
+    w1 = polynomial(prev(mixed_wrap[1 : width + 1]))
+    w1_slide = slide(mixed_wrap, 0, width, raw)
+    assert w0 == 637459092457193373, w0
+    assert w1 == 15472079738653884805, w1
+    assert w1_slide == w1, (w1_slide, w1)
+    return fixed_only, w0, w1
+
+
 def main():
     print(*check_encoding())
     print(check_diagonals())
     print(*check_search())
+    print(*check_cross_tier_vectors())
 
 
 if __name__ == "__main__":

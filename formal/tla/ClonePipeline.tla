@@ -135,25 +135,26 @@ ScanBucket(r, discovery) ==
        THEN CloseBucket(r, bucket, "PostingCap")
        ELSE IF todo = {} THEN CloseBucket(r, bucket, "Complete")
        ELSE LET id == Min(todo)
-            IN CASE Work(id) > r.work -> CloseBucket(r, bucket, "WorkBudget")
-                 [] Bytes(id) > r.bytes -> CloseBucket(r, bucket, "ByteBudget")
-                 [] OTHER ->
-                    [r EXCEPT !.status[bucket] = "Running",
+            IN IF Work(id) > r.work THEN CloseBucket(r, bucket, "WorkBudget")
+               ELSE IF Bytes(id) > r.bytes THEN CloseBucket(r, bucket, "ByteBudget")
+               ELSE [r EXCEPT !.status[bucket] = "Running",
                               !.work = @ - Work(id), !.bytes = @ - Bytes(id),
                               !.charged = Append(@, id),
                               !.pairs = IF Qualifies(Candidates[id]) THEN @ \cup {id} ELSE @]
 
 Advance(r, discovery) ==
     LET next ==
-        CASE r.stage = "Scan" /\ r.slot <= Len(RoleOrder) -> ScanBucket(r, discovery)
-          [] r.stage = "Scan" -> [r EXCEPT !.stage = "Cover"]
-          [] r.stage = "Cover" ->
-             [r EXCEPT !.stage = "Prune",
-                       !.covered = [b \in Buckets |-> Coverage(r.pairs \cap BucketIds(b))]]
-          [] r.stage = "Prune" ->
-             LET kept == [b \in Buckets |-> Prune(r.pairs \cap BucketIds(b), {})]
-             IN [r EXCEPT !.stage = "Done", !.retained = kept,
-                         !.shown = [b \in Buckets |-> Display(kept[b])]]
+        IF r.stage = "Scan" /\ r.slot <= Len(RoleOrder) THEN
+            ScanBucket(r, discovery)
+        ELSE IF r.stage = "Scan" /\ r.slot > Len(RoleOrder) THEN
+            [r EXCEPT !.stage = "Cover"]
+        ELSE IF r.stage = "Cover" THEN
+            [r EXCEPT !.stage = "Prune",
+                      !.covered = [b \in Buckets |-> Coverage(r.pairs \cap BucketIds(b))]]
+        ELSE
+            LET kept == [b \in Buckets |-> Prune(r.pairs \cap BucketIds(b), {})]
+            IN [r EXCEPT !.stage = "Done", !.retained = kept,
+                        !.shown = [b \in Buckets |-> Display(kept[b])]]
     IN [next EXCEPT !.steps = @ + 1]
 
 Next ==
@@ -169,7 +170,8 @@ Next ==
 Spec == Init /\ [][Next]_vars
 Runs == {reference, permuted}
 
-\* C1: Charge and report only the current scope, in production-first order.
+\* C1: Charge and report only the current scope, in production-first order,
+\* and close every bucket before leaving Scan.
 C1 ==
     \A r \in Runs :
         /\ \A id \in Ids(r.charged) :
@@ -185,6 +187,11 @@ C1 ==
                 r.status[b] = "Complete"
         /\ \A b \in Buckets :
              r.status[b] = "Complete" => BucketIds(b) \subseteq Ids(r.charged)
+        /\ (r.stage \in {"Cover", "Prune", "Done"} =>
+              /\ r.slot > Len(RoleOrder)
+              /\ \A b \in Buckets :
+                   /\ r.status[b] \notin {"Unrun", "Running"}
+                   /\ r.status[b] \in ({"Complete"} \cup FailureReasons))
 
 \* C2: Every discarded subsumed group has one retained parent for all members.
 C2 ==
@@ -201,16 +208,30 @@ C2 ==
                       /\ \A child \in Members(Candidates[id]) :
                            \E parent \in Members(Candidates[p]) : Inside(child, parent)
 
-\* C3: Once published, coverage remains the union of all qualified pair members.
+ExpectedTokens(ids) ==
+    UNION {
+        LET c == Candidates[id]
+            len == Reach(c)
+        IN {<<c.fileA, i>> : i \in c.startA..(c.startA + len - 1)}
+           \cup {<<c.fileB, i>> : i \in c.startB..(c.startB + len - 1)}
+        : id \in ids
+    }
+
+ExpectedLines(ids) ==
+    {<<pt[1], pt[2] \div 2>> : pt \in ExpectedTokens(ids)} \cap EligibleCodeLines
+
+\* C3: Once published, coverage remains the exact union of all qualified pair members.
 C3 ==
     \A r \in Runs :
         r.stage \in {"Prune", "Done"} =>
           \A b \in Buckets :
-            /\ r.covered[b] = Coverage({id \in Ids(r.charged) \cap BucketIds(b) :
-                                         Qualifies(Candidates[id])})
-            /\ r.covered[b].lines \subseteq EligibleCodeLines
-            /\ r.shown[b] \subseteq r.retained[b]
-            /\ Cardinality(r.shown[b]) <= DisplayLimit
+            LET qualified == {id \in Ids(r.charged) \cap BucketIds(b) :
+                                Qualifies(Candidates[id])}
+            IN /\ r.covered[b].tokens = ExpectedTokens(qualified)
+               /\ r.covered[b].lines = ExpectedLines(qualified)
+               /\ r.covered[b].lines \subseteq EligibleCodeLines
+               /\ r.shown[b] \subseteq r.retained[b]
+               /\ Cardinality(r.shown[b]) <= DisplayLimit
 
 \* C4: Self-composed runs agree at every equal step and at completion.
 C4 ==

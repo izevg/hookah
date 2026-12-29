@@ -417,9 +417,13 @@ private theorem maps_of_prev {a b : List Token} (h : prev a = prev b) : Renaming
 theorem prev_eq_iff_bijection (a b : List Token) : prev a = prev b ↔ RenamingPair a b :=
   ⟨maps_of_prev, fun ⟨_, _, hf, hg⟩ => prev_of_maps hf hg⟩
 
-/-- Distance codes are their distances. Negative fixed codes keep the two alphabets disjoint. -/
+/-- Shared fixed-symbol tag offset (`2^32`), matching `FIXED_TAG` in `baker_oracle.py`. -/
+def fixedTagOffset : Int := 2 ^ 32
+
+/-- Distance codes are their distances. Fixed symbols use `2^32 + sym`,
+    matching the Z5 oracle's `FIXED_TAG + sym` convention. -/
 def code : PrevTag → Int
-  | .fixed s => -(Int.ofNat s + 1)
+  | .fixed s => fixedTagOffset + Int.ofNat s
   | .dist d => Int.ofNat d
 
 /-- The first coefficient has the highest power of the base. -/

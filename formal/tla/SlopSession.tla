@@ -11,12 +11,14 @@ IntendedEpoch == <<0, 0>>
 NoOwner == [key |-> <<>>, generation |-> 0]
 NoTicket == [owner |-> NoOwner, reads |-> <<>>]
 
-VARIABLES focus, switched, epoch, baseline, ticket, observation
-vars == <<focus, switched, epoch, baseline, ticket, observation>>
+BaselineMetrics == {9, 15}
+
+VARIABLES baseMetric, focus, switched, epoch, baseline, ticket, observation
+vars == <<baseMetric, focus, switched, epoch, baseline, ticket, observation>>
 
 Payload(version, reads) ==
     [version |-> version, reads |-> reads, scope |-> "Source",
-     policy |-> "Default", metric |-> 9]
+     policy |-> "Default", metric |-> baseMetric]
 
 EmptyBaseline ==
     [status |-> "Absent", lease |-> NoOwner, publisher |-> NoOwner,
@@ -38,10 +40,15 @@ Configs ==
      [Defaults EXCEPT !.policy = "Other"]}
 
 CurrentKinds == {"Complete", "Partial", "Ambiguous"}
+CurrentMetric ==
+    IF baseMetric = 9 THEN 9 + 3 * (epoch[1] + epoch[2])
+    ELSE 15 - 3 * epoch[1] + 3 * epoch[2]
+
 Current(kind) ==
-    [version |-> 2, kind |-> kind, metric |-> 9 + 3 * (epoch[1] + epoch[2])]
+    [version |-> 2, kind |-> kind, metric |-> CurrentMetric]
 
 Init ==
+    /\ baseMetric \in BaselineMetrics
     /\ focus = <<>>
     /\ switched = FALSE
     /\ epoch = IntendedEpoch
@@ -53,7 +60,7 @@ SessionStart ==
     /\ focus = <<>>
     /\ focus' = Home
     /\ observation' = <<>>
-    /\ UNCHANGED <<switched, epoch, baseline, ticket>>
+    /\ UNCHANGED <<baseMetric, switched, epoch, baseline, ticket>>
 
 \* One replacement context reuses the slot. The per-key generation may repeat.
 SwitchContext(key) ==
@@ -65,13 +72,13 @@ SwitchContext(key) ==
     /\ switched' = TRUE
     /\ baseline' = EmptyBaseline
     /\ observation' = <<>>
-    /\ UNCHANGED <<epoch, ticket>>
+    /\ UNCHANGED <<baseMetric, epoch, ticket>>
 
 Edit(file) ==
     /\ epoch[file] = 0
     /\ epoch' = [epoch EXCEPT ![file] = 1]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, baseline, ticket>>
+    /\ UNCHANGED <<baseMetric, focus, switched, baseline, ticket>>
 
 Claim(w) ==
     /\ focus \in Keys
@@ -82,14 +89,14 @@ Claim(w) ==
        IN /\ baseline' = [EmptyBaseline EXCEPT !.status = "InProgress", !.lease = lease]
           /\ ticket' = [ticket EXCEPT ![w] = [owner |-> lease, reads |-> <<>>]]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch>>
 
 Read(w) ==
     /\ ticket[w] # NoTicket
     /\ Len(ticket[w].reads) < Len(epoch)
     /\ LET file == Len(ticket[w].reads) + 1
        IN ticket' = [ticket EXCEPT ![w].reads = Append(@, epoch[file])]
-    /\ UNCHANGED <<focus, switched, epoch, baseline, observation>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch, baseline, observation>>
 
 OwnsSlot(w) ==
     /\ baseline.status = "InProgress"
@@ -108,19 +115,19 @@ Publish(w) ==
        ELSE UNCHANGED baseline
     /\ ticket' = [ticket EXCEPT ![w] = NoTicket]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch>>
 
 Timeout ==
     /\ baseline.status = "InProgress"
     /\ baseline' = [baseline EXCEPT !.status = "Stale"]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch, ticket>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch, ticket>>
 
 Fail ==
     /\ baseline.status = "InProgress"
     /\ baseline' = [baseline EXCEPT !.status = "Failed"]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch, ticket>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch, ticket>>
 
 LoadLegacy ==
     /\ focus \in Keys
@@ -128,15 +135,15 @@ LoadLegacy ==
     /\ baseline' = [EmptyBaseline EXCEPT !.status = "Legacy",
                        !.payload = Payload(1, IntendedEpoch)]
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch, ticket>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch, ticket>>
 
 ComparisonReason(snapshot, evidence, config) ==
-    CASE snapshot.status \notin {"Ready", "Legacy"} -> snapshot.status
-      [] snapshot.payload.version # evidence.version -> "Schema"
-      [] snapshot.payload.scope # config.scope -> "Scope"
-      [] snapshot.payload.policy # config.policy -> "Policy"
-      [] evidence.kind # "Complete" -> evidence.kind
-      [] OTHER -> "Comparable"
+    IF snapshot.status \notin {"Ready", "Legacy"} THEN snapshot.status
+    ELSE IF snapshot.payload.version # evidence.version THEN "Schema"
+    ELSE IF snapshot.payload.scope # config.scope THEN "Scope"
+    ELSE IF snapshot.payload.policy # config.policy THEN "Policy"
+    ELSE IF evidence.kind # "Complete" THEN evidence.kind
+    ELSE "Comparable"
 
 StopResult(snapshot, evidence, config, attempt) ==
     LET reason == ComparisonReason(snapshot, evidence, config)
@@ -158,14 +165,14 @@ Stop(config, kind) ==
        /\ observation' =
            <<[input |-> input, result |-> result,
               prior |-> IF first THEN <<>> ELSE <<observation[1].result>>]>>
-       /\ UNCHANGED <<focus, switched, epoch, baseline, ticket>>
+       /\ UNCHANGED <<baseMetric, focus, switched, epoch, baseline, ticket>>
 
 Settle == Timeout \/ Fail \/ \E w \in Workers : Read(w) \/ Publish(w)
 
 ClearStop ==
     /\ observation # <<>>
     /\ observation' = <<>>
-    /\ UNCHANGED <<focus, switched, epoch, baseline, ticket>>
+    /\ UNCHANGED <<baseMetric, focus, switched, epoch, baseline, ticket>>
 
 Next ==
     \/ SessionStart

@@ -7,7 +7,7 @@ use hookah_domain::toolchain::{Arg, CommandSpec};
 
 use crate::ecosystems::python::detect::env::{exe_names, is_executable};
 
-use super::database::{CompileEntry, canonical_key, resolve_entry_file};
+use super::database::{CompileEntry, canonical_key, join_entry_path, resolve_entry_file};
 
 const UNSAFE_PREFIXES: &[&str] = &[
     "@",
@@ -170,8 +170,8 @@ pub(crate) fn validate_sole_input(directory: &Path, arguments: &[String], abs_tu
     let Some(raw_input) = extract_sole_input(rest) else {
         return false;
     };
-    let resolved = resolve_entry_file(directory, raw_input);
-    canonical_key(&resolved) == canonical_key(abs_tu)
+    let joined = join_entry_path(directory, raw_input);
+    canonical_key(&joined) == canonical_key(abs_tu)
 }
 
 fn extract_sole_input(rest: &[String]) -> Option<&str> {
@@ -256,38 +256,102 @@ pub(crate) fn build_syntax_command(
 
 /// Filters `arguments` through the positive semantic allowlist, verifies the sole positional
 /// input resolves to `abs_tu` relative to `directory`, and appends `-fsyntax-only` flags plus
-/// `abs_tu`.
+/// `--` and the exact validated `raw_input` spelling so quoted-include search matches the header
+/// probe and compilation database verbatim.
 pub(crate) fn sanitize_syntax_args(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, mut kept, _) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let (program, mut kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
     kept.push("-fsyntax-only".into());
     kept.push("-fno-color-diagnostics".into());
     kept.push("-fno-caret-diagnostics".into());
-    kept.push(abs_tu.to_string_lossy().into_owned());
+    kept.push("--".into());
+    kept.push(raw_input);
     Some((program, kept))
 }
 
-/// Filters `arguments` through the positive semantic allowlist for dependency discovery
-/// (`clang -M -MT hookah.o <raw_input>`), preserving the original validated input spelling from
-/// the compilation database so relative include chains match `clang-tidy` verbatim while never
-/// emitting side outputs on disk.
+/// Filters `arguments` (plus optional effective `.clang-tidy` `extra_args_before` and
+/// `extra_args`) through the positive semantic allowlist for include-trace discovery
+/// (`clang -E -H`), preserving the exact validated `raw_input` spelling and `--` option
+/// terminator so quoted-include search matches syntax checking and `clang-tidy` verbatim.
+///
+/// Returns `(program, args, uses_forced_include)`. When `uses_forced_include` is `false`, `-o`
+/// redirects preprocessed output to the platform null device so only `-H` stderr lines are
+/// produced; when `-include` or `-imacros` is present, stdout is kept so linemarkers capture
+/// command-line forced includes too.
+pub(crate) fn sanitize_dep_args_with_extra(
+    directory: &Path,
+    arguments: &[String],
+    abs_tu: &Path,
+    extra_before: &[String],
+    extra_after: &[String],
+) -> Option<(String, Vec<String>, bool)> {
+    let (program, base_kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
+    let before_kept = sanitize_extra_args(extra_before)?;
+    let after_kept = sanitize_extra_args(extra_after)?;
+    let mut kept = Vec::with_capacity(before_kept.len() + base_kept.len() + after_kept.len() + 8);
+    kept.extend(before_kept);
+    kept.extend(base_kept);
+    kept.extend(after_kept);
+    let uses_forced_include = has_forced_include_flag(&kept);
+    kept.push("-E".into());
+    kept.push("-H".into());
+    kept.push("-fno-color-diagnostics".into());
+    kept.push("-fno-caret-diagnostics".into());
+    if !uses_forced_include {
+        kept.push("-o".into());
+        kept.push(null_device().into());
+    }
+    kept.push("--".into());
+    kept.push(raw_input);
+    Some((program, kept, uses_forced_include))
+}
+
+/// Convenience wrapper for [`sanitize_dep_args_with_extra`] with no extra `clang-tidy` arguments.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sanitize_dep_args(
     directory: &Path,
     arguments: &[String],
     abs_tu: &Path,
 ) -> Option<(String, Vec<String>)> {
-    let (program, mut kept, raw_input) = sanitize_base_args(directory, arguments, abs_tu)?;
-    kept.push("-M".into());
-    kept.push("-MT".into());
-    kept.push("hookah.o".into());
-    if raw_input.starts_with('-') {
-        kept.push("--".into());
-    }
-    kept.push(raw_input);
+    let (program, kept, _) = sanitize_dep_args_with_extra(directory, arguments, abs_tu, &[], &[])?;
     Some((program, kept))
+}
+
+fn sanitize_extra_args(extra: &[String]) -> Option<Vec<String>> {
+    if extra.is_empty() {
+        return Some(Vec::new());
+    }
+    if has_unsafe_flags(extra) {
+        return None;
+    }
+    let mut filter = ArgFilter::default();
+    let mut idx = 0usize;
+    while idx < extra.len() {
+        if extra[idx] == "--" {
+            return None;
+        }
+        idx = filter.consume(extra, idx)?;
+    }
+    if filter.input.is_some() {
+        return None;
+    }
+    Some(filter.kept)
+}
+
+fn has_forced_include_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "-include"
+            || arg == "-imacros"
+            || (arg.starts_with("-include") && arg.len() > "-include".len())
+            || (arg.starts_with("-imacros") && arg.len() > "-imacros".len())
+    })
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
 fn sanitize_base_args(
@@ -305,8 +369,8 @@ fn sanitize_base_args(
         idx = filter.consume(rest, idx)?;
     }
     let raw_input = filter.input?;
-    let resolved_input = resolve_entry_file(directory, &raw_input);
-    if canonical_key(&resolved_input) != canonical_key(abs_tu) {
+    let joined_input = join_entry_path(directory, &raw_input);
+    if canonical_key(&joined_input) != canonical_key(abs_tu) {
         return None;
     }
     Some((program.clone(), filter.kept, raw_input))
@@ -390,6 +454,7 @@ fn is_stripped_zero_arg(arg: &str) -> bool {
         arg,
         "-c" | "-S"
             | "-E"
+            | "-H"
             | "-MD"
             | "-MMD"
             | "-MP"
@@ -622,7 +687,8 @@ mod tests {
                 "-fsyntax-only".to_owned(),
                 "-fno-color-diagnostics".to_owned(),
                 "-fno-caret-diagnostics".to_owned(),
-                tu.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                "../src/foo.cpp".to_owned(),
             ]
         );
     }
@@ -746,7 +812,8 @@ mod tests {
                 "-fsyntax-only".to_owned(),
                 "-fno-color-diagnostics".to_owned(),
                 "-fno-caret-diagnostics".to_owned(),
-                tu.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                "src/a.cpp".to_owned(),
             ]
         );
     }

@@ -6,11 +6,11 @@ use hookah_application::error::PortError;
 use hookah_application::ports::{ParseOutcome, ProcessOutput};
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::project::Project;
-use hookah_domain::toolchain::{Arg, CheckKind, Tool};
+use hookah_domain::toolchain::{CheckKind, Tool};
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
 use crate::ecosystems::cpp::specialize::{
-    TargetAliasCache, TargetRunContext, TidyHeaderFilterMode,
+    TargetAliasCache, TargetRunContext, TidyHeaderFilterMode, tu_path_from_tool,
 };
 use crate::ecosystems::output::{cap, normalize, relative, strip_ansi};
 
@@ -124,17 +124,18 @@ fn build_run_context(
     let mut ctx = aliases
         .map(|cache| cache.lookup_for_tool(tool))
         .unwrap_or_default();
-    if let Some(Arg::Literal(last)) = tool.command.args.last()
-        && !last.is_empty()
-        && !last.starts_with('-')
+    if let Some(tu_path) = tu_path_from_tool(tool)
+        && dunce::canonicalize(&tu_path).is_ok()
     {
-        let path = Path::new(last);
-        if dunce::canonicalize(path).is_ok() {
-            let key = canonical_key(path);
-            if !ctx.aliases.iter().any(|(existing, _)| existing == &key) {
-                let rel = resolve_diag_path(&project.root, &tool.command.cwd, last, &[]);
-                ctx.aliases.push((key, rel));
-            }
+        let key = canonical_key(&tu_path);
+        if !ctx.aliases.iter().any(|(existing, _)| existing == &key) {
+            let rel = resolve_diag_path(
+                &project.root,
+                &tool.command.cwd,
+                &tu_path.to_string_lossy(),
+                &[],
+            );
+            ctx.aliases.push((key, rel));
         }
     }
     ctx
@@ -283,8 +284,10 @@ fn filter_by_header_mode(
     if is_promoted_tidy_warning(severity, rule) {
         return Some(ParsedDiagnostic::ExcludedPromotedWarning);
     }
-    // Genuine compiler errors (e.g. [clang-diagnostic-error], fatal errors, or -Werror)
-    // are never dropped under OnlyCoveredAndTu.
+    // Under OnlyCoveredAndTu (empty project HeaderFilterRegex with merged selected-header
+    // --header-filter), drop advisory warnings outside the TU and covered headers, track excluded
+    // -warnings-as-errors promotions so non-zero exit codes remain explained, and always preserve
+    // genuine compiler errors (e.g. [clang-diagnostic-error], fatal errors, or -Werror).
     (severity == Severity::Warning).then_some(ParsedDiagnostic::Ignored)
 }
 
@@ -437,7 +440,7 @@ mod tests {
     use std::time::Duration;
 
     use hookah_domain::project::Ecosystem;
-    use hookah_domain::toolchain::CommandSpec;
+    use hookah_domain::toolchain::{Arg, CommandSpec};
 
     use crate::ecosystems::testing::{abs, rooted};
 

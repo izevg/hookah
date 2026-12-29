@@ -54,13 +54,13 @@ pub(crate) enum LookupResult<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CandidateEntry<'a> {
     Unique(&'a CompileEntry),
-    Ambiguous(&'a Path),
+    Ambiguous(&'a [PathBuf]),
 }
 
 #[derive(Debug, Clone)]
 enum TuRecord {
     Unique(CompileEntry),
-    Ambiguous(PathBuf),
+    Ambiguous(Vec<PathBuf>),
 }
 
 /// Indexed compilation database keyed by normalized TU path.
@@ -205,7 +205,7 @@ impl CompilationDatabase {
             .values()
             .map(|record| match record {
                 TuRecord::Unique(entry) => CandidateEntry::Unique(entry),
-                TuRecord::Ambiguous(path) => CandidateEntry::Ambiguous(path.as_path()),
+                TuRecord::Ambiguous(paths) => CandidateEntry::Ambiguous(paths.as_slice()),
             })
             .collect()
     }
@@ -256,15 +256,28 @@ impl CompilationDatabase {
 
 fn insert_entry(records: &mut BTreeMap<PathBuf, TuRecord>, entry: CompileEntry) {
     let key = canonical_key(&entry.file);
-    match records.get(&key) {
+    match records.get_mut(&key) {
         None => {
             records.insert(key, TuRecord::Unique(entry));
         }
         Some(TuRecord::Unique(existing)) if !same_effective_command(existing, &entry) => {
-            let file_path = existing.file.clone();
-            records.insert(key, TuRecord::Ambiguous(file_path));
+            let mut paths = vec![existing.file.clone()];
+            push_unique_path(&mut paths, entry.file);
+            if let Ok(canon) = dunce::canonicalize(&key) {
+                push_unique_path(&mut paths, canon);
+            }
+            records.insert(key, TuRecord::Ambiguous(paths));
+        }
+        Some(TuRecord::Ambiguous(paths)) => {
+            push_unique_path(paths, entry.file);
         }
         Some(_) => {}
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
     }
 }
 
@@ -333,18 +346,31 @@ fn same_effective_command(a: &CompileEntry, b: &CompileEntry) -> bool {
     canonical_key(&a.directory) == canonical_key(&b.directory) && a.arguments == b.arguments
 }
 
-pub(crate) fn resolve_entry_file(directory: &Path, file: &str) -> PathBuf {
+/// Joins `file` onto `directory` without lexically collapsing `..` segments across symlinks.
+pub(crate) fn join_entry_path(directory: &Path, file: &str) -> PathBuf {
     let raw = Path::new(file);
     if raw.is_absolute() || has_windows_drive(file) {
-        normalize(raw)
+        raw.to_path_buf()
     } else {
-        normalize(&directory.join(raw))
+        directory.join(raw)
     }
 }
 
-/// Normalizes a path into a canonical lookup key, resolving symlinks when the path exists.
-pub(crate) fn canonical_key(path: &Path) -> PathBuf {
-    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| normalize(path));
+pub(crate) fn resolve_entry_file(directory: &Path, file: &str) -> PathBuf {
+    let joined = join_entry_path(directory, file);
+    if joined
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+        && let (Some(parent), Some(name)) = (joined.parent(), joined.file_name())
+        && let Ok(canon_parent) = dunce::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    normalize(&joined)
+}
+
+/// Normalizes an already-canonicalized path into a lookup key (case-folded on Windows).
+pub(crate) fn canonical_key_from_canonical(resolved: PathBuf) -> PathBuf {
     if cfg!(windows) {
         PathBuf::from(
             resolved
@@ -355,6 +381,12 @@ pub(crate) fn canonical_key(path: &Path) -> PathBuf {
     } else {
         resolved
     }
+}
+
+/// Normalizes a path into a canonical lookup key, resolving symlinks when the path exists.
+pub(crate) fn canonical_key(path: &Path) -> PathBuf {
+    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| normalize(path));
+    canonical_key_from_canonical(resolved)
 }
 
 fn is_generated_rel_path(rel: &Path, ignore_case: bool) -> bool {

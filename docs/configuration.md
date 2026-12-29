@@ -468,10 +468,16 @@ Each `[[cpp.test]]` entry maps changed files to a concrete CMake target and exac
 - `target` must be a single concrete build target: empty strings, names with leading or trailing
   whitespace, option-like strings starting with `-`, and broad pseudo-targets (`all`, `ALL_BUILD`,
   `test`, `install`, `clean`) are rejected.
-- Invalid fields, unknown tool names, unsafe paths inside lists, and empty test names emit a
-  warning and are ignored without breaking the remaining valid settings. An invalid `target` or
-  `executable` skips that `[[cpp.test]]` entry. Malformed TOML fails open with a warning and
-  ignores `[cpp]`.
+- Unknown tool names, invalid top-level fields, and empty entries in `names` emit a warning and
+  are ignored without breaking the remaining valid settings.
+- Inside a `[[cpp.test]]` entry, an invalid `target` or `executable`, any wrong-type or unsafe
+  selector in `sources` or `test_sources`, zero usable selectors, zero valid `names`, or
+  conflicting owners for the same CTest name invalidates that mapping. When valid project-relative
+  paths can be recovered from the invalidated entry, Hookah scopes the skipped `ctest` record to
+  edits matching those paths so unrelated edits are unaffected. When a malformed `cpp.test` entry
+  has no recoverable source scope (such as a non-table entry or only unsafe selectors), the skipped
+  `ctest` notice applies project-wide. Malformed TOML fails open with a warning and ignores
+  `[cpp]`.
 
 ## The `[update]` table: self-update
 

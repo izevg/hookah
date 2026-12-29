@@ -27,11 +27,13 @@ use super::output::ctest::decode_show_only_json;
 struct RootSnapshot {
     config: CppConfig,
     selected_sources: BTreeMap<String, Option<PathBuf>>,
+    matched_inputs: BTreeMap<String, Vec<PathBuf>>,
 }
 
-/// Snapshots of resolved C/C++ config and selected mapping attribution captured at test selection
-/// so mid-run config loss or mutation fails closed and failure reporting attributes findings to
-/// the selected mapping's test source (or neutral `.` when ambiguous).
+/// Snapshots of resolved C/C++ config, selected mapping attribution, and matched changed inputs
+/// captured at test selection so mid-run config loss or mutation fails closed, failure reporting
+/// attributes findings to the selected mapping's test source (or neutral `.` when ambiguous),
+/// and post-build freshness checks reject stale executables predating changed inputs.
 #[derive(Default)]
 pub(crate) struct TestConfigSnapshots {
     by_root: Mutex<BTreeMap<PathBuf, RootSnapshot>>,
@@ -43,6 +45,7 @@ impl TestConfigSnapshots {
         root: &Path,
         cfg: CppConfig,
         selected_sources: BTreeMap<String, Option<PathBuf>>,
+        matched_inputs: BTreeMap<String, Vec<PathBuf>>,
     ) {
         let mut guard = self
             .by_root
@@ -53,8 +56,20 @@ impl TestConfigSnapshots {
             RootSnapshot {
                 config: cfg,
                 selected_sources,
+                matched_inputs,
             },
         );
+    }
+
+    pub(crate) fn matched_inputs_snapshot(&self, root: &Path) -> BTreeMap<String, Vec<PathBuf>> {
+        let guard = self
+            .by_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&canonical_key(root))
+            .map(|snap| snap.matched_inputs.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn verify_unchanged(
@@ -203,7 +218,12 @@ pub(crate) fn select_tests_with_coverage_and_host(
     let selection = if selected.names.is_empty() {
         TestSelection::None
     } else {
-        snapshots.record(&project.root, cfg, selected.sources_by_name);
+        snapshots.record(
+            &project.root,
+            cfg,
+            selected.sources_by_name,
+            selected.matched_inputs_by_name,
+        );
         TestSelection::Targets(selected.names)
     };
     Ok(TestSelectionOutcome { selection, skipped })
@@ -283,8 +303,16 @@ pub(crate) fn finalize_tests_with_host(
         .first()
         .ok_or_else(|| PortError::new("missing ctest --show-only=json-v1 output"))?;
     let planned = decode_show_only_json(&inspect.stdout)?;
-    let verified =
-        cmake::verify_registrations(&project.root, &abs_build, &cfg, config, targets, &planned)?;
+    let matched_inputs = snapshots.matched_inputs_snapshot(&project.root);
+    let verified = cmake::verify_registrations(
+        &project.root,
+        &abs_build,
+        &cfg,
+        config,
+        targets,
+        &planned,
+        &matched_inputs,
+    )?;
     let regex = cmake::anchored_exact_regex(&verified);
     let junit_path = cmake::allocate_junit_path(&project.root)?;
     let finalized = cmake::run_command(

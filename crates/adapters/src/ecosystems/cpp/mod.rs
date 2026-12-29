@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{
-    ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
+    BaselineTargets, ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
 };
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
@@ -34,7 +34,8 @@ use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
 use compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, TargetResolution, is_header, resolve_target,
+    HeaderProbeCache, HeaderProbeContext, TargetResolution, TidyProbeConfig, is_header,
+    resolve_target,
 };
 use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
@@ -80,10 +81,26 @@ impl CppEcosystem {
         }
     }
 
-    /// Returns bounded baseline targets while sharing this adapter's dependency probe cache so
-    /// subsequent baseline specialization reuses verified `-M` dependency evidence.
+    /// Returns bounded baseline targets while sharing this adapter's include-trace probe cache so
+    /// subsequent baseline specialization reuses verified `-E -H` evidence.
     pub(crate) fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
-        Self::baseline_targets_inner(project, tool, &self.host, Some(&self.probe_cache))
+        self.baseline_targets_with_coverage(project, tool).targets
+    }
+
+    /// Returns bounded baseline targets alongside whether header discovery completed without
+    /// inconclusive probes (timeouts, non-zero exit, or unreplayable configuration).
+    pub(crate) fn baseline_targets_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+    ) -> BaselineTargets {
+        Self::baseline_targets_inner(
+            project,
+            tool,
+            &self.host,
+            Some(&self.probe_cache),
+            Some(&self.tidy_configs),
+        )
     }
 
     /// Returns bounded project-relative TUs (plus uniquely resolvable project headers for
@@ -95,7 +112,7 @@ impl CppEcosystem {
         tool: &Tool,
         host: &Host,
     ) -> Vec<String> {
-        Self::baseline_targets_inner(project, tool, host, None)
+        Self::baseline_targets_inner(project, tool, host, None, None).targets
     }
 
     fn baseline_targets_inner(
@@ -103,39 +120,64 @@ impl CppEcosystem {
         tool: &Tool,
         host: &Host,
         probe_cache: Option<&HeaderProbeCache>,
-    ) -> Vec<String> {
+        tidy_configs: Option<&specialize::TidyConfigCache>,
+    ) -> BaselineTargets {
         if tool.name == ExternalSlopEngine::Polyscan.name() {
             let (cfg, _) = env::resolve_cpp(&project.root, host);
-            return discover_polyscan_cpp_files(&project.root, &cfg);
+            return BaselineTargets {
+                targets: discover_polyscan_cpp_files(&project.root, &cfg),
+                incomplete: false,
+            };
         }
         if !matches!(tool.name.as_str(), CLANG_TIDY | CLANG) {
-            return Vec::new();
+            return BaselineTargets {
+                targets: Vec::new(),
+                incomplete: false,
+            };
         }
         let (cfg, _) = env::resolve_cpp(&project.root, host);
         let DatabaseDiscovery::Found(loc) = locate_database(&project.root, &cfg) else {
-            return Vec::new();
+            return BaselineTargets {
+                targets: Vec::new(),
+                incomplete: false,
+            };
         };
         let Ok(db) = CompilationDatabase::load(&loc) else {
-            return Vec::new();
+            return BaselineTargets {
+                targets: Vec::new(),
+                incomplete: false,
+            };
         };
         let BaselineTuSelection::Complete(mut tus) =
             db.select_project_tus(&project.root, BASELINE_TU_LIMIT)
         else {
-            return Vec::new();
+            return BaselineTargets {
+                targets: Vec::new(),
+                incomplete: false,
+            };
         };
+        let mut incomplete = false;
         if tool.name == CLANG_TIDY && !tus.is_empty() {
             let path_dirs = path_dirs_from_host(host);
-            let probe = HeaderProbeContext::new(
+            let probe = HeaderProbeContext::for_baseline(
                 &project.root,
                 host,
                 &path_dirs,
                 &tool.command.env,
                 tool.command.timeout,
                 probe_cache,
-            );
-            append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
+            )
+            .with_tidy_config(TidyProbeConfig {
+                tool,
+                cache: tidy_configs,
+            });
+            incomplete =
+                append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
         }
-        tus
+        BaselineTargets {
+            targets: tus,
+            incomplete,
+        }
     }
 }
 
@@ -145,22 +187,30 @@ fn append_resolvable_project_headers(
     db: &CompilationDatabase,
     probe: &HeaderProbeContext<'_>,
     targets: &mut Vec<String>,
-) {
+) -> bool {
     let tu_keys: BTreeSet<PathBuf> = targets
         .iter()
         .map(|rel| canonical_key(&root.join(rel)))
         .collect();
     let excluded = excluded_build_key(root, cfg);
+    let mut incomplete = false;
     for rel in discover_project_files(root, excluded.as_deref(), false) {
         if !is_header(Path::new(&rel)) || targets.contains(&rel) {
             continue;
         }
-        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db, probe)
-            && tu_keys.contains(&canonical_key(&resolved.tu_path))
-        {
-            targets.push(rel);
+        match resolve_target(root, &rel, cfg, db, probe) {
+            TargetResolution::Resolved(resolved)
+                if tu_keys.contains(&canonical_key(&resolved.tu_path)) =>
+            {
+                targets.push(rel);
+            }
+            TargetResolution::Inconclusive(_) => {
+                incomplete = true;
+            }
+            TargetResolution::Resolved(_) | TargetResolution::Uncovered(_) => {}
         }
     }
+    incomplete
 }
 
 /// Returns `true` when `path` belongs to the C/C++ ecosystem AND is supported by Polyscan.
@@ -266,6 +316,10 @@ impl ToolchainDetector for CppEcosystem {
 
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
         self.baseline_targets(project, tool)
+    }
+
+    fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        self.baseline_targets_with_coverage(project, tool)
     }
 
     fn select_mutants(

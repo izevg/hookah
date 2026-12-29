@@ -41,6 +41,17 @@ pub struct TestSelectionOutcome {
     pub skipped: Vec<TestSelectionSkip>,
 }
 
+/// Targets selected for a whole-project baseline run of one tool, carrying whether target
+/// discovery was complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineTargets {
+    /// Project-relative targets (or `"."`) to pass to the tool.
+    pub targets: Vec<String>,
+    /// True when discovery could not verify full target coverage (for example a header include
+    /// probe timed out), so the check kind must be marked uncovered in the saved baseline.
+    pub incomplete: bool,
+}
+
 /// Parsed output of one tool invocation, preserving verified findings alongside any
 /// incomplete-coverage reason (for example when one requested test failed while a sibling test
 /// was disabled or skipped).
@@ -148,6 +159,15 @@ pub trait ToolchainDetector {
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
         let _ = (project, tool);
         vec![".".to_string()]
+    }
+
+    /// Baseline targets alongside whether discovery achieved complete coverage. Default wraps
+    /// [`ToolchainDetector::baseline_targets`] with `incomplete: false`.
+    fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        BaselineTargets {
+            targets: self.baseline_targets(project, tool),
+            incomplete: false,
+        }
     }
 
     /// The commands that run `tool` for `targets` (relative to the project root, or `.` for the

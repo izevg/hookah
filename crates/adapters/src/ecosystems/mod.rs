@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use hookah_application::error::PortError;
 use hookah_application::ports::{
-    ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
+    BaselineTargets, ParseOutcome, ProcessOutput, TestSelectionOutcome, ToolchainDetector,
 };
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
@@ -202,6 +202,16 @@ impl ToolchainDetector for Ecosystems {
             return self.cpp.baseline_targets(project, tool);
         }
         baseline::targets_with_host(project, tool, &self.host)
+    }
+
+    fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        if project.ecosystem == Ecosystem::Cpp {
+            return self.cpp.baseline_targets_with_coverage(project, tool);
+        }
+        BaselineTargets {
+            targets: baseline::targets_with_host(project, tool, &self.host),
+            incomplete: false,
+        }
     }
 
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
@@ -480,6 +490,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("build")).unwrap();
         let exe = dir.join("build/math_unit");
         std::fs::write(&exe, "").unwrap();
+        std::fs::write(
+            dir.join("build/CMakeCache.txt"),
+            "CMAKE_GENERATOR:INTERNAL=Ninja\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("build/build.ninja"),
+            "build math_unit: CXX_EXECUTABLE_LINKER__math_unit_ math.o\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join(".hookah.toml"),
             r#"

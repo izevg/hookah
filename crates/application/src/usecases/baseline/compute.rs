@@ -86,7 +86,15 @@ impl<'a> ComputeBaseline<'a> {
         }
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
-                let targets = self.ports.detector.baseline_targets(&project, tool);
+                let plan = self
+                    .ports
+                    .detector
+                    .baseline_targets_with_coverage(&project, tool);
+                if plan.incomplete {
+                    uncovered_kinds.insert(kind);
+                    continue;
+                }
+                let targets = plan.targets;
                 let scoped = tool.for_phase(Phase::Stop);
                 let spec = self
                     .ports
@@ -795,5 +803,63 @@ mod tests {
         p2.detector = &det2;
         ComputeBaseline::new(p2).run(Path::new("/r"), "s2").unwrap();
         assert_eq!(w2.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn incomplete_baseline_discovery_marks_kind_uncovered_without_running_tool() {
+        use crate::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct IncompleteLintDetector<'a>(&'a World);
+        impl ToolchainDetector for IncompleteLintDetector<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.0.detect(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets_with_coverage(&self, _: &Project, tool: &Tool) -> BaselineTargets {
+                BaselineTargets {
+                    targets: vec!["a.cpp".into()],
+                    incomplete: tool.kind == CheckKind::Lint,
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.0.parse(project, tool, out)
+            }
+        }
+
+        let mut w = World::new(
+            "/r/CMakeLists.txt",
+            vec![tool("clang-tidy", CheckKind::Lint)],
+        );
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "a.cpp".into(),
+            sloc: 5,
+            ..Default::default()
+        }];
+        let det = IncompleteLintDetector(&w);
+        let mut ports = w.ports();
+        ports.detector = &det;
+
+        ComputeBaseline::new(ports)
+            .run(Path::new("/r"), "s")
+            .unwrap();
+
+        let BaselineState::Ready(base) = w.baseline_state("s") else {
+            panic!("expected ready baseline");
+        };
+        assert!(w.calls().is_empty());
+        assert_eq!(
+            base.uncovered_kinds().collect::<Vec<_>>(),
+            vec![CheckKind::Lint]
+        );
     }
 }

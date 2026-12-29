@@ -284,27 +284,15 @@ fn detect_ctest(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &mut
 }
 
 fn invalid_ctest_note(cfg: &CppConfig) -> Option<ToolNote> {
-    if let Some(global_invalid) = cfg.invalid_tests.iter().find(|inv| inv.applies_to_all) {
-        return Some(
-            ToolNote::skipped_tool(
-                CheckKind::Test,
-                CTEST,
-                format!("ctest skipped: {}", global_invalid.reason),
-            )
-            .always_in_phase(),
-        );
-    }
-    if cfg.test.is_empty() && !cfg.invalid_tests.is_empty() {
-        return Some(
-            ToolNote::skipped_tool(
-                CheckKind::Test,
-                CTEST,
-                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
-            )
-            .always_in_phase(),
-        );
-    }
-    None
+    let global_invalid = cfg.invalid_tests.iter().find(|inv| inv.applies_to_all)?;
+    Some(
+        ToolNote::skipped_tool(
+            CheckKind::Test,
+            CTEST,
+            format!("ctest skipped: {}", global_invalid.reason),
+        )
+        .always_in_phase(),
+    )
 }
 
 pub(crate) fn path_dirs_from_host(host: &Host) -> Vec<PathBuf> {

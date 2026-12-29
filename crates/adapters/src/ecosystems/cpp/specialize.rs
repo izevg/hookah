@@ -28,13 +28,13 @@ use crate::process::ProcessRunner;
 use crate::store::cache_dir::project_cache_dir;
 
 use super::compilation::database::{
-    CompilationDatabase, CompileEntry, LookupResult, canonical_key,
+    CompilationDatabase, CompileEntry, LookupResult, canonical_key, join_entry_path,
 };
 use super::compilation::driver::{
     build_syntax_command, has_unsafe_flags, resolve_clang_driver, validate_sole_input,
 };
 use super::compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, TargetResolution, resolve_target,
+    HeaderProbeCache, HeaderProbeContext, TargetResolution, TidyProbeConfig, resolve_target,
 };
 use super::detect::{
     CLANG, CLANG_FORMAT, CLANG_TIDY, CTEST, ValidatedDb, find_on_path, path_dirs_from_host,
@@ -44,8 +44,12 @@ use super::detect::{
 const TIDY_TEMP_DIR_PREFIX: &str = "tidy-db-";
 const DUMP_CONFIG_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Controls whether parsed `clang-tidy` diagnostics are kept verbatim or restricted to the TU and
-/// explicitly covered headers when `--header-filter=.*` was widened over an empty project filter.
+/// Controls whether parsed `clang-tidy` diagnostics are kept verbatim or post-filtered under an
+/// empty effective project `HeaderFilterRegex`. When `OnlyCoveredAndTu` is active,
+/// `specialize_tidy` passes the merged selected-header regex (`--header-filter=<merged>`), while
+/// output parsing drops advisory warnings outside the TU and covered headers, preserves genuine
+/// compiler errors, and counts excluded `-warnings-as-errors` diagnostics to explain non-zero
+/// exit codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum TidyHeaderFilterMode {
     #[default]
@@ -108,7 +112,7 @@ impl TargetAliasCache {
     }
 
     pub(crate) fn lookup_for_tool(&self, tool: &Tool) -> TargetRunContext {
-        let Some(tu) = tu_path_from_args(&tool.command.args) else {
+        let Some(tu) = tu_path_from_tool(tool) else {
             return TargetRunContext::default();
         };
         let guard = self
@@ -119,7 +123,7 @@ impl TargetAliasCache {
     }
 
     pub(crate) fn clear_for_tool(&self, tool: &Tool) {
-        let Some(tu) = tu_path_from_args(&tool.command.args) else {
+        let Some(tu) = tu_path_from_tool(tool) else {
             return;
         };
         let mut guard = self
@@ -142,25 +146,33 @@ struct TidyConfigKey {
 
 /// Effective `HeaderFilterRegex` computed by `clang-tidy --dump-config` for a TU directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EffectiveHeaderFilter {
+pub(crate) enum EffectiveHeaderFilter {
     All,
     Empty,
     Custom(String),
 }
 
-/// Caches `clang-tidy --dump-config` `HeaderFilterRegex` lookups per TU directory, program,
-/// `.clang-tidy` file stamps, and effective environment.
+/// Effective `clang-tidy` configuration resolved for a TU directory via `--dump-config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EffectiveTidyConfig {
+    pub(crate) header_filter: EffectiveHeaderFilter,
+    pub(crate) extra_args_before: Vec<String>,
+    pub(crate) extra_args: Vec<String>,
+}
+
+/// Caches `clang-tidy --dump-config` lookups (`HeaderFilterRegex`, `ExtraArgsBefore`,
+/// `ExtraArgs`) per TU directory, program, `.clang-tidy` file stamps, and effective environment.
 #[derive(Default)]
 pub(crate) struct TidyConfigCache {
-    by_key: Mutex<BTreeMap<TidyConfigKey, Result<EffectiveHeaderFilter, String>>>,
+    by_key: Mutex<BTreeMap<TidyConfigKey, Result<EffectiveTidyConfig, String>>>,
 }
 
 impl TidyConfigCache {
     fn get_or_resolve(
         &self,
         key: TidyConfigKey,
-        compute: impl FnOnce() -> Result<EffectiveHeaderFilter, String>,
-    ) -> Result<EffectiveHeaderFilter, String> {
+        compute: impl FnOnce() -> Result<EffectiveTidyConfig, String>,
+    ) -> Result<EffectiveTidyConfig, String> {
         {
             let guard = self
                 .by_key
@@ -180,13 +192,18 @@ impl TidyConfigCache {
     }
 }
 
-fn tu_path_from_args(args: &[Arg]) -> Option<PathBuf> {
-    args.last().and_then(|arg| match arg {
-        Arg::Literal(path) if !path.is_empty() && !path.starts_with('-') => {
-            Some(PathBuf::from(path))
-        }
-        _ => None,
-    })
+pub(crate) fn tu_path_from_tool(tool: &Tool) -> Option<PathBuf> {
+    let args = &tool.command.args;
+    let last = match args.last()? {
+        Arg::Literal(path) if !path.is_empty() => path.as_str(),
+        _ => return None,
+    };
+    let preceded_by_double_dash =
+        args.len() >= 2 && matches!(&args[args.len() - 2], Arg::Literal(flag) if flag == "--");
+    if !preceded_by_double_dash && last.starts_with('-') {
+        return None;
+    }
+    Some(join_entry_path(&tool.command.cwd, last))
 }
 
 /// Specializes `tool` for project-relative `targets`, carrying covered scopes and skip reasons.
@@ -446,6 +463,10 @@ fn specialize_tidy_with_services(
         tool.command.timeout,
         services.probe_cache,
     )
+    .with_tidy_config(TidyProbeConfig {
+        tool,
+        cache: services.tidy_configs,
+    })
     .with_runner(services.probe_runner);
     let mut groups: Vec<TidyGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
@@ -454,7 +475,7 @@ fn specialize_tidy_with_services(
     for target in targets {
         let resolved = match resolve_target(&project.root, target, &cfg, &db, &probe) {
             TargetResolution::Resolved(res) => res,
-            TargetResolution::Uncovered(reason) => {
+            TargetResolution::Uncovered(reason) | TargetResolution::Inconclusive(reason) => {
                 push_skipped(&mut skipped, target.clone(), reason);
                 continue;
             }
@@ -577,17 +598,15 @@ fn resolve_tidy_header_plan(
             filter_mode: TidyHeaderFilterMode::Passthrough,
         });
     }
-    let config_files = collect_clang_tidy_configs(project_root, &group.tu_path);
-    let effective = resolve_effective_header_filter(
+    let effective = resolve_effective_tidy_config(
         project_root,
         &group.tu_path,
-        &config_files,
         tool,
         host,
         path_dirs,
         tidy_configs,
     )?;
-    match effective {
+    match effective.header_filter {
         EffectiveHeaderFilter::All => Ok(TidyHeaderPlan {
             header_filter_arg: Some(".*".into()),
             filter_mode: TidyHeaderFilterMode::Passthrough,
@@ -698,15 +717,15 @@ fn collect_clang_tidy_configs(project_root: &Path, tu_path: &Path) -> Vec<PathBu
     found
 }
 
-fn resolve_effective_header_filter(
+pub(crate) fn resolve_effective_tidy_config(
     project_root: &Path,
     tu_path: &Path,
-    config_files: &[PathBuf],
     tool: &Tool,
     host: &Host,
     path_dirs: &[PathBuf],
     tidy_configs: Option<&TidyConfigCache>,
-) -> Result<EffectiveHeaderFilter, String> {
+) -> Result<EffectiveTidyConfig, String> {
+    let config_files = collect_clang_tidy_configs(project_root, tu_path);
     let tu_dir = tu_path.parent().unwrap_or(project_root);
     let stamps: ConfigStamps = config_files
         .iter()
@@ -736,7 +755,7 @@ fn resolve_effective_header_filter(
         {
             return query_clang_tidy_dump_config(&real_program, tu_path, tu_dir, effective_env);
         }
-        read_project_header_filter_fallback(project_root, tu_path)
+        read_project_tidy_config_fallback(project_root, tu_path)
     };
     match tidy_configs {
         Some(cache) => cache.get_or_resolve(key, compute),
@@ -760,7 +779,7 @@ fn query_clang_tidy_dump_config(
     tu_path: &Path,
     tu_dir: &Path,
     effective_env: Vec<(String, String)>,
-) -> Result<EffectiveHeaderFilter, String> {
+) -> Result<EffectiveTidyConfig, String> {
     let cwd = if tu_dir.is_dir() {
         tu_dir
     } else {
@@ -796,17 +815,112 @@ fn query_clang_tidy_dump_config(
     {
         return Err("clang-tidy reported invalid .clang-tidy configuration".into());
     }
-    parse_dumped_header_filter(&output.stdout).ok_or_else(|| {
-        "clang-tidy --dump-config did not report an effective HeaderFilterRegex".into()
+    parse_dumped_tidy_config(&output.stdout).ok_or_else(|| {
+        "clang-tidy --dump-config did not report a parseable effective configuration".into()
     })
 }
 
-fn parse_dumped_header_filter(stdout: &str) -> Option<EffectiveHeaderFilter> {
+#[derive(Clone, Copy)]
+enum TidyListField {
+    ExtraArgsBefore,
+    ExtraArgs,
+}
+
+fn parse_dumped_tidy_config(stdout: &str) -> Option<EffectiveTidyConfig> {
+    let mut header_filter: Option<EffectiveHeaderFilter> = None;
+    let mut extra_args_before: Vec<String> = Vec::new();
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut active_list: Option<TidyListField> = None;
+
     for raw_line in stdout.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed.strip_prefix("HeaderFilterRegex:") {
-            let value = parse_yaml_scalar_allow_empty(rest)?;
-            return Some(classify_header_filter(value));
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || matches!(trimmed, "---" | "...") {
+            continue;
+        }
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if indent == 0 {
+            active_list = None;
+            if let Some(rest) = trimmed.strip_prefix("HeaderFilterRegex:") {
+                let value = parse_yaml_scalar_allow_empty(rest)?;
+                header_filter = Some(classify_header_filter(value));
+            } else if let Some(rest) = trimmed.strip_prefix("ExtraArgsBefore:") {
+                if !parse_yaml_list_header(rest, &mut extra_args_before)? {
+                    active_list = Some(TidyListField::ExtraArgsBefore);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("ExtraArgs:")
+                && !parse_yaml_list_header(rest, &mut extra_args)?
+            {
+                active_list = Some(TidyListField::ExtraArgs);
+            }
+            continue;
+        }
+        if let Some(field) = active_list {
+            let item_rest = trimmed.strip_prefix('-')?;
+            if !item_rest.is_empty() && !item_rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let val = parse_yaml_scalar_allow_empty(item_rest)?;
+            match field {
+                TidyListField::ExtraArgsBefore => extra_args_before.push(val),
+                TidyListField::ExtraArgs => extra_args.push(val),
+            }
+        }
+    }
+
+    Some(EffectiveTidyConfig {
+        header_filter: header_filter?,
+        extra_args_before,
+        extra_args,
+    })
+}
+
+fn parse_yaml_list_header(rest: &str, out: &mut Vec<String>) -> Option<bool> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Some(false);
+    }
+    if matches!(trimmed, "null" | "~") {
+        return Some(true);
+    }
+    let inner = strip_yaml_flow_sequence(trimmed)?;
+    if inner.trim().is_empty() {
+        return Some(true);
+    }
+    for entry in split_yaml_flow_entries(inner) {
+        let item = parse_yaml_scalar_allow_empty(&entry)?;
+        out.push(item);
+    }
+    Some(true)
+}
+
+fn strip_yaml_flow_sequence(trimmed: &str) -> Option<&str> {
+    let body = trimmed.strip_prefix('[')?;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        }
+        if quote.is_none() && ch == ']' {
+            let tail = body[idx + 1..].trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return Some(&body[..idx]);
+            }
+            return None;
         }
     }
     None
@@ -822,37 +936,30 @@ fn classify_header_filter(value: String) -> EffectiveHeaderFilter {
     }
 }
 
-fn read_project_header_filter_fallback(
+fn read_project_tidy_config_fallback(
     project_root: &Path,
     tu_path: &Path,
-) -> Result<EffectiveHeaderFilter, String> {
-    match read_project_header_filter(project_root, tu_path) {
-        Some(value) => Ok(classify_header_filter(value)),
-        None => Ok(EffectiveHeaderFilter::Empty),
-    }
-}
-
-struct ClangTidyMeta {
-    header_filter: Option<String>,
-    inherit_parent: bool,
-}
-
-fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<String> {
+) -> Result<EffectiveTidyConfig, String> {
+    let mut chain = Vec::new();
     let mut current = tu_path.parent().unwrap_or(project_root).to_path_buf();
     loop {
+        let mut stop = false;
         for name in [".clang-tidy", "_clang-tidy"] {
             let cfg_path = current.join(name);
             if cfg_path.is_file()
                 && let Ok(text) = fs::read_to_string(&cfg_path)
             {
                 let meta = parse_clang_tidy_meta(&text);
-                if meta.header_filter.is_some() {
-                    return meta.header_filter;
+                let inherit = meta.inherit_parent;
+                chain.push(meta);
+                if !inherit {
+                    stop = true;
                 }
-                if !meta.inherit_parent {
-                    return None;
-                }
+                break;
             }
+        }
+        if stop {
+            break;
         }
         let Some(parent) = current.parent() else {
             break;
@@ -862,12 +969,47 @@ fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<Str
         }
         current = parent.to_path_buf();
     }
-    None
+    let mut header_filter = EffectiveHeaderFilter::Empty;
+    let mut extra_args_before = Vec::new();
+    let mut extra_args = Vec::new();
+    for meta in chain.into_iter().rev() {
+        if let Some(value) = meta.header_filter {
+            header_filter = classify_header_filter(value);
+        }
+        extra_args_before.extend(meta.extra_args_before);
+        extra_args.extend(meta.extra_args);
+    }
+    Ok(EffectiveTidyConfig {
+        header_filter,
+        extra_args_before,
+        extra_args,
+    })
+}
+
+struct ClangTidyMeta {
+    header_filter: Option<String>,
+    extra_args_before: Vec<String>,
+    extra_args: Vec<String>,
+    inherit_parent: bool,
+}
+
+#[cfg(test)]
+fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<String> {
+    match read_project_tidy_config_fallback(project_root, tu_path)
+        .ok()?
+        .header_filter
+    {
+        EffectiveHeaderFilter::Empty => None,
+        EffectiveHeaderFilter::All => Some(".*".into()),
+        EffectiveHeaderFilter::Custom(value) => Some(value),
+    }
 }
 
 fn parse_clang_tidy_meta(yaml: &str) -> ClangTidyMeta {
     let mut meta = ClangTidyMeta {
         header_filter: None,
+        extra_args_before: Vec::new(),
+        extra_args: Vec::new(),
         inherit_parent: false,
     };
     let trimmed_doc = yaml.trim();
@@ -889,23 +1031,33 @@ fn parse_clang_tidy_meta(yaml: &str) -> ClangTidyMeta {
         })
         .min()
         .unwrap_or(0);
+    let mut active_list: Option<TidyListField> = None;
     for raw_line in yaml.lines() {
-        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
-        if indent != min_indent {
-            continue;
-        }
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || matches!(trimmed, "---" | "...") {
             continue;
         }
-        apply_tidy_key_value(trimmed, &mut meta);
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if indent == min_indent {
+            active_list = apply_tidy_key_value(trimmed, &mut meta);
+        } else if indent > min_indent
+            && let Some(field) = active_list
+            && let Some(item_rest) = trimmed.strip_prefix('-')
+            && (item_rest.is_empty() || item_rest.starts_with(char::is_whitespace))
+            && let Some(val) = parse_yaml_scalar_allow_empty(item_rest)
+        {
+            match field {
+                TidyListField::ExtraArgsBefore => meta.extra_args_before.push(val),
+                TidyListField::ExtraArgs => meta.extra_args.push(val),
+            }
+        }
     }
     meta
 }
 
 fn parse_flow_mapping_meta(flow: &str, meta: &mut ClangTidyMeta) {
     for entry in split_yaml_flow_entries(flow) {
-        apply_tidy_key_value(entry.trim(), meta);
+        let _ = apply_tidy_key_value(entry.trim(), meta);
     }
 }
 
@@ -914,6 +1066,7 @@ fn split_yaml_flow_entries(flow: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut bracket_depth = 0usize;
     for ch in flow.chars() {
         if escaped {
             cur.push(ch);
@@ -935,11 +1088,18 @@ fn split_yaml_flow_entries(flow: &str) -> Vec<String> {
             cur.push(ch);
             continue;
         }
-        if quote.is_none() && ch == ',' {
-            out.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
+        if quote.is_none() {
+            match ch {
+                '[' | '{' => bracket_depth += 1,
+                ']' | '}' => bracket_depth = bracket_depth.saturating_sub(1),
+                ',' if bracket_depth == 0 => {
+                    out.push(std::mem::take(&mut cur));
+                    continue;
+                }
+                _ => {}
+            }
         }
+        cur.push(ch);
     }
     if !cur.trim().is_empty() {
         out.push(cur);
@@ -947,13 +1107,22 @@ fn split_yaml_flow_entries(flow: &str) -> Vec<String> {
     out
 }
 
-fn apply_tidy_key_value(entry: &str, meta: &mut ClangTidyMeta) {
+fn apply_tidy_key_value(entry: &str, meta: &mut ClangTidyMeta) -> Option<TidyListField> {
     if let Some(rest) = entry.strip_prefix("HeaderFilterRegex:") {
         meta.header_filter = parse_yaml_scalar(rest);
     } else if let Some(rest) = entry.strip_prefix("InheritParentConfig:") {
         meta.inherit_parent =
             parse_yaml_scalar(rest).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    } else if let Some(rest) = entry.strip_prefix("ExtraArgsBefore:") {
+        if parse_yaml_list_header(rest, &mut meta.extra_args_before) == Some(false) {
+            return Some(TidyListField::ExtraArgsBefore);
+        }
+    } else if let Some(rest) = entry.strip_prefix("ExtraArgs:")
+        && parse_yaml_list_header(rest, &mut meta.extra_args) == Some(false)
+    {
+        return Some(TidyListField::ExtraArgs);
     }
+    None
 }
 
 fn parse_yaml_scalar(raw: &str) -> Option<String> {
@@ -1063,6 +1232,7 @@ fn merge_header_filters(filters: &BTreeSet<String>) -> Option<String> {
 }
 
 struct ClangGroup {
+    tu_path: PathBuf,
     cmd: CommandSpec,
     covered: Vec<String>,
 }
@@ -1098,7 +1268,7 @@ fn specialize_clang(
     for target in targets {
         let resolved = match resolve_target(&project.root, target, &cfg, &db, &probe) {
             TargetResolution::Resolved(res) => res,
-            TargetResolution::Uncovered(reason) => {
+            TargetResolution::Uncovered(reason) | TargetResolution::Inconclusive(reason) => {
                 push_skipped(&mut skipped, target.clone(), reason);
                 continue;
             }
@@ -1145,6 +1315,7 @@ fn specialize_clang(
         let idx = groups.len();
         index_by_tu.insert(tu_key, idx);
         groups.push(ClangGroup {
+            tu_path: resolved.tu_path,
             cmd: cmd.with_env(tool.command.env.clone()),
             covered: vec![target.clone()],
         });
@@ -1153,12 +1324,10 @@ fn specialize_clang(
     let commands = groups
         .into_iter()
         .map(|group| {
-            if let Some(cache) = aliases
-                && let Some(tu) = tu_path_from_args(&group.cmd.args)
-            {
+            if let Some(cache) = aliases {
                 cache.record(
                     &project.root,
-                    &tu,
+                    &group.tu_path,
                     &group.covered,
                     TidyHeaderFilterMode::Passthrough,
                 );
@@ -1235,13 +1404,10 @@ fn is_format_ignored(root: &Path, rel: &str) -> bool {
     let Ok(stripped) = rel_path.strip_prefix(&nearest_dir) else {
         return false;
     };
-    let sub_rel = stripped.to_string_lossy().replace('\\', "/");
-    let abs_norm = normalize(&root.join(rel_path))
-        .to_string_lossy()
-        .replace('\\', "/");
-    let abs_canon = canonical_key(&root.join(rel_path))
-        .to_string_lossy()
-        .replace('\\', "/");
+    let sub_rel = format_ignore_candidate_path(stripped, cfg!(windows));
+    let abs_norm = format_ignore_candidate_path(&normalize(&root.join(rel_path)), cfg!(windows));
+    let abs_canon =
+        format_ignore_candidate_path(&canonical_key(&root.join(rel_path)), cfg!(windows));
     let mut ignored = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -1252,7 +1418,7 @@ fn is_format_ignored(root: &Path, rel: &str) -> bool {
             Some(rest) if !rest.is_empty() => (true, rest),
             _ => (false, trimmed),
         };
-        let (is_abs, normalized_pat) = normalize_ignore_pattern(raw_pattern);
+        let (is_abs, normalized_pat) = normalize_ignore_pattern_for(raw_pattern, cfg!(windows));
         let matched = if normalized_pat.is_empty() {
             false
         } else if is_abs {
@@ -1268,9 +1434,23 @@ fn is_format_ignored(root: &Path, rel: &str) -> bool {
     ignored
 }
 
-fn normalize_ignore_pattern(raw: &str) -> (bool, String) {
-    let normalized = raw.replace('\\', "/");
-    let is_win_drive = normalized.len() >= 3
+fn format_ignore_candidate_path(path: &Path, windows: bool) -> String {
+    let raw = path.to_string_lossy();
+    if windows {
+        raw.replace('\\', "/")
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn normalize_ignore_pattern_for(raw: &str, windows: bool) -> (bool, String) {
+    let normalized = if windows {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    let is_win_drive = windows
+        && normalized.len() >= 3
         && normalized.as_bytes()[0].is_ascii_alphabetic()
         && normalized.as_bytes()[1] == b':'
         && normalized.as_bytes()[2] == b'/';
@@ -1574,8 +1754,8 @@ mod tests {
             fn run(&self, _: &CommandSpec, _: &[String]) -> Result<ProcessOutput, PortError> {
                 Ok(ProcessOutput {
                     exit_code: Some(0),
-                    stdout: self.0.clone(),
-                    stderr: String::new(),
+                    stdout: String::new(),
+                    stderr: self.0.clone(),
                     timed_out: false,
                 })
             }
@@ -1605,7 +1785,7 @@ mod tests {
                 Duration::from_secs(30),
             ),
         };
-        let runner = FixedDepRunner(format!("hookah.o: {} {}\n", a.display(), hdr.display()));
+        let runner = FixedDepRunner(format!(". {}\n", hdr.display()));
 
         let services = TidyServices {
             aliases: None,

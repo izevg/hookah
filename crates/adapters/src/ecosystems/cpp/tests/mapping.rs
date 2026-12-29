@@ -64,16 +64,19 @@ fn is_heuristic_test_path(path: &Path) -> bool {
 }
 
 /// Result of selecting related CTest names for changed files, carrying per-test attribution
-/// derived strictly from the mappings that matched `changed`.
+/// and matched changed inputs derived strictly from the mappings that matched `changed`.
 pub(crate) struct SelectedTests {
     pub(crate) names: Vec<String>,
     /// Maps each selected CTest name to its unique attributed test source path, or `None` when
     /// none was declared or multiple matched mappings disagree (neutral location fallback).
     pub(crate) sources_by_name: BTreeMap<String, Option<PathBuf>>,
+    /// Maps each selected CTest name to the absolute paths of changed input files that triggered
+    /// its selection, used to verify post-build executable freshness.
+    pub(crate) matched_inputs_by_name: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Collects deduplicated exact CTest names mapped to `changed` files in stable order, along with
-/// per-name test-source attribution scoped to the matched mappings only.
+/// per-name test-source attribution and matched changed input paths.
 pub(crate) fn select_tests_with_sources(
     project: &Project,
     changed: &[PathBuf],
@@ -83,25 +86,28 @@ pub(crate) fn select_tests_with_sources(
         return SelectedTests {
             names: Vec::new(),
             sources_by_name: BTreeMap::new(),
+            matched_inputs_by_name: BTreeMap::new(),
         };
     }
-    let changed_rels: Vec<String> = changed
+    let changed_pairs: Vec<(&PathBuf, String)> = changed
         .iter()
         .map(|file| {
             let rel = project
                 .relative(file)
                 .unwrap_or_else(|_| file.to_path_buf());
-            normalized_rel(&rel)
+            (file, normalized_rel(&rel))
         })
         .collect();
     let mut selected = Vec::new();
     let mut seen = BTreeSet::new();
     let mut candidate_sources: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut matched_inputs_by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for mapping in &cfg.test {
-        let matched = changed_rels
+        let matched_files: Vec<&PathBuf> = changed_pairs
             .iter()
-            .any(|norm| mapping_matches(mapping, norm));
-        if !matched {
+            .filter_map(|(abs, norm)| mapping_matches(mapping, norm).then_some(*abs))
+            .collect();
+        if matched_files.is_empty() {
             continue;
         }
         for name in &mapping.names {
@@ -111,6 +117,12 @@ pub(crate) fn select_tests_with_sources(
             let entry = candidate_sources.entry(name.clone()).or_default();
             if let Some(src) = mapping.test_sources.first() {
                 entry.insert(src.clone());
+            }
+            let inputs = matched_inputs_by_name.entry(name.clone()).or_default();
+            for &abs in &matched_files {
+                if !inputs.contains(abs) {
+                    inputs.push(abs.clone());
+                }
             }
         }
     }
@@ -128,6 +140,7 @@ pub(crate) fn select_tests_with_sources(
     SelectedTests {
         names: selected,
         sources_by_name,
+        matched_inputs_by_name,
     }
 }
 
@@ -142,15 +155,14 @@ pub(crate) fn select_test_names(
 }
 
 /// Returns skipped CTest selection records for changed files matching source-scoped invalid
-/// `[[cpp.test]]` mappings when valid sibling mappings remain (so `detect_ctest` did not already
-/// emit a project-wide skipped note).
+/// `[[cpp.test]]` mappings, even when no valid mappings remain (unless an unattributed entry
+/// already triggers a project-wide `always_in_phase` skip note).
 pub(crate) fn invalid_mapping_skips(
     project: &Project,
     changed: &[PathBuf],
     cfg: &CppConfig,
 ) -> Vec<TestSelectionSkip> {
     if cfg.tests != Some(CppTestRunner::Ctest)
-        || cfg.test.is_empty()
         || cfg.invalid_tests.iter().any(|inv| inv.applies_to_all)
     {
         return Vec::new();

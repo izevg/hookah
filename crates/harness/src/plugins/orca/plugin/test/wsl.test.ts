@@ -177,9 +177,9 @@ test('parseServerWorktrees normalizes wrapped orca worktree list JSON', () => {
   const entries = parseServerWorktrees(SERVER_WORKTREES_JSON)
 
   assert.deepEqual(entries, [
-    { id: 'repo-a::/home/dev/work/repo-a/main', projectId: 'repo-a', name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-a/main' },
-    { id: 'repo-a::/home/dev/work/repo-a/fix', projectId: 'repo-a', name: 'fix', branch: 'fix', baseRef: 'refs/heads/main', path: '/home/dev/work/repo-a/fix' },
-    { id: 'repo-b::/home/dev/work/repo-b/main', projectId: 'repo-b', name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-b/main' }
+    { id: 'repo-a::/home/dev/work/repo-a/main', repoId: 'repo-a', projectId: null, name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-a/main' },
+    { id: 'repo-a::/home/dev/work/repo-a/fix', repoId: 'repo-a', projectId: null, name: 'fix', branch: 'fix', baseRef: 'refs/heads/main', path: '/home/dev/work/repo-a/fix' },
+    { id: 'repo-b::/home/dev/work/repo-b/main', repoId: 'repo-b', projectId: null, name: 'main', branch: 'main', baseRef: null, path: '/home/dev/work/repo-b/main' }
   ])
 })
 
@@ -230,6 +230,32 @@ test('matchWslWorktree rejects branch or name-only identifiers', () => {
   const entries: ServerWorktree[] = parseServerWorktrees(SERVER_WORKTREES_JSON)
 
   const matched = matchWslWorktree(entries, 'main')
+
+  assert.equal(matched, null)
+})
+
+test('a canonical project match keeps only siblings in the owning repo', () => {
+  const projectId = 'github:izevg/hookah'
+  const entries = parseServerWorktrees(serverJson([
+    serverRow('current', { projectId }, 'repo-a'),
+    serverRow('sibling', { projectId }, 'repo-a'),
+    serverRow('other', { projectId }, 'repo-b')
+  ]))
+
+  const matched = matchWslWorktree(entries, 'desktop', { projectId, path: '/w/current' })
+
+  assert.deepEqual(matched, { focus: entries[0], siblings: [entries[1]] })
+})
+
+test('a canonical project match rejects ambiguous rows at the same path', () => {
+  const projectId = 'github:izevg/hookah'
+  const path = '/w/shared'
+  const entries = parseServerWorktrees(serverJson([
+    serverRow('a', { projectId }, 'repo-a', path),
+    serverRow('b', { projectId }, 'repo-b', path)
+  ]))
+
+  const matched = matchWslWorktree(entries, 'desktop', { projectId, path })
 
   assert.equal(matched, null)
 })

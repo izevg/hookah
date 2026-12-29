@@ -228,15 +228,18 @@ hookah slop --base release/0.9.0 --include-uncommitted --json
 Both sides use native Evidence Vector v2 over the full touched source files with the current
 root's slop configuration. Added files contribute to the target, deleted files to the merge
 base, and Git-detected renames use the path from each side. Duplication peers are the touched
-sources on that side. File counts include all Git paths, and each side's selection reports
-its analyzed file count. Binary, unreadable, and non-UTF-8 snapshots mark the relevant side
-partial. Untracked text files contribute their full line ranges.
+sources on that side. The touched-file counts include ordinary assets and Git submodule
+links. Source rows cover recognized source paths. Evidence metrics count the files that
+were successfully measured. Only regular, readable UTF-8 source snapshots up to 1,048,576
+bytes per file can be measured. Unavailable source snapshots mark the relevant side partial.
+Changed-line ranges are recorded for source paths only, whether tracked or untracked.
+New readable sources contribute their full line ranges.
 
 Branch JSON uses `v: 2`, `schema_version: "2.0.0-evidence"`, `scope: "branch"`, and the
 canonical `root`. The `branch` object contains `requested_base`, `resolved_base`, `merge_base`,
 `target` (`head` or `working_tree`), `include_uncommitted`, `before`, `after`, `touched_files`,
 and `changed_lines`. Each side is a full evidence report with `selection.peer_universe` set to
-`branch`, a total analyzed `files_count`, and `top_files` containing the displayed file rows.
+`branch`, a total source-row `files_count`, and `top_files` containing the displayed rows.
 The `touched_files` counts are before, after, shared (modified plus renamed), added,
 modified, renamed, and deleted. `changed_lines` maps target-relative paths to pairs of 1-based
 inclusive line numbers. Whole-file findings can occur outside those ranges.

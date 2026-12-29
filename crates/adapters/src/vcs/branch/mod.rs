@@ -2,19 +2,19 @@
 
 mod contents;
 mod patch;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_application::PortError;
-use hookah_application::ports::slop::branch::{
-    BranchSnapshot, BranchSource, SourceSnapshot, TouchedFiles,
-};
+use hookah_application::ports::slop::branch::{BranchSnapshot, BranchSource, TouchedFiles};
 use hookah_domain::session::LineRange;
 
 use super::git::{GitChanges, git_ok, nul_paths};
 use contents::{Blobs, working_source};
-use patch::{Change, Side};
+use patch::{Change, Diff, Side};
+use scratch::Scratch;
 
 impl BranchSource for GitChanges {
     fn branch_snapshot(
@@ -39,11 +39,29 @@ impl BranchSource for GitChanges {
                 PortError::new(format!("No merge base found for {base} and HEAD: {error}"))
             })?;
         let resolved_base = resolved_name(root, base).unwrap_or(base_commit);
-        let target = (!include_uncommitted).then_some(head.as_str());
-        let changes = patch::list_changes(root, &merge_base, target)?;
+        // Git can refresh cached stat data while diffing against the working tree.
+        let scratch = include_uncommitted
+            .then(Scratch::new)
+            .transpose()
+            .map_err(|error| {
+                PortError::new(format!(
+                    "Cannot create Git snapshot scratch directory: {error}"
+                ))
+            })?;
+        let index = scratch
+            .as_ref()
+            .map(|temp| temp.copy_index(root))
+            .transpose()?;
+        let diff = Diff {
+            root,
+            merge_base: &merge_base,
+            head: (!include_uncommitted).then_some(head.as_str()),
+            index: index.as_deref(),
+        };
+        let changes = diff.list_changes()?;
         let mut snapshot = BranchSnapshot {
             resolved_base,
-            merge_base,
+            merge_base: merge_base.clone(),
             before: BTreeMap::new(),
             after: BTreeMap::new(),
             changed_lines: BTreeMap::new(),
@@ -61,13 +79,13 @@ impl BranchSource for GitChanges {
             }),
         )?;
         if include_uncommitted {
-            record_working_tree(root, &mut snapshot, &changes, &blobs)?;
+            record_working_tree(&diff, &mut snapshot, &changes, &blobs)?;
         } else {
             for change in &changes {
                 record_change(&mut snapshot, change, &blobs, None);
             }
         }
-        record_patch_lines(root, target, &changes, &mut snapshot);
+        record_patch_lines(&diff, &changes, &mut snapshot);
         snapshot.touched_files.shared =
             snapshot.touched_files.modified + snapshot.touched_files.renamed;
         snapshot.touched_files.before =
@@ -109,14 +127,9 @@ fn revision(root: &Path, rev: &str) -> Result<String, PortError> {
     git_text(root, &["rev-parse", "--verify", "--end-of-options", rev])
 }
 
-fn record_patch_lines(
-    root: &Path,
-    target: Option<&str>,
-    changes: &[Change],
-    snapshot: &mut BranchSnapshot,
-) {
+fn record_patch_lines(diff: &Diff<'_>, changes: &[Change], snapshot: &mut BranchSnapshot) {
     let paths = patch_paths(changes, snapshot);
-    match patch::read_lines(root, &snapshot.merge_base, target, &paths) {
+    match diff.read_lines(&paths) {
         Ok(lines) => {
             for (path, ranges) in lines {
                 if snapshot.after.get(&path).is_some_and(Result::is_ok) {
@@ -193,22 +206,20 @@ fn record_change(
 }
 
 fn record_working_tree(
-    root: &Path,
+    diff: &Diff<'_>,
     snapshot: &mut BranchSnapshot,
     changes: &[Change],
     blobs: &Blobs,
 ) -> Result<(), PortError> {
-    let output = git_ok(
-        root,
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".",
-        ],
-    )?;
+    let root = diff.root;
+    let output = diff.git(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ".",
+    ])?;
     let mut untracked: BTreeSet<PathBuf> = nul_paths(&output).collect();
     for change in changes {
         if change.before.as_ref().is_some_and(|old| {
@@ -245,40 +256,45 @@ fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, o
         return;
     }
     snapshot.touched_files.modified += 1;
+    let pair = before
+        .as_ref()
+        .and_then(|source| source.as_ref().ok())
+        .map(String::as_str)
+        .zip(after.as_deref().ok());
+    record_recreated_lines(root, snapshot, &old.path, pair);
     if let Some(before) = before {
         snapshot.before.insert(old.path.clone(), before);
     }
-    record_full_file(
-        &mut snapshot.after,
-        &mut snapshot.changed_lines,
-        old.path.clone(),
-        after,
-    );
+    snapshot.after.insert(old.path.clone(), after);
+}
+
+fn record_recreated_lines(
+    root: &Path,
+    snapshot: &mut BranchSnapshot,
+    path: &Path,
+    pair: Option<(&str, &str)>,
+) {
+    if hookah_slop::snapshot_language(path).is_none() {
+        return;
+    }
+    match pair.map(|(before, after)| patch::recreated_lines(root, before, after)) {
+        Some(Ok(ranges)) if !ranges.is_empty() => {
+            snapshot.changed_lines.insert(path.to_owned(), ranges);
+        }
+        Some(Ok(_)) => {}
+        _ => snapshot.changed_lines_partial = true,
+    }
 }
 
 fn record_added(root: &Path, snapshot: &mut BranchSnapshot, path: PathBuf) {
     snapshot.touched_files.added += 1;
     let source = working_source(root, &path);
-    record_full_file(
-        &mut snapshot.after,
-        &mut snapshot.changed_lines,
-        path,
-        source,
-    );
-}
-
-fn record_full_file(
-    after: &mut SourceSnapshot,
-    changed_lines: &mut BTreeMap<PathBuf, Vec<LineRange>>,
-    path: PathBuf,
-    source: Result<String, PortError>,
-) {
-    changed_lines.remove(&path);
-    if let Ok(text) = &source
+    if hookah_slop::snapshot_language(&path).is_some()
+        && let Ok(text) = &source
         && let Ok(count) = u32::try_from(text.lines().count())
         && let Some(range) = LineRange::new(1, count)
     {
-        changed_lines.insert(path.clone(), vec![range]);
+        snapshot.changed_lines.insert(path.clone(), vec![range]);
     }
-    after.insert(path, source);
+    snapshot.after.insert(path, source);
 }

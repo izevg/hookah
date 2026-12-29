@@ -8,13 +8,10 @@ import Overview, { standing, standingTone } from './tabs/overview'
 import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
 import Worktrees from './tabs/worktrees'
-import { compareBranch, scope } from './branch/state'
+import { activeTab, branchVisible, compareBranch, invalidateComparison, scope, type TabId } from './branch/state'
 
 type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
 type ActionReport = { workspaceId: string; message: string }
-type TabId = 'overview' | 'slop' | 'worktrees' | 'settings'
-
-const activeTab = atom<TabId>('hookah.activeTab', 'overview', { persist: 'workspace' })
 const snapshot = atom<WorktreeList | null>(null)
 const requestError = atom<string | null>(null)
 const selected = atom<Selection | null>(null)
@@ -48,11 +45,13 @@ function openTab(value: string): void {
   if (tab === 'slop') loadBranch()
 }
 
-function loadBranch(force = false): void {
-  if (read(activeTab) !== 'slop' || read(scope) !== 'branch') return
+function loadBranch(force = false, changedWorkspace: string | null = null): void {
+  if (!branchVisible()) return
   const pick = read(selected)
   const id = pick === null ? read(snapshot)?.focusedWorkspaceId : pick.worktree?.workspaceId
-  if (id) void compareBranch(id, force ? { refresh: true } : undefined)
+  if (id && (changedWorkspace === null || changedWorkspace === id)) {
+    void compareBranch(id, force ? { refresh: true } : undefined)
+  }
 }
 
 function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeList, pick: Selection): boolean {
@@ -61,20 +60,20 @@ function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeLis
   return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
 }
 
-async function inspect(workspaceId: string, refreshBranch = false): Promise<void> {
+async function inspect(workspaceId: string, refreshBranch = false, changedWorkspace: string | null = null): Promise<void> {
   const id = ++latestInspection
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
   try {
     const answer = await plugin.request('hookah.inspect', { workspaceId })
     if (id !== latestInspection) return
     set(selected, { workspaceId, ...answer })
-    loadBranch(refreshBranch)
+    loadBranch(refreshBranch, changedWorkspace)
   } catch (e) {
     if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
   }
 }
 
-async function refresh(force = false, refreshBranch = force): Promise<void> {
+async function refresh(force = false, changedWorkspace: string | null = null): Promise<void> {
   const id = ++latestRefresh
   try {
     const answer = force
@@ -85,8 +84,8 @@ async function refresh(force = false, refreshBranch = force): Promise<void> {
     if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
     set(snapshot, answer)
     set(requestError, null)
-    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId, refreshBranch)
-    else loadBranch(refreshBranch)
+    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId, force, changedWorkspace)
+    else loadBranch(force, changedWorkspace)
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -114,7 +113,8 @@ export function setup(ctx: PanelContext): void {
       set(requestError, null)
     }
     if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
-    void refresh(false, true)
+    invalidateComparison(workspaceId)
+    void refresh(false, workspaceId)
   }))
   if (read(activeTab) === 'settings') void refreshSettings()
   void refresh()

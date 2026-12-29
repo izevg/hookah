@@ -31,7 +31,10 @@ function readCounts(touchedFiles: unknown, invalid: () => Error): BranchReport['
     if (!isCount(count)) throw invalid()
     return [key, count]
   })
-  return Object.fromEntries(counts)
+  const files: BranchReport['touchedFiles'] = Object.fromEntries(counts)
+  const { before, after, shared, added, modified, renamed, deleted } = files
+  if (shared !== modified + renamed || before !== shared + deleted || after !== shared + added) throw invalid()
+  return files
 }
 
 function readLines(changedLines: unknown, invalid: () => Error): BranchReport['changedLines'] {
@@ -57,15 +60,21 @@ function branchData(doc: Record<string, unknown>, invalid: () => Error) {
   return doc.branch
 }
 
-export function readBranch(doc: Record<string, unknown>, invalid: () => Error): BranchReport {
+export type BranchTarget = { base: string; includeUncommitted: boolean }
+
+export function readBranch(doc: Record<string, unknown>, invalid: () => Error, expected?: BranchTarget): BranchReport {
   const branch = branchData(doc, invalid)
   const { requested_base, resolved_base, merge_base, target, include_uncommitted } = branch
   if (!nonEmpty(requested_base) || !nonEmpty(resolved_base) || !nonEmpty(merge_base)
     || (target !== 'head' && target !== 'working_tree') || include_uncommitted !== (target === 'working_tree')) throw invalid()
+  if (expected && (requested_base !== expected.base || include_uncommitted !== expected.includeUncommitted)) throw invalid()
+  const before = side(branch.before, doc.root, invalid)
+  const after = side(branch.after, doc.root, invalid)
+  if (doc.partial !== (before.partial || after.partial)) throw invalid()
   return {
     requestedBase: requested_base, resolvedBase: resolved_base, mergeBase: merge_base,
     target, includeUncommitted: include_uncommitted,
-    before: side(branch.before, doc.root, invalid), after: side(branch.after, doc.root, invalid),
+    before, after,
     touchedFiles: readCounts(branch.touched_files, invalid), changedLines: readLines(branch.changed_lines, invalid)
   }
 }

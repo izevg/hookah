@@ -4,7 +4,7 @@ import { assert, test } from 'orca/testing'
 import { exec, hookahClient, parseSlop } from '../../src/hookah'
 import { onChangedLine, parseFinding } from '../../src/branch/report'
 import { formatEvidence, isCleanEvidence } from '../../src/slop/evidence'
-import { nativeEvidence } from '../fixtures/hookah'
+import { mountHookahWorker, nativeEvidence, workspaceCtx } from '../fixtures/hookah'
 
 type FsModule = {
   existsSync(path: string): boolean
@@ -57,6 +57,19 @@ function makeFixture(files: Record<string, string>): { dir: string; cleanup: () 
   return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
 
+async function commitFixture(dir: string): Promise<void> {
+  const commands = [
+    ['init', '-q', '-b', 'main'],
+    ['add', 'package.json'],
+    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'initial tree']
+  ]
+  for (const args of commands) {
+    const result = await exec('git', args, { cwd: dir, timeoutMs: 10_000 })
+    if (result.code !== 0) throw new Error(result.stderr || result.failed || 'git failed')
+  }
+}
+
 const CC13_FN = [
   'export function calc(x: number): number {',
   ...Array.from({ length: 12 }, (_, i) => `  if (x === ${i}) return ${i};`),
@@ -69,14 +82,7 @@ if (hookahBin !== null) {
     const fixture = makeFixture({ 'package.json': '{}' })
     const client = hookahClient(exec, hookahBin)
     try {
-      const git = async (...args: string[]) => {
-        const result = await exec('git', args, { cwd: fixture.dir, timeoutMs: 10_000 })
-        assert.equal(result.code, 0, result.stderr || result.failed || 'git failed')
-      }
-      await git('init', '-q')
-      await git('add', 'package.json')
-      await git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
-        '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'initial tree')
+      await commitFixture(fixture.dir)
       fs.writeFileSync(path.join(fixture.dir, 'added.ts'), 'export function f(v: any) { return v; }\n')
 
       const report = await client.slopBranch(fixture.dir, 'HEAD', true)
@@ -86,6 +92,35 @@ if (hookahBin !== null) {
       assert.equal(report.after.filesCount, 1)
       assert.deepEqual(report.changedLines, { 'added.ts': [[1, 1]] })
       assert.ok(parsed !== null && onChangedLine(parsed.location, report.changedLines))
+    } finally {
+      fixture.cleanup()
+    }
+  })
+
+  const bin = hookahBin
+  test('live producer: a Git-rejected override leaves the mounted worker saved base intact', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    try {
+      await commitFixture(fixture.dir)
+      const branch = await exec('git', ['branch', 'stack'], { cwd: fixture.dir, timeoutMs: 10_000 })
+      if (branch.code !== 0) throw new Error(branch.stderr || branch.failed || 'git failed')
+      const workspace = { id: 'live', kind: 'worktree', name: 'live', projectId: 'repo',
+        path: fixture.dir, branch: 'main', hostId: 'local', baseRef: 'main' }
+      const { worker } = await mountHookahWorker({
+        exec, listing: { workspaces: [workspace], truncated: false },
+        readContext: workspaceCtx(workspace.id), settings: { hookahPath: bin }
+      })
+      const request = { workspaceId: workspace.id, includeUncommitted: false }
+
+      const applied = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack' })
+      const rejected = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'main..HEAD' })
+      const saved = await worker.request('hookah.slop.branch', request)
+
+      assert.deepEqual([applied.baseOverride, applied.error], ['stack', null])
+      assert.match(rejected.error ?? '', /Cannot resolve base ref main\.\.HEAD/)
+      assert.deepEqual([rejected.baseOverride, rejected.report], ['stack', null])
+      assert.deepEqual([saved.baseOverride, saved.report?.requestedBase, saved.error], ['stack', 'stack', null])
+      await worker.deactivate()
     } finally {
       fixture.cleanup()
     }

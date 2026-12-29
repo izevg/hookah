@@ -12,6 +12,11 @@ pub(crate) struct BranchFixture {
     pub calls: RefCell<Vec<(PathBuf, String, bool)>>,
 }
 
+pub(crate) type SnapshotResponses = Vec<(
+    SourceSnapshot,
+    Result<(ProjectSlop, NativeEvidence), PortError>,
+)>;
+
 impl BranchSource for BranchFixture {
     fn branch_snapshot(
         &self,
@@ -33,13 +38,11 @@ impl SnapshotAnalyzer for World {
         config: &SlopConfig,
     ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
         self.slop_configs_used.borrow_mut().push(config.clone());
-        if self.slop_fails {
-            return Err(PortError::new("Snapshot analysis failed"));
-        }
-        let mut project = self.slop_project.clone();
-        project
-            .files
-            .retain(|file| snapshot.contains_key(&file.path));
-        Ok((project, self.slop_native.clone()))
+        self.snapshot_responses
+            .iter()
+            .find(|(input, _)| input == snapshot)
+            .ok_or_else(|| PortError::new("Unexpected snapshot for analysis"))?
+            .1
+            .clone()
     }
 }

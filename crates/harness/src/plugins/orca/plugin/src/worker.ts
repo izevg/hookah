@@ -109,7 +109,7 @@ function siblingsOf(list: Worktree[], focus: Worktree): Worktree[] {
 
 function fromServerWorktree(entry: ServerWorktree, hostId: string | null, distro: string): Worktree {
   return {
-    ...entry, hostId: hostId ?? `wsl:${distro}`, wslDistro: distro,
+    ...entry, projectId: entry.repoId ?? entry.projectId, hostId: hostId ?? `wsl:${distro}`, wslDistro: distro,
     remoteTarget: null, hostKey: null, hostLabel: `WSL: ${distro}`, pairedSelector: null
   }
 }
@@ -122,7 +122,7 @@ function fromRemoteServerWorktree(
   hostLabel: string
 ): Worktree {
   return {
-    ...entry, hostId: hostId ?? hostKey, wslDistro: null,
+    ...entry, projectId: entry.repoId ?? entry.projectId, hostId: hostId ?? hostKey, wslDistro: null,
     remoteTarget: target, hostKey, hostLabel, pairedSelector: null
   }
 }

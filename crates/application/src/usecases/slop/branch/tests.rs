@@ -16,6 +16,27 @@ fn fixture() -> BranchSnapshot {
     }
 }
 
+fn analysis(
+    snapshot: SourceSnapshot,
+    paths: &[&str],
+) -> (
+    SourceSnapshot,
+    Result<(ProjectSlop, hookah_domain::slop::NativeEvidence), PortError>,
+) {
+    let report = ProjectSlop {
+        files: paths
+            .iter()
+            .map(|path| FileSlop {
+                path: (*path).into(),
+                state: AnalysisState::Complete,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    (snapshot, Ok((report, Default::default())))
+}
+
 #[test]
 fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side() {
     let mut snapshot = fixture();
@@ -41,27 +62,20 @@ fn compares_whole_file_snapshots_and_keeps_unavailable_sources_on_their_own_side
         renamed: 1,
         deleted: 1,
     };
+    let mut analyzer = World::new("Cargo.toml", Vec::new());
+    analyzer.snapshot_responses = vec![
+        analysis(
+            snapshot.before.clone(),
+            &["old.rs", "deleted.rs", "shared.rs"],
+        ),
+        analysis(
+            snapshot.after.clone(),
+            &["renamed.rs", "shared.rs", "broken.rs"],
+        ),
+    ];
     let source = BranchFixture {
         snapshot: Ok(snapshot),
         calls: Default::default(),
-    };
-    let mut analyzer = World::new("Cargo.toml", Vec::new());
-    analyzer.slop_project = ProjectSlop {
-        files: [
-            "old.rs",
-            "deleted.rs",
-            "shared.rs",
-            "renamed.rs",
-            "broken.rs",
-            "outside.rs",
-        ]
-        .map(|path| FileSlop {
-            path: path.into(),
-            state: AnalysisState::Complete,
-            ..Default::default()
-        })
-        .to_vec(),
-        ..Default::default()
     };
 
     let audit = AuditBranch::new(&source, &analyzer)
@@ -92,7 +106,8 @@ fn returns_two_empty_complete_snapshots_for_a_clean_comparison() {
         snapshot: Ok(fixture()),
         calls: Default::default(),
     };
-    let analyzer = World::new("Cargo.toml", Vec::new());
+    let mut analyzer = World::new("Cargo.toml", Vec::new());
+    analyzer.snapshot_responses = vec![analysis(SourceSnapshot::new(), &[])];
 
     let audit = AuditBranch::new(&source, &analyzer)
         .run(Path::new("/tree"), "stack", false)

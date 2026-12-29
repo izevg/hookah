@@ -32,7 +32,7 @@ function requestKey(input: BranchRequest): string {
 }
 
 async function mountBranch(
-  entries: [BranchRequest, BranchResponse][],
+  entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],
   inspection: { worktree: WorktreeRow; error: null } | Promise<{ worktree: WorktreeRow; error: null }> =
     { worktree: sibling, error: null }
 ) {
@@ -42,10 +42,10 @@ async function mountBranch(
   const opened: { workspaceId: string; location: FindingLocation }[] = []
   const view = await mount(panel, { host: mockHost({ requests: {
     'hookah.list': () => listing,
-    'hookah.inspect': ({ workspaceId }) => inspections.get(workspaceId),
+    'hookah.inspect': ({ workspaceId }) => required(inspections, workspaceId),
     'hookah.slop.branch': (input) => {
       requests.push(input)
-      return table.get(requestKey(input))
+      return required(table, requestKey(input))
     },
     'hookah.openFile': ({ workspaceId, ...location }) => {
       opened.push({ workspaceId, location })
@@ -56,6 +56,12 @@ async function mountBranch(
     })
   } }) })
   return { view, requests, opened }
+}
+
+function required<T>(table: Map<string, T>, key: string): T {
+  const value = table.get(key)
+  if (value === undefined) throw new Error(`No test response for ${key}`)
+  return value
 }
 
 type View = Awaited<ReturnType<typeof mount>>
@@ -197,6 +203,88 @@ test('hookah.changed refreshes the active Branch comparison', async () => {
 
   await view.post('hookah.changed', { workspaceId })
 
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(view.find({ text: 'Resolved base updated (abcdef123456)' }))
+  await verifyRender(view)
+})
+
+test('a change while Branch is hidden refreshes it once when reopened', async () => {
+  const refresh = { ...request, refresh: true }
+  const { view, requests } = await mountBranch([[request, response('old')], [refresh, response('updated')]])
+  await view.press(branchLink)
+  await view.select(tabs, 'settings')
+
+  await view.post('hookah.changed', { workspaceId })
+  const whileHidden = [...requests]
+  await view.select(tabs, 'slop')
+
+  assert.deepEqual(whileHidden, [request])
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(view.find({ text: 'Resolved base updated (abcdef123456)' }))
+  await verifyRender(view)
+})
+
+test('a sibling change keeps the dirty base draft and does not reload Branch', async () => {
+  const field = { type: 'Input', label: 'Base ref override' }
+  const { view, requests } = await mountBranch([[request, empty]])
+  await view.press(branchLink)
+  await view.type(field, 'stack')
+
+  await view.post('hookah.changed', { workspaceId: sibling.workspaceId })
+
+  assert.equal(view.valueOf(field), 'stack')
+  assert.deepEqual(requests, [request])
+  await verifyRender(view)
+})
+
+test('a refresh for the current workspace preserves a dirty base draft', async () => {
+  const field = { type: 'Input', label: 'Base ref override' }
+  const refresh = { ...request, refresh: true }
+  const { view, requests } = await mountBranch([[request, empty], [refresh, response('updated')]])
+  await view.press(branchLink)
+  await view.type(field, 'stack')
+
+  await view.post('hookah.changed', { workspaceId })
+
+  assert.equal(view.valueOf(field), 'stack')
+  assert.deepEqual(requests, [request, refresh])
+  assert.ok(view.find({ text: 'Resolved base updated (abcdef123456)' }))
+  await verifyRender(view)
+})
+
+test('a rejected override keeps the typed draft available for correction', async () => {
+  const field = { type: 'Input', label: 'Base ref override' }
+  const invalid = { ...request, baseOverride: 'main..HEAD' }
+  const { view } = await mountBranch([[request, response('stack')], [
+    invalid, { ...empty, baseOverride: 'stack', error: 'Cannot resolve base ref main..HEAD' }
+  ]])
+  await view.press(branchLink)
+  await view.type(field, invalid.baseOverride, { replace: true })
+
+  await view.press({ type: 'Button', text: 'Apply' })
+
+  assert.equal(view.valueOf(field), invalid.baseOverride)
+  assert.ok(view.find({ text: /Cannot resolve base ref/ }))
+  await verifyRender(view)
+})
+
+test('changes received during a comparison queue exactly one refresh', async () => {
+  let resolve!: (answer: BranchResponse) => void
+  const promise = new Promise<BranchResponse>((finish) => { resolve = finish })
+  const refresh = { ...request, refresh: true }
+  const { view, requests } = await mountBranch([[request, promise], [refresh, response('updated')]])
+  const opening = view.press(branchLink)
+  await tick()
+
+  const firstChange = view.post('hookah.changed', { workspaceId })
+  const secondChange = view.post('hookah.changed', { workspaceId })
+  await tick()
+  const whileBusy = [...requests]
+  resolve(response('old'))
+  await Promise.all([opening, firstChange, secondChange])
+  await tick()
+
+  assert.deepEqual(whileBusy, [request])
   assert.deepEqual(requests, [request, refresh])
   assert.ok(view.find({ text: 'Resolved base updated (abcdef123456)' }))
   await verifyRender(view)

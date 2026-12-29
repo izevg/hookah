@@ -1,6 +1,6 @@
 import type { Exec } from '../hookah'
 import type { FindingLocation } from '../protocol'
-import { extractWorktreeArray } from '../wsl/bridge'
+import { extractWorktreeArray, uniqueWorktree } from '../wsl/bridge'
 import { safeLocation } from './report'
 
 export type WorktreeIdentity = {
@@ -28,7 +28,7 @@ export function findWorktreeBase(rows: unknown[], worktree: WorktreeIdentity): s
   const entries = rows.filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
     .filter((entry) => (entry.hostId ?? entry.host ?? 'local') === (worktree.hostId ?? 'local'))
   const exact = entries.find((entry) => entry.id === worktree.id || entry.worktreeId === worktree.id)
-  return baseRef(exact ?? entries.find((entry) => matchesProject(entry, worktree)))
+  return baseRef(exact ?? uniqueWorktree(entries.filter((entry) => matchesProject(entry, worktree))))
 }
 
 function matchesProject(entry: Record<string, unknown>, worktree: WorktreeIdentity): boolean {

@@ -21,65 +21,96 @@ test('the branch client runs a single command and checks both remote root and co
   assert.equal(report.after.summary.structuralExcess, 5)
   assert.equal(report.after.partial, true)
   assert.deepEqual(report.changedLines['src/app.rs'], [[5, 8]])
-  await assert.rejects(hookahClient(run, 'hookah', { verifyRoot: true }).slopBranch('/elsewhere', 'stack', true), /root mismatch/)
 })
 
-test('branch wire rejects malformed intervals and mismatched nested roots', () => {
-  const root = '/worktree'
-  const doc = branchDocument(root)
-  const inverted = { ...doc, branch: { ...doc.branch, changed_lines: { 'src/app.rs': [[8, 7]] } } }
-  const badSide = { ...doc, branch: { ...doc.branch, after: { ...doc.branch.after, root: '/outside' } } }
+test('branch client rejects a response from a different remote root', async () => {
+  const run: Exec = async () => okResult(JSON.stringify(branchDocument('/elsewhere', 'stack', true)))
+  const client = hookahClient(run, 'hookah', { verifyRoot: true })
 
-  for (const malformed of [inverted, badSide]) {
-    assert.throws(() => parseSlopBranch(JSON.stringify(malformed), root), /unexpected/)
-  }
+  const result = client.slopBranch('/remote/worktree', 'stack', true)
+
+  await assert.rejects(result, /root mismatch/)
 })
 
-test('branch wire rejects invalid envelope partial and invalid versions on either side', () => {
-  const doc = branchDocument('/worktree')
-  const badSides = (['before', 'after'] as const).flatMap((side) => [
-    { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], v: 1 } } },
-    { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], schema_version: 'future' } } }
-  ])
+const doc = branchDocument('/worktree')
+const malformedSides = (['before', 'after'] as const).flatMap((side) => [
+  [`legacy ${side} version`, { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], v: 1 } } }],
+  [`future ${side} schema`, { ...doc, branch: { ...doc.branch, [side]: { ...doc.branch[side], schema_version: 'future' } } }]
+])
 
-  for (const malformed of [{ ...doc, partial: undefined }, { ...doc, partial: 'yes' }, ...badSides]) {
-    assert.throws(() => parseSlopBranch(JSON.stringify(malformed)), /unexpected/)
-  }
-})
+for (const [name, malformed] of [
+  ['reversed changed-line range', { ...doc, branch: { ...doc.branch, changed_lines: { 'src/app.rs': [[8, 7]] } } }],
+  ['different nested root', { ...doc, branch: { ...doc.branch, after: { ...doc.branch.after, root: '/outside' } } }],
+  ['absent outer partial', { ...doc, partial: undefined }],
+  ['non-boolean outer partial', { ...doc, partial: 'yes' }],
+  ['complete envelope with partial evidence', { ...doc, partial: false }],
+  ['contradictory touched counts', { ...doc, branch: { ...doc.branch,
+    touched_files: { ...doc.branch.touched_files, shared: 9 } } }],
+  ['contradictory shared breakdown', { ...doc, branch: { ...doc.branch,
+    touched_files: { ...doc.branch.touched_files, renamed: 1 } } }],
+  ...malformedSides
+] as const) {
+  test(`branch wire rejects ${name}`, () => {
+    assert.throws(() => parseSlopBranch(JSON.stringify(malformed), doc.root), /unexpected/)
+  })
+}
 
-test('an old binary gets an update message while Git errors stay visible', async () => {
-  for (const [stderr, expected] of [
-    ["error: unexpected argument '--base' found", /too old: update it/],
-    ['hookah slop: Cannot resolve base ref bad', /Cannot resolve base ref bad/]
-  ] as const) {
+for (const [name, base, working] of [
+  ['different base with a different target', 'different', false],
+  ['different base only', 'different', true],
+  ['different target only', 'stack', false]
+] as const) {
+  test(`branch client rejects a report for a ${name}`, async () => {
+    const client = hookahClient(async () => okResult(JSON.stringify(branchDocument(doc.root, base, working))),
+      'hookah', { verifyRoot: true })
+
+    const result = client.slopBranch(doc.root, 'stack', true)
+
+    await assert.rejects(result, /unexpected/)
+  })
+}
+
+for (const [name, stderr, expected] of [
+  ['suggests updating an old binary', "error: unexpected argument '--base' found", /too old: update it/],
+  ['surfaces an unknown Git ref', 'hookah slop: Cannot resolve base ref bad', /Cannot resolve base ref bad/]
+] as const) {
+  test(`branch client ${name}`, async () => {
     const client = hookahClient(async () => ({ code: 2, stdout: '', stderr, failed: null }), 'hookah')
 
-    await assert.rejects(client.slopBranch('/w', 'bad', false), expected)
-  }
-})
+    const result = client.slopBranch('/w', 'bad', false)
+
+    await assert.rejects(result, expected)
+  })
+}
 
 test('changed-line filtering includes both boundaries and retains parseable declaration findings', () => {
-  const ranges = { 'src/app.rs': [[5, 8], [20, 25]] } as const
-  const paths = new Set(['src/app.rs', 'src/with:colon.rs', '../outside.rs'])
+  const ranges: Parameters<typeof onChangedLine>[1] = { 'src/app.rs': [[5, 8], [20, 25]] }
+  const paths = new Set(['src/app.rs', 'src/with:colon.rs'])
   const findings = [4, 5, 8, 9, 20, 25, 26].map((line) => parseFinding(`src/app.rs:${line}: finding`, paths))
   const declaration = parseFinding('src/app.rs:2:4: unchanged declaration', paths)
+  const colon = parseFinding('src/with:colon.rs:3: hint: message', paths)
+  const invalid = parseFinding('src/app.rs:0: invalid', paths)
+  const overflow = parseFinding('+23 more', paths)
+  const hits = findings.map((finding) => finding !== null && onChangedLine(finding.location, ranges))
 
-  assert.deepEqual(findings.map((finding) => finding !== null && onChangedLine(
-    finding.location, { 'src/app.rs': ranges['src/app.rs'].map(([start, end]) => [start, end]) }
-  )), [false, true, true, false, true, true, false])
+  assert.deepEqual(hits, [false, true, true, false, true, true, false])
   assert.deepEqual(declaration, {
     location: { path: 'src/app.rs', line: 2, column: 4 }, message: 'unchanged declaration'
   })
-  assert.deepEqual(parseFinding('src/with:colon.rs:3: hint: message', paths), {
+  assert.deepEqual(colon, {
     location: { path: 'src/with:colon.rs', line: 3, column: null }, message: 'hint: message'
   })
-  assert.equal(parseFinding('src/app.rs:0: invalid', paths), null)
-  assert.equal(parseFinding('+23 more', paths), null)
-  for (const path of ['../outside.rs', 'nested/../file.rs', 'nested\\file.rs', '/absolute', 'C:/a', 'x\0.rs']) {
-    assert.equal(safeLocation({ path, line: 3, column: null }), false, path)
-  }
-  assert.equal(safeLocation({ path: 'src/app.rs', line: 3, column: 2 }), true)
+  assert.equal(invalid, null)
+  assert.equal(overflow, null)
 })
+
+for (const path of ['../outside.rs', 'nested/../file.rs', 'nested\\file.rs', '/absolute', 'C:/a', 'x\0.rs']) {
+  test(`finding navigation rejects unsafe path ${JSON.stringify(path)}`, () => {
+    const safe = safeLocation({ path, line: 3, column: null })
+
+    assert.equal(safe, false)
+  })
+}
 
 test('CLI metadata is matched by host and worktree identity and reloaded on refresh', async () => {
   const workspace = { id: 'p::/w', projectId: 'p', path: '/w', hostId: 'ssh:dev' }
@@ -94,11 +125,13 @@ test('CLI metadata is matched by host and worktree identity and reloaded on refr
     return okResult(JSON.stringify({ result: { worktrees: rows } }))
   }, () => undefined)
 
-  assert.equal(findWorktreeBase(rows.slice(0, 2), workspace), null)
-  assert.equal(await lookup(workspace, false), 'stack')
+  const wrongHost = findWorktreeBase(rows.slice(0, 2), workspace)
+  const initial = await lookup(workspace, false)
   rows[2].baseRef = 'other-stack'
-  assert.equal(await lookup(workspace, false), 'stack')
-  assert.equal(await lookup(workspace, true), 'other-stack')
+  const cached = await lookup(workspace, false)
+  const refreshed = await lookup(workspace, true)
+
+  assert.deepEqual([wrongHost, initial, cached, refreshed], [null, 'stack', 'stack', 'other-stack'])
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[0], ['worktree', 'list', '--environment', 'local', '--repo', 'id:p', '--json'])
 })
@@ -113,9 +146,12 @@ test('worktree identity recognizes repo IDs, canonical project IDs, and the exac
   ]
   const workspace = { id: 'desktop', projectId, path, hostId: 'local' }
 
-  assert.equal(findWorktreeBase(rows, workspace), 'project-base')
-  assert.equal(findWorktreeBase(rows, { ...workspace, projectId: repoId }), 'project-base')
-  assert.equal(findWorktreeBase(rows, { ...workspace, id: rows[1].id }), 'workspace-base')
+  const byProject = findWorktreeBase(rows.slice(0, 1), workspace)
+  const byRepo = findWorktreeBase(rows.slice(0, 1), { ...workspace, projectId: repoId })
+  const ambiguous = findWorktreeBase(rows, workspace)
+  const exact = findWorktreeBase(rows, { ...workspace, id: rows[1].id })
+
+  assert.deepEqual([byProject, byRepo, ambiguous, exact], ['project-base', 'project-base', null, 'workspace-base'])
 })
 
 const unfiltered = 'orca worktree list --environment local --json'
@@ -130,7 +166,9 @@ test('canonical project IDs use an unfiltered worktree lookup', async () => {
   const calls: string[] = []
   const lookup = createBaseLookup(keyedExec(new Map([[unfiltered, metadata]]), calls), () => undefined)
 
-  assert.equal(await lookup(workspace, false), 'stack')
+  const base = await lookup(workspace, false)
+
+  assert.equal(base, 'stack')
   assert.deepEqual(calls, [unfiltered])
 })
 
@@ -140,7 +178,9 @@ test('a rejected repo filter falls back to a successful unfiltered worktree look
   const lookup = createBaseLookup(keyedExec(new Map([[filtered, missingRepo], [unfiltered, metadata]]), calls),
     (message) => { logs.push(message) })
 
-  assert.equal(await lookup({ ...workspace, projectId: 'repo-uuid' }, false), 'stack')
+  const base = await lookup({ ...workspace, projectId: 'repo-uuid' }, false)
+
+  assert.equal(base, 'stack')
   assert.deepEqual(calls, [filtered, unfiltered])
   assert.match(logs[0], /repo_not_found/)
 })
@@ -150,8 +190,10 @@ test('a failed worktree listing is logged and retried on the next lookup', async
   const logs: string[] = []
   const lookup = createBaseLookup(keyedExec(new Map([[unfiltered, missingRepo]]), calls), (message) => { logs.push(message) })
 
-  assert.equal(await lookup(workspace, false), null)
-  assert.equal(await lookup(workspace, false), null)
+  const first = await lookup(workspace, false)
+  const second = await lookup(workspace, false)
+
+  assert.deepEqual([first, second], [null, null])
   assert.deepEqual(calls, [unfiltered, unfiltered])
   assert.equal(logs.length, 2)
 })

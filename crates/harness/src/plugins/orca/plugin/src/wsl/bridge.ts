@@ -10,6 +10,7 @@ export type WslMapping = {
 
 export type ServerWorktree = {
   id: string
+  repoId: string | null
   projectId: string | null
   name: string
   branch: string | null
@@ -124,8 +125,8 @@ function toServerWorktree(raw: unknown): ServerWorktree | null {
   const rawPath = nonEmptyString(raw.path)
   if (id === null || rawPath === null || !rawPath.startsWith('/')) return null
   const path = normalizePosixRoot(rawPath)
-  const projectId = nonEmptyString(raw.repoId) ?? nonEmptyString(raw.projectId)
-  return { id, projectId, name: worktreeName(raw, path), branch: normalizeBranch(raw.branch),
+  return { id, repoId: nonEmptyString(raw.repoId), projectId: nonEmptyString(raw.projectId),
+    name: worktreeName(raw, path), branch: normalizeBranch(raw.branch),
     baseRef: nonEmptyString(raw.baseRef), path }
 }
 
@@ -145,18 +146,31 @@ export function parseServerWorktrees(stdout: string): ServerWorktree[] {
     .filter((entry): entry is ServerWorktree => entry !== null)
 }
 
-/** Matches a focused workspace ID strictly by exact ID or `projectId::path`, never by branch or name. */
+export function uniqueWorktree<T>(entries: T[]): T | undefined {
+  return entries.length === 1 ? entries[0] : undefined
+}
+
+type ProjectPath = { projectId: string | null; path: string }
+
+function matchesServerProject(entry: ServerWorktree, workspaceId: string, projectPath?: ProjectPath): boolean {
+  return [entry.repoId, entry.projectId].some((id) => id !== null && (projectPath === undefined
+    ? `${id}::${entry.path}` === workspaceId
+    : id === projectPath.projectId && entry.path === normalizePosixRoot(projectPath.path)))
+}
+
+/** Matches worktrees within the selected server. */
 export function matchWslWorktree(
   entries: ServerWorktree[],
-  workspaceId: string
+  workspaceId: string,
+  projectPath?: ProjectPath
 ): { focus: ServerWorktree; siblings: ServerWorktree[] } | null {
-  const focus = entries.find((entry) =>
-    entry.id === workspaceId || (entry.projectId !== null && `${entry.projectId}::${entry.path}` === workspaceId)
-  )
+  const focus = entries.find((entry) => entry.id === workspaceId)
+    ?? uniqueWorktree(entries.filter((entry) => matchesServerProject(entry, workspaceId, projectPath)))
   if (focus === undefined) return null
-  const siblings = focus.projectId === null
+  const repo = focus.repoId ?? focus.projectId
+  const siblings = repo === null
     ? []
-    : entries.filter((entry) => entry.id !== focus.id && entry.projectId === focus.projectId)
+    : entries.filter((entry) => entry.id !== focus.id && (entry.repoId ?? entry.projectId) === repo)
   return { focus, siblings }
 }
 

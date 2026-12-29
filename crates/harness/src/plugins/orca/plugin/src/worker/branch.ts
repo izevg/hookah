@@ -34,19 +34,17 @@ async function readBase(
   if (w.baseRef !== null) return w.baseRef
   if (w.pairedSelector !== null) {
     const entries = await listEnvironmentWorktrees(exec, w.pairedSelector)
-    const serverId = w.projectId === null ? w.id : `${w.projectId}::${w.path}`
-    return (matchWslWorktree(entries, w.id) ?? matchWslWorktree(entries, serverId))?.focus.baseRef ?? null
+    return matchWslWorktree(entries, w.id, w)?.focus.baseRef ?? null
   }
-  return canOpen(w) ? lookup(w, refresh) : null
+  return w.wslDistro === null ? lookup(w, refresh) : null
 }
 
-async function updateOverride(storage: OrcaWorkerApi['storage'], key: string, value: string | null): Promise<string | null> {
-  const next = value?.trim() || null
-  if (next !== null && (next.startsWith('-') || /[\x00-\x20\x7f]/.test(next))) {
+function overrideCandidate(value: string | undefined | null): string | null {
+  if (value == null) return null
+  const next = value.trim()
+  if (next === '' || next.startsWith('-') || /[\x00-\x20\x7f]/.test(next)) {
     throw new Error('Enter a Git base ref without spaces or a leading dash.')
   }
-  if (next === null) await storage.delete(key)
-  else await storage.set(key, next)
   return next
 }
 
@@ -67,9 +65,17 @@ export function registerBranchRequests<W extends BranchWorktree>(
       orca.log(`Orca branch base: ${errorMessage(error)}`)
       return null
     })
-    if (input.baseOverride !== undefined) response.baseOverride = await updateOverride(orca.storage, key, input.baseOverride)
-    const base = response.baseOverride ?? response.detectedBase
+    const candidate = overrideCandidate(input.baseOverride)
+    if (input.baseOverride === null) {
+      await orca.storage.delete(key)
+      response.baseOverride = null
+    }
+    const base = candidate ?? response.baseOverride ?? response.detectedBase
     if (base !== null) response.report = await (await hookahFor(w)).slopBranch(w.path, base, input.includeUncommitted)
+    if (candidate !== null) {
+      await orca.storage.set(key, candidate)
+      response.baseOverride = candidate
+    }
     return response
   }
 

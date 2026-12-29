@@ -524,14 +524,13 @@ fn b09_outer_version_variants_fail_open_as_schema_while_intact_v2_blocks() {
         ("inner-bad", "Schema"),
         ("counts-only", "Absent"),
     ]
-    .map(|(name, expected)| (name, expected, project.gate(name)));
+    .map(|(name, expected)| {
+        let output = project.gate(name);
+        (output.status.code(), stderr(&output).contains(expected))
+    });
 
     assert_eq!(intact_out.status.code(), Some(1), "{}", stderr(&intact_out));
-    for (name, expected, output) in invalid {
-        let diagnostic = stderr(&output);
-        assert_eq!(output.status.code(), Some(0), "{name}: {diagnostic}");
-        assert!(diagnostic.contains(expected), "{name}: {diagnostic}");
-    }
+    assert_eq!(invalid, [(Some(0), true); 6]);
 }
 
 // --- M01: Independent-process per-session flock contention degrades visibly ---

@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use hookah_application::PortError;
 use hookah_domain::session::LineRange;
 
-use super::super::git::{git_ok, path_from_git};
+use super::super::git::{git_command, git_stdout, path_from_git};
 use super::super::hunk::parse_hunks;
 use super::contents::Blob;
+use super::scratch::Scratch;
 
 pub(super) struct Side {
     pub path: PathBuf,
@@ -18,71 +19,125 @@ pub(super) struct Change {
     pub after: Option<Side>,
 }
 
-pub(super) fn list_changes(
-    root: &Path,
-    merge_base: &str,
-    head: Option<&str>,
-) -> Result<Vec<Change>, PortError> {
-    let bytes = raw_diff(root, merge_base, head, "--find-renames")
-        .or_else(|_| raw_diff(root, merge_base, head, "--no-renames"))?;
-    read_changes(&bytes)
+pub(super) struct Diff<'a> {
+    pub root: &'a Path,
+    pub merge_base: &'a str,
+    pub head: Option<&'a str>,
+    pub index: Option<&'a Path>,
 }
 
-fn raw_diff(
-    root: &Path,
-    merge_base: &str,
-    head: Option<&str>,
-    renames: &str,
-) -> Result<Vec<u8>, PortError> {
-    let mut args = vec![
-        "diff",
-        "--raw",
-        "-z",
-        "--no-abbrev",
-        "--relative",
-        renames,
-        "--no-ext-diff",
-        "--no-textconv",
-        "--ignore-submodules=none",
-        merge_base,
-    ];
-    args.extend(head);
-    args.extend(["--", "."]);
-    git_ok(root, &args)
-}
-
-pub(super) fn read_lines(
-    root: &Path,
-    merge_base: &str,
-    head: Option<&str>,
-    paths: &BTreeSet<String>,
-) -> Result<BTreeMap<PathBuf, Vec<LineRange>>, PortError> {
-    if paths.is_empty() {
-        return Ok(BTreeMap::new());
+impl Diff<'_> {
+    pub fn git(&self, args: &[&str]) -> Result<Vec<u8>, PortError> {
+        let mut command = git_command(self.root);
+        if let Some(index) = self.index {
+            command.env("GIT_INDEX_FILE", index).args([
+                "-c",
+                "diff.autoRefreshIndex=true",
+                "-c",
+                "core.splitIndex=false",
+            ]);
+        }
+        git_stdout(command.args(args).output(), args)
     }
-    let mut args = vec![
-        "diff",
-        "--patch",
-        "--relative",
-        "--find-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--ignore-submodules=none",
-        "--submodule=short",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--output-indicator-new=+",
-        "--output-indicator-old=-",
-        "--output-indicator-context= ",
-        "--inter-hunk-context=0",
-        "-U0",
-        merge_base,
-    ];
-    args.extend(head);
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    Ok(changed_lines(&git_ok(root, &args)?))
+
+    pub fn list_changes(&self) -> Result<Vec<Change>, PortError> {
+        let bytes = self
+            .raw_diff("--find-renames")
+            .or_else(|_| self.raw_diff("--no-renames"))?;
+        read_changes(&bytes)
+    }
+
+    fn raw_diff(&self, renames: &str) -> Result<Vec<u8>, PortError> {
+        self.diff(&["--raw", "-z", "--no-abbrev", renames], ["."])
+    }
+
+    pub fn read_lines(
+        &self,
+        paths: &BTreeSet<String>,
+    ) -> Result<BTreeMap<PathBuf, Vec<LineRange>>, PortError> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let patch = self.diff(
+            &[
+                "--patch",
+                "--text",
+                "--find-renames",
+                "--no-color",
+                "--submodule=short",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--output-indicator-new=+",
+                "--output-indicator-old=-",
+                "--output-indicator-context= ",
+                "--inter-hunk-context=0",
+                "-U0",
+            ],
+            paths.iter().map(String::as_str),
+        )?;
+        Ok(changed_lines(&patch))
+    }
+
+    fn diff<'a>(
+        &'a self,
+        options: &[&'a str],
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<u8>, PortError> {
+        let mut args = vec![
+            "-c",
+            "core.bigFileThreshold=512m",
+            "diff",
+            "--relative",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ];
+        args.extend(options);
+        args.push(self.merge_base);
+        args.extend(self.head);
+        args.push("--");
+        args.extend(paths);
+        self.git(&args)
+    }
+}
+
+pub(super) fn recreated_lines(
+    root: &Path,
+    before: &str,
+    after: &str,
+) -> Result<Vec<LineRange>, PortError> {
+    let result = (|| {
+        let scratch = Scratch::new()?;
+        let old = scratch.path().join("before");
+        let new = scratch.path().join("after");
+        std::fs::write(&old, before)?;
+        std::fs::write(&new, after)?;
+        git_command(root)
+            .args([
+                "-c",
+                "core.bigFileThreshold=512m",
+                "diff",
+                "--no-index",
+                "--text",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--output-indicator-new=+",
+                "--output-indicator-old=-",
+                "--output-indicator-context= ",
+                "--inter-hunk-context=0",
+                "-U0",
+                "--",
+            ])
+            .args([old, new])
+            .output()
+    })();
+    match result {
+        Ok(output) if matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty() => {
+            Ok(parse_hunks(&String::from_utf8_lossy(&output.stdout)))
+        }
+        _ => Err(PortError::new("Cannot diff recreated source")),
+    }
 }
 
 fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {

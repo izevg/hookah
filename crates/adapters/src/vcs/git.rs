@@ -51,7 +51,14 @@ fn git(dir: &Path, args: &[&str]) -> Result<Output, PortError> {
 
 /// Runs git and returns stdout, treating a non-zero exit as an error.
 pub(super) fn git_ok(dir: &Path, args: &[&str]) -> Result<Vec<u8>, PortError> {
-    let out = git(dir, args)?;
+    git_stdout(git_command(dir).args(args).output(), args)
+}
+
+pub(super) fn git_stdout(
+    out: std::io::Result<Output>,
+    args: &[&str],
+) -> Result<Vec<u8>, PortError> {
+    let out = out.map_err(|e| PortError::new(format!("cannot run git: {e}")))?;
     if out.status.success() {
         Ok(out.stdout)
     } else {

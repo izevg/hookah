@@ -1,5 +1,7 @@
 use super::{NodeProject, Value, fs, json};
 
+mod working;
+
 const CLEAN: &str =
     "fn run() {\n    let first = 1;\n    let next = first + 2;\n    println!(\"{next}\");\n}\n";
 const DIRTY: &str =
@@ -153,11 +155,17 @@ fn a_binary_asset_does_not_make_branch_coverage_partial() {
     let committed = audit(&project, "HEAD^", &[]);
     let working = audit(&project, "HEAD^", &["--include-uncommitted"]);
 
-    for value in [committed, working] {
-        assert_eq!(value["partial"], false);
-        assert_eq!(value["branch"]["after"]["reasons"], json!([]));
-        assert_eq!(value["branch"]["touched_files"]["added"], 1);
-    }
+    let coverage = |value: Value| {
+        json!([
+            value["partial"],
+            value["branch"]["after"]["reasons"],
+            value["branch"]["touched_files"]["added"]
+        ])
+    };
+    assert_eq!(
+        [coverage(committed), coverage(working)],
+        [json!([false, [], 1]), json!([false, [], 1])]
+    );
 }
 
 #[test]
@@ -198,24 +206,37 @@ fn oversized_source_files_are_skipped_in_both_branch_targets() {
     let committed = audit(&project, "HEAD^", &[]);
     let working = audit(&project, "HEAD^", &["--include-uncommitted"]);
 
-    for (value, paths) in [
-        (committed, vec!["committed.rs"]),
-        (working, vec!["committed.rs", "working.rs"]),
-    ] {
+    let evidence = |value: Value| {
         let branch = &value["branch"];
-        assert_eq!(value["partial"], true);
-        assert_eq!(branch["after"]["summary"]["measured_production_files"], 0);
-        assert_eq!(branch["changed_lines"], json!({}));
-        let reasons = branch["after"]["reasons"].as_array().unwrap();
-        let limit = "File exceeds the 1048576-byte branch source limit";
-        assert!(!reasons.contains(&json!(limit)));
-        for path in paths {
-            assert!(
-                reasons.contains(&json!(format!("{path}: {limit}"))),
-                "{reasons:?}"
-            );
-        }
-    }
+        json!([
+            value["partial"],
+            branch["after"]["summary"]["measured_production_files"],
+            branch["changed_lines"],
+            branch["after"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|reason| reason
+                    .as_str()
+                    .is_some_and(|text| text.contains("source limit")))
+                .collect::<Vec<_>>()
+        ])
+    };
+    let limit = "File exceeds the 1048576-byte branch source limit";
+    let committed_reason = format!("committed.rs: {limit}");
+    assert_eq!(
+        evidence(committed),
+        json!([true, 0, {}, [committed_reason]])
+    );
+    assert_eq!(
+        evidence(working),
+        json!([
+            true,
+            0,
+            {},
+            [committed_reason, format!("working.rs: {limit}")]
+        ])
+    );
 }
 
 #[test]
@@ -316,30 +337,77 @@ fn missing_blob_keeps_file_identity_and_reports_incomplete_patch_coverage() {
     assert_eq!(branch["after"]["summary"]["measured_production_files"], 1);
 }
 
+macro_rules! rejects_branch_args {
+    ($name:ident, $($args:literal),+) => {
+        #[test]
+        fn $name() {
+            let project = NodeProject::new(stringify!($name));
+
+            let output = project.run(&["slop", $($args),+], "", true);
+
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(!output.stderr.is_empty());
+        }
+    };
+}
+
+rejects_branch_args!(base_conflicts_with_changed, "--base", "main", "--changed");
+rejects_branch_args!(base_conflicts_with_paths, "--base", "main", "file.rs");
+rejects_branch_args!(working_tree_requires_base, "--include-uncommitted");
+rejects_branch_args!(base_rejects_leading_dash, "--base=--upload-pack");
+rejects_branch_args!(base_rejects_empty_value, "--base", "");
+rejects_branch_args!(
+    base_conflicts_with_preceding_session,
+    "--session",
+    "S",
+    "--base",
+    "HEAD"
+);
+rejects_branch_args!(
+    base_conflicts_with_following_session,
+    "--base",
+    "HEAD",
+    "--session",
+    "S"
+);
+rejects_branch_args!(
+    working_tree_base_conflicts_with_session,
+    "--base",
+    "HEAD",
+    "--session",
+    "S",
+    "--include-uncommitted"
+);
+
 #[test]
-fn validates_usage_and_reports_an_empty_diff() {
-    let project = NodeProject::new("branch-empty");
-    for args in [
-        vec!["slop", "--base", "main", "--changed"],
-        vec!["slop", "--base", "main", "file.rs"],
-        vec!["slop", "--include-uncommitted"],
-        vec!["slop", "--base=--upload-pack"],
-        vec!["slop", "--base", ""],
-    ] {
-        let output = project.run(&args, "", true);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        assert!(!output.stderr.is_empty());
-    }
+fn branch_rejects_an_unknown_ref() {
+    let project = NodeProject::new("branch-unknown-ref");
+
     let invalid = project.run(&["slop", "--base", "missing-ref"], "", true);
+
     assert_eq!(invalid.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&invalid.stderr).contains("Cannot resolve base ref missing-ref")
     );
+}
+
+#[test]
+fn clean_branch_json_reports_empty_complete_evidence() {
+    let project = NodeProject::new("branch-empty-json");
+
     let value = audit(&project, "HEAD", &[]);
+
     assert_eq!(value["partial"], false);
     assert_eq!(value["branch"]["changed_lines"], json!({}));
     assert_eq!(value["branch"]["after"]["selection"]["total_files"], 0);
+}
+
+#[test]
+fn clean_branch_text_renders_empty_counts() {
+    let project = NodeProject::new("branch-empty-text");
+
     let human = project.run(&["slop", "--base", "HEAD"], "", true);
+
     assert!(human.status.success());
     let text = String::from_utf8(human.stdout).unwrap();
     assert!(text.contains("0 before, 0 after, 0 shared"));

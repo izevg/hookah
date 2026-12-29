@@ -1,6 +1,8 @@
 import { atom, plugin, read, set } from 'orca'
 import type { BranchRequest, BranchResponse, FindingLocation } from '../protocol'
 
+export type TabId = 'overview' | 'slop' | 'worktrees' | 'settings'
+export const activeTab = atom<TabId>('hookah.activeTab', 'overview', { persist: 'workspace' })
 export const scope = atom<'project' | 'branch' | 'changed'>('project')
 export const changedOnly = atom(true)
 export const visibleFindings = atom(25)
@@ -12,6 +14,7 @@ export type Comparison = {
   refreshQueued: boolean
   response: BranchResponse | null
   draft: string
+  draftDirty: boolean
   openError: string | null
 }
 
@@ -20,7 +23,18 @@ let latest = 0
 
 export function updateDraft(workspaceId: string, draft: string): void {
   const state = read(comparison)
-  if (state?.workspaceId === workspaceId) set(comparison, { ...state, draft })
+  if (state?.workspaceId === workspaceId) set(comparison, { ...state, draft, draftDirty: true })
+}
+
+export function invalidateComparison(workspaceId: string | null): void {
+  const state = read(comparison)
+  if (state !== null && (workspaceId === null || workspaceId === state.workspaceId)) {
+    set(comparison, { ...state, refreshQueued: true })
+  }
+}
+
+export function branchVisible(): boolean {
+  return read(activeTab) === 'slop' && read(scope) === 'branch'
 }
 
 type Options = Partial<Omit<BranchRequest, 'workspaceId'>>
@@ -33,9 +47,10 @@ function requestComparison(request: BranchRequest): Promise<BranchResponse> {
 }
 
 function startComparison(workspaceId: string, previous: Comparison | null, options?: Options): Comparison {
+  const state = previous ?? { includeUncommitted: false, draft: '', draftDirty: false, response: null }
   return {
-    workspaceId, includeUncommitted: options?.includeUncommitted ?? previous?.includeUncommitted ?? false,
-    busy: true, refreshQueued: false, draft: previous?.draft ?? '', response: previous?.response ?? null, openError: null
+    ...state, workspaceId, includeUncommitted: options?.includeUncommitted ?? state.includeUncommitted,
+    busy: true, refreshQueued: false, openError: null
   }
 }
 
@@ -44,19 +59,21 @@ function shouldStart(previous: Comparison | null, options?: Options): boolean {
     if (options?.refresh === true) set(comparison, { ...previous, refreshQueued: true })
     return false
   }
-  return options !== undefined || previous?.response?.error !== null
+  return options !== undefined || previous?.refreshQueued === true || previous?.response?.error !== null
 }
 
 function retryOptions(previous: Comparison | null, options?: Options): Options | undefined {
-  if (options !== undefined || previous?.response == null || previous.response.error === null) return options
-  return { refresh: true }
+  return previous?.refreshQueued || (options === undefined && (previous?.response?.error ?? null) !== null)
+    ? { ...options, refresh: true }
+    : options
 }
 
 function finishComparison(pending: Comparison, response: BranchResponse, options?: Options): boolean {
   const refreshQueued = read(comparison)?.refreshQueued === true
-  const requestedDraft = response.error === null ? null : options?.baseOverride
-  const draft = requestedDraft ?? response.baseOverride ?? ''
-  set(comparison, { ...pending, draft, busy: false, response })
+  const applied = options?.baseOverride
+  const draftDirty = applied === undefined ? pending.draftDirty : applied !== null && response.error !== null
+  const draft = draftDirty ? pending.draft : response.baseOverride ?? ''
+  set(comparison, { ...pending, draft, draftDirty, refreshQueued, busy: false, response })
   return refreshQueued
 }
 
@@ -73,8 +90,8 @@ export async function compareBranch(
   set(comparison, pending)
   set(visibleFindings, 25)
   const response = await requestComparison({ ...options, workspaceId, includeUncommitted: pending.includeUncommitted })
-  if (id === latest && finishComparison(pending, response, options)) {
-    await compareBranch(workspaceId, { refresh: true })
+  if (id === latest && finishComparison(pending, response, options) && branchVisible()) {
+    await compareBranch(workspaceId)
   }
 }
 

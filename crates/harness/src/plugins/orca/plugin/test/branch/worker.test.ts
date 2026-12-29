@@ -1,7 +1,4 @@
 import { assert, test } from 'orca/testing'
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { baseStorageKey } from '../../src/branch/worktree'
 import { hookahStubEntries, keyedExec, mountHookahWorker, okResult, sshKey, workspaceCtx } from '../fixtures/hookah'
 import { mountRemoteWorker, REMOTE_FIX, remoteTable, SSH_MAIN_WS } from '../fixtures/remote'
@@ -33,14 +30,15 @@ test('the local branch request loads Orca metadata, persists an override per wor
   const request = { workspaceId: desktop.id, includeUncommitted: false }
 
   await worker.request('hookah.list')
-  assert.equal(calls.some((args) => args.includes('--base')), false)
-  assert.equal(calls.some((call) => call.startsWith('orca worktree list')), false)
+  const listCalls = [...calls]
   const automatic = await worker.request('hookah.slop.branch', request)
   const manual = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack', includeUncommitted: true })
   const saved = await worker.request('hookah.slop.branch', request)
   const other = await worker.request('hookah.slop.branch', { ...request, workspaceId: sibling.id })
   const reset = await worker.request('hookah.slop.branch', { ...request, baseOverride: null })
 
+  assert.equal(listCalls.some((args) => args.includes('--base')), false)
+  assert.equal(listCalls.some((call) => call.startsWith('orca worktree list')), false)
   assert.deepEqual([automatic.detectedBase, automatic.report?.resolvedBase, automatic.error], ['orca-base', 'orca-base', null])
   assert.deepEqual([manual.baseOverride, manual.report?.target], ['stack', 'working_tree'])
   assert.equal(saved.report?.requestedBase, 'stack')
@@ -66,11 +64,12 @@ test('invalid branch overrides leave the saved ref intact', async () => {
   await worker.request('hookah.slop.branch', { ...request, baseOverride: 'saved' })
 
   const invalid = await worker.request('hookah.slop.branch', { ...request, baseOverride: '--upload-pack' })
+  const saved = await worker.request('hookah.slop.branch', request)
 
   assert.match(invalid.error ?? '', /without spaces or a leading dash/)
   assert.equal(invalid.baseOverride, 'saved')
   assert.equal(invalid.report, null)
-  assert.equal((await worker.request('hookah.slop.branch', request)).baseOverride, 'saved')
+  assert.equal(saved.baseOverride, 'saved')
   assert.deepEqual(calls.filter((call) => call.includes('--base')), [branch, branch])
   await worker.deactivate()
 })
@@ -87,6 +86,17 @@ test('identical workspace IDs on different hosts have separate override storage 
 })
 
 test('the local openFile handler passes the complete Orca worktree ID and exact location', async () => {
+  const fsSpec = 'node:fs/promises'
+  const osSpec = 'node:os'
+  const pathSpec = 'node:path'
+  const { mkdtemp, realpath, rm, writeFile } = await import(fsSpec) as {
+    mkdtemp(prefix: string): Promise<string>
+    realpath(path: string): Promise<string>
+    rm(path: string, options: { recursive: boolean; force: boolean }): Promise<void>
+    writeFile(path: string, contents: string): Promise<void>
+  }
+  const { tmpdir } = await import(osSpec) as { tmpdir(): string }
+  const { join } = await import(pathSpec) as { join(...parts: string[]): string }
   const temp = await mkdtemp(join(tmpdir(), 'hookah-worker-open-'))
   try {
     const root = await realpath(temp)
@@ -166,7 +176,8 @@ async function pairedBranchWorker(workspaceId: string, workspace: typeof SSH_MAI
   const metadata = 'orca worktree list --environment strana-immers --json'
   const table = remoteTable(target, [{ path: REMOTE_FIX }], [
     [metadata, okResult(JSON.stringify({ result: { worktrees: [
-      { id: serverId, repoId: 'repo-a', path: REMOTE_FIX, branch: 'fix', baseRef: 'stack', hostId: 'local' }
+      { id: serverId, repoId: 'repo-a', projectId: 'github:izevg/hookah', path: REMOTE_FIX,
+        branch: 'fix', baseRef: 'stack', hostId: 'local' }
     ] } }))],
     [command, okResult(JSON.stringify(branchDocument(REMOTE_FIX, 'stack', working)))]
   ])
@@ -188,12 +199,34 @@ test('the paired environment branch request carries baseRef through SSH and chec
 
 test('a paired workspace already listed by Desktop looks up its base on the paired server', async () => {
   const workspaceId = 'desktop-paired-workspace'
-  const workspace = { ...SSH_MAIN_WS, id: workspaceId, hostId: 'runtime:env-1', path: REMOTE_FIX }
+  const workspace = { ...SSH_MAIN_WS, id: workspaceId, projectId: 'github:izevg/hookah',
+    hostId: 'runtime:env-1', path: REMOTE_FIX }
   const { worker, calls, command, metadata } = await pairedBranchWorker(workspaceId, workspace, false)
 
   const result = await worker.request('hookah.slop.branch', { workspaceId, includeUncommitted: false })
 
   assert.deepEqual([result.detectedBase, result.report?.requestedBase, result.error], ['stack', 'stack', null])
+  assert.deepEqual(calls.filter((call) => call === metadata || call.includes('--base')), [metadata, command])
+  await worker.deactivate()
+})
+
+test('direct SSH gets its base from Desktop metadata and keeps navigation disabled', async () => {
+  const { id, path, projectId } = SSH_MAIN_WS
+  const metadata = `orca worktree list --environment local --repo id:${projectId} --json`
+  const command = sshKey('strana-immers', path, 'hookah', ...branchFlags(path, 'stack'))
+  const table = remoteTable('strana-immers', [{ path }], [
+    [metadata, okResult(JSON.stringify({ result: { worktrees: [
+      { ...SSH_MAIN_WS, hostId: 'local', baseRef: 'wrong-host' },
+      { ...SSH_MAIN_WS, baseRef: 'stack' }
+    ] } }))],
+    [command, okResult(JSON.stringify(branchDocument(path, 'stack')))]
+  ])
+  const { worker, calls } = await mountRemoteWorker({ table, readContext: workspaceCtx(id) })
+
+  const result = await worker.request('hookah.slop.branch', { workspaceId: id, includeUncommitted: false })
+
+  assert.deepEqual([result.detectedBase, result.report?.requestedBase, result.canOpen, result.error],
+    ['stack', 'stack', false, null])
   assert.deepEqual(calls.filter((call) => call === metadata || call.includes('--base')), [metadata, command])
   await worker.deactivate()
 })

@@ -87,10 +87,10 @@ test('shared dashboard keeps the previous saved override when Git rejects a subm
   const special = 'release/a+b&c#d';
   const encodedSpecial = encodeURIComponent(special);
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'main' }) }],
-    [`GET /api/slop/branch?base=${encodedSpecial}&include_uncommitted=false`, { ok: true, body: makeBranchDoc({ base: special }) }],
-    ['GET /api/slop/branch?base=main..HEAD&include_uncommitted=false', { ok: false, body: { error: 'Cannot resolve base ref main..HEAD' } }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main' }) }],
+    [`GET /api/slop/branch?base=${encodedSpecial}&include_uncommitted=false`, { ok: true, status: 200, body: makeBranchDoc({ base: special }) }],
+    ['GET /api/slop/branch?base=main..HEAD&include_uncommitted=false', { ok: false, status: 400, body: { error: 'Cannot resolve base ref main..HEAD' } }],
   ]);
 
   const first = mountDashboard({ routes, storage });
@@ -132,9 +132,9 @@ test('shared dashboard keeps the previous saved override when Git rejects a subm
 test('shared dashboard Reset explicitly clears the saved override and restores detected base', async () => {
   const storage = new Map([['hookah.branchBase:/repo', 'stack']]);
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview({ branchBase: 'main' }) }],
-    ['GET /api/slop/branch?base=stack&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'stack' }) }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'main' }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
+    ['GET /api/slop/branch?base=stack&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'stack' }) }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main' }) }],
   ]);
 
   const app = mountDashboard({ routes, storage });
@@ -158,9 +158,9 @@ test('shared dashboard Reset explicitly clears the saved override and restores d
 test('hidden Refresh invalidates Branch and drains once on return, and hookah:refresh refreshes visible Branch', async () => {
   const workingRoute = 'GET /api/slop/branch?base=main&include_uncommitted=true';
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ afterCount: 2 }) }],
-    [workingRoute, { ok: true, body: makeBranchDoc({ includeUncommitted: true, afterCount: 2 }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ afterCount: 2 }) }],
+    [workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 2 }) }],
   ]);
 
   const app = mountDashboard({ routes, editor: true });
@@ -175,7 +175,7 @@ test('hidden Refresh invalidates Branch and drains once on return, and hookah:re
   const initialCounts = app.doc.querySelector('.branch-counts').textContent;
 
   app.tab('setup');
-  routes.set(workingRoute, { ok: true, body: makeBranchDoc({ includeUncommitted: true, afterCount: 3 }) });
+  routes.set(workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 3 }) });
   app.doc.getElementById('refresh').click();
   await flush();
   const requestsWhileHidden = app.requests.filter(({ path }) => path.includes('include_uncommitted=true')).length;
@@ -184,7 +184,7 @@ test('hidden Refresh invalidates Branch and drains once on return, and hookah:re
   await flush();
   const countsAfterReturn = app.doc.querySelector('.branch-counts').textContent;
 
-  routes.set(workingRoute, { ok: true, body: makeBranchDoc({ includeUncommitted: true, afterCount: 4 }) });
+  routes.set(workingRoute, { ok: true, status: 200, body: makeBranchDoc({ includeUncommitted: true, afterCount: 4 }) });
   app.deliver({ type: 'hookah:refresh' });
   await flush();
   const countsAfterEditorRefresh = app.doc.querySelector('.branch-counts').textContent;
@@ -203,9 +203,9 @@ test('hidden Refresh invalidates Branch and drains once on return, and hookah:re
 
 test('Refresh updates automatic base ref while preserving a dirty draft', async () => {
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview({ branchBase: 'main' }) }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'main' }) }],
-    ['GET /api/slop/branch?base=origin%2Fmain&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'origin/main' }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main' }) }],
+    ['GET /api/slop/branch?base=origin%2Fmain&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'origin/main' }) }],
   ]);
 
   const app = mountDashboard({ routes });
@@ -215,7 +215,7 @@ test('Refresh updates automatic base ref while preserving a dirty draft', async 
   const baseInput = app.doc.getElementById('base-ref');
   baseInput.value = 'typed-draft';
   baseInput.dispatchEvent({ type: 'input' });
-  routes.set('GET /api/overview', { ok: true, body: makeOverview({ branchBase: 'origin/main' }) });
+  routes.set('GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'origin/main' }) });
   app.doc.getElementById('refresh').click();
   await flush();
   const preservedDraft = app.doc.getElementById('base-ref').value;
@@ -231,9 +231,9 @@ test('Refresh updates automatic base ref while preserving a dirty draft', async 
 test('returning to Branch before delayed overview resolves still compares against the new automatic base', async () => {
   const pendingOverview = deferred();
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview({ branchBase: 'main' }) }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'main', afterCount: 1 }) }],
-    ['GET /api/slop/branch?base=prior&include_uncommitted=false', { ok: true, body: makeBranchDoc({ base: 'prior', afterCount: 2 }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'main', afterCount: 1 }) }],
+    ['GET /api/slop/branch?base=prior&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ base: 'prior', afterCount: 2 }) }],
   ]);
 
   const app = mountDashboard({ routes });
@@ -245,7 +245,7 @@ test('returning to Branch before delayed overview resolves still compares agains
   app.doc.getElementById('refresh').click();
   app.tab('slop');
   await flush();
-  pendingOverview.resolve({ ok: true, body: makeOverview({ branchBase: 'prior' }) });
+  pendingOverview.resolve({ ok: true, status: 200, body: makeOverview({ branchBase: 'prior' }) });
   await flush();
 
   const inputValue = app.doc.getElementById('base-ref').value;
@@ -267,7 +267,7 @@ test('Refresh invalidated during an in-flight comparison drains once when the ol
   const pendingComparison = deferred();
   const branchRoute = 'GET /api/slop/branch?base=main&include_uncommitted=false';
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview({ branchBase: 'main' }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview({ branchBase: 'main' }) }],
     [branchRoute, pendingComparison.promise],
   ]);
 
@@ -275,12 +275,12 @@ test('Refresh invalidated during an in-flight comparison drains once when the ol
   await flush();
   app.buttonByText('Branch diff').click();
   await flush();
-  routes.set(branchRoute, { ok: true, body: makeBranchDoc({ base: 'main', afterCount: 2 }) });
+  routes.set(branchRoute, { ok: true, status: 200, body: makeBranchDoc({ base: 'main', afterCount: 2 }) });
   app.doc.getElementById('refresh').click();
   await flush();
   const callsWhilePending = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
 
-  pendingComparison.resolve({ ok: true, body: makeBranchDoc({ base: 'main', afterCount: 1 }) });
+  pendingComparison.resolve({ ok: true, status: 200, body: makeBranchDoc({ base: 'main', afterCount: 1 }) });
   await flush();
   const callsAfterRelease = app.requests.filter(({ path }) => path.startsWith('/api/slop/branch'));
   const countsText = app.doc.querySelector('.branch-counts').textContent;
@@ -304,9 +304,9 @@ test('shipped branch.js filters findings on changed lines inclusively and reveal
     { path: 'src/other.ts', line: 10, rule: 'slop/complexity', message: 'other path' },
   ];
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
     ['GET /api/slop/branch?base=main&include_uncommitted=false', {
-      ok: true, body: makeBranchDoc({ changedLines: { 'src/app.ts': [[10, 12]] }, findings }),
+      ok: true, status: 200, body: makeBranchDoc({ changedLines: { 'src/app.ts': [[10, 12]] }, findings }),
     }],
   ]);
 
@@ -333,8 +333,8 @@ test('Web branch metrics report Regressed for a measured test-only regression wi
   const beforeSummary = makeSummary({ prod: emptyRole(0), testRole: { ...emptyRole(1), structural_excess: 1, findings_count: 1 } });
   const afterSummary = makeSummary({ prod: emptyRole(0), testRole: { ...emptyRole(1), structural_excess: 3, findings_count: 1 } });
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ beforeSummary, afterSummary }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary, afterSummary }) }],
   ]);
 
   const app = mountDashboard({ routes });
@@ -355,12 +355,12 @@ test('Web branch metrics report Regressed and show test deltas in mixed scopes a
   const mixedAfter = makeSummary({ prod: emptyRole(1), testRole: { ...emptyRole(1), structural_excess: 3, findings_count: 1 } });
   const unmeasured = makeSummary({ prod: emptyRole(0), testRole: emptyRole(0) });
   const mixedApp = mountDashboard({ routes: new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ beforeSummary: mixedBefore, afterSummary: mixedAfter }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary: mixedBefore, afterSummary: mixedAfter }) }],
   ]) });
   const emptyApp = mountDashboard({ routes: new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc({ beforeSummary: unmeasured, afterSummary: unmeasured }) }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc({ beforeSummary: unmeasured, afterSummary: unmeasured }) }],
   ]) });
   await flush();
   mixedApp.buttonByText('Branch diff').click();
@@ -379,9 +379,9 @@ test('Web branch metrics report Regressed and show test deltas in mixed scopes a
 
 test('Web branch picker refreshes refs on reopen and while open preserving the search query, and shows failure reasons', async () => {
   const routes = new Map([
-    ['GET /api/overview', { ok: true, body: makeOverview() }],
-    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, body: makeBranchDoc() }],
-    ['GET /api/slop/refs', { ok: false, body: { error: 'fatal: not a git repository' } }],
+    ['GET /api/overview', { ok: true, status: 200, body: makeOverview() }],
+    ['GET /api/slop/branch?base=main&include_uncommitted=false', { ok: true, status: 200, body: makeBranchDoc() }],
+    ['GET /api/slop/refs', { ok: false, status: 400, body: { error: 'fatal: not a git repository' } }],
   ]);
 
   const app = mountDashboard({ routes });
@@ -392,7 +392,7 @@ test('Web branch picker refreshes refs on reopen and while open preserving the s
   await flush();
   const errorText = app.doc.getElementById('branch-ref-results').textContent;
 
-  routes.set('GET /api/slop/refs', { ok: true, body: { refs: ['main'] } });
+  routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main'] } });
   app.buttonByText('Retry branches').click();
   await flush();
   const baseInput = app.doc.getElementById('base-ref');
@@ -400,13 +400,13 @@ test('Web branch picker refreshes refs on reopen and while open preserving the s
   baseInput.dispatchEvent({ type: 'input' });
   const beforeNewRef = app.doc.getElementById('branch-ref-results').textContent;
 
-  routes.set('GET /api/slop/refs', { ok: true, body: { refs: ['main', 'newly-created'] } });
+  routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main', 'newly-created'] } });
   app.doc.getElementById('refresh').click();
   await flush();
   const afterOpenRefresh = app.doc.getElementById('branch-ref-results').textContent;
 
   app.doc.getElementById('browse-branches').click();
-  routes.set('GET /api/slop/refs', { ok: true, body: { refs: ['main', 'newly-created', 'after-reopen'] } });
+  routes.set('GET /api/slop/refs', { ok: true, status: 200, body: { refs: ['main', 'newly-created', 'after-reopen'] } });
   app.doc.getElementById('browse-branches').click();
   await flush();
   const afterReopen = app.doc.getElementById('branch-ref-results').textContent;
@@ -427,7 +427,7 @@ test('Web external analyzers isolate malformed health scores, non-string status 
     { engine: 'bad-status-obj', status: { toString: 'bad' }, health_score: 90, findings_count: 0, findings: [], detail: null },
     { engine: 'polyscan', status: 'fail', health_score: 77, findings_count: 1, findings: ['a.ts:1: x [polyscan/cc]'], detail: null },
   ];
-  const routes = new Map([['GET /api/overview', { ok: true, body: makeOverview({ external }) }]]);
+  const routes = new Map([['GET /api/overview', { ok: true, status: 200, body: makeOverview({ external }) }]]);
 
   const app = mountDashboard({ routes });
   await flush();

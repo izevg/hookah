@@ -104,6 +104,12 @@ export async function mountBranch(
   }
 }
 
+export function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((finish) => { resolve = finish })
+  return { promise, resolve }
+}
+
 export async function verifyRender(view: View): Promise<void> {
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

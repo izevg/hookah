@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
@@ -152,12 +153,13 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
   const messageHandlers = {
     'hookah:api': msg => {
       Promise.resolve(respond(msg.method, msg.path)).then(reply => {
+        assert.equal(typeof reply.status, 'number');
         onMessage({
           data: {
             type: 'hookah:api:response',
             id: msg.id,
             ok: reply.ok,
-            status: reply.status ?? (reply.ok ? 200 : 400),
+            status: reply.status,
             data: reply.body,
             error: reply.body?.error ?? null,
           },
@@ -180,7 +182,8 @@ export function mountDashboard({ routes, storage = new Map(), editor = false } =
     },
     fetch: async (path, options) => {
       const reply = await respond(options?.method ?? 'GET', path);
-      return { ok: reply.ok, status: reply.status ?? (reply.ok ? 200 : 400), json: async () => reply.body };
+      assert.equal(typeof reply.status, 'number');
+      return { ok: reply.ok, status: reply.status, json: async () => reply.body };
     },
   };
   const context = {

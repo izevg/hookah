@@ -3,15 +3,9 @@ import { parseSlopBranch } from '../../../src/hookah'
 import type { BranchRequest, BranchResponse, WorktreeList } from '../../../src/protocol'
 import { slopDocument, slopFile, tick } from '../../fixtures/hookah'
 import {
-  branchLink, empty, listing, mountBranch, request, response, root, sibling, tabs, verifyRender, workspaceId,
+  branchLink, deferred, empty, listing, mountBranch, request, response, root, sibling, tabs, verifyRender, workspaceId,
   type RefAnswer
 } from '../fixture'
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((finish) => { resolve = finish })
-  return { promise, resolve }
-}
 
 function mountCase(
   entries: [BranchRequest, BranchResponse | Promise<BranchResponse>][],

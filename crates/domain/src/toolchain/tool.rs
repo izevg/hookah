@@ -200,6 +200,9 @@ pub struct ToolNote {
     pub text: String,
     /// Optional configured tool name that could not run, recorded as a skipped check.
     pub skipped_tool: Option<String>,
+    /// When `true`, the note applies whenever `kind` belongs to the active phase even if target
+    /// selection for that kind is empty (such as an invalid test configuration).
+    pub always_in_phase: bool,
 }
 
 impl ToolNote {
@@ -209,6 +212,7 @@ impl ToolNote {
             kind,
             text: text.into(),
             skipped_tool: None,
+            always_in_phase: false,
         }
     }
 
@@ -218,7 +222,16 @@ impl ToolNote {
             kind,
             text: text.into(),
             skipped_tool: Some(tool.into()),
+            always_in_phase: false,
         }
+    }
+
+    /// Marks this note to be reported whenever its check kind belongs to the active phase, even
+    /// when target selection for that kind is empty.
+    #[must_use]
+    pub fn always_in_phase(mut self) -> Self {
+        self.always_in_phase = true;
+        self
     }
 }
 

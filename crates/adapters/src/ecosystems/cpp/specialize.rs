@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,13 +31,71 @@ use super::compilation::database::{
 use super::compilation::driver::{
     build_syntax_command, has_unsafe_flags, resolve_clang_driver, validate_sole_input,
 };
-use super::compilation::headers::{TargetResolution, resolve_target};
+use super::compilation::headers::{HeaderProbeContext, TargetResolution, resolve_target};
 use super::detect::{
     CLANG, CLANG_FORMAT, CLANG_TIDY, CTEST, ValidatedDb, path_dirs_from_host,
     resolve_valid_database,
 };
 
 const TIDY_TEMP_DIR_PREFIX: &str = "tidy-db-";
+
+/// Maps each specialized TU invocation's canonical TU key to the canonical-path -> project-relative
+/// target identities it covers, so diagnostics reported on symlink aliases (such as `alias.cpp` ->
+/// `a.cpp`) are attributed back to the selected project-relative path before changed-line filtering.
+#[derive(Default)]
+pub(crate) struct TargetAliasCache {
+    by_tu: Mutex<BTreeMap<PathBuf, Vec<(PathBuf, PathBuf)>>>,
+}
+
+impl TargetAliasCache {
+    pub(crate) fn record(&self, project_root: &Path, tu_path: &Path, covered: &[String]) {
+        let pairs: Vec<(PathBuf, PathBuf)> = covered
+            .iter()
+            .map(|rel| {
+                (
+                    canonical_key(&project_root.join(rel)),
+                    normalize(Path::new(rel)),
+                )
+            })
+            .collect();
+        let mut guard = self
+            .by_tu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(canonical_key(tu_path), pairs);
+    }
+
+    pub(crate) fn lookup_for_tool(&self, tool: &Tool) -> Vec<(PathBuf, PathBuf)> {
+        let Some(tu) = tu_path_from_args(&tool.command.args) else {
+            return Vec::new();
+        };
+        let guard = self
+            .by_tu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&canonical_key(&tu)).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn clear_for_tool(&self, tool: &Tool) {
+        let Some(tu) = tu_path_from_args(&tool.command.args) else {
+            return;
+        };
+        let mut guard = self
+            .by_tu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&canonical_key(&tu));
+    }
+}
+
+fn tu_path_from_args(args: &[Arg]) -> Option<PathBuf> {
+    args.last().and_then(|arg| match arg {
+        Arg::Literal(path) if !path.is_empty() && !path.starts_with('-') => {
+            Some(PathBuf::from(path))
+        }
+        _ => None,
+    })
+}
 
 /// Specializes `tool` for project-relative `targets`, carrying covered scopes and skip reasons.
 /// External slop analyzers (`polyscan`) only receive explicitly supported C++ files (suppressing
@@ -47,11 +106,12 @@ pub(crate) fn specialize_with_coverage(
     host: &Host,
     tool: &Tool,
     targets: &[String],
+    aliases: Option<&TargetAliasCache>,
 ) -> Specialization {
     match (tool.name.as_str(), tool.kind) {
         (CLANG_FORMAT, CheckKind::Format) => specialize_format(project, tool, targets),
-        (CLANG_TIDY, CheckKind::Lint) => specialize_tidy(project, host, tool, targets),
-        (CLANG, CheckKind::Typecheck) => specialize_clang(project, host, tool, targets),
+        (CLANG_TIDY, CheckKind::Lint) => specialize_tidy(project, host, tool, targets, aliases),
+        (CLANG, CheckKind::Typecheck) => specialize_clang(project, host, tool, targets, aliases),
         (CTEST, CheckKind::Test) => all_skipped(
             targets,
             "ctest requires the ordered build and registration barrier".into(),
@@ -109,6 +169,7 @@ fn specialize_polyscan(
 ) -> Specialization {
     let (cfg, _) = env::resolve_cpp(&project.root, host);
     let excluded = super::excluded_build_key(&project.root, &cfg);
+    let mut nested_exclusions: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     let supported: Vec<String> = targets
         .iter()
         .filter(|rel| {
@@ -116,9 +177,18 @@ fn specialize_polyscan(
             if *rel == "." || !super::is_polyscan_cpp_file(path) {
                 return false;
             }
-            excluded
-                .as_deref()
-                .is_none_or(|ex| !canonical_key(&project.root.join(path)).starts_with(ex))
+            let abs = project.root.join(path);
+            let key = canonical_key(&abs);
+            if excluded.as_deref().is_some_and(|ex| key.starts_with(ex)) {
+                return false;
+            }
+            !is_excluded_by_nested_cpp_project(
+                &project.root,
+                &abs,
+                &key,
+                host,
+                &mut nested_exclusions,
+            )
         })
         .cloned()
         .collect();
@@ -141,6 +211,36 @@ fn specialize_polyscan(
         }],
         skipped: Vec::new(),
     }
+}
+
+fn is_excluded_by_nested_cpp_project(
+    project_root: &Path,
+    abs_file: &Path,
+    file_key: &Path,
+    host: &Host,
+    cache: &mut BTreeMap<PathBuf, Option<PathBuf>>,
+) -> bool {
+    let root_key = canonical_key(project_root);
+    let Some(parent) = abs_file.parent() else {
+        return false;
+    };
+    for ancestor in parent.ancestors() {
+        let anc_key = canonical_key(ancestor);
+        if anc_key == root_key || !anc_key.starts_with(&root_key) {
+            break;
+        }
+        if !super::is_nested_project_dir(ancestor) {
+            continue;
+        }
+        let child_ex = cache.entry(anc_key).or_insert_with(|| {
+            let (child_cfg, _) = env::resolve_cpp(ancestor, host);
+            super::excluded_build_key(ancestor, &child_cfg)
+        });
+        return child_ex
+            .as_deref()
+            .is_some_and(|ex| file_key.starts_with(ex));
+    }
+    false
 }
 
 fn specialize_format(project: &Project, tool: &Tool, targets: &[String]) -> Specialization {
@@ -199,6 +299,7 @@ fn specialize_tidy(
     host: &Host,
     tool: &Tool,
     targets: &[String],
+    aliases: Option<&TargetAliasCache>,
 ) -> Specialization {
     if targets.is_empty() {
         return Specialization::default();
@@ -208,12 +309,13 @@ fn specialize_tidy(
         Err(reason) => return all_skipped(targets, reason),
     };
     let path_dirs = path_dirs_from_host(host);
+    let probe = HeaderProbeContext::new(host, &path_dirs, &tool.command.env, tool.command.timeout);
     let mut groups: Vec<TidyGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
 
     for target in targets {
-        let resolved = match resolve_target(&project.root, target, &cfg, &db, &path_dirs) {
+        let resolved = match resolve_target(&project.root, target, &cfg, &db, &probe) {
             TargetResolution::Resolved(res) => res,
             TargetResolution::Uncovered(reason) => {
                 push_skipped(&mut skipped, target.clone(), reason);
@@ -281,6 +383,9 @@ fn specialize_tidy(
                     continue;
                 }
             };
+        if let Some(cache) = aliases {
+            cache.record(&project.root, Path::new(&tu_arg), &group.covered);
+        }
         let mut args = vec![Arg::Literal("-p".into()), Arg::Literal(db_dir_arg)];
         if !group.header_filters.is_empty() {
             let mut filters = group.header_filters;
@@ -329,11 +434,15 @@ fn prepare_tidy_db(
         "file": canon_file.to_string_lossy(),
         "arguments": group.entry.arguments,
     }]);
-    fs::write(
+    if let Err(err) = fs::write(
         temp_dir.join("compile_commands.json"),
         entry_json.to_string(),
-    )
-    .map_err(|err| format!("cannot write normalized compile_commands.json: {err}"))?;
+    ) {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err(format!(
+            "cannot write normalized compile_commands.json: {err}"
+        ));
+    }
     let cwd = if canon_dir.is_dir() {
         canon_dir
     } else {
@@ -368,6 +477,11 @@ fn allocate_tidy_db_dir(project_root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+struct ClangTidyMeta {
+    header_filter: Option<String>,
+    inherit_parent: bool,
+}
+
 fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<String> {
     let root_key = canonical_key(project_root);
     let mut current = tu_path.parent().unwrap_or(project_root).to_path_buf();
@@ -376,7 +490,13 @@ fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<Str
         if cfg_path.is_file()
             && let Ok(text) = fs::read_to_string(&cfg_path)
         {
-            return parse_clang_tidy_header_filter(&text);
+            let meta = parse_clang_tidy_meta(&text);
+            if meta.header_filter.is_some() {
+                return meta.header_filter;
+            }
+            if !meta.inherit_parent {
+                return None;
+            }
         }
         if canonical_key(&current) == root_key {
             break;
@@ -389,24 +509,108 @@ fn read_project_header_filter(project_root: &Path, tu_path: &Path) -> Option<Str
     None
 }
 
-fn parse_clang_tidy_header_filter(yaml: &str) -> Option<String> {
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("HeaderFilterRegex:") else {
+fn parse_clang_tidy_meta(yaml: &str) -> ClangTidyMeta {
+    let mut meta = ClangTidyMeta {
+        header_filter: None,
+        inherit_parent: false,
+    };
+    for raw_line in yaml.lines() {
+        if raw_line.starts_with([' ', '\t', '#']) {
             continue;
-        };
-        let value = rest.trim();
-        let unquoted = value
-            .strip_prefix('\'')
-            .and_then(|v| v.strip_suffix('\''))
-            .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
-            .unwrap_or(value)
-            .trim();
-        if !unquoted.is_empty() {
-            return Some(unquoted.to_owned());
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || matches!(trimmed, "---" | "...") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("HeaderFilterRegex:") {
+            meta.header_filter = parse_yaml_scalar(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("InheritParentConfig:") {
+            meta.inherit_parent =
+                parse_yaml_scalar(rest).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        }
+    }
+    meta
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let decoded = if let Some(rest) = trimmed.strip_prefix('\'') {
+        parse_yaml_single_quoted(rest)?
+    } else if let Some(rest) = trimmed.strip_prefix('"') {
+        parse_yaml_double_quoted(rest)?
+    } else {
+        strip_yaml_plain_comment(trimmed).to_owned()
+    };
+    if decoded.is_empty() || matches!(decoded.as_str(), "null" | "~") {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn parse_yaml_single_quoted(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                let tail: String = chars.collect();
+                let tail_trimmed = tail.trim_start();
+                if tail_trimmed.is_empty() || tail_trimmed.starts_with('#') {
+                    return Some(out);
+                }
+                return None;
+            }
+        } else {
+            out.push(ch);
         }
     }
     None
+}
+
+fn parse_yaml_double_quoted(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let escaped = chars.next()?;
+            out.push(match escaped {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                other => other,
+            });
+        } else if ch == '"' {
+            let tail: String = chars.collect();
+            let tail_trimmed = tail.trim_start();
+            if tail_trimmed.is_empty() || tail_trimmed.starts_with('#') {
+                return Some(out);
+            }
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn strip_yaml_plain_comment(trimmed: &str) -> &str {
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return trimmed[..idx].trim_end();
+        }
+    }
+    trimmed.trim_end()
 }
 
 fn merge_header_filters(filters: &BTreeSet<String>) -> Option<String> {
@@ -428,6 +632,7 @@ fn specialize_clang(
     host: &Host,
     tool: &Tool,
     targets: &[String],
+    aliases: Option<&TargetAliasCache>,
 ) -> Specialization {
     if targets.is_empty() {
         return Specialization::default();
@@ -437,12 +642,13 @@ fn specialize_clang(
         Err(reason) => return all_skipped(targets, reason),
     };
     let path_dirs = path_dirs_from_host(host);
+    let probe = HeaderProbeContext::new(host, &path_dirs, &tool.command.env, tool.command.timeout);
     let mut groups: Vec<ClangGroup> = Vec::new();
     let mut index_by_tu: BTreeMap<PathBuf, usize> = BTreeMap::new();
     let mut skipped = Vec::new();
 
     for target in targets {
-        let resolved = match resolve_target(&project.root, target, &cfg, &db, &path_dirs) {
+        let resolved = match resolve_target(&project.root, target, &cfg, &db, &probe) {
             TargetResolution::Resolved(res) => res,
             TargetResolution::Uncovered(reason) => {
                 push_skipped(&mut skipped, target.clone(), reason);
@@ -498,13 +704,20 @@ fn specialize_clang(
 
     let commands = groups
         .into_iter()
-        .map(|group| SpecializedTool {
-            tool: Tool {
-                name: tool.name.clone(),
-                kind: tool.kind,
-                command: group.cmd,
-            },
-            covered: group.covered,
+        .map(|group| {
+            if let Some(cache) = aliases
+                && let Some(tu) = tu_path_from_args(&group.cmd.args)
+            {
+                cache.record(&project.root, &tu, &group.covered);
+            }
+            SpecializedTool {
+                tool: Tool {
+                    name: tool.name.clone(),
+                    kind: tool.kind,
+                    command: group.cmd,
+                },
+                covered: group.covered,
+            }
         })
         .collect();
 
@@ -576,15 +789,28 @@ fn is_format_ignored(root: &Path, rel: &str) -> bool {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let (negated, pattern) = match trimmed.strip_prefix('!') {
+        let (negated, raw_pattern) = match trimmed.strip_prefix('!') {
             Some(rest) if !rest.is_empty() => (true, rest),
             _ => (false, trimmed),
         };
-        if glob_match_path(&pattern.replace('\\', "/"), &sub_rel) {
+        let normalized_pat = normalize_ignore_pattern(raw_pattern);
+        if !normalized_pat.is_empty() && glob_match_path(&normalized_pat, &sub_rel) {
             ignored = !negated;
         }
     }
     ignored
+}
+
+fn normalize_ignore_pattern(raw: &str) -> String {
+    let mut normalized = raw.replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_owned();
+    }
+    let segs: Vec<&str> = normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    segs.join("/")
 }
 
 fn glob_match_path(pattern: &str, path: &str) -> bool {
@@ -604,28 +830,111 @@ fn match_segments(pat: &[&str], path: &[&str]) -> bool {
     }
 }
 
-fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_next, mut star_t) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            pi += 1;
-            star_next = Some(pi);
-            star_t = ti;
-        } else if let Some(next_p) = star_next {
-            pi = next_p;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    Star,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_tokens(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        match chars[idx] {
+            '*' => {
+                tokens.push(GlobToken::Star);
+                idx += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                idx += 1;
+            }
+            '[' => {
+                if let Some((token, next_idx)) = parse_char_class(&chars, idx + 1) {
+                    tokens.push(token);
+                    idx = next_idx;
+                } else {
+                    tokens.push(GlobToken::Literal('['));
+                    idx += 1;
+                }
+            }
+            ch => {
+                tokens.push(GlobToken::Literal(ch));
+                idx += 1;
+            }
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    tokens
+}
+
+fn parse_char_class(chars: &[char], start: usize) -> Option<(GlobToken, usize)> {
+    let mut idx = start;
+    if idx >= chars.len() {
+        return None;
+    }
+    let negated = matches!(chars[idx], '!' | '^');
+    if negated {
+        idx += 1;
+    }
+    let mut ranges = Vec::new();
+    let content_start = idx;
+    while idx < chars.len() {
+        if chars[idx] == ']' && idx > content_start {
+            return Some((GlobToken::Class { negated, ranges }, idx + 1));
+        }
+        let lo = chars[idx];
+        if idx + 2 < chars.len() && chars[idx + 1] == '-' && chars[idx + 2] != ']' {
+            ranges.push((lo, chars[idx + 2]));
+            idx += 3;
+        } else {
+            ranges.push((lo, lo));
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn token_matches(token: &GlobToken, ch: char) -> bool {
+    match token {
+        GlobToken::Literal(expected) => *expected == ch,
+        GlobToken::AnyChar => true,
+        GlobToken::Star => false,
+        GlobToken::Class { negated, ranges } => {
+            let in_class = ranges.iter().any(|&(lo, hi)| lo <= ch && ch <= hi);
+            if *negated { !in_class } else { in_class }
+        }
+    }
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let tokens = parse_glob_tokens(pattern);
+    let chars: Vec<char> = text.chars().collect();
+    let m = chars.len();
+    let mut dp = vec![false; m + 1];
+    dp[0] = true;
+    for token in &tokens {
+        let mut next = vec![false; m + 1];
+        if matches!(token, GlobToken::Star) {
+            let mut matched = false;
+            for j in 0..=m {
+                matched |= dp[j];
+                next[j] = matched;
+            }
+        } else {
+            for j in 0..m {
+                if dp[j] && token_matches(token, chars[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[m]
 }
 
 #[cfg(test)]
@@ -724,6 +1033,7 @@ mod tests {
                 "src/test.cpp".into(),
                 "src/other.cpp".into(),
             ],
+            None,
         );
 
         let covered: Vec<String> = spec
@@ -764,6 +1074,7 @@ mod tests {
             &dir.host_with_bin(),
             &tidy,
             &["src/a.cpp".into(), "src/bad.cpp".into()],
+            None,
         );
 
         assert_eq!(spec.commands.len(), 1);
@@ -810,6 +1121,7 @@ mod tests {
                 "src/bad.cpp".into(),
                 "src/missing.cpp".into(),
             ],
+            None,
         );
 
         assert_eq!(spec.commands.len(), 1);
@@ -855,6 +1167,7 @@ mod tests {
                 "src/cpp_unit.cpp".into(),
                 "src/uncovered.cpp".into(),
             ],
+            None,
         );
 
         assert_eq!(spec.commands.len(), 2);
@@ -870,5 +1183,62 @@ mod tests {
         );
         assert_eq!(spec.skipped.len(), 1);
         assert_eq!(spec.skipped[0].targets, vec!["src/uncovered.cpp"]);
+    }
+
+    #[test]
+    fn read_project_header_filter_parses_yaml_comments_quotes_and_inherit_parent() {
+        let dir = Dir::new("tidy-yaml");
+        dir.write(
+            ".clang-tidy",
+            "Checks: 'modernize-*'\nHeaderFilterRegex: '.*' # include project headers\n",
+        );
+        let root_tu = dir.write("a.cpp", "int a();\n");
+        assert_eq!(
+            read_project_header_filter(&dir.0, &root_tu).as_deref(),
+            Some(".*")
+        );
+
+        dir.write(
+            "sub_inherit/.clang-tidy",
+            "InheritParentConfig: true # yes\n",
+        );
+        let inherited_tu = dir.write("sub_inherit/b.cpp", "int b();\n");
+        assert_eq!(
+            read_project_header_filter(&dir.0, &inherited_tu).as_deref(),
+            Some(".*")
+        );
+
+        dir.write("sub_isolated/.clang-tidy", "Checks: '-*'\n");
+        let isolated_tu = dir.write("sub_isolated/c.cpp", "int c();\n");
+        assert_eq!(read_project_header_filter(&dir.0, &isolated_tu), None);
+
+        let double_quoted =
+            parse_clang_tidy_meta("HeaderFilterRegex: \"include/.*\\\\.hpp\" # double quoted\n");
+        let single_escaped =
+            parse_clang_tidy_meta("HeaderFilterRegex: 'a''b/.*' # single escaped\n");
+        let plain_comment = parse_clang_tidy_meta("HeaderFilterRegex: src/.* # plain\n");
+        assert_eq!(
+            double_quoted.header_filter.as_deref(),
+            Some(r"include/.*\.hpp")
+        );
+        assert_eq!(single_escaped.header_filter.as_deref(), Some("a'b/.*"));
+        assert_eq!(plain_comment.header_filter.as_deref(), Some("src/.*"));
+    }
+
+    #[test]
+    fn clang_format_ignore_supports_character_classes_and_leading_dotslash() {
+        let dir = Dir::new("fmt-glob-ext");
+        dir.write(
+            ".clang-format-ignore",
+            "*.cpp\n!f[o]o.cpp\n!./bar.cpp\n![!z]az.cpp\n",
+        );
+
+        assert!(!is_format_ignored(&dir.0, "foo.cpp"));
+        assert!(!is_format_ignored(&dir.0, "bar.cpp"));
+        assert!(!is_format_ignored(&dir.0, "baz.cpp"));
+        assert!(is_format_ignored(&dir.0, "zaz.cpp"));
+        assert!(is_format_ignored(&dir.0, "other.cpp"));
+        assert!(glob_match_segment("[a-c][!0-9].cpp", "bx.cpp"));
+        assert!(!glob_match_segment("[a-c][!0-9].cpp", "b5.cpp"));
     }
 }

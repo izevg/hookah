@@ -676,16 +676,44 @@ impl RunLog {
     /// satisfies `wanted`, and a notice (plus `Skipped` record when `skipped_tool` is set) for
     /// each tool note of such a kind.
     pub fn report_missing(&mut self, toolchain: &Toolchain, wanted: impl Fn(CheckKind) -> bool) {
-        for note in toolchain.notes().iter().filter(|n| wanted(n.kind)) {
-            let notice = Notice::Degraded(note.text.clone());
-            if !self.notices.contains(&notice) {
-                self.notices.push(notice);
-            }
-            if let Some(tool_name) = &note.skipped_tool {
-                self.record_skipped(note.kind, tool_name.clone(), Vec::new(), note.text.clone());
-            }
+        self.report_missing_matching(toolchain, &wanted, &wanted);
+    }
+
+    /// Like [`RunLog::report_missing`], also preserving notes flagged with
+    /// [`hookah_domain::toolchain::ToolNote::always_in_phase`] whenever their kind belongs to
+    /// `phase` (for example an explicitly invalid test configuration even with zero selected
+    /// tests).
+    pub fn report_missing_in_phase(
+        &mut self,
+        toolchain: &Toolchain,
+        phase: Phase,
+        wanted: impl Fn(CheckKind) -> bool,
+    ) {
+        let phase_kinds = phase.check_kinds();
+        self.report_missing_matching(toolchain, &wanted, &wanted);
+        for note in toolchain
+            .notes()
+            .iter()
+            .filter(|n| n.always_in_phase && phase_kinds.contains(&n.kind) && !wanted(n.kind))
+        {
+            self.record_note(note);
         }
-        for tool in toolchain.missing().iter().filter(|t| wanted(t.kind)) {
+    }
+
+    fn report_missing_matching(
+        &mut self,
+        toolchain: &Toolchain,
+        wanted_note: impl Fn(CheckKind) -> bool,
+        wanted_missing: impl Fn(CheckKind) -> bool,
+    ) {
+        for note in toolchain.notes().iter().filter(|n| wanted_note(n.kind)) {
+            self.record_note(note);
+        }
+        for tool in toolchain
+            .missing()
+            .iter()
+            .filter(|t| wanted_missing(t.kind))
+        {
             let notice = Notice::MissingTool(tool.clone());
             if !self.notices.contains(&notice) {
                 self.notices.push(notice);
@@ -696,6 +724,16 @@ impl RunLog {
                 Vec::new(),
                 format!("tool not installed: {}", tool.hint),
             );
+        }
+    }
+
+    fn record_note(&mut self, note: &hookah_domain::toolchain::ToolNote) {
+        let notice = Notice::Degraded(note.text.clone());
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+        if let Some(tool_name) = &note.skipped_tool {
+            self.record_skipped(note.kind, tool_name.clone(), Vec::new(), note.text.clone());
         }
     }
 

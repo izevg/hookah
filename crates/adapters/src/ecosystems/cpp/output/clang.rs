@@ -3,11 +3,13 @@
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
-use hookah_application::ports::ProcessOutput;
+use hookah_application::ports::{ParseOutcome, ProcessOutput};
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::project::Project;
-use hookah_domain::toolchain::{CheckKind, Tool};
+use hookah_domain::toolchain::{Arg, CheckKind, Tool};
 
+use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::ecosystems::cpp::specialize::TargetAliasCache;
 use crate::ecosystems::output::{cap, normalize, relative, strip_ansi};
 
 use super::compact_tool_error;
@@ -36,7 +38,7 @@ pub(crate) fn parse_clang_format(
     if output.exit_code == Some(0) {
         return Ok(Vec::new());
     }
-    let findings = extract_diagnostics(project, &tool.command.cwd, CheckKind::Format, output);
+    let findings = extract_diagnostics(project, &tool.command.cwd, CheckKind::Format, output, &[]);
     if !findings.is_empty() {
         return Ok(findings);
     }
@@ -45,34 +47,94 @@ pub(crate) fn parse_clang_format(
 
 /// Parses `clang-tidy` and `clang -fsyntax-only` diagnostics from `stderr` and `stdout`.
 ///
-/// For `clang-tidy`, explicit skipped-command messages (e.g. `Skipping <file>. Compile command
-/// not found.`) are treated as incomplete coverage and return an error even on exit 0.
+/// For `clang-tidy`, explicit anchored skipped-command or compilation-database error messages are
+/// treated as incomplete coverage and return an error even on exit 0.
 pub(crate) fn parse_clang_diagnostics(
     project: &Project,
     tool: &Tool,
     output: &ProcessOutput,
+    aliases: Option<&TargetAliasCache>,
 ) -> Result<Vec<Finding>, PortError> {
+    let outcome = parse_clang_diagnostics_with_coverage(project, tool, output, aliases)?;
+    if let Some(reason) = outcome.incomplete {
+        return Err(PortError::new(reason));
+    }
+    Ok(outcome.findings)
+}
+
+/// Parses `clang-tidy` and `clang -fsyntax-only` diagnostics while preserving verified findings
+/// alongside any anchored `clang-tidy` skipped-command or compilation-database error status line.
+pub(crate) fn parse_clang_diagnostics_with_coverage(
+    project: &Project,
+    tool: &Tool,
+    output: &ProcessOutput,
+    aliases: Option<&TargetAliasCache>,
+) -> Result<ParseOutcome, PortError> {
+    let canonical_aliases = build_canonical_aliases(project, tool, aliases);
+    let findings = extract_diagnostics(
+        project,
+        &tool.command.cwd,
+        tool.kind,
+        output,
+        &canonical_aliases,
+    );
     if tool.name == "clang-tidy"
         && let Some(skip_msg) = tidy_skipped_command_line(output)
     {
-        return Err(PortError::new(format!("clang-tidy: {skip_msg}")));
+        let reason = format!("clang-tidy: {skip_msg}");
+        if findings.is_empty() {
+            return Err(PortError::new(reason));
+        }
+        return Ok(ParseOutcome {
+            findings,
+            incomplete: Some(reason),
+        });
     }
-    let findings = extract_diagnostics(project, &tool.command.cwd, tool.kind, output);
     if findings.is_empty() && output.exit_code != Some(0) {
         return Err(PortError::new(compact_tool_error(&tool.name, output)));
     }
-    Ok(findings)
+    Ok(ParseOutcome {
+        findings,
+        incomplete: None,
+    })
+}
+
+fn build_canonical_aliases(
+    project: &Project,
+    tool: &Tool,
+    aliases: Option<&TargetAliasCache>,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut pairs = aliases
+        .map(|cache| cache.lookup_for_tool(tool))
+        .unwrap_or_default();
+    if let Some(Arg::Literal(last)) = tool.command.args.last()
+        && !last.is_empty()
+        && !last.starts_with('-')
+    {
+        let path = Path::new(last);
+        if dunce::canonicalize(path).is_ok() {
+            let key = canonical_key(path);
+            if !pairs.iter().any(|(existing, _)| existing == &key) {
+                let rel = resolve_diag_path(&project.root, &tool.command.cwd, last, &[]);
+                pairs.push((key, rel));
+            }
+        }
+    }
+    pairs
 }
 
 fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     for line in stderr.lines().chain(stdout.lines()) {
-        let trimmed = line.trim();
-        if (trimmed.starts_with("Skipping ") && trimmed.contains("Compile command not found"))
-            || trimmed.contains("Error while trying to load a compilation database")
+        if is_non_diagnostic_line(line) || split_severity(line).is_some() {
+            continue;
+        }
+        if (line.starts_with("Skipping ") && line.contains("Compile command not found"))
+            || line.starts_with("Error while trying to load a compilation database:")
+            || line == "Error while trying to load a compilation database"
         {
-            return Some(cap(trimmed, 200));
+            return Some(cap(line.trim_end(), 200));
         }
     }
     None
@@ -83,12 +145,14 @@ fn extract_diagnostics(
     cwd: &Path,
     kind: CheckKind,
     output: &ProcessOutput,
+    canonical_aliases: &[(PathBuf, PathBuf)],
 ) -> Vec<Finding> {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     let mut findings = Vec::new();
     for line in stderr.lines().chain(stdout.lines()) {
-        if let Some(finding) = parse_diagnostic_line(line, &project.root, cwd, kind)
+        if let Some(finding) =
+            parse_diagnostic_line(line, &project.root, cwd, kind, canonical_aliases)
             && !findings.contains(&finding)
         {
             findings.push(finding);
@@ -102,6 +166,7 @@ fn parse_diagnostic_line(
     project_root: &Path,
     cwd: &Path,
     kind: CheckKind,
+    canonical_aliases: &[(PathBuf, PathBuf)],
 ) -> Option<Finding> {
     if is_non_diagnostic_line(line) {
         return None;
@@ -117,7 +182,7 @@ fn parse_diagnostic_line(
     if message.is_empty() {
         return None;
     }
-    let rel_path = resolve_diag_path(project_root, cwd, raw_path);
+    let rel_path = resolve_diag_path(project_root, cwd, raw_path, canonical_aliases);
     let location = match col_num {
         Some(col) => Location::at(rel_path, line_num, col),
         None => Location::line(rel_path, line_num),
@@ -201,7 +266,24 @@ fn split_rule(rest: &str) -> (&str, Option<String>) {
     (message.trim_end(), Some(rule.to_owned()))
 }
 
-fn resolve_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf {
+fn resolve_diag_path(
+    project_root: &Path,
+    cwd: &Path,
+    raw_file: &str,
+    canonical_aliases: &[(PathBuf, PathBuf)],
+) -> PathBuf {
+    if !canonical_aliases.is_empty() {
+        let abs_diag = absolute_diag_path(project_root, cwd, raw_file);
+        if dunce::canonicalize(&abs_diag).is_ok() {
+            let key = canonical_key(&abs_diag);
+            if let Some((_, mapped_rel)) = canonical_aliases
+                .iter()
+                .find(|(alias_key, _)| *alias_key == key)
+            {
+                return mapped_rel.clone();
+            }
+        }
+    }
     let root_text = project_root.to_string_lossy();
     if is_windows_drive_path(raw_file) && is_windows_drive_path(&root_text) {
         return relative_windows_paths(&root_text, raw_file);
@@ -220,6 +302,17 @@ fn resolve_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf
         return relative_windows_paths(&root_text, &joined_text);
     }
     relative(project_root, &joined_text)
+}
+
+fn absolute_diag_path(project_root: &Path, cwd: &Path, raw_file: &str) -> PathBuf {
+    let path = Path::new(raw_file);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if !cwd.as_os_str().is_empty() {
+        cwd.join(path)
+    } else {
+        project_root.join(path)
+    }
 }
 
 fn is_windows_drive_path(raw: &str) -> bool {
@@ -285,7 +378,7 @@ mod tests {
             timed_out: false,
         };
 
-        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
 
         assert_eq!(
             findings,
@@ -316,7 +409,7 @@ mod tests {
             timed_out: false,
         };
 
-        let findings = parse_clang_diagnostics(&proj, &clang, &out).unwrap();
+        let findings = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap();
 
         assert_eq!(
             findings,
@@ -349,7 +442,7 @@ mod tests {
             timed_out: false,
         };
 
-        let findings = parse_clang_diagnostics(&proj, &clang, &out).unwrap();
+        let findings = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap();
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].location, Location::at("src/foo.cpp", 8, 3));
@@ -366,7 +459,7 @@ mod tests {
             timed_out: false,
         };
 
-        let err = parse_clang_diagnostics(&proj, &clang, &out).unwrap_err();
+        let err = parse_clang_diagnostics(&proj, &clang, &out, None).unwrap_err();
 
         assert!(err.message().contains("unknown argument"));
     }
@@ -420,7 +513,7 @@ mod tests {
             timed_out: false,
         };
 
-        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
 
         assert_eq!(findings.len(), 4);
         assert_eq!(findings[0].severity, Severity::Warning);
@@ -464,7 +557,7 @@ mod tests {
             timed_out: false,
         };
 
-        let findings = parse_clang_diagnostics(&proj, &tidy, &out).unwrap();
+        let findings = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap();
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].location, Location::at("src/foo.cpp", 1, 14));
@@ -482,8 +575,48 @@ mod tests {
             timed_out: false,
         };
 
-        let err = parse_clang_diagnostics(&proj, &tidy, &out).unwrap_err();
+        let err = parse_clang_diagnostics(&proj, &tidy, &out, None).unwrap_err();
 
         assert!(err.message().contains("Compile command not found"));
+    }
+
+    #[test]
+    fn ignores_compdb_error_phrase_in_source_gutter_and_preserves_findings_with_anchored_skip() {
+        let proj = cpp_project(abs("/ws/proj"));
+        let tidy = tool("clang-tidy", CheckKind::Lint, abs("/ws/proj"));
+        let gutter_out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: rooted(concat!(
+                "/ws/proj/a.cpp:1:82: warning: use nullptr [modernize-use-nullptr]\n",
+                "    1 | const char* text = \"Error while trying to load a compilation database\"; int *s = 0;\n",
+                "      |                                                                                  ^\n",
+            )),
+            stderr: String::new(),
+            timed_out: false,
+        };
+
+        let parsed =
+            parse_clang_diagnostics_with_coverage(&proj, &tidy, &gutter_out, None).unwrap();
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.incomplete, None);
+        assert_eq!(
+            parsed.findings[0].rule.as_deref(),
+            Some("modernize-use-nullptr")
+        );
+
+        let mixed_out = ProcessOutput {
+            exit_code: Some(0),
+            stdout: rooted("/ws/proj/a.cpp:1:10: warning: use nullptr [modernize-use-nullptr]\n"),
+            stderr: rooted("Skipping /ws/proj/b.cpp. Compile command not found.\n"),
+            timed_out: false,
+        };
+        let mixed = parse_clang_diagnostics_with_coverage(&proj, &tidy, &mixed_out, None).unwrap();
+        assert_eq!(mixed.findings.len(), 1);
+        assert!(
+            mixed
+                .incomplete
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Compile command not found"))
+        );
     }
 }

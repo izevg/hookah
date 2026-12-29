@@ -7,13 +7,19 @@
 //! `#include` fallback), preferring explicit `[[cpp.test]]` mappings (including `test_sources`
 //! for header-only libraries) before a unique same-stem TU.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use hookah_application::ports::CheckRunner;
+use hookah_domain::toolchain::{Arg, CommandSpec};
 
 use crate::config::cpp::CppConfig;
+use crate::config::env::{self, Host};
 use crate::ecosystems::output::normalize;
+use crate::process::ProcessRunner;
 
 use super::database::{
     CompilationDatabase, CompileEntry, LookupResult, canonical_key, resolve_entry_file,
@@ -24,6 +30,46 @@ const HEADER_EXTS: &[&str] = &["h", "hh", "hpp", "hxx", "ipp", "tpp", "inl"];
 const SOURCE_EXTS: &[&str] = &["c", "cc", "cpp", "cxx"];
 const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_VISITED_INCLUDES: usize = 256;
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_TOTAL_PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Per-run bounded context and cache for compiler `-M` dependency probes.
+pub(crate) struct HeaderProbeContext<'a> {
+    host: &'a Host,
+    path_dirs: &'a [PathBuf],
+    base_env: &'a [(String, String)],
+    per_probe_timeout: Duration,
+    deadline: Instant,
+    cache: RefCell<BTreeMap<PathBuf, CompilerDepProbe>>,
+}
+
+#[derive(Debug, Clone)]
+enum CompilerDepProbe {
+    Verified(BTreeSet<PathBuf>),
+    Inconclusive,
+    Unavailable,
+}
+
+impl<'a> HeaderProbeContext<'a> {
+    /// Creates a bounded probe context honoring `host` `[env]`, `base_env`, and `tool_timeout`.
+    pub(crate) fn new(
+        host: &'a Host,
+        path_dirs: &'a [PathBuf],
+        base_env: &'a [(String, String)],
+        tool_timeout: Duration,
+    ) -> Self {
+        let per_probe_timeout = tool_timeout.min(MAX_PROBE_TIMEOUT);
+        let total_budget = tool_timeout.min(MAX_TOTAL_PROBE_BUDGET);
+        Self {
+            host,
+            path_dirs,
+            base_env,
+            per_probe_timeout,
+            deadline: Instant::now() + total_budget,
+            cache: RefCell::new(BTreeMap::new()),
+        }
+    }
+}
 
 /// Resolved translation unit for a project-relative edit target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +109,7 @@ pub(crate) fn resolve_target(
     target_rel: &str,
     cfg: &CppConfig,
     db: &CompilationDatabase,
-    path_dirs: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
 ) -> TargetResolution {
     let abs_target = normalize(&root.join(target_rel));
     if !is_header(&abs_target) {
@@ -81,7 +127,7 @@ pub(crate) fn resolve_target(
         };
     }
 
-    match resolve_header_tu(root, target_rel, &abs_target, cfg, db, path_dirs) {
+    match resolve_header_tu(root, target_rel, &abs_target, cfg, db, probe) {
         Ok(entry) => TargetResolution::Resolved(ResolvedTarget {
             tu_path: entry.file.clone(),
             header_filter: Some(build_header_filter(&abs_target, entry)),
@@ -96,17 +142,17 @@ fn resolve_header_tu<'a>(
     abs_header: &Path,
     cfg: &CppConfig,
     db: &'a CompilationDatabase,
-    path_dirs: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
 ) -> Result<&'a CompileEntry, String> {
     let header_key = canonical_key(abs_header);
     let db_path = &db.location.db_path;
     let (prod_candidates, test_candidates) = mapping_candidates(root, target_rel, cfg, db);
     if !prod_candidates.is_empty() || !test_candidates.is_empty() {
-        let verified_prod = filter_including(prod_candidates, db_path, &header_key, path_dirs);
+        let verified_prod = filter_including(root, prod_candidates, db_path, &header_key, probe);
         if !verified_prod.is_empty() {
             return pick_unique_candidate(verified_prod, abs_header, target_rel);
         }
-        let verified_test = filter_including(test_candidates, db_path, &header_key, path_dirs);
+        let verified_test = filter_including(root, test_candidates, db_path, &header_key, probe);
         if !verified_test.is_empty() {
             return pick_unique_candidate(verified_test, abs_header, target_rel);
         }
@@ -116,7 +162,7 @@ fn resolve_header_tu<'a>(
     }
 
     let same_stem = same_stem_candidates(root, abs_header, db);
-    let verified = filter_including(same_stem, db_path, &header_key, path_dirs);
+    let verified = filter_including(root, same_stem, db_path, &header_key, probe);
     if verified.is_empty() {
         return Err(format!(
             "no compiled translation unit is verified to include {target_rel}"
@@ -191,14 +237,15 @@ fn same_stem_candidates<'a>(
 }
 
 fn filter_including<'a>(
+    root: &Path,
     candidates: Vec<&'a CompileEntry>,
     db_path: &Path,
     header_key: &Path,
-    path_dirs: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
 ) -> Vec<&'a CompileEntry> {
     candidates
         .into_iter()
-        .filter(|entry| entry_includes_header(entry, db_path, header_key, path_dirs))
+        .filter(|entry| entry_includes_header(root, entry, db_path, header_key, probe))
         .collect()
 }
 
@@ -226,31 +273,27 @@ fn pick_unique_candidate<'a>(
 }
 
 fn entry_includes_header(
+    root: &Path,
     entry: &CompileEntry,
     db_path: &Path,
     header_key: &Path,
-    path_dirs: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
 ) -> bool {
-    if let Some(from_depfile) = depfile_includes_header(entry, db_path, header_key) {
+    if let Some(from_depfile) = depfile_includes_header(root, entry, db_path, header_key) {
         return from_depfile;
     }
-    if let Some(from_compiler) = compiler_includes_header(entry, header_key, path_dirs) {
-        return from_compiler;
+    match probe_compiler_deps(entry, probe) {
+        CompilerDepProbe::Verified(deps) => return deps.contains(header_key),
+        CompilerDepProbe::Inconclusive => return false,
+        CompilerDepProbe::Unavailable => {}
     }
     let search = extract_include_dirs(&entry.directory, &entry.arguments);
-    let mut defines = extract_macro_defines(&entry.arguments, &entry.file);
     let mut visited = BTreeSet::new();
-    scan_file_includes(
-        &entry.file,
-        header_key,
-        &search,
-        &mut defines,
-        0,
-        &mut visited,
-    )
+    scan_file_includes(&entry.file, header_key, &search, 0, &mut visited)
 }
 
 fn depfile_includes_header(
+    root: &Path,
     entry: &CompileEntry,
     db_path: &Path,
     header_key: &Path,
@@ -261,10 +304,16 @@ fn depfile_includes_header(
     if dep_mtime <= tu_mtime {
         return None;
     }
-    if db_path.is_file() {
-        let db_mtime = fs::metadata(db_path).ok()?.modified().ok()?;
-        if dep_mtime <= db_mtime {
-            return None;
+    for guard_file in [
+        db_path.to_path_buf(),
+        root.join(env::PROJECT_FILE),
+        root.join(env::LOCAL_FILE),
+    ] {
+        if guard_file.is_file() {
+            let guard_mtime = fs::metadata(&guard_file).ok()?.modified().ok()?;
+            if dep_mtime <= guard_mtime {
+                return None;
+            }
         }
     }
     let text = fs::read_to_string(&dep_path).ok()?;
@@ -289,37 +338,60 @@ fn depfile_includes_header(
     saw_tu.then_some(found_header)
 }
 
-fn compiler_includes_header(
-    entry: &CompileEntry,
-    header_key: &Path,
-    path_dirs: &[PathBuf],
-) -> Option<bool> {
-    let prog = entry.arguments.first()?;
-    let driver = resolve_clang_driver(prog, &entry.directory, path_dirs)?;
-    let (_, dep_args) = sanitize_dep_args(&entry.directory, &entry.arguments, &entry.file)?;
-    let output = Command::new(&driver)
-        .args(&dep_args)
-        .current_dir(&entry.directory)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let deps = parse_depfile_paths(&stdout);
+fn probe_compiler_deps(entry: &CompileEntry, probe: &HeaderProbeContext<'_>) -> CompilerDepProbe {
     let tu_key = canonical_key(&entry.file);
-    let mut saw_tu = false;
-    let mut found_header = false;
-    for raw in &deps {
-        let key = canonical_key(&resolve_entry_file(&entry.directory, raw));
-        if key == tu_key {
-            saw_tu = true;
-        }
-        if key == header_key {
-            found_header = true;
-        }
+    if let Some(cached) = probe.cache.borrow().get(&tu_key) {
+        return cached.clone();
     }
-    saw_tu.then_some(found_header)
+    let result = run_compiler_dep_probe(entry, &tu_key, probe);
+    probe.cache.borrow_mut().insert(tu_key, result.clone());
+    result
+}
+
+fn run_compiler_dep_probe(
+    entry: &CompileEntry,
+    tu_key: &Path,
+    probe: &HeaderProbeContext<'_>,
+) -> CompilerDepProbe {
+    let Some(prog) = entry.arguments.first() else {
+        return CompilerDepProbe::Unavailable;
+    };
+    let Some(driver) = resolve_clang_driver(prog, &entry.directory, probe.path_dirs) else {
+        return CompilerDepProbe::Unavailable;
+    };
+    let Some((_, dep_args)) = sanitize_dep_args(&entry.directory, &entry.arguments, &entry.file)
+    else {
+        return CompilerDepProbe::Unavailable;
+    };
+    let remaining = probe.deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return CompilerDepProbe::Inconclusive;
+    }
+    let timeout = remaining.min(probe.per_probe_timeout);
+    let mut merged_env = probe.base_env.to_vec();
+    merged_env.extend(env::resolve(&entry.directory, probe.host).pairs());
+    let spec = CommandSpec::new(
+        driver.to_string_lossy(),
+        dep_args.into_iter().map(Arg::Literal).collect(),
+        &entry.directory,
+        timeout,
+    )
+    .with_env(merged_env);
+    let Ok(output) = ProcessRunner.run(&spec, &[]) else {
+        return CompilerDepProbe::Inconclusive;
+    };
+    if output.timed_out {
+        return CompilerDepProbe::Inconclusive;
+    }
+    let deps: BTreeSet<PathBuf> = parse_depfile_paths(&output.stdout)
+        .into_iter()
+        .map(|raw| canonical_key(&resolve_entry_file(&entry.directory, &raw)))
+        .collect();
+    if deps.contains(tu_key) {
+        CompilerDepProbe::Verified(deps)
+    } else {
+        CompilerDepProbe::Inconclusive
+    }
 }
 
 fn find_depfile_path(directory: &Path, arguments: &[String]) -> Option<PathBuf> {
@@ -417,53 +489,6 @@ fn extract_include_dirs(directory: &Path, arguments: &[String]) -> IncludeSearch
     search
 }
 
-fn extract_macro_defines(arguments: &[String], file: &Path) -> BTreeMap<String, String> {
-    let mut defines = BTreeMap::new();
-    let is_c = file
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e == "c");
-    if !is_c {
-        defines.insert("__cplusplus".into(), "1".into());
-    }
-    let mut idx = 1usize;
-    while idx < arguments.len() {
-        let arg = arguments[idx].as_str();
-        if arg == "--" {
-            break;
-        }
-        if arg == "-D" {
-            if let Some(spec) = arguments.get(idx + 1) {
-                insert_define(&mut defines, spec);
-                idx += 1;
-            }
-        } else if let Some(spec) = arg.strip_prefix("-D")
-            && !spec.is_empty()
-        {
-            insert_define(&mut defines, spec);
-        } else if arg == "-U" {
-            if let Some(name) = arguments.get(idx + 1) {
-                defines.remove(name.trim());
-                idx += 1;
-            }
-        } else if let Some(name) = arg.strip_prefix("-U")
-            && !name.is_empty()
-        {
-            defines.remove(name.trim());
-        }
-        idx += 1;
-    }
-    defines
-}
-
-fn insert_define(defines: &mut BTreeMap<String, String>, spec: &str) {
-    let (name, value) = spec.split_once('=').unwrap_or((spec, "1"));
-    let name = name.trim();
-    if !name.is_empty() {
-        defines.insert(name.to_owned(), value.trim().to_owned());
-    }
-}
-
 fn split_include_arg<'a>(
     arguments: &'a [String],
     idx: &mut usize,
@@ -488,7 +513,6 @@ fn scan_file_includes(
     file: &Path,
     header_key: &Path,
     search: &IncludeSearchDirs,
-    defines: &mut BTreeMap<String, String>,
     depth: usize,
     visited: &mut BTreeSet<PathBuf>,
 ) -> bool {
@@ -503,12 +527,12 @@ fn scan_file_includes(
         return false;
     };
     let file_dir = file.parent().unwrap_or(&search.fallback);
-    for (quoted, target) in parse_active_includes(&text, defines) {
+    for (quoted, target) in parse_active_includes(&text) {
         if let Some(resolved) = resolve_include_path(file_dir, &target, quoted, search) {
             if canonical_key(&resolved) == header_key {
                 return true;
             }
-            if scan_file_includes(&resolved, header_key, search, defines, depth + 1, visited) {
+            if scan_file_includes(&resolved, header_key, search, depth + 1, visited) {
                 return true;
             }
         }
@@ -524,10 +548,10 @@ struct CondFrame {
     uncertain: bool,
 }
 
-fn parse_active_includes(
-    text: &str,
-    defines: &mut BTreeMap<String, String>,
-) -> Vec<(bool, String)> {
+/// Extracts only unconditionally active `#include` directives when compiler `-M` evidence is
+/// unavailable. Only literal `#if 1` / `#if 0` conditions are resolved; any `#ifdef`, `#ifndef`,
+/// or non-literal `#if` expression is treated as uncertain so neither branch is certified.
+fn parse_active_includes(text: &str) -> Vec<(bool, String)> {
     let logical_lines = extract_logical_directive_lines(text);
     let mut out = Vec::new();
     let mut stack: Vec<CondFrame> = Vec::new();
@@ -539,19 +563,12 @@ fn parse_active_includes(
         let rest = after_hash.trim_start();
         let (kw, tail) = split_directive_kw(rest);
         match kw {
-            "if" => push_cond(&mut stack, active, eval_if_expr(tail, defines)),
-            "ifdef" => push_cond(&mut stack, active, eval_ifdef(tail, defines, false)),
-            "ifndef" => push_cond(&mut stack, active, eval_ifdef(tail, defines, true)),
-            "elif" => handle_elif(&mut stack, eval_if_expr(tail, defines)),
+            "if" => push_cond(&mut stack, active, eval_literal_if_expr(tail)),
+            "ifdef" | "ifndef" => push_cond(&mut stack, active, TriBool::Uncertain),
+            "elif" => handle_elif(&mut stack, eval_literal_if_expr(tail)),
             "else" => handle_else(&mut stack),
             "endif" => {
                 stack.pop();
-            }
-            "define" if active => record_file_define(tail, defines),
-            "undef" if active => {
-                if let Some(name) = tail.split_whitespace().next() {
-                    defines.remove(name);
-                }
             }
             "include" | "include_next" if active => {
                 if let Some(inc) = parse_include_target(tail) {
@@ -614,70 +631,11 @@ fn handle_else(stack: &mut [CondFrame]) {
     }
 }
 
-fn eval_ifdef(tail: &str, defines: &BTreeMap<String, String>, negate: bool) -> TriBool {
-    let Some(name) = tail.split_whitespace().next() else {
-        return TriBool::Uncertain;
-    };
-    let is_def = defines.contains_key(name);
-    if negate {
-        if is_def {
-            TriBool::False
-        } else {
-            TriBool::True
-        }
-    } else if is_def {
-        TriBool::True
-    } else {
-        TriBool::False
-    }
-}
-
-fn eval_if_expr(tail: &str, defines: &BTreeMap<String, String>) -> TriBool {
-    let expr = tail.trim();
-    if matches!(expr, "0" | "false") {
-        return TriBool::False;
-    }
-    if matches!(expr, "1" | "true") {
-        return TriBool::True;
-    }
-    if let Some(inner) = expr.strip_prefix("!defined") {
-        return eval_defined_arg(inner, defines, true);
-    }
-    if let Some(inner) = expr.strip_prefix("defined") {
-        return eval_defined_arg(inner, defines, false);
-    }
-    if let Some(val) = defines.get(expr) {
-        return if matches!(val.as_str(), "0" | "false") {
-            TriBool::False
-        } else {
-            TriBool::True
-        };
-    }
-    TriBool::Uncertain
-}
-
-fn eval_defined_arg(rest: &str, defines: &BTreeMap<String, String>, negate: bool) -> TriBool {
-    let trimmed = rest.trim();
-    let name = trimmed
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(trimmed)
-        .trim();
-    if name.is_empty() || name.chars().any(|c| !(c.is_alphanumeric() || c == '_')) {
-        return TriBool::Uncertain;
-    }
-    eval_ifdef(name, defines, negate)
-}
-
-fn record_file_define(tail: &str, defines: &mut BTreeMap<String, String>) {
-    let mut parts = tail.split_whitespace();
-    let Some(raw_name) = parts.next() else {
-        return;
-    };
-    let name = raw_name.split('(').next().unwrap_or(raw_name);
-    if !name.is_empty() {
-        let value = parts.next().unwrap_or("1").to_owned();
-        defines.insert(name.to_owned(), value);
+fn eval_literal_if_expr(tail: &str) -> TriBool {
+    match tail.trim() {
+        "0" | "false" => TriBool::False,
+        "1" | "true" => TriBool::True,
+        _ => TriBool::Uncertain,
     }
 }
 
@@ -875,35 +833,23 @@ fn normalized_rel(path: &Path) -> String {
 }
 
 /// Builds a `clang-tidy --header-filter=...` regex that matches canonical absolute, normalized
-/// absolute, and `entry.directory`-relative spellings (including `./` prefixes and TU-relative
-/// paths such as `../src/../include/a.hpp`) for `abs_header`.
+/// absolute, unnormalized absolute (`<tu_dir>/../include/a.hpp` and `<entry_dir>/../include/a.hpp`),
+/// and `entry.directory`-relative spellings (including `./` prefixes and TU-relative paths) for
+/// `abs_header`.
 pub(crate) fn build_header_filter(abs_header: &Path, entry: &CompileEntry) -> String {
     let canon_header = dunce::canonicalize(abs_header).unwrap_or_else(|_| normalize(abs_header));
     let norm_header = normalize(abs_header);
     let canon_dir =
         dunce::canonicalize(&entry.directory).unwrap_or_else(|_| normalize(&entry.directory));
+    let norm_dir = normalize(&entry.directory);
     let canon_tu = dunce::canonicalize(&entry.file).unwrap_or_else(|_| normalize(&entry.file));
+    let norm_tu = normalize(&entry.file);
     let mut patterns = BTreeSet::new();
 
     push_exact_path_pattern(&mut patterns, &canon_header);
     push_exact_path_pattern(&mut patterns, &norm_header);
-
-    if let Some(rel) = diff_paths(&canon_dir, &canon_header) {
-        push_relative_path_pattern(&mut patterns, &rel);
-    }
-    if let Some(tu_dir) = canon_tu.parent()
-        && let (Some(tu_rel_dir), Some(hdr_from_tu)) = (
-            diff_paths(&canon_dir, tu_dir),
-            diff_paths(tu_dir, &canon_header),
-        )
-    {
-        let combined = if tu_rel_dir.as_os_str().is_empty() {
-            hdr_from_tu
-        } else {
-            tu_rel_dir.join(hdr_from_tu)
-        };
-        push_relative_path_pattern(&mut patterns, &combined);
-    }
+    push_dir_and_tu_patterns(&mut patterns, &canon_dir, &canon_tu, &canon_header, true);
+    push_dir_and_tu_patterns(&mut patterns, &norm_dir, &norm_tu, &norm_header, false);
 
     let items: Vec<String> = patterns.into_iter().collect();
     match items.as_slice() {
@@ -913,25 +859,60 @@ pub(crate) fn build_header_filter(abs_header: &Path, entry: &CompileEntry) -> St
     }
 }
 
+fn push_dir_and_tu_patterns(
+    patterns: &mut BTreeSet<String>,
+    dir: &Path,
+    tu: &Path,
+    header: &Path,
+    include_relative: bool,
+) {
+    if let Some(rel) = diff_paths(dir, header) {
+        push_exact_path_pattern(patterns, &dir.join(&rel));
+        if include_relative {
+            push_relative_path_pattern(patterns, &rel);
+        }
+    }
+    if let Some(tu_dir) = tu.parent()
+        && let Some(hdr_from_tu) = diff_paths(tu_dir, header)
+    {
+        push_exact_path_pattern(patterns, &tu_dir.join(&hdr_from_tu));
+        if include_relative && let Some(tu_rel_dir) = diff_paths(dir, tu_dir) {
+            let combined = if tu_rel_dir.as_os_str().is_empty() {
+                hdr_from_tu
+            } else {
+                tu_rel_dir.join(hdr_from_tu)
+            };
+            push_relative_path_pattern(patterns, &combined);
+        }
+    }
+}
+
 fn push_exact_path_pattern(out: &mut BTreeSet<String>, path: &Path) {
     let raw = path.to_string_lossy();
     if !raw.is_empty() {
-        out.insert(format!("^{}$", escape_path_regex(&raw)));
+        out.insert(format!("^{}$", escape_path_regex_for(&raw, cfg!(windows))));
     }
 }
 
 fn push_relative_path_pattern(out: &mut BTreeSet<String>, rel: &Path) {
-    let text = rel.to_string_lossy().replace('\\', "/");
-    let trimmed = text.trim_start_matches("./");
-    if !trimmed.is_empty() {
-        let sep = if cfg!(windows) { r"[/\\]" } else { "/" };
-        let body = escape_path_regex(trimmed);
-        out.insert(format!(r"^(\.{sep})?{body}$"));
+    if let Some(pattern) = format_relative_path_pattern(rel, cfg!(windows)) {
+        out.insert(pattern);
     }
 }
 
-fn escape_path_regex(raw: &str) -> String {
-    if cfg!(windows) {
+fn format_relative_path_pattern(rel: &Path, windows: bool) -> Option<String> {
+    let text = rel.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sep = if windows { r"[/\\]" } else { "/" };
+    let body = escape_path_regex_for(trimmed, windows);
+    Some(format!(r"^(\.{sep})?{body}$"))
+}
+
+fn escape_path_regex_for(raw: &str, windows: bool) -> String {
+    if windows {
         let mut out = String::with_capacity(raw.len() + 16);
         for ch in raw.chars() {
             if matches!(ch, '/' | '\\') {
@@ -1038,6 +1019,24 @@ mod tests {
         }
     }
 
+    fn empty_host() -> Host {
+        Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        }
+    }
+
+    fn resolve_without_path(
+        root: &Path,
+        target_rel: &str,
+        cfg: &CppConfig,
+        db: &CompilationDatabase,
+    ) -> TargetResolution {
+        let host = empty_host();
+        let probe = HeaderProbeContext::new(&host, &[], &[], Duration::from_secs(5));
+        resolve_target(root, target_rel, cfg, db, &probe)
+    }
+
     #[test]
     fn resolve_target_returns_direct_tu_for_compiled_source() {
         let dir = Dir::new("direct");
@@ -1048,7 +1047,7 @@ mod tests {
             "arguments": ["clang++", foo.to_string_lossy()]
         }]));
 
-        let resolved = resolve_target(&dir.0, "src/foo.cpp", &CppConfig::default(), &db, &[]);
+        let resolved = resolve_without_path(&dir.0, "src/foo.cpp", &CppConfig::default(), &db);
 
         assert_eq!(
             resolved,
@@ -1086,15 +1085,17 @@ mod tests {
         };
 
         let TargetResolution::Resolved(resolved) =
-            resolve_target(&dir.0, "include/a.hpp", &cfg, &db, &[])
+            resolve_without_path(&dir.0, "include/a.hpp", &cfg, &db)
         else {
             panic!("expected verified TU");
         };
 
         assert_eq!(resolved.tu_path, a);
         let filter = resolved.header_filter.as_deref().unwrap();
+        let sep = if cfg!(windows) { r"[/\\]" } else { "/" };
+        let expected_rel = format!(r"\.\.{sep}include{sep}a\.hpp");
         assert!(filter.contains(r"a\.hpp"));
-        assert!(filter.contains(r"\.\./include/a\.hpp"));
+        assert!(filter.contains(&expected_rel));
     }
 
     #[test]
@@ -1109,7 +1110,7 @@ mod tests {
             "arguments": ["clang++", "-I", inc.to_string_lossy(), math.to_string_lossy()]
         }]));
 
-        let resolved = resolve_target(&dir.0, "include/math.hpp", &CppConfig::default(), &db, &[]);
+        let resolved = resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db);
 
         assert!(matches!(resolved, TargetResolution::Uncovered(_)));
     }
@@ -1128,7 +1129,7 @@ mod tests {
             "file": if0.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), if0.to_string_lossy()]
         }]));
-        let res_if0 = resolve_target(&dir.0, "include/a.hpp", &CppConfig::default(), &db_if0, &[]);
+        let res_if0 = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db_if0);
         assert!(matches!(res_if0, TargetResolution::Uncovered(_)));
 
         let raw = dir.write(
@@ -1140,7 +1141,7 @@ mod tests {
             "file": raw.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), raw.to_string_lossy()]
         }]));
-        let res_raw = resolve_target(&dir.0, "include/a.hpp", &CppConfig::default(), &db_raw, &[]);
+        let res_raw = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db_raw);
         assert!(matches!(res_raw, TargetResolution::Uncovered(_)));
     }
 
@@ -1181,7 +1182,7 @@ mod tests {
             ]
         }]));
 
-        let resolved = resolve_target(&dir.0, "include/a.hpp", &CppConfig::default(), &db, &[]);
+        let resolved = resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &db);
 
         assert!(matches!(resolved, TargetResolution::Uncovered(_)));
     }
@@ -1215,7 +1216,7 @@ mod tests {
         };
 
         let TargetResolution::Resolved(resolved) =
-            resolve_target(&dir.0, "include/algo.hpp", &cfg, &db, &[])
+            resolve_without_path(&dir.0, "include/algo.hpp", &cfg, &db)
         else {
             panic!("expected header-only test TU");
         };
@@ -1239,7 +1240,7 @@ mod tests {
         }]));
 
         let TargetResolution::Resolved(resolved) =
-            resolve_target(&dir.0, "include/math.hpp", &CppConfig::default(), &db, &[])
+            resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db)
         else {
             panic!("expected verified same-stem TU");
         };
@@ -1260,7 +1261,7 @@ mod tests {
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]}
         ]));
 
-        let result = resolve_target(&dir.0, "include/math.hpp", &CppConfig::default(), &db, &[]);
+        let result = resolve_without_path(&dir.0, "include/math.hpp", &CppConfig::default(), &db);
 
         assert!(matches!(result, TargetResolution::Uncovered(msg) if msg.contains("multiple")));
     }
@@ -1270,5 +1271,90 @@ mod tests {
         let escaped = escape_regex(r"C:\proj\inc(1)\foo+bar.hpp");
 
         assert_eq!(escaped, r"C:\\proj\\inc\(1\)\\foo\+bar\.hpp");
+    }
+
+    #[test]
+    fn format_relative_path_pattern_generates_windows_and_unix_separators() {
+        let rel = Path::new("../include/a.hpp");
+
+        let win = format_relative_path_pattern(rel, true).unwrap();
+        let unix = format_relative_path_pattern(rel, false).unwrap();
+
+        assert_eq!(win, r"^(\.[/\\])?\.\.[/\\]include[/\\]a\.hpp$");
+        assert_eq!(unix, r"^(\./)?\.\./include/a\.hpp$");
+    }
+
+    #[test]
+    fn fallback_treats_ifdef_ifndef_and_nonliteral_if_as_uncertain_never_true() {
+        let dir = Dir::new("fallback-uncertain");
+        dir.write("include/a.hpp", "#error BROKEN_HEADER\n");
+        let inc = dir.0.join("include");
+        let guarded_cases = [
+            "#ifndef __clang__\n#include \"a.hpp\"\n#endif\n",
+            "#ifdef UNKNOWN_MACRO\n#include \"a.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
+            "#if !defined(__clang__)\n#include \"a.hpp\"\n#endif\n",
+            "#if !__has_include(<gate.hpp>)\n#include \"a.hpp\"\n#endif\n",
+        ];
+        for (idx, body) in guarded_cases.iter().enumerate() {
+            let tu = dir.write(&format!("src/case{idx}.cpp"), body);
+            let db = dir.db(serde_json::json!([{
+                "directory": dir.0.join("build").to_string_lossy(),
+                "file": tu.to_string_lossy(),
+                "arguments": ["clang++", "-funknown-flag", "-I", inc.to_string_lossy(), "-c", tu.to_string_lossy()]
+            }]));
+            let cfg = CppConfig {
+                test: vec![CppTestMapping {
+                    sources: vec![
+                        PathBuf::from("include/a.hpp"),
+                        PathBuf::from(format!("src/case{idx}.cpp")),
+                    ],
+                    target: "u".into(),
+                    names: vec!["U".into()],
+                    ..CppTestMapping::default()
+                }],
+                ..CppConfig::default()
+            };
+            let res = resolve_without_path(&dir.0, "include/a.hpp", &cfg, &db);
+            assert!(
+                matches!(res, TargetResolution::Uncovered(_)),
+                "case {idx} must stay uncovered when compiler evidence is unavailable: {res:?}"
+            );
+        }
+
+        let lit_tu = dir.write(
+            "src/a.cpp",
+            "#if 0\n#include \"nope.hpp\"\n#else\n#include \"a.hpp\"\n#endif\n",
+        );
+        let lit_db = dir.db(serde_json::json!([{
+            "directory": dir.0.join("build").to_string_lossy(),
+            "file": lit_tu.to_string_lossy(),
+            "arguments": ["clang++", "-funknown-flag", "-I", inc.to_string_lossy(), "-c", lit_tu.to_string_lossy()]
+        }]));
+        assert!(matches!(
+            resolve_without_path(&dir.0, "include/a.hpp", &CppConfig::default(), &lit_db),
+            TargetResolution::Resolved(_)
+        ));
+    }
+
+    #[test]
+    fn build_header_filter_includes_unnormalized_absolute_tu_dir_spelling() {
+        let dir = Dir::new("unnorm-abs");
+        let hdr = dir.write("include/a.hpp", "inline int* a = 0;\n");
+        let tu = dir.write("src/a.cpp", "#include \"../include/a.hpp\"\n");
+        let entry = CompileEntry {
+            directory: dir.0.clone(),
+            file: tu,
+            arguments: vec!["clang++".into(), "-c".into(), "src/a.cpp".into()],
+            directory_was_relative: false,
+        };
+
+        let filter = build_header_filter(&hdr, &entry);
+        let expected_unnorm = dir.0.join("src").join("../include/a.hpp");
+        let expected_pat = escape_path_regex_for(&expected_unnorm.to_string_lossy(), cfg!(windows));
+
+        assert!(
+            filter.contains(&expected_pat),
+            "expected filter {filter} to contain {expected_pat}"
+        );
     }
 }

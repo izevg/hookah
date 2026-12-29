@@ -463,3 +463,17 @@ fn audit_respects_nearest_nested_manifest_over_root_external_config() {
     assert!(w.calls().is_empty());
     assert!(audit.external.is_empty());
 }
+
+#[test]
+fn full_audit_respects_nearest_project_boundary_for_cpp_parent_and_nested_child() {
+    let mut w = World::new("/r/CMakeLists.txt", vec![]);
+    add_manifest(&mut w, "/r/child/CMakeLists.txt");
+    w.slop_project.files = vec![file("a.cpp", 10), file("child/generated/obj/a.cpp", 10)];
+    register_engine(&mut w, "/r", Ecosystem::Cpp, "polyscan");
+    register_empty(&mut w, "/r/child", Ecosystem::Cpp);
+
+    let audit = run_paths(&w, &[]);
+
+    assert_eq!(w.calls(), ["polyscan a.cpp"]);
+    assert_single_external(&audit, "polyscan", CheckStatus::Pass);
+}

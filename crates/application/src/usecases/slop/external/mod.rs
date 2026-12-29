@@ -5,12 +5,13 @@
 mod external_test;
 mod targets;
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Finding;
 use hookah_domain::path::display_path;
-use hookah_domain::project::{Ecosystem, Project};
+use hookah_domain::project::{Ecosystem, Manifest, Project, locate_project};
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{ExternalSlopEngine, ExternalSlopReport};
 use hookah_domain::toolchain::{CheckKind, Tool, Toolchain};
@@ -32,6 +33,7 @@ struct AuditContext<'a> {
     ports: &'a Ports<'a>,
     audit_root: &'a Path,
     discovered_files: &'a [PathBuf],
+    manifests_by_dir: RefCell<BTreeMap<PathBuf, Vec<Manifest>>>,
 }
 
 /// Runs external sloppiness analyzers across all resolved target ecosystems, surfacing
@@ -50,6 +52,7 @@ pub(super) fn run_external(
         ports,
         audit_root: &root_project.root,
         discovered_files,
+        manifests_by_dir: RefCell::new(BTreeMap::new()),
     };
     let mut state = RunState::default();
     for (project, project_targets) in groups {
@@ -171,18 +174,12 @@ fn targets_for_engine(
                 if project.ecosystem == Ecosystem::Cpp
                     && engine == Some(ExternalSlopEngine::Polyscan)
                 {
-                    for rel in supported_files_in_dir(
-                        ctx.audit_root,
-                        project,
-                        dir,
-                        ExternalSlopEngine::Polyscan,
-                        ctx.discovered_files,
-                    ) {
+                    for rel in
+                        supported_files_in_dir(ctx, project, dir, ExternalSlopEngine::Polyscan)
+                    {
                         push_unique(&mut out, rel);
                     }
-                } else if engine.is_none_or(|eng| {
-                    dir_has_supported_file(ctx.audit_root, project, dir, eng, ctx.discovered_files)
-                }) {
+                } else if engine.is_none_or(|eng| dir_has_supported_file(ctx, project, dir, eng)) {
                     push_unique(&mut out, dir.clone());
                 }
             }
@@ -204,23 +201,23 @@ fn file_supported_for(ecosystem: Ecosystem, engine: ExternalSlopEngine, path: &P
 }
 
 fn supported_files_in_dir(
-    audit_root: &Path,
+    ctx: &AuditContext<'_>,
     project: &Project,
     dir: &str,
     engine: ExternalSlopEngine,
-    discovered_files: &[PathBuf],
 ) -> Vec<String> {
     let target_abs = if dir == "." {
         project.root.clone()
     } else {
         project.root.join(dir)
     };
-    let mut files: Vec<String> = discovered_files
+    let mut files: Vec<String> = ctx
+        .discovered_files
         .iter()
         .filter(|rel| file_supported_for(project.ecosystem, engine, rel))
         .filter_map(|rel| {
-            let abs = audit_root.join(rel);
-            if !abs.starts_with(&target_abs) {
+            let abs = ctx.audit_root.join(rel);
+            if !abs.starts_with(&target_abs) || !owned_by_project(ctx, project, &abs) {
                 return None;
             }
             let proj_rel = abs.strip_prefix(&project.root).ok()?;
@@ -232,21 +229,38 @@ fn supported_files_in_dir(
 }
 
 fn dir_has_supported_file(
-    audit_root: &Path,
+    ctx: &AuditContext<'_>,
     project: &Project,
     dir: &str,
     engine: ExternalSlopEngine,
-    discovered_files: &[PathBuf],
 ) -> bool {
     let target_abs = if dir == "." {
         project.root.clone()
     } else {
         project.root.join(dir)
     };
-    discovered_files.iter().any(|rel| {
-        file_supported_for(project.ecosystem, engine, rel)
-            && audit_root.join(rel).starts_with(&target_abs)
+    ctx.discovered_files.iter().any(|rel| {
+        if !file_supported_for(project.ecosystem, engine, rel) {
+            return false;
+        }
+        let abs = ctx.audit_root.join(rel);
+        abs.starts_with(&target_abs) && owned_by_project(ctx, project, &abs)
     })
+}
+
+fn owned_by_project(ctx: &AuditContext<'_>, project: &Project, abs_file: &Path) -> bool {
+    let dir = abs_file.parent().unwrap_or(abs_file).to_path_buf();
+    let mut cache = ctx.manifests_by_dir.borrow_mut();
+    let manifests = cache.entry(dir).or_insert_with(|| {
+        ctx.ports
+            .locator
+            .manifests_above(abs_file)
+            .unwrap_or_default()
+    });
+    match locate_project(abs_file, manifests) {
+        Some(located) => !located.root.starts_with(&project.root) || located.root == project.root,
+        None => true,
+    }
 }
 
 fn rebase_findings(findings: &mut [Finding], project_root: &Path, audit_root: &Path) {

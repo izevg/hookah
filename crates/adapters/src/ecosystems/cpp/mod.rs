@@ -18,7 +18,7 @@ use std::sync::Arc;
 use hookah_application::error::PortError;
 use hookah_application::ports::{ParseOutcome, ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
-use hookah_domain::project::Project;
+use hookah_domain::project::{Manifest, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::ExternalSlopEngine;
 use hookah_domain::toolchain::{
@@ -31,7 +31,7 @@ use crate::config::env::{self, Host};
 use compilation::database::{
     BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
 };
-use compilation::headers::{TargetResolution, is_header, resolve_target};
+use compilation::headers::{HeaderProbeContext, TargetResolution, is_header, resolve_target};
 use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
 
 const BASELINE_TU_LIMIT: usize = 32;
@@ -41,6 +41,7 @@ pub struct CppEcosystem {
     host: Arc<Host>,
     snapshots: tests::TestConfigSnapshots,
     role_cache: tests::TestRoleCache,
+    aliases: specialize::TargetAliasCache,
 }
 
 impl std::fmt::Debug for CppEcosystem {
@@ -67,6 +68,7 @@ impl CppEcosystem {
             host,
             snapshots: tests::TestConfigSnapshots::default(),
             role_cache: tests::TestRoleCache::default(),
+            aliases: specialize::TargetAliasCache::default(),
         }
     }
 
@@ -100,7 +102,9 @@ impl CppEcosystem {
         };
         if tool.name == CLANG_TIDY && !tus.is_empty() {
             let path_dirs = path_dirs_from_host(host);
-            append_resolvable_project_headers(&project.root, &cfg, &db, &path_dirs, &mut tus);
+            let probe =
+                HeaderProbeContext::new(host, &path_dirs, &tool.command.env, tool.command.timeout);
+            append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
         }
         tus
     }
@@ -110,7 +114,7 @@ fn append_resolvable_project_headers(
     root: &Path,
     cfg: &CppConfig,
     db: &CompilationDatabase,
-    path_dirs: &[PathBuf],
+    probe: &HeaderProbeContext<'_>,
     targets: &mut Vec<String>,
 ) {
     let tu_keys: BTreeSet<PathBuf> = targets
@@ -118,11 +122,11 @@ fn append_resolvable_project_headers(
         .map(|rel| canonical_key(&root.join(rel)))
         .collect();
     let excluded = excluded_build_key(root, cfg);
-    for rel in discover_project_files(root, excluded.as_deref()) {
+    for rel in discover_project_files(root, excluded.as_deref(), false) {
         if !is_header(Path::new(&rel)) || targets.contains(&rel) {
             continue;
         }
-        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db, path_dirs)
+        if let TargetResolution::Resolved(resolved) = resolve_target(root, &rel, cfg, db, probe)
             && tu_keys.contains(&canonical_key(&resolved.tu_path))
         {
             targets.push(rel);
@@ -138,7 +142,7 @@ pub(crate) fn is_polyscan_cpp_file(path: &Path) -> bool {
 
 fn discover_polyscan_cpp_files(root: &Path, cfg: &CppConfig) -> Vec<String> {
     let excluded = excluded_build_key(root, cfg);
-    discover_project_files(root, excluded.as_deref())
+    discover_project_files(root, excluded.as_deref(), true)
         .into_iter()
         .filter(|rel| is_polyscan_cpp_file(Path::new(rel)))
         .collect()
@@ -151,7 +155,24 @@ pub(crate) fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf
     (build_key != root_key && build_key.starts_with(&root_key)).then_some(build_key)
 }
 
-fn discover_project_files(root: &Path, excluded_build: Option<&Path>) -> Vec<String> {
+/// Returns `true` when `dir` directly contains any recognized project manifest.
+pub(crate) fn is_nested_project_dir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_type()
+            .is_ok_and(|ft| ft.is_file() || ft.is_symlink())
+            && Manifest::from_path(&entry.path()).is_some()
+    })
+}
+
+fn discover_project_files(
+    root: &Path,
+    excluded_build: Option<&Path>,
+    respect_nested_projects: bool,
+) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![PathBuf::new()];
     while let Some(rel_dir) = stack.pop() {
@@ -171,6 +192,9 @@ fn discover_project_files(root: &Path, excluded_build: Option<&Path>) -> Vec<Str
                     continue;
                 }
                 if excluded_build.is_some_and(|ex| canonical_key(&entry.path()) == ex) {
+                    continue;
+                }
+                if respect_nested_projects && is_nested_project_dir(&entry.path()) {
                     continue;
                 }
                 stack.push(child_rel);
@@ -232,7 +256,13 @@ impl ToolchainDetector for CppEcosystem {
         tool: &Tool,
         targets: &[String],
     ) -> Specialization {
-        specialize::specialize_with_coverage(project, &self.host, tool, targets)
+        specialize::specialize_with_coverage(
+            project,
+            &self.host,
+            tool,
+            targets,
+            Some(&self.aliases),
+        )
     }
 
     fn prepare_tests(
@@ -267,7 +297,14 @@ impl ToolchainDetector for CppEcosystem {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        output::parse_with_host(project, tool, output, &self.host, Some(&self.snapshots))
+        output::parse_with_host(
+            project,
+            tool,
+            output,
+            &self.host,
+            Some(&self.snapshots),
+            Some(&self.aliases),
+        )
     }
 
     fn parse_with_coverage(
@@ -282,6 +319,7 @@ impl ToolchainDetector for CppEcosystem {
             output,
             &self.host,
             Some(&self.snapshots),
+            Some(&self.aliases),
         )
     }
 
@@ -290,6 +328,9 @@ impl ToolchainDetector for CppEcosystem {
             output::ctest::cleanup_junit_file(&project.root, tool);
         } else if tool.name == detect::CLANG_TIDY {
             specialize::cleanup_tidy_db(&project.root, tool);
+            self.aliases.clear_for_tool(tool);
+        } else if tool.name == detect::CLANG {
+            self.aliases.clear_for_tool(tool);
         }
     }
 }

@@ -409,9 +409,18 @@ impl JunitParser {
         {
             verify_suite_counts(&counts)?;
             if let Some(parent_suite) = self.suite_stack.last_mut() {
-                parent_suite.actual_cases += counts.actual_cases;
-                parent_suite.actual_failures += counts.actual_failures;
-                parent_suite.actual_not_run += counts.actual_not_run;
+                parent_suite.actual_cases = parent_suite
+                    .actual_cases
+                    .checked_add(counts.actual_cases)
+                    .ok_or_else(|| "JUnit XML total testcase count overflows".to_owned())?;
+                parent_suite.actual_failures = parent_suite
+                    .actual_failures
+                    .checked_add(counts.actual_failures)
+                    .ok_or_else(|| "JUnit XML total failure count overflows".to_owned())?;
+                parent_suite.actual_not_run = parent_suite
+                    .actual_not_run
+                    .checked_add(counts.actual_not_run)
+                    .ok_or_else(|| "JUnit XML total skipped count overflows".to_owned())?;
             }
         }
         if end_name == "testcase" {
@@ -441,11 +450,20 @@ impl JunitParser {
         let not_run = case.skipped || status_kind == CaseStatusKind::Skipped;
         let failed = case.failed || status_kind == CaseStatusKind::Failed;
         if let Some(suite) = self.suite_stack.last_mut() {
-            suite.actual_cases += 1;
+            suite.actual_cases = suite
+                .actual_cases
+                .checked_add(1)
+                .ok_or_else(|| "JUnit XML testcase count overflows".to_owned())?;
             if not_run {
-                suite.actual_not_run += 1;
+                suite.actual_not_run = suite
+                    .actual_not_run
+                    .checked_add(1)
+                    .ok_or_else(|| "JUnit XML skipped count overflows".to_owned())?;
             } else if failed {
-                suite.actual_failures += 1;
+                suite.actual_failures = suite
+                    .actual_failures
+                    .checked_add(1)
+                    .ok_or_else(|| "JUnit XML failure count overflows".to_owned())?;
             }
         }
         if not_run {
@@ -535,25 +553,57 @@ fn verify_suite_counts(counts: &SuiteCounts) -> Result<(), String> {
             counts.actual_cases
         ));
     }
-    if counts.declared_failures.is_some() || counts.declared_errors.is_some() {
-        let declared_bad =
-            counts.declared_failures.unwrap_or(0) + counts.declared_errors.unwrap_or(0);
-        if declared_bad != counts.actual_failures {
+    for (attr, value) in [
+        ("failures", counts.declared_failures),
+        ("errors", counts.declared_errors),
+        ("skipped", counts.declared_skipped),
+        ("disabled", counts.declared_disabled),
+    ] {
+        if let Some(n) = value
+            && n > counts.actual_cases
+        {
             return Err(format!(
-                "{tag} declared {declared_bad} failures/errors, found {}",
-                counts.actual_failures
+                "{tag} declared {attr}={n} exceeding observed cases ({})",
+                counts.actual_cases
             ));
         }
     }
-    if counts.declared_skipped.is_some() || counts.declared_disabled.is_some() {
-        let declared_not_run =
-            counts.declared_skipped.unwrap_or(0) + counts.declared_disabled.unwrap_or(0);
-        if declared_not_run != counts.actual_not_run {
-            return Err(format!(
-                "{tag} declared {declared_not_run} skipped/disabled, found {}",
-                counts.actual_not_run
-            ));
-        }
+    verify_declared_pair(
+        tag,
+        "failures/errors",
+        counts.declared_failures,
+        counts.declared_errors,
+        counts.actual_failures,
+        counts.actual_cases,
+    )?;
+    verify_declared_pair(
+        tag,
+        "skipped/disabled",
+        counts.declared_skipped,
+        counts.declared_disabled,
+        counts.actual_not_run,
+        counts.actual_cases,
+    )?;
+    Ok(())
+}
+
+fn verify_declared_pair(
+    tag: &str,
+    label: &str,
+    first: Option<usize>,
+    second: Option<usize>,
+    actual: usize,
+    actual_cases: usize,
+) -> Result<(), String> {
+    if first.is_none() && second.is_none() {
+        return Ok(());
+    }
+    let sum = first
+        .unwrap_or(0)
+        .checked_add(second.unwrap_or(0))
+        .ok_or_else(|| format!("{tag} declared {label} count overflows"))?;
+    if sum > actual_cases || sum != actual {
+        return Err(format!("{tag} declared {sum} {label}, found {actual}"));
     }
     Ok(())
 }
@@ -896,5 +946,32 @@ names = ["Math.Adds"]
         assert_eq!(outcome.findings.len(), 1);
         assert_eq!(outcome.findings[0].rule.as_deref(), Some("ctest/One"));
         assert!(outcome.incomplete.as_deref().unwrap().contains("Two"));
+    }
+
+    #[test]
+    fn parse_junit_rejects_overflowing_and_excess_counts_on_testsuite_and_testsuites() {
+        let max = usize::MAX;
+        let cases = [
+            format!(
+                r#"<testsuite tests="1" skipped="{max}" disabled="1"><testcase name="One" status="run"/></testsuite>"#
+            ),
+            format!(
+                r#"<testsuites tests="1" skipped="{max}" disabled="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
+            ),
+            format!(
+                r#"<testsuite tests="1" failures="{max}" errors="1"><testcase name="One" status="run"/></testsuite>"#
+            ),
+            format!(
+                r#"<testsuites tests="1" failures="{max}" errors="1"><testsuite tests="1"><testcase name="One" status="run"/></testsuite></testsuites>"#
+            ),
+        ];
+
+        for xml in &cases {
+            let err = parse_junit_xml(xml).unwrap_err();
+            assert!(
+                err.contains("exceeding observed cases") || err.contains("overflows"),
+                "expected overflow/excess rejection for {xml}, got: {err}"
+            );
+        }
     }
 }

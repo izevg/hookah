@@ -304,6 +304,10 @@ const CMAKE_PSEUDO_TARGETS: &[&str] = &[
     "zero_check",
     "cmake_check_build_system",
     "cmake_force",
+    "cmake_echo_color",
+    "cmake_progress_start",
+    "cmake_binary_dir",
+    "cmake_source_dir",
     "continuous",
     "experimental",
     "nightly",
@@ -340,9 +344,7 @@ const INTERMEDIATE_TARGET_SUFFIXES: &[&str] = &[
 
 fn is_cmake_pseudo_target(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
-    lower.starts_with("cmakefiles")
-        || lower.starts_with("cmake_")
-        || CMAKE_PSEUDO_TARGETS.contains(&lower.as_str())
+    lower.starts_with("cmakefiles") || CMAKE_PSEUDO_TARGETS.contains(&lower.as_str())
 }
 
 fn is_intermediate_artifact_target(target: &str) -> bool {
@@ -1024,5 +1026,14 @@ names = ["Good.Case"]
                 false, false, false, false, false, false, false, false, false, false, false, false
             )
         );
+    }
+
+    #[test]
+    fn safe_build_target_accepts_user_cmake_prefix_targets_and_rejects_housekeeping_rules() {
+        assert!(is_safe_build_target("cmake_tests"));
+        assert!(is_safe_build_target("cmake_plugin_unit"));
+        assert!(!is_safe_build_target("cmake_check_build_system"));
+        assert!(!is_safe_build_target("cmake_force"));
+        assert!(!is_safe_build_target("CMakeFiles"));
     }
 }

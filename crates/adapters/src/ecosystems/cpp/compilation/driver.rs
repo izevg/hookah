@@ -11,6 +11,8 @@ use super::database::{CompileEntry, canonical_key, resolve_entry_file};
 
 const UNSAFE_PREFIXES: &[&str] = &[
     "@",
+    "-working-directory=",
+    "--working-directory=",
     "-fplugin=",
     "-fplugin-arg-",
     "-fpass-plugin=",
@@ -362,7 +364,9 @@ impl ArgFilter {
 fn is_explicitly_unsafe(arg: &str) -> bool {
     matches!(
         arg,
-        "-Xclang"
+        "-working-directory"
+            | "--working-directory"
+            | "-Xclang"
             | "-Xpreprocessor"
             | "-Xassembler"
             | "-Xlinker"
@@ -525,6 +529,10 @@ fn is_allowed_f_flag(arg: &str) -> bool {
             | "-fno-math-errno"
             | "-fstrict-overflow"
             | "-fno-strict-overflow"
+            | "-ffunction-sections"
+            | "-fno-function-sections"
+            | "-fdata-sections"
+            | "-fno-data-sections"
     ) || has_nonempty_prefix(arg, ALLOWED_F_PREFIXES)
 }
 
@@ -877,5 +885,24 @@ mod tests {
 
         assert!(resolved.is_absolute());
         assert_eq!(resolved, crate::ecosystems::output::normalize(&local_drv));
+    }
+
+    #[test]
+    fn working_directory_flags_in_all_forms_are_rejected_for_syntax_and_sole_input() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/a.cpp");
+        let cases = [
+            vec_s(&["clang++", "-working-directory", "other", "-c", "a.cpp"]),
+            vec_s(&["clang++", "-working-directory=other", "-c", "a.cpp"]),
+            vec_s(&["clang++", "--working-directory", "other", "-c", "a.cpp"]),
+            vec_s(&["clang++", "--working-directory=other", "-c", "a.cpp"]),
+        ];
+
+        for args in &cases {
+            assert!(has_unsafe_flags(args), "expected unsafe: {args:?}");
+            assert!(!validate_sole_input(&dir, args, &tu));
+            assert!(sanitize_syntax_args(&dir, args, &tu).is_none());
+            assert!(sanitize_dep_args(&dir, args, &tu).is_none());
+        }
     }
 }

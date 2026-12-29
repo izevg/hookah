@@ -275,7 +275,7 @@ impl<'a> CheckSession<'a> {
             &mut log,
         );
         let slop_config = self.ports.slop.config_for(project);
-        log.report_missing(&toolchain, |k| match k {
+        log.report_missing_in_phase(&toolchain, Phase::Stop, |k| match k {
             CheckKind::Format => false,
             CheckKind::Test => !test_targets.is_empty(),
             CheckKind::Mutation => mutants.applies,
@@ -2367,5 +2367,48 @@ mod tests {
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[0].status, CheckStatus::Fail);
         assert_eq!(detailed.checks[0].findings_count, 1);
+    }
+
+    #[test]
+    fn strict_stop_preserves_always_in_phase_invalid_test_config_note_when_selection_is_empty() {
+        use hookah_domain::toolchain::{MissingTool, ToolNote, Toolchain};
+
+        let mut invalid = world();
+        invalid.files = vec!["/r/src/a.rs".into()];
+        invalid.selection = TestSelection::None;
+        invalid.toolchain = Toolchain::new(vec![]).with_notes(vec![
+            ToolNote::skipped_tool(
+                CheckKind::Test,
+                "ctest",
+                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
+            )
+            .always_in_phase(),
+        ]);
+
+        let strict_default = CheckSession::new(invalid.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+        assert!(matches!(strict_default.outcome.verdict, Verdict::Fail(_)));
+        assert!(strict_default.checks.iter().any(|c| {
+            c.kind == CheckKind::Test
+                && c.tool == "ctest"
+                && c.status == CheckStatus::Skipped
+                && c.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("no valid [[cpp.test]] mappings"))
+        }));
+
+        // Unrelated edit on a valid project with a missing test tool stays silent when no tests are selected.
+        let mut unrelated = world();
+        unrelated.files = vec!["/r/src/a.rs".into()];
+        unrelated.selection = TestSelection::None;
+        unrelated.toolchain = Toolchain::new(vec![]).with_missing(vec![MissingTool::new(
+            "ctest",
+            CheckKind::Test,
+            "install ctest",
+        )]);
+        let clean = CheckSession::new(unrelated.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+        assert_eq!(clean.outcome.verdict, Verdict::Pass);
+        assert!(clean.checks.is_empty());
     }
 }

@@ -218,21 +218,21 @@ pub(crate) fn prepare_tests_with_host(
     let build_dir = cmake::validated_build_dir(&project.root, &cfg)?;
     let abs_build = project.root.join(&build_dir);
     let mappings = mapping::mappings_for_targets(&cfg, targets)?;
-    let build_targets = mapping::unique_build_targets(&mappings)?;
     let config = cfg.configuration.as_deref();
-    for target in &build_targets {
-        let expected_exe = mappings
-            .iter()
-            .find(|m| m.target == *target)
-            .and_then(|m| m.executable.as_deref());
-        cmake::verify_configured_build_target(
-            &project.root,
-            &abs_build,
-            target,
-            expected_exe,
-            config,
-        )?;
+    let mut verified_pairs = std::collections::BTreeSet::new();
+    for entry in &mappings {
+        let pair = (entry.target.as_str(), entry.executable.as_deref());
+        if verified_pairs.insert(pair) {
+            cmake::verify_configured_build_target(
+                &project.root,
+                &abs_build,
+                pair.0,
+                pair.1,
+                config,
+            )?;
+        }
     }
+    let build_targets = mapping::unique_build_targets(&mappings)?;
     let unique_names = cmake::deduplicate_targets(targets)?;
     let regex = cmake::anchored_exact_regex(&unique_names);
     let cmake_program = resolve_cmake_program(&tool.command.program, host);

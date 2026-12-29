@@ -15,7 +15,7 @@ use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::project::{Ecosystem, Project, locate_project};
 use hookah_domain::session::Phase;
 use hookah_domain::slop::{ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project};
-use hookah_domain::toolchain::CheckKind;
+use hookah_domain::toolchain::{CheckKind, SpecializedTool};
 
 use super::probe;
 use crate::error::PortError;
@@ -93,6 +93,9 @@ impl<'a> ComputeBaseline<'a> {
                     .detector
                     .specialize_with_coverage(&project, &scoped, &targets);
                 if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                    for item in &spec.commands {
+                        self.ports.detector.cleanup_tool(&project, &item.tool);
+                    }
                     uncovered_kinds.insert(kind);
                     continue;
                 }
@@ -171,68 +174,127 @@ impl<'a> ComputeBaseline<'a> {
         ran: &mut bool,
         uncovered_kinds: &mut BTreeSet<CheckKind>,
     ) {
-        let mut seen = BTreeSet::new();
+        let mut planned = Vec::new();
         for ecosystem in root_ecosystems(project) {
-            let eco_project = Project {
-                root: project.root.clone(),
+            self.plan_ecosystem_external_slop(
+                project,
                 ecosystem,
-                manifests: project.manifests.clone(),
-            };
-            match self.ports.detector.detect_external_slop(&eco_project) {
-                Ok(external) => {
-                    for missing in external.missing() {
-                        if missing.kind == CheckKind::Slop
-                            && has_supported_file(ecosystem, &missing.name, discovered_files)
-                        {
-                            uncovered_kinds.insert(CheckKind::Slop);
-                        }
-                    }
-                    for note in external.notes() {
-                        if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
-                            uncovered_kinds.insert(CheckKind::Slop);
-                        }
-                    }
-                    for tool in external.of_kind(CheckKind::Slop) {
-                        if !has_supported_file(ecosystem, &tool.name, discovered_files)
-                            || !seen.insert(tool.name.clone())
-                        {
-                            continue;
-                        }
-                        let targets = self.ports.detector.baseline_targets(&eco_project, tool);
-                        if targets.is_empty() && ecosystem == Ecosystem::Cpp {
-                            continue;
-                        }
-                        let scoped = tool.for_phase(Phase::Stop);
-                        let spec = self.ports.detector.specialize_with_coverage(
-                            &eco_project,
-                            &scoped,
-                            &targets,
-                        );
-                        if spec.commands.is_empty() {
-                            if !spec.skipped.is_empty() {
-                                uncovered_kinds.insert(CheckKind::Slop);
-                            }
-                            continue;
-                        }
-                        if !spec.skipped.is_empty() {
-                            uncovered_kinds.insert(CheckKind::Slop);
-                            continue;
-                        }
-                        *ran = true;
-                        for item in &spec.commands {
-                            log.run_tool_direct(
-                                &self.ports,
-                                &eco_project,
-                                &item.tool,
-                                &item.covered,
-                            );
-                        }
-                    }
+                discovered_files,
+                log,
+                uncovered_kinds,
+                &mut planned,
+            );
+        }
+        let whole_root_engines: BTreeSet<(String, PathBuf)> = planned
+            .iter()
+            .filter(|entry| entry.covers_root)
+            .map(|entry| (entry.tool_name.clone(), entry.cwd.clone()))
+            .collect();
+        let mut executed = BTreeSet::new();
+        for entry in planned {
+            if !entry.covers_root
+                && whole_root_engines.contains(&(entry.tool_name.clone(), entry.cwd.clone()))
+            {
+                self.ports
+                    .detector
+                    .cleanup_tool(&entry.project, &entry.item.tool);
+                continue;
+            }
+            let key = (entry.tool_name, entry.cwd, entry.expanded_args);
+            if !executed.insert(key) {
+                self.ports
+                    .detector
+                    .cleanup_tool(&entry.project, &entry.item.tool);
+                continue;
+            }
+            *ran = true;
+            log.run_tool_direct(
+                &self.ports,
+                &entry.project,
+                &entry.item.tool,
+                &entry.item.covered,
+            );
+        }
+    }
+
+    fn plan_ecosystem_external_slop(
+        &self,
+        project: &Project,
+        ecosystem: Ecosystem,
+        discovered_files: &[PathBuf],
+        log: &mut RunLog,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
+        planned: &mut Vec<PlannedExternal>,
+    ) {
+        let eco_project = Project {
+            root: project.root.clone(),
+            ecosystem,
+            manifests: project.manifests.clone(),
+        };
+        let external = match self.ports.detector.detect_external_slop(&eco_project) {
+            Ok(external) => external,
+            Err(err) => {
+                log.fail(format!("detecting external slop: {err}"));
+                return;
+            }
+        };
+        for missing in external.missing() {
+            if missing.kind == CheckKind::Slop
+                && has_supported_file(ecosystem, &missing.name, discovered_files)
+            {
+                uncovered_kinds.insert(CheckKind::Slop);
+            }
+        }
+        for note in external.notes() {
+            if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
+                uncovered_kinds.insert(CheckKind::Slop);
+            }
+        }
+        for tool in external.of_kind(CheckKind::Slop) {
+            if !has_supported_file(ecosystem, &tool.name, discovered_files) {
+                continue;
+            }
+            let targets = self.ports.detector.baseline_targets(&eco_project, tool);
+            if targets.is_empty() && ecosystem == Ecosystem::Cpp {
+                continue;
+            }
+            let scoped = tool.for_phase(Phase::Stop);
+            let spec =
+                self.ports
+                    .detector
+                    .specialize_with_coverage(&eco_project, &scoped, &targets);
+            if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                for item in &spec.commands {
+                    self.ports.detector.cleanup_tool(&eco_project, &item.tool);
                 }
-                Err(err) => log.fail(format!("detecting external slop: {err}")),
+                if !spec.skipped.is_empty() {
+                    uncovered_kinds.insert(CheckKind::Slop);
+                }
+                continue;
+            }
+            for item in spec.commands {
+                let covers_root = item.covered.iter().any(|t| t == ".");
+                let expanded_args = item.tool.command.expand_args(&item.covered);
+                planned.push(PlannedExternal {
+                    project: eco_project.clone(),
+                    tool_name: item.tool.name.clone(),
+                    cwd: item.tool.command.cwd.clone(),
+                    expanded_args,
+                    covers_root,
+                    item,
+                });
             }
         }
     }
+}
+
+struct PlannedExternal {
+    project: Project,
+    tool_name: String,
+    cwd: PathBuf,
+    expanded_args: Vec<String>,
+    covers_root: bool,
+    item: SpecializedTool,
 }
 
 fn has_supported_file(ecosystem: Ecosystem, tool_name: &str, files: &[PathBuf]) -> bool {
@@ -631,5 +693,107 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(w.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn baseline_colocated_cmake_and_node_preserves_node_polyscan_coverage() {
+        use crate::ports::{ProcessOutput, ToolchainDetector};
+        use hookah_domain::project::Manifest;
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct MixedDetector<'a> {
+            inner: &'a World,
+            cpp_targets: Vec<String>,
+        }
+        impl ToolchainDetector for MixedDetector<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.inner.detect(project)
+            }
+            fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.inner.detect_external_slop(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+                if project.ecosystem == Ecosystem::Cpp && tool.name == "polyscan" {
+                    self.cpp_targets.clone()
+                } else {
+                    vec![".".into()]
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.inner.parse(project, tool, out)
+            }
+        }
+
+        // Case 1: Cpp has only generated/obj/a.cpp (0 eligible targets) alongside app.js.
+        // Node polyscan baseline MUST still run.
+        let mut w1 = World::new("/r/CMakeLists.txt", vec![]);
+        w1.manifests
+            .push(Manifest::from_path(Path::new("/r/package.json")).unwrap());
+        w1.slop_config.mode = SlopMode::Warn;
+        w1.slop_project.files = vec![
+            FileSlop {
+                path: "app.js".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+            FileSlop {
+                path: "generated/obj/a.cpp".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+        ];
+        let poly = Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]));
+        w1.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
+        w1.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), poly.clone());
+        let det1 = MixedDetector {
+            inner: &w1,
+            cpp_targets: vec![],
+        };
+        let mut p1 = w1.ports();
+        p1.detector = &det1;
+        ComputeBaseline::new(p1).run(Path::new("/r"), "s1").unwrap();
+        assert_eq!(w1.calls(), ["polyscan ."]);
+
+        // Case 2: Cpp has real a.cpp alongside app.js.
+        // Node's whole-project "." invocation runs (not narrowed to only a.cpp).
+        let mut w2 = World::new("/r/CMakeLists.txt", vec![]);
+        w2.manifests
+            .push(Manifest::from_path(Path::new("/r/package.json")).unwrap());
+        w2.slop_config.mode = SlopMode::Warn;
+        w2.slop_project.files = vec![
+            FileSlop {
+                path: "app.js".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+            FileSlop {
+                path: "a.cpp".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+        ];
+        w2.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
+        w2.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), poly);
+        let det2 = MixedDetector {
+            inner: &w2,
+            cpp_targets: vec!["a.cpp".into()],
+        };
+        let mut p2 = w2.ports();
+        p2.detector = &det2;
+        ComputeBaseline::new(p2).run(Path::new("/r"), "s2").unwrap();
+        assert_eq!(w2.calls(), ["polyscan ."]);
     }
 }

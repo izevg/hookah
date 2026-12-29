@@ -271,11 +271,14 @@ fn detect_ctest(
     }
     if cfg.test.is_empty() {
         if skipped_test_mapping {
-            state.notes.push(ToolNote::skipped_tool(
-                CheckKind::Test,
-                CTEST,
-                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
-            ));
+            state.notes.push(
+                ToolNote::skipped_tool(
+                    CheckKind::Test,
+                    CTEST,
+                    "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
+                )
+                .always_in_phase(),
+            );
         }
         return;
     }

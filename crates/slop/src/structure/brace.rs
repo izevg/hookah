@@ -377,12 +377,24 @@ fn unbraced_line_continues(
     if language == Language::Java || after_control_header(tokens, pairs, end - 1, language) {
         return true;
     }
+    if is_restricted_break(tokens, end, language) {
+        return false;
+    }
     let prev = tokens[end - 1];
     let next = tokens[end];
-    if !prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)) {
-        return true;
-    }
-    !next.literal() && is_infix_continuation(next.text)
+    let prev_continues =
+        !prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text));
+    let next_continues =
+        !next.literal() && (is_infix_continuation(next.text) || matches!(next.text, "(" | "["));
+    prev_continues || next_continues
+}
+
+fn is_restricted_break(tokens: &[Token<'_>], end: usize, language: Language) -> bool {
+    let prev = tokens[end - 1];
+    let prev_is_member = end >= 2 && member_access(tokens[end - 2].text, language);
+    !prev.literal()
+        && !prev_is_member
+        && matches!(prev.text, "return" | "throw" | "break" | "continue")
 }
 
 fn after_control_header(
@@ -410,57 +422,13 @@ fn is_prefix_continuation(text: &str) -> bool {
     )
 }
 
+const INFIX_CONTINUATIONS: &str = concat!(
+    "&& || ?? &&= ||= ??= ? : , . ?. = += -= *= /= %= **= &= |= ^= <<= >>= >>>= ",
+    "== != === !== < <= > >= + - * / % ** & | ^ << >> >>> in instanceof as satisfies"
+);
+
 fn is_infix_continuation(text: &str) -> bool {
-    matches!(
-        text,
-        "&&" | "||"
-            | "??"
-            | "&&="
-            | "||="
-            | "??="
-            | "?"
-            | ":"
-            | ","
-            | "."
-            | "?."
-            | "="
-            | "+="
-            | "-="
-            | "*="
-            | "/="
-            | "%="
-            | "**="
-            | "&="
-            | "|="
-            | "^="
-            | "<<="
-            | ">>="
-            | ">>>="
-            | "=="
-            | "!="
-            | "==="
-            | "!=="
-            | "<"
-            | "<="
-            | ">"
-            | ">="
-            | "+"
-            | "-"
-            | "*"
-            | "/"
-            | "%"
-            | "**"
-            | "&"
-            | "|"
-            | "^"
-            | "<<"
-            | ">>"
-            | ">>>"
-            | "in"
-            | "instanceof"
-            | "as"
-            | "satisfies"
-    )
+    INFIX_CONTINUATIONS.split(' ').any(|op| op == text)
 }
 
 fn keyword(text: &str, language: Language) -> Cow<'_, str> {
@@ -1626,5 +1594,50 @@ mod tests {
         let lexed = lex(source, Language::Php);
         let result = extract(&lexed, Language::Php, &Delimiters::new(&lexed.tokens));
         assert_functions(&result, &[("walk", 2, 6, 5, 6, 2, 1)], &[(2, 6)]);
+    }
+
+    fn js_decision_load(body: &str) -> (u64, u64, u64) {
+        let source = format!("function f(ok, ready, flag, check, arr) {{ if (ok) {body} }}\n");
+        let lexed = lex(&source, Language::Node);
+        let result = extract(&lexed, Language::Node, &Delimiters::new(&lexed.tokens));
+        let profile = &result.decisions[0];
+        let depth0_logical = profile
+            .histogram
+            .get(&(0, crate::evidence::DecisionKind::Logical))
+            .copied()
+            .unwrap_or(0);
+        let depth1_logical = profile
+            .histogram
+            .get(&(1, crate::evidence::DecisionKind::Logical))
+            .copied()
+            .unwrap_or(0);
+        (profile.load.unwrap_or(0), depth0_logical, depth1_logical)
+    }
+
+    #[test]
+    fn unbraced_js_call_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return check(ready && flag);");
+        let wrapped = js_decision_load("return check\n(ready && flag);");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_subscript_continuation_preserves_depth_across_newline() {
+        let inline = js_decision_load("return arr[ready && flag];");
+        let wrapped = js_decision_load("return arr\n[ready && flag];");
+
+        assert_eq!(inline, (3, 0, 1));
+        assert_eq!(wrapped, inline);
+    }
+
+    #[test]
+    fn unbraced_js_restricted_return_terminates_before_next_line_unary_plus() {
+        let explicit = js_decision_load("return;\n +ready && check();");
+        let implicit = js_decision_load("return\n +ready && check();");
+
+        assert_eq!(explicit, (2, 1, 0));
+        assert_eq!(implicit, explicit);
     }
 }

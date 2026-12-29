@@ -157,14 +157,18 @@ Hook comparison precedence distinguishes global checks from per-file checks:
 5. Per-file evidence checks (`Partial` before `Ambiguous`), then per-entity excess comparison
    for eligible entities.
 
-Baseline records bind ownership to the canonical project root and exact session ID, keeping
-hashed fallback filenames separate from literal session IDs. At session start, Hookah captures
-a claim-bound pre-edit content manifest (file membership, lengths, and SHA-256 digests) and
-verifies analyzed bytes against it during baseline computation; an absent pre-edit claim or
-unverifiable epoch produces an incomplete snapshot (`Partial`) instead of comparing against
-post-edit code. Failed or incomparable comparisons are visible and leave the affected evidence
-out of the structural verdict. An expired in-progress claim appears as `Failed` in the Rust
-store.
+Baseline records bind ownership to the canonical project root and exact session ID, using
+case-independent `sha-<sha256>` filenames derived from the raw UTF-8 session ID bytes,
+per-session lock files, and non-empty generation provenance on numeric `Ready` snapshots. At
+session start, Hookah captures a claim-bound pre-edit content manifest (file membership,
+lengths, and SHA-256 digests, verified across the capture window) and verifies analyzed bytes
+against it during baseline computation. Without a pre-edit epoch (for example, a lazy first-edit
+claim or unclaimed run), the baseline stores a counts-only `Ready` record with no slop snapshot
+and structural gating reports `Absent` (exit 0). With a present pre-edit epoch whose capture or
+content verification fails, the baseline stores an incomplete snapshot and structural gating
+reports `Partial` (exit 0) instead of comparing against post-edit code. Failed or incomparable
+comparisons are visible and leave the affected evidence out of the structural verdict. An
+expired or publication-contended in-progress claim appears as `Failed` in the Rust store.
 
 In hooks, verified structural regressions are advisory in `warn` mode and can block in
 `block` mode or under strict policy. Finding waivers can suppress them. Native duplication

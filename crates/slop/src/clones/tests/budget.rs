@@ -191,8 +191,7 @@ fn posting_index_reserves_memory_before_allocating_its_first_entry() {
     let encoded = [Encoded::new(&a, &mut setup.bucket()).unwrap()];
     let mut constrained = Resources::new(&Default::default());
     let mut sufficient = Resources::new(&Default::default());
-    let window_bytes = size_of::<CloneOccurrence>() + 2 * size_of::<usize>();
-    let allowance = size_of::<u64>() + 2 * size_of::<(u64, Vec<()>)>() + 48 + window_bytes;
+    let allowance = detect::posting_first_entry_bytes().unwrap();
     constrained.bytes = allowance - 1;
     sufficient.bytes = allowance;
 

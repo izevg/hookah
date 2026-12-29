@@ -41,8 +41,13 @@ function roleClean(role: RoleEvidenceSummary): boolean {
     && role.reviewSites === 0 && role.findingsCount === 0
 }
 
+function allFamiliesDisabled(report: SlopDisplay): boolean {
+  return !report.legacy && 'families' in report && Array.isArray(report.families)
+    && report.families.length > 0 && report.families.every((family) => family.status === 'disabled')
+}
+
 export function isCleanEvidence(report: SlopDisplay): boolean {
-  if (report.legacy || isPartial(report)) return false
+  if (report.legacy || isPartial(report) || allFamiliesDisabled(report)) return false
   const { summary } = report
   return summary.measuredProductionFiles > 0 && roleClean(summary.production) && summary.totalFindings === 0
 }
@@ -71,13 +76,13 @@ function formatRoleDetail(role: RoleEvidenceSummary, fallbackFindings: number): 
   return count > 0 ? `${count} ${count === 1 ? 'finding' : 'findings'}` : null
 }
 
-function formatUnmeasuredProduction(summary: EvidenceSummary, suffix: string): string {
+function formatUnmeasuredProduction(summary: EvidenceSummary, suffix: string, disabled: boolean): string {
   if (summary.measuredTestFiles > 0) {
     const detail = formatRoleDetail(summary.test, summary.totalFindings)
     return detail !== null ? `test: ${detail}${suffix}` : summary.partial ? 'test (partial)' : 'tests clean'
   }
   const detail = formatRoleDetail(summary.production, summary.totalFindings)
-  return detail !== null ? `${detail}${suffix}` : summary.partial ? 'partial' : 'unmeasured'
+  return detail !== null ? `${detail}${suffix}` : summary.partial ? 'partial' : disabled ? 'disabled' : 'unmeasured'
 }
 
 export function formatEvidence(report: SlopDisplay): string {
@@ -86,7 +91,9 @@ export function formatEvidence(report: SlopDisplay): string {
   if (report.legacy) return `${report.index}/100 (v1)${suffix}`
   const { summary } = report
   const view = { ...summary, partial }
-  if (view.measuredProductionFiles === 0) return formatUnmeasuredProduction(view, suffix)
+  if (view.measuredProductionFiles === 0) {
+    return formatUnmeasuredProduction(view, suffix, allFamiliesDisabled(report))
+  }
   const prod = formatRoleDetail(view.production, 0)
   if (prod !== null) return prod + suffix
   if (view.totalFindings > 0) {

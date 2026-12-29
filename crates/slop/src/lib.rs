@@ -1,5 +1,7 @@
 //! Native source analysis for the sloppiness port.
 
+#![forbid(unsafe_code)]
+
 mod analyze;
 mod clones;
 mod comments;
@@ -19,7 +21,9 @@ use hookah_domain::slop::{
     AnalysisState, FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode,
 };
 
-pub use analyze::manifest::capture_pre_edit_manifest;
+pub use analyze::manifest::{capture_pre_edit_manifest, capture_pre_edit_manifest_at};
+#[doc(hidden)]
+pub use clones::probe as budget_probe;
 use evidence::{Language, SlopEvidence};
 
 /// Source analyzer that reads files directly and runs no external tools.
@@ -267,8 +271,25 @@ pub(crate) struct Discovery {
 }
 
 pub(crate) fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
+    Ok(discover_with_limit(root, config, None)?.unwrap_or_default())
+}
+
+pub(crate) fn discover_bounded(
+    root: &Path,
+    config: &SlopConfig,
+    max_non_ui_files: usize,
+) -> Result<Option<Discovery>, PortError> {
+    discover_with_limit(root, config, Some(max_non_ui_files))
+}
+
+fn discover_with_limit(
+    root: &Path,
+    config: &SlopConfig,
+    max_non_ui_files: Option<usize>,
+) -> Result<Option<Discovery>, PortError> {
     let mut dirs = vec![PathBuf::new()];
     let mut discovery = Discovery::default();
+    let mut non_ui_count = 0usize;
     while let Some(dir) = dirs.pop() {
         let absolute = root.join(&dir);
         for entry in fs::read_dir(&absolute).map_err(|error| io_error(&absolute, &error))? {
@@ -283,18 +304,27 @@ pub(crate) fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, Po
             let path = dir.join(name);
             if kind.is_dir() {
                 dirs.push(path);
-            } else if kind.is_file()
-                && let Some(language) = source_language(&path, config)
-            {
-                discovery.files.push(SourceFile {
-                    is_test: is_test(&path, language),
-                    language,
-                    path,
-                });
+                continue;
             }
+            let Some(language) = kind
+                .is_file()
+                .then(|| source_language(&path, config))
+                .flatten()
+            else {
+                continue;
+            };
+            non_ui_count += usize::from(language != Language::Ui);
+            if max_non_ui_files.is_some_and(|limit| non_ui_count > limit) {
+                return Ok(None);
+            }
+            discovery.files.push(SourceFile {
+                is_test: is_test(&path, language),
+                language,
+                path,
+            });
         }
     }
-    Ok(discovery)
+    Ok(Some(discovery))
 }
 
 fn walkable(name: &str) -> bool {

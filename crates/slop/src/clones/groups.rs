@@ -79,22 +79,32 @@ impl CoverageBuilder {
     ) -> Result<(usize, usize), CloneTruncation> {
         let mut work = 0usize;
         let mut bytes = size_of::<ClonePair>();
-        let mut pending: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+        let mut pending = [((0usize, 0usize), 0usize, 0usize); 4];
+        let mut pending_len = 0usize;
         for spec in specs {
-            let line_search = 2 * search_cost(inputs[spec.peer].source.code_lines.len());
+            let line_search = 2usize
+                .checked_mul(search_cost(inputs[spec.peer].source.code_lines.len()))
+                .ok_or(CloneTruncation::Arithmetic)?;
             work = work
                 .checked_add(2)
                 .and_then(|w| w.checked_add(line_search.checked_mul(2)?))
                 .ok_or(CloneTruncation::Arithmetic)?;
             for kind in [class, 2] {
-                let slot = &self.intervals[spec.peer][kind];
-                let entry = pending
-                    .entry((spec.peer, kind))
-                    .or_insert((slot.tokens.len(), slot.tokens.capacity()));
-                let (next_len, next_cap, elem_charge) = simulate_push(entry.0, entry.1);
+                let key = (spec.peer, kind);
+                let index = match pending[..pending_len].iter().position(|e| e.0 == key) {
+                    Some(pos) => pos,
+                    None => {
+                        let slot = &self.intervals[spec.peer][kind];
+                        pending[pending_len] = (key, slot.tokens.len(), slot.tokens.capacity());
+                        pending_len += 1;
+                        pending_len - 1
+                    }
+                };
+                let (len, cap) = (pending[index].1, pending[index].2);
+                let (next_len, next_cap, elem_charge) = simulate_push(len, cap)?;
                 work = work
                     .checked_add(
-                        sort_delta(entry.0, next_len)?
+                        sort_delta(len, next_len)?
                             .checked_mul(2)
                             .ok_or(CloneTruncation::Arithmetic)?,
                     )
@@ -106,7 +116,7 @@ impl CoverageBuilder {
                             .ok_or(CloneTruncation::Arithmetic)?,
                     )
                     .ok_or(CloneTruncation::Arithmetic)?;
-                *entry = (next_len, next_cap);
+                pending[index] = (key, next_len, next_cap);
             }
         }
         Ok((work, bytes))
@@ -163,13 +173,15 @@ fn member_interval(
     })
 }
 
-fn simulate_push(len: usize, cap: usize) -> (usize, usize, usize) {
+fn simulate_push(len: usize, cap: usize) -> Result<(usize, usize, usize), CloneTruncation> {
+    let next_len = len.checked_add(1).ok_or(CloneTruncation::Arithmetic)?;
     if len == cap {
         let growth = cap.max(1);
-        let charge = if cap == 0 { 1 } else { cap + growth };
-        (len + 1, cap + growth, charge)
+        let next_cap = cap.checked_add(growth).ok_or(CloneTruncation::Arithmetic)?;
+        let charge = if cap == 0 { 1 } else { next_cap };
+        Ok((next_len, next_cap, charge))
     } else {
-        (len + 1, cap, 0)
+        Ok((next_len, cap, 0))
     }
 }
 
@@ -216,6 +228,12 @@ pub(super) fn finalize(
         search_truncation,
         display_truncation,
     })
+}
+
+pub(super) fn exact_single_pair_coverage_bytes(peers: usize) -> usize {
+    peers * (size_of::<[Intervals; 3]>() + size_of::<PeerCloneCoverage>())
+        + 8 * size_of::<(u64, u64)>()
+        + size_of::<ClonePair>()
 }
 
 #[cfg(test)]

@@ -1,22 +1,27 @@
 //! `BaselineStore` on disk.
 //!
-//! One JSON file per (project, session): `<project cache dir>/baselines/<stem>.json`, where
-//! the project cache dir is [`project_cache_dir`] and `<stem>` separates safe literal ids
-//! (`id-<session>`) from hashed ids (`sha-<sha256>`).
+//! One JSON file per (project, session): `<project cache dir>/baselines/sha-<sha256>.json`, where
+//! the project cache dir is [`project_cache_dir`] and `sha-<sha256>` is derived from the exact
+//! raw UTF-8 bytes of the session ID so case-distinct IDs never collide on case-insensitive
+//! filesystems.
 //!
-//! - A per-session lock (`<stem>.lock`) fences claims and publications so distinct sessions never
-//!   block each other and an expired worker cannot replace a new claim.
+//! - A per-session lock (`sha-<sha256>.lock`) fences claims and publications so distinct sessions
+//!   never block each other and an expired worker cannot replace a new claim. Held lock files are
+//!   never unlinked during pruning.
 //! - Every record carries ownership provenance (`root`, `session`, and `generation`), verified on
-//!   read so records can never bleed across sessions or roots.
-//! - Pre-edit claims capture a content-digest manifest of eligible files so delayed workers verify
-//!   the exact bytes analyzed rather than trusting filesystem timestamps.
+//!   read so records can never bleed across sessions or roots and numeric slop snapshots require
+//!   non-empty publication generation provenance.
+//! - Pre-edit claims capture a capture-window-verified content-digest manifest of eligible files
+//!   so delayed workers verify the exact bytes analyzed rather than trusting filesystem timestamps.
 //! - Results are written to a temporary file and renamed over the record, so a reader never sees
-//!   half a file.
+//!   half a file. Publication contention writes a generation-bound failure marker so a session
+//!   never stays silently `in_progress` after a worker exits.
 //! - A file that cannot be read or parsed counts as absent (and may be claimed again).
 //! - An `in_progress` record older than [`STALE_AFTER`] belongs to a job that died; it reads as
 //!   failed.
-//! - Records older than [`MAX_AGE`] are deleted whenever a baseline is claimed.
+//! - Unheld records older than [`MAX_AGE`] are deleted whenever a baseline is claimed.
 
+mod io;
 mod record;
 mod snapshot;
 
@@ -24,8 +29,6 @@ mod snapshot;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
 
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,9 +38,10 @@ use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
 
 use super::cache_dir::project_cache_dir;
+use io::{clear_failure_marker, lock, prune_in, write_failure_marker, write_record};
 use record::{
     CURRENT_VERSION, ReadRecord, Record, RecordOwner, StoredClaim, canonical_root, encode_manifest,
-    file_name, lock_name, read_record,
+    failed_name, file_name, lock_name, read_failure_marker, read_record,
 };
 use snapshot::StoredSlopSnapshot;
 
@@ -76,6 +80,16 @@ impl FileBaselineStore {
     pub fn with_lock_attempts(mut self, attempts: usize) -> Self {
         self.lock_attempts = Some(attempts.max(1));
         self
+    }
+
+    /// Case-independent record filename (`sha-<hex>.json`) for `session`.
+    pub fn record_file_name(session: &str) -> String {
+        file_name(session)
+    }
+
+    /// Case-independent lock filename (`sha-<hex>.lock`) for `session`.
+    pub fn lock_file_name(session: &str) -> String {
+        lock_name(session)
     }
 
     fn dir(&self, root: &Path) -> Result<PathBuf, PortError> {
@@ -130,88 +144,110 @@ impl BaselineStore for FileBaselineStore {
     ) -> Result<(), PortError> {
         let dir = self.dir(root)?;
         let owner_root = canonical_root(root);
-        let _lock = lock(&dir, session, self.publish_attempts())?
-            .ok_or_else(|| PortError::new("baseline publication is busy"))?;
-        let current = active_claim(&dir, &owner_root, session);
-        let path = dir.join(file_name(session));
-        let owns_slot = match claim {
-            Some(claim) => current.as_ref() == Some(claim),
-            None => match read_record(&path) {
-                None => true,
-                Some(ReadRecord::Current(record, _)) => !record.owns(&owner_root, session),
-                Some(ReadRecord::Schema) => false,
-            },
+        let Some(_lock) = lock(&dir, session, self.publish_attempts())? else {
+            record_publish_busy(&dir, session, &owner_root, claim);
+            return Err(PortError::new("baseline publication is busy"));
         };
-        if !owns_slot {
+        if !claim_owns_slot(&dir, &owner_root, session, claim) {
             return Err(PortError::new("baseline claim is no longer current"));
+        }
+        if claim.is_none() && result.as_ref().is_ok_and(|b| b.slop().is_some()) {
+            return Err(PortError::new(
+                "numeric slop snapshot requires a claimed generation",
+            ));
         }
         let owner = RecordOwner {
             root: owner_root,
             session: session.to_string(),
             generation: claim.map(|claim| claim.generation.clone()),
         };
-        match result {
-            Ok(baseline) => write_ready(&dir, session, owner, baseline),
-            Err(reason) => write_failed(&dir, session, owner, reason),
-        }
+        write_outcome(&dir, session, owner, result)
     }
 
     fn save(&self, root: &Path, session: &str, baseline: &Baseline) -> Result<(), PortError> {
-        let owner = RecordOwner {
-            root: canonical_root(root),
-            session: session.to_string(),
-            generation: None,
-        };
-        write_ready(&self.dir(root)?, session, owner, baseline)
+        self.write_unclaimed(root, session, &Ok(baseline.clone()))
     }
 
     fn fail(&self, root: &Path, session: &str, reason: &str) -> Result<(), PortError> {
+        self.write_unclaimed(root, session, &Err(reason.to_string()))
+    }
+}
+
+impl FileBaselineStore {
+    fn write_unclaimed(
+        &self,
+        root: &Path,
+        session: &str,
+        result: &Result<Baseline, String>,
+    ) -> Result<(), PortError> {
+        let dir = self.dir(root)?;
         let owner = RecordOwner {
             root: canonical_root(root),
             session: session.to_string(),
             generation: None,
         };
-        write_failed(&self.dir(root)?, session, owner, reason)
+        write_outcome(&dir, session, owner, result)
     }
 }
 
-fn write_ready(
+fn record_publish_busy(
     dir: &Path,
     session: &str,
-    owner: RecordOwner,
-    baseline: &Baseline,
-) -> Result<(), PortError> {
-    let counts = baseline
-        .counts()
-        .map(|(f, c)| (f.as_str().to_string(), c))
-        .collect();
-    write_in(
-        dir,
-        session,
-        &Record::Ready {
-            v: CURRENT_VERSION,
-            owner: Some(owner),
-            counts,
-            slop: baseline.slop().map(StoredSlopSnapshot::from),
-        },
-    )
+    owner_root: &Path,
+    claim: Option<&BaselineClaim>,
+) {
+    if let Some(claim) = claim {
+        let _ = write_failure_marker(
+            dir,
+            session,
+            owner_root,
+            &claim.generation,
+            "baseline publication is busy",
+        );
+    }
 }
 
-fn write_failed(
+fn claim_owns_slot(
+    dir: &Path,
+    owner_root: &Path,
+    session: &str,
+    claim: Option<&BaselineClaim>,
+) -> bool {
+    match claim {
+        Some(claim) => active_claim(dir, owner_root, session).as_ref() == Some(claim),
+        None => match read_record(&dir.join(file_name(session))) {
+            None => true,
+            Some(ReadRecord::Current(record, _)) => !record.owns(owner_root, session),
+            Some(ReadRecord::Schema) => false,
+        },
+    }
+}
+
+fn write_outcome(
     dir: &Path,
     session: &str,
     owner: RecordOwner,
-    reason: &str,
+    result: &Result<Baseline, String>,
 ) -> Result<(), PortError> {
-    write_in(
-        dir,
-        session,
-        &Record::Failed {
+    let record = match result {
+        Ok(baseline) => Record::Ready {
             v: CURRENT_VERSION,
             owner: Some(owner),
-            reason: reason.to_string(),
+            counts: baseline
+                .counts()
+                .map(|(f, c)| (f.as_str().to_string(), c))
+                .collect(),
+            slop: baseline.slop().map(StoredSlopSnapshot::from),
         },
-    )
+        Err(reason) => Record::Failed {
+            v: CURRENT_VERSION,
+            owner: Some(owner),
+            reason: reason.clone(),
+        },
+    };
+    write_record(dir, session, &record)?;
+    clear_failure_marker(dir, session);
+    Ok(())
 }
 
 fn state_in(dir: &Path, root: &Path, session: &str, now: SystemTime) -> BaselineState {
@@ -224,12 +260,40 @@ fn state_in(dir: &Path, root: &Path, session: &str, now: SystemTime) -> Baseline
     if !record.owns(&owner_root, session) {
         return BaselineState::Absent;
     }
-    decode_record(*record, modified, now)
+    if let Record::Ready {
+        owner,
+        slop: Some(_),
+        ..
+    } = record.as_ref()
+        && !owner
+            .as_ref()
+            .is_some_and(RecordOwner::has_valid_generation)
+    {
+        return BaselineState::Schema;
+    }
+    decode_record(dir, &owner_root, session, *record, modified, now)
 }
 
-fn decode_record(record: Record, modified: SystemTime, now: SystemTime) -> BaselineState {
+fn decode_record(
+    dir: &Path,
+    owner_root: &Path,
+    session: &str,
+    record: Record,
+    modified: SystemTime,
+    now: SystemTime,
+) -> BaselineState {
     match record {
-        Record::InProgress { .. } => {
+        Record::InProgress { claim, .. } => {
+            if let Some(claim) = claim
+                && let Some(reason) = read_failure_marker(
+                    &dir.join(failed_name(session)),
+                    owner_root,
+                    session,
+                    &claim.generation,
+                )
+            {
+                return BaselineState::Failed(reason);
+            }
             if now.duration_since(modified).unwrap_or_default() > STALE_AFTER {
                 BaselineState::Failed("the baseline job did not finish".into())
             } else {
@@ -251,43 +315,6 @@ fn decode_record(record: Record, modified: SystemTime, now: SystemTime) -> Basel
     }
 }
 
-fn create_dir(dir: &Path) -> Result<(), PortError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(dir)
-        .map_err(|e| PortError::new(format!("cannot create {}: {e}", dir.display())))
-}
-
-fn lock(dir: &Path, session: &str, attempts: usize) -> Result<Option<File>, PortError> {
-    create_dir(dir)?;
-    let path = dir.join(lock_name(session));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| PortError::new(format!("cannot open {}: {e}", path.display())))?;
-    for attempt in 0..attempts {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::WouldBlock) if attempt + 1 < attempts => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(TryLockError::Error(e)) => {
-                return Err(PortError::new(format!(
-                    "cannot lock {}: {e}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn active_claim(dir: &Path, owner_root: &Path, session: &str) -> Option<BaselineClaim> {
     let ReadRecord::Current(record, modified) = read_record(&dir.join(file_name(session)))? else {
         return None;
@@ -307,8 +334,9 @@ fn active_claim(dir: &Path, owner_root: &Path, session: &str) -> Option<Baseline
     }
 }
 
-/// Serializes claim replacement and publication. An expired claim keeps its original pre-edit
-/// epoch and manifest. Lock contention returns an error rather than pretending a record exists.
+/// Serializes claim replacement and publication. An expired or publication-failed claim keeps its
+/// original pre-edit epoch and manifest. Lock contention returns an error rather than pretending a
+/// record exists.
 fn begin_in(
     dir: &Path,
     root: &Path,
@@ -316,31 +344,18 @@ fn begin_in(
     pre_edit: bool,
     attempts: usize,
 ) -> Result<bool, PortError> {
-    let now = SystemTime::now();
     let owner_root = canonical_root(root);
     let Some(_lock) = lock(dir, session, attempts)? else {
         return Err(PortError::new("baseline lock is busy"));
     };
-    prune_in(dir, now, MAX_AGE);
-    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let timestamp = u64::try_from(elapsed.as_nanos()).ok();
-    let (pre_edit_ns, pre_edit_manifest) = match read_record(&dir.join(file_name(session))) {
-        Some(ReadRecord::Current(record, modified)) => {
-            if !record.owns(&owner_root, session) {
-                capture_pre_edit(&owner_root, timestamp, pre_edit)
-            } else if let Record::InProgress {
-                claim: Some(claim), ..
-            } = *record
-                && now.duration_since(modified).unwrap_or_default() > STALE_AFTER
-            {
-                (claim.pre_edit_ns, claim.pre_edit_manifest)
-            } else {
-                return Ok(false);
-            }
-        }
-        Some(ReadRecord::Schema) => return Ok(false),
-        None => capture_pre_edit(&owner_root, timestamp, pre_edit),
+    let now = SystemTime::now();
+    prune_in(dir, now, MAX_AGE, Some(session));
+    let Some((pre_edit_ns, pre_edit_manifest)) =
+        next_pre_edit_payload(dir, &owner_root, session, now, pre_edit)
+    else {
+        return Ok(false);
     };
+    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let generation = format!("{}-{}", std::process::id(), elapsed.as_nanos());
     let claim = StoredClaim {
         root: owner_root,
@@ -349,7 +364,8 @@ fn begin_in(
         pre_edit_ns,
         pre_edit_manifest,
     };
-    write_in(
+    clear_failure_marker(dir, session);
+    write_record(
         dir,
         session,
         &Record::InProgress {
@@ -360,71 +376,53 @@ fn begin_in(
     Ok(true)
 }
 
-fn capture_pre_edit(
-    root: &Path,
-    timestamp: Option<u64>,
-    pre_edit: bool,
-) -> (
+type PreEditPayload = (
     Option<u64>,
     Option<std::collections::BTreeMap<String, record::StoredFileDigest>>,
-) {
+);
+
+fn next_pre_edit_payload(
+    dir: &Path,
+    owner_root: &Path,
+    session: &str,
+    now: SystemTime,
+    pre_edit: bool,
+) -> Option<PreEditPayload> {
+    match read_record(&dir.join(file_name(session))) {
+        Some(ReadRecord::Current(record, modified)) => {
+            if !record.owns(owner_root, session) {
+                return Some(capture_pre_edit(owner_root, now, pre_edit));
+            }
+            let Record::InProgress {
+                claim: Some(claim), ..
+            } = *record
+            else {
+                return None;
+            };
+            let expired = now.duration_since(modified).unwrap_or_default() > STALE_AFTER;
+            let failed = read_failure_marker(
+                &dir.join(failed_name(session)),
+                owner_root,
+                session,
+                &claim.generation,
+            )
+            .is_some();
+            (expired || failed).then_some((claim.pre_edit_ns, claim.pre_edit_manifest))
+        }
+        Some(ReadRecord::Schema) => None,
+        None => Some(capture_pre_edit(owner_root, now, pre_edit)),
+    }
+}
+
+fn capture_pre_edit(root: &Path, claim_time: SystemTime, pre_edit: bool) -> PreEditPayload {
     if !pre_edit {
         return (None, None);
     }
-    let manifest = hookah_slop::capture_pre_edit_manifest(root).map(|m| encode_manifest(&m));
+    let timestamp = claim_time
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
+    let manifest =
+        hookah_slop::capture_pre_edit_manifest_at(root, claim_time).map(|m| encode_manifest(&m));
     (timestamp, manifest)
-}
-
-fn encode(record: &Record) -> Result<String, PortError> {
-    serde_json::to_string(record).map_err(|e| PortError::new(format!("cannot encode: {e}")))
-}
-
-/// Writes the record to a fresh temporary file next to its final place; returns its path.
-fn write_tmp(dir: &Path, session: &str, record: &Record) -> Result<PathBuf, PortError> {
-    create_dir(dir)?;
-    let tmp = dir.join(format!("{}.{}.tmp", file_name(session), std::process::id()));
-    let text = encode(record)?;
-    File::create(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            PortError::new(format!("cannot write {}: {e}", tmp.display()))
-        })?;
-    Ok(tmp)
-}
-
-/// Writes the record atomically: temporary file in the same directory, then rename.
-fn write_in(dir: &Path, session: &str, record: &Record) -> Result<(), PortError> {
-    let tmp = write_tmp(dir, session, record)?;
-    let target = dir.join(file_name(session));
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        PortError::new(format!("cannot write {}: {e}", target.display()))
-    })
-}
-
-/// Deletes the files in `dir` last modified more than `max_age` before `now`.
-fn prune_in(dir: &Path, now: SystemTime, max_age: Duration) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let is_prunable = entry
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "json" || ext == "lock");
-        if !is_prunable {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .ok()
-            .filter(|m| m.is_file())
-            .and_then(|m| m.modified().ok())
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > max_age);
-        if old {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
 }

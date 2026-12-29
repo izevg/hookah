@@ -105,12 +105,19 @@ impl BaselineSpawner for BackgroundSpawner {
         if let Some(generation) = generation {
             command.arg("--generation").arg(generation);
         }
-        let mut child = start(&mut command)
+        if self.wait {
+            command.stderr(Stdio::piped());
+        }
+        let child = start(&mut command)
             .map_err(|e| PortError::new(format!("cannot run {}: {e}", self.exe.display())))?;
         if self.wait {
-            child
-                .wait()
+            let output = child
+                .wait_with_output()
                 .map_err(|e| PortError::new(format!("cannot wait for the baseline job: {e}")))?;
+            if !output.stderr.is_empty() {
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(&output.stderr);
+            }
         }
         Ok(())
     }

@@ -120,36 +120,83 @@ mod tests {
         assert!(mutation_applies([FileRole::Source, FileRole::Test]));
     }
 
-    #[test]
-    fn classifies_node_test_directories_and_middle_segments() {
-        for path in [
-            "test/helper.js",
-            "src/a/test/b.mjs",
-            "tests/unit/foo.js",
-            "src/__tests__/foo.ts",
-            "src/foo.test.ts",
-            "src/foo.spec.tsx",
-            "src/foo.test.util.js",
-            "src/foo.component.test.js",
-        ] {
-            assert_eq!(
-                classify_path(Path::new(path), Ecosystem::Node),
-                FileRole::Test,
-                "{path}"
-            );
-        }
-        for path in [
-            "src/foo.ts",
-            "src/test.ts",
-            "src/spec.ts",
-            "src/testing/foo.ts",
-            "src/Button.stories.tsx",
-        ] {
-            assert_eq!(
-                classify_path(Path::new(path), Ecosystem::Node),
-                FileRole::Source,
-                "{path}"
-            );
-        }
+    macro_rules! node_role_cases {
+        ($(($name:ident, $path:expr, $expected:expr)),* $(,)?) => {$(
+            #[test]
+            fn $name() {
+                assert_eq!(
+                    classify_path(Path::new($path), Ecosystem::Node),
+                    $expected
+                );
+            }
+        )*};
     }
+
+    node_role_cases!(
+        (
+            classifies_node_root_test_dir,
+            "test/helper.js",
+            FileRole::Test
+        ),
+        (
+            classifies_node_nested_test_dir,
+            "src/a/test/b.mjs",
+            FileRole::Test
+        ),
+        (
+            classifies_node_tests_dir,
+            "tests/unit/foo.js",
+            FileRole::Test
+        ),
+        (
+            classifies_node_dunder_tests_dir,
+            "src/__tests__/foo.ts",
+            FileRole::Test
+        ),
+        (
+            classifies_node_dot_test_ts,
+            "src/foo.test.ts",
+            FileRole::Test
+        ),
+        (
+            classifies_node_dot_spec_tsx,
+            "src/foo.spec.tsx",
+            FileRole::Test
+        ),
+        (
+            classifies_node_middle_test_segment,
+            "src/foo.test.util.js",
+            FileRole::Test
+        ),
+        (
+            classifies_node_component_test_segment,
+            "src/foo.component.test.js",
+            FileRole::Test
+        ),
+        (
+            classifies_node_regular_source,
+            "src/foo.ts",
+            FileRole::Source
+        ),
+        (
+            classifies_node_named_test_file_as_source,
+            "src/test.ts",
+            FileRole::Source
+        ),
+        (
+            classifies_node_named_spec_file_as_source,
+            "src/spec.ts",
+            FileRole::Source
+        ),
+        (
+            classifies_node_testing_dir_as_source,
+            "src/testing/foo.ts",
+            FileRole::Source
+        ),
+        (
+            classifies_node_story_file_as_source,
+            "src/Button.stories.tsx",
+            FileRole::Source
+        ),
+    );
 }

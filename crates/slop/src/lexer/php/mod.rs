@@ -353,12 +353,26 @@ function address(string $email = "a\"b@example.org") {
     }
 
     #[test]
-    fn php_keyword_table_is_sorted_and_keeps_compound_keywords_fixed() {
+    fn php_keyword_table_is_strictly_sorted() {
         assert!(KEYWORDS.windows(2).all(|pair| pair[0] < pair[1]));
-        for word in ["include_once", "require_once", "isset", "unset", "endfor"] {
-            assert_ne!(word_class(word), TokenClass::IDENT, "{word}");
-        }
-        assert_eq!(word_class("$include_once"), TokenClass::IDENT);
-        assert_eq!(word_class("helper_once"), TokenClass::IDENT);
     }
+
+    macro_rules! php_word_class_cases {
+        ($(($name:ident, $word:expr, $is_ident:expr)),* $(,)?) => {$(
+            #[test]
+            fn $name() {
+                assert_eq!(word_class($word) == TokenClass::IDENT, $is_ident);
+            }
+        )*};
+    }
+
+    php_word_class_cases!(
+        (php_include_once_is_fixed_keyword, "include_once", false),
+        (php_require_once_is_fixed_keyword, "require_once", false),
+        (php_isset_is_fixed_keyword, "isset", false),
+        (php_unset_is_fixed_keyword, "unset", false),
+        (php_endfor_is_fixed_keyword, "endfor", false),
+        (php_variable_include_once_is_ident, "$include_once", true),
+        (php_helper_once_is_ident, "helper_once", true),
+    );
 }

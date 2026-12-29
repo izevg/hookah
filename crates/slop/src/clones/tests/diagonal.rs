@@ -165,7 +165,7 @@ fn diagonal_storage_is_charged_before_a_cached_extension_is_admitted() {
     ];
     let mut resources = Resources::new(&Default::default());
     let mut limited = Resources::new(&Default::default());
-    let allowance = 2 * (size_of::<Diagonal>() + size_of::<usize>()) + 48;
+    let allowance = super::super::Budget::tree_first_node_bytes::<Diagonal, usize>().unwrap();
     resources.bytes = allowance;
     limited.bytes = allowance - 1;
 

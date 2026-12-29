@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 use super::snapshot::StoredSlopSnapshot;
 
 pub(super) const CURRENT_VERSION: u32 = 2;
-pub(super) const MAX_ID_LEN: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -65,6 +64,19 @@ impl RecordOwner {
     pub(super) fn owns(&self, root: &Path, session: &str) -> bool {
         self.root == root && self.session == session
     }
+
+    pub(super) fn has_valid_generation(&self) -> bool {
+        self.generation
+            .as_deref()
+            .is_some_and(|generation| !generation.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct FailureMarker {
+    pub(super) v: u32,
+    pub(super) owner: RecordOwner,
+    pub(super) reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +97,7 @@ pub(super) struct StoredClaim {
 
 impl StoredClaim {
     pub(super) fn owns(&self, root: &Path, session: &str) -> bool {
-        self.root == root && self.session == session
+        self.root == root && self.session == session && !self.generation.trim().is_empty()
     }
 
     pub(super) fn read(&self) -> BaselineClaim {
@@ -155,22 +167,11 @@ fn from_hex(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Namespace-separated file stem for a session id.
-///
-/// Safe literal ids use `id-<session>` and all other ids use `sha-<sha256>`, so a hashed id can
-/// never collide with a literal session id.
+/// Case-independent file stem for a session id, derived from the SHA-256 digest of its exact
+/// raw UTF-8 bytes so distinct or case-differing IDs never collide on any filesystem.
 pub(super) fn file_stem(session: &str) -> String {
-    let safe = !session.is_empty()
-        && session.len() <= MAX_ID_LEN
-        && session
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if safe {
-        format!("id-{session}")
-    } else {
-        let digest: [u8; 32] = Sha256::digest(session.as_bytes()).into();
-        format!("sha-{}", to_hex(&digest))
-    }
+    let digest: [u8; 32] = Sha256::digest(session.as_bytes()).into();
+    format!("sha-{}", to_hex(&digest))
 }
 
 /// The record file name for a session id.
@@ -181,6 +182,28 @@ pub(super) fn file_name(session: &str) -> String {
 /// The per-session lock file name for a session id.
 pub(super) fn lock_name(session: &str) -> String {
     format!("{}.lock", file_stem(session))
+}
+
+/// The generation-bound publication failure sidecar file name for a session id.
+pub(super) fn failed_name(session: &str) -> String {
+    format!("{}.failed", file_stem(session))
+}
+
+pub(super) fn read_failure_marker(
+    path: &Path,
+    root: &Path,
+    session: &str,
+    generation: &str,
+) -> Option<String> {
+    if generation.trim().is_empty() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let marker: FailureMarker = serde_json::from_str(&text).ok()?;
+    (marker.v == CURRENT_VERSION
+        && marker.owner.owns(root, session)
+        && marker.owner.generation.as_deref() == Some(generation))
+    .then_some(marker.reason)
 }
 
 pub(super) enum ReadRecord {

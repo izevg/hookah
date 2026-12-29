@@ -133,9 +133,10 @@ impl ScanState<'_, '_> {
         let start_token = current.occurrence.start_token;
         let width = self.matcher.width;
         budget.work(search_cost(self.index.len()))?;
+        let index_len = self.index.len();
         let posting = match self.index.entry(hash) {
             Entry::Vacant(entry) => {
-                budget.tree_entry::<u64, Vec<Window>>()?;
+                budget.tree_entry::<u64, Vec<Window>>(index_len)?;
                 entry.insert(Vec::new())
             }
             Entry::Occupied(entry) => entry.into_mut(),
@@ -236,18 +237,7 @@ impl Matcher<'_, '_> {
             }
             length += 1;
         }
-        let end = start + length;
-        if known_end.is_some_and(|known| end > known) {
-            budget.work(search_cost(self.ends.len()))?;
-            self.ends.insert(diagonal, end);
-        } else if known_end.is_none()
-            && length > self.width
-            && self.ends.len() < MAX_CACHED_DIAGONALS
-        {
-            budget.work(search_cost(self.ends.len()))?;
-            budget.storage(1, 2 * (size_of::<Diagonal>() + size_of::<usize>()) + 48)?;
-            self.ends.insert(diagonal, end);
-        }
+        self.cache_diagonal(diagonal, known_end, start + length, length, budget)?;
         if start > left.segment_start
             && other > right.segment_start
             && length < delta
@@ -281,10 +271,41 @@ impl Matcher<'_, '_> {
             periodic,
         }))
     }
+
+    fn cache_diagonal(
+        &mut self,
+        diagonal: Diagonal,
+        known_end: Option<usize>,
+        end: usize,
+        length: usize,
+        budget: &mut Budget<'_>,
+    ) -> Result<(), CloneTruncation> {
+        if known_end.is_some_and(|known| end > known) {
+            budget.work(search_cost(self.ends.len()))?;
+            self.ends.insert(diagonal, end);
+        } else if known_end.is_none()
+            && length > self.width
+            && self.ends.len() < MAX_CACHED_DIAGONALS
+        {
+            let ends_len = self.ends.len();
+            budget.work(search_cost(ends_len))?;
+            budget.tree_entry::<Diagonal, usize>(ends_len)?;
+            self.ends.insert(diagonal, end);
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn search_cost(size: usize) -> usize {
     size.checked_ilog2().map_or(1, |log| log as usize + 1)
+}
+
+pub(super) fn posting_first_entry_bytes() -> Result<usize, CloneTruncation> {
+    let node = Budget::tree_first_node_bytes::<u64, Vec<Window>>()?;
+    size_of::<u64>()
+        .checked_add(node)
+        .and_then(|n| n.checked_add(size_of::<Window>()))
+        .ok_or(CloneTruncation::Arithmetic)
 }
 
 #[cfg(test)]

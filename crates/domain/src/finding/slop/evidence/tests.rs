@@ -482,3 +482,151 @@ fn applies_family_switches_to_real_observations_and_displays_test_partiality() {
         EvidenceStatus::Incomplete
     );
 }
+
+#[test]
+fn fully_disabled_rules_report_zero_measured_production_and_test_files() {
+    let prod = source("src/heavy.ts", 20, 13);
+    let mut test_file = source("src/heavy.test.ts", 20, 13);
+    test_file.is_test = true;
+    let report = ProjectSlop {
+        files: vec![prod.clone(), test_file.clone()],
+        ..Default::default()
+    };
+    let all_disabled = SlopConfig {
+        mode: SlopMode::Warn,
+        rules: super::super::SlopRules {
+            complexity: false,
+            duplication: false,
+            escapes: false,
+            comments: false,
+            ui_a11y: false,
+        },
+        ..Default::default()
+    };
+    let vector = EvidenceVector::from_project(&report, &NativeEvidence::new(), &all_disabled, None);
+    let summary = vector.summary();
+
+    assert_eq!(
+        vector.coverages().map(|c| c.status),
+        [EvidenceStatus::Disabled; 3]
+    );
+    assert_eq!(summary.production.files, 1);
+    assert_eq!(summary.production.measured_files, 0);
+    assert_eq!(summary.measured_production_files, 0);
+    assert_eq!(summary.test.files, 1);
+    assert_eq!(summary.test.measured_files, 0);
+    assert_eq!(summary.measured_test_files, 0);
+    assert!(!summary.partial);
+}
+
+#[test]
+fn empty_supported_file_with_enabled_rules_counts_as_measured() {
+    let empty = FileSlop {
+        path: PathBuf::from("empty.ts"),
+        state: AnalysisState::Complete,
+        ..Default::default()
+    };
+    let report = ProjectSlop {
+        files: vec![empty],
+        ..Default::default()
+    };
+    let vector = EvidenceVector::from_project(
+        &report,
+        &NativeEvidence::new(),
+        &SlopConfig::default(),
+        None,
+    );
+
+    assert_eq!(vector.summary().measured_production_files, 1);
+    assert!(!vector.summary().partial);
+}
+
+#[test]
+fn failed_unlisted_node_bucket_does_not_taint_rust_only_projection() {
+    let rust = FileSlop {
+        path: PathBuf::from("empty.rs"),
+        state: AnalysisState::Complete,
+        ..Default::default()
+    };
+    let node = source("a.ts", 5, 1);
+    let report = ProjectSlop {
+        files: vec![rust.clone(), node.clone()],
+        ..Default::default()
+    };
+    let native = NativeEvidence {
+        files: BTreeMap::from([
+            (
+                rust.path.clone(),
+                NativeFileEvidence {
+                    language: Some("rust"),
+                    structure_state: AnalysisState::Complete,
+                    duplication: CloneMeasurement {
+                        state: AnalysisState::Complete,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                node.path.clone(),
+                NativeFileEvidence {
+                    language: Some("node"),
+                    structure_state: AnalysisState::Complete,
+                    duplication: CloneMeasurement {
+                        state: AnalysisState::Incomplete(
+                            "Clone match work budget exhausted".into(),
+                        ),
+                        truncated: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
+        buckets: vec![
+            CloneBucketEvidence {
+                is_test: false,
+                language: "rust",
+                status: "complete",
+                clone_search_truncated: false,
+                truncation_reason: None,
+                peers: vec![rust.path.clone()],
+                unavailable_peers: Vec::new(),
+                eligible_tokens: 0,
+                eligible_lines: 0,
+                exact_tokens: 0,
+                exact_lines: 0,
+                parameterized_tokens: 0,
+                parameterized_lines: 0,
+                union_tokens: 0,
+                union_lines: 0,
+            },
+            CloneBucketEvidence {
+                is_test: false,
+                language: "node",
+                status: "truncated",
+                clone_search_truncated: true,
+                truncation_reason: Some("Clone match work budget exhausted".into()),
+                peers: Vec::new(),
+                unavailable_peers: Vec::new(),
+                eligible_tokens: 0,
+                eligible_lines: 0,
+                exact_tokens: 0,
+                exact_lines: 0,
+                parameterized_tokens: 0,
+                parameterized_lines: 0,
+                union_tokens: 0,
+                union_lines: 0,
+            },
+        ],
+    };
+    let selected = BTreeSet::from([rust.path]);
+
+    let vector =
+        EvidenceVector::from_project(&report, &native, &SlopConfig::default(), Some(&selected));
+
+    assert!(!vector.partial());
+    assert_eq!(vector.buckets.len(), 1);
+    assert_eq!(vector.buckets[0].language, "rust");
+    assert!(!vector.duplication.clone_search_truncated);
+}

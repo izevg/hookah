@@ -1,6 +1,8 @@
 mod baker;
 mod detect;
 mod groups;
+#[doc(hidden)]
+pub mod probe;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -71,9 +73,9 @@ impl Source {
             let code = if let Some(&code) = interner.0.get(token.text) {
                 code
             } else {
-                let code =
-                    u32::try_from(interner.0.len()).map_err(|_| CloneTruncation::Arithmetic)?;
-                budget.tree_entry::<Box<str>, u32>()?;
+                let len = interner.0.len();
+                let code = u32::try_from(len).map_err(|_| CloneTruncation::Arithmetic)?;
+                budget.tree_entry::<Box<str>, u32>(len)?;
                 budget.storage(token.text.len(), 1)?;
                 interner.0.insert(token.text.into(), code);
                 code
@@ -320,16 +322,60 @@ impl Budget<'_> {
         )
     }
 
-    fn tree_entry<K, V>(&mut self) -> Result<(), CloneTruncation> {
-        // Allow for partially filled tree nodes, child pointers and allocator overhead.
-        self.storage(1, 2 * size_of::<(K, V)>() + 48)
+    pub(super) fn tree_first_node_bytes<K, V>() -> Result<usize, CloneTruncation> {
+        const CAPACITY: usize = 11;
+        let header = 2usize
+            .checked_mul(size_of::<usize>())
+            .ok_or(CloneTruncation::Arithmetic)?;
+        let keys = CAPACITY
+            .checked_mul(size_of::<K>())
+            .ok_or(CloneTruncation::Arithmetic)?;
+        let vals = CAPACITY
+            .checked_mul(size_of::<V>())
+            .ok_or(CloneTruncation::Arithmetic)?;
+        let align = align_of::<K>().max(align_of::<V>()).max(size_of::<usize>());
+        let pad = 2usize
+            .checked_mul(align)
+            .ok_or(CloneTruncation::Arithmetic)?;
+        header
+            .checked_add(keys)
+            .and_then(|n| n.checked_add(vals))
+            .and_then(|n| n.checked_add(pad))
+            .ok_or(CloneTruncation::Arithmetic)
+    }
+
+    fn tree_amortized_entry_bytes<K, V>() -> Result<usize, CloneTruncation> {
+        const CHILDREN: usize = 12;
+        let leaf = Self::tree_first_node_bytes::<K, V>()?;
+        let internal = CHILDREN
+            .checked_mul(size_of::<usize>())
+            .and_then(|edges| leaf.checked_add(edges))
+            .ok_or(CloneTruncation::Arithmetic)?;
+        leaf.div_ceil(5)
+            .checked_add(internal.div_ceil(10))
+            .ok_or(CloneTruncation::Arithmetic)
+    }
+
+    fn tree_entry<K, V>(&mut self, current_len: usize) -> Result<(), CloneTruncation> {
+        let bytes = if current_len == 0 {
+            Self::tree_first_node_bytes::<K, V>()?
+        } else {
+            Self::tree_amortized_entry_bytes::<K, V>()?
+        };
+        self.storage(1, bytes)
     }
 
     fn reserve_next<T>(&mut self, entries: &mut Vec<T>) -> Result<(), CloneTruncation> {
         let capacity = entries.capacity();
         if entries.len() == capacity {
             let growth = capacity.max(1);
-            let charge_elems = if capacity == 0 { 1 } else { capacity + growth };
+            let charge_elems = if capacity == 0 {
+                1
+            } else {
+                capacity
+                    .checked_add(growth)
+                    .ok_or(CloneTruncation::Arithmetic)?
+            };
             self.storage(charge_elems, size_of::<T>())?;
             entries
                 .try_reserve_exact(growth)

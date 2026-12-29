@@ -149,4 +149,38 @@ if (hookahBin !== null) {
       fixture.cleanup()
     }
   })
+
+  test('live producer: fully disabled rules never report clean in Orca or VS Code (R2-M5)', async () => {
+    const disabledToml = [
+      '[slop]',
+      'mode = "warn"',
+      '[slop.rules]',
+      'complexity = false',
+      'duplication = false',
+      'escapes = false',
+      'comments = false',
+      'ui_a11y = false'
+    ].join('\n')
+    const fixture = makeFixture({
+      'package.json': '{}',
+      '.hookah.toml': disabledToml,
+      'heavy.ts': CC13_FN,
+      'heavy.test.ts': CC13_FN
+    })
+    try {
+      const stdout = await runSlop(fixture.dir, ['--json', '--root', fixture.dir])
+      const raw = JSON.parse(stdout) as { root: string; summary: unknown }
+
+      const report = nativeEvidence(parseSlop(stdout, raw.root))
+      const vscodeLabel = vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
+
+      assert.equal(report.summary.measuredProductionFiles, 0)
+      assert.equal(report.summary.measuredTestFiles, 0)
+      assert.equal(isCleanEvidence(report), false)
+      assert.equal(formatEvidence(report), 'disabled')
+      assert.equal(vscodeLabel, '$(pass) Hookah \u00b7 unmeasured')
+    } finally {
+      fixture.cleanup()
+    }
+  })
 }

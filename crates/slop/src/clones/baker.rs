@@ -140,9 +140,10 @@ fn build_links(
         let Symbol::Identifier(name) = symbol else {
             continue;
         };
+        let recent_len = recent.len();
         match recent.entry(name) {
             Entry::Vacant(entry) => {
-                budget.tree_entry::<u32, usize>()?;
+                budget.tree_entry::<u32, usize>(recent_len)?;
                 entry.insert(at);
             }
             Entry::Occupied(mut entry) => {

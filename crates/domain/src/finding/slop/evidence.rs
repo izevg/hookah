@@ -192,6 +192,8 @@ impl EvidenceVector {
         let mut production_findings = 0usize;
         let mut production_files = 0usize;
         let mut supported_files = 0usize;
+        let mut measured_production_files = 0usize;
+        let mut selected_scopes = BTreeSet::new();
         let mut test_acc = TestAccumulator::default();
         let enabled = config.mode != SlopMode::Off;
         for file in project
@@ -200,6 +202,9 @@ impl EvidenceVector {
             .filter(|file| enabled && selected.is_none_or(|paths| paths.contains(&file.path)))
         {
             let observations = native.get(&file.path);
+            if let Some(language) = observations.and_then(|obs| obs.language) {
+                selected_scopes.insert((file.is_test, language));
+            }
             if file.is_test {
                 result.record_test_issues(file, observations);
                 test_acc.record(file, observations, config);
@@ -214,6 +219,10 @@ impl EvidenceVector {
                 continue;
             }
             supported_files += 1;
+            let unavailable = observations.is_some_and(|obs| obs.observations.source_unavailable);
+            if !unavailable && file_measured_by_rules(file, config) {
+                measured_production_files += 1;
+            }
             result.measure_source(
                 file,
                 observations,
@@ -233,14 +242,9 @@ impl EvidenceVector {
             &samples,
             project,
         );
-        result.buckets = filter_buckets(&native.buckets, selected);
+        result.buckets = filter_buckets(&native.buckets, selected, &selected_scopes);
         result.production_files = count(production_files);
-        result.measured_production_files =
-            narrow(result.structural.files.max(if !config.rules.complexity {
-                supported_files as u64
-            } else {
-                0
-            }));
+        result.measured_production_files = count(measured_production_files);
         result.production_findings = count(production_findings);
         result.test_summary = test_acc.finish();
         result
@@ -252,33 +256,32 @@ impl EvidenceVector {
         samples: &StructuralSamples,
         project: &ProjectSlop,
     ) {
-        for (coverage, family_enabled) in [
-            (&mut self.structural.coverage, ctx.config.rules.complexity),
-            (&mut self.duplication.coverage, ctx.config.rules.duplication),
-            (
-                &mut self.review.coverage,
-                ctx.config.rules.comments || ctx.config.rules.escapes,
-            ),
-        ] {
-            coverage.finish(
-                ctx.enabled && family_enabled,
-                ctx.production_files,
-                ctx.supported_files,
-            );
-        }
+        let rules = &ctx.config.rules;
+        self.structural.coverage.finish(
+            ctx.enabled && rules.complexity,
+            ctx.production_files,
+            ctx.supported_files,
+        );
+        self.duplication.coverage.finish(
+            ctx.enabled && rules.duplication,
+            ctx.production_files,
+            ctx.supported_files,
+        );
+        self.review.coverage.finish(
+            ctx.enabled && (rules.comments || rules.escapes),
+            ctx.production_files,
+            ctx.supported_files,
+        );
         self.structural
             .set_distributions(samples, &ctx.config.thresholds);
-        if ctx.enabled && ctx.config.rules.duplication {
+        if ctx.enabled && rules.duplication {
             self.duplication.clone_groups = count(
                 project
                     .production_clones
                     .iter()
                     .filter(|group| {
                         ctx.selected.is_none_or(|paths| {
-                            group
-                                .members
-                                .iter()
-                                .any(|member| paths.contains(&member.path))
+                            group.members.iter().any(|m| paths.contains(&m.path))
                         })
                     })
                     .count(),
@@ -363,15 +366,16 @@ impl EvidenceVector {
             findings_count: self.production_findings,
         };
         let test = self.test_summary;
+        let total_findings = production
+            .findings_count
+            .saturating_add(test.findings_count);
         SlopSummary {
             structural_excess: production.structural_excess,
             over_limit_entities: production.over_limit_entities,
             duplicated_lines: production.duplicated_lines,
             review_sites: production.review_sites,
             findings_count: production.findings_count,
-            total_findings: production
-                .findings_count
-                .saturating_add(test.findings_count),
+            total_findings,
             measured_production_files: production.measured_files,
             measured_test_files: test.measured_files,
             production,
@@ -395,43 +399,6 @@ struct FinishContext<'a> {
     production_files: usize,
     supported_files: usize,
     selected: Option<&'a BTreeSet<PathBuf>>,
-}
-
-impl FileEvidenceRow {
-    pub fn measure(
-        file: &FileSlop,
-        native: Option<&NativeFileEvidence>,
-        config: &SlopConfig,
-    ) -> Self {
-        let structural_excess = if config.rules.complexity {
-            StructuralExcess::measure(file, &config.thresholds).total()
-        } else {
-            0
-        };
-        let status = if native.is_some_and(|facts| {
-            matches!(facts.duplication.state, AnalysisState::Incomplete(_))
-                || facts.decision_incomplete()
-        }) {
-            "incomplete"
-        } else {
-            file.state.name()
-        };
-        Self {
-            path: file.path.clone(),
-            is_test: file.is_test,
-            language: native.and_then(|native| native.language),
-            status,
-            sloc: file.sloc,
-            max_cc: file.functions.iter().map(|function| function.cc).max(),
-            decision_load: native.map_or(0, NativeFileEvidence::decision_load),
-            structural_excess,
-            duplicated_lines: native.map_or(u64::from(file.duplicated_lines), |native| {
-                native.duplication.duplicated_lines
-            }),
-            review_sites: native.map_or(0, |native| native.review().sites()),
-            findings: file.findings.len(),
-        }
-    }
 }
 
 fn count(value: usize) -> u32 {

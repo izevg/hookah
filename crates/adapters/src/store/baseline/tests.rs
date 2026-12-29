@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 
 use hookah_domain::finding::{Finding, Location, Severity};
 use hookah_domain::slop::{FunctionSnapshot, SCHEMA_VERSION, SlopSnapshot};
 use hookah_domain::toolchain::CheckKind;
 
-use super::record::{MAX_ID_LEN, file_name, file_stem, lock_name};
+use super::record::{file_name, file_stem, lock_name};
 use super::*;
 
 struct Temp(PathBuf);
@@ -81,22 +82,69 @@ fn set_modified(path: &Path, at: SystemTime) {
         .unwrap();
 }
 
+fn publish_claimed(store: &FileBaselineStore, root: &Path, session: &str, baseline: &Baseline) {
+    store.begin(root, session).unwrap();
+    let claim = store.claim(root, session).unwrap().unwrap();
+    store
+        .publish(root, session, Some(&claim), &Ok(baseline.clone()))
+        .unwrap();
+}
+
 fn saved_record_json(store: &FileBaselineStore, dir: &Path, session: &str) -> serde_json::Value {
     let baseline = sample().with_slop(valid_slop_snapshot());
-    store.save(root(), session, &baseline).unwrap();
+    publish_claimed(store, root(), session, &baseline);
     serde_json::from_slice(&fs::read(dir.join(file_name(session))).unwrap()).unwrap()
 }
 
 #[test]
-fn slop_snapshot_round_trips_with_matching_owner() {
+fn slop_snapshot_round_trips_with_matching_owner_and_generation() {
     let t = Temp::new("slop-roundtrip");
     let store = FileBaselineStore::in_dir(&t.0);
     let baseline = sample().with_slop(valid_slop_snapshot());
-    store.save(root(), "new", &baseline).unwrap();
+    publish_claimed(&store, root(), "new", &baseline);
 
     let state = store.state(root(), "new");
 
     assert_eq!(state, BaselineState::Ready(baseline));
+}
+
+#[test]
+fn numeric_ready_snapshot_without_generation_is_rejected_as_schema() {
+    let t = Temp::new("no-gen");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["owner"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generation");
+    record["owner"]["session"] = serde_json::json!("missing-gen");
+    fs::write(
+        t.0.join(file_name("missing-gen")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "missing-gen");
+
+    assert_eq!(state, BaselineState::Schema);
+}
+
+#[test]
+fn numeric_ready_snapshot_with_empty_generation_is_rejected_as_schema() {
+    let t = Temp::new("empty-gen");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let mut record = saved_record_json(&store, &t.0, "src");
+    record["owner"]["generation"] = serde_json::json!("");
+    record["owner"]["session"] = serde_json::json!("empty-gen");
+    fs::write(
+        t.0.join(file_name("empty-gen")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let state = store.state(root(), "empty-gen");
+
+    assert_eq!(state, BaselineState::Schema);
 }
 
 #[test]
@@ -201,7 +249,7 @@ fn current_outer_version_with_bad_inner_schema_is_rejected_as_schema() {
 }
 
 #[test]
-fn counts_only_v2_record_is_ready_without_slop_snapshot() {
+fn counts_only_v2_record_is_ready_without_slop_snapshot_or_generation() {
     let t = Temp::new("counts-only");
     let store = FileBaselineStore::in_dir(&t.0);
     let baseline = sample();
@@ -238,7 +286,7 @@ fn hashed_and_literal_session_ids_never_collide_in_either_direction() {
     let slash_id = "task/project";
     let hashed_stem = file_stem(slash_id);
     let baseline = sample().with_slop(valid_slop_snapshot());
-    store.save(root(), slash_id, &baseline).unwrap();
+    publish_claimed(&store, root(), slash_id, &baseline);
 
     let foreign_state = store.state(root(), &hashed_stem);
     let own_state = store.state(root(), slash_id);
@@ -259,11 +307,35 @@ fn hashed_and_literal_session_ids_never_collide_in_either_direction() {
 }
 
 #[test]
+fn case_distinct_session_ids_use_distinct_case_independent_files() {
+    let t = Temp::new("case-distinct");
+    let store = FileBaselineStore::in_dir(&t.0);
+    let upper = sample().with_slop(valid_slop_snapshot());
+    let lower = Baseline::default();
+    publish_claimed(&store, root(), "Case", &upper);
+    publish_claimed(&store, root(), "case", &lower);
+
+    let upper_name = file_name("Case");
+    let lower_name = file_name("case");
+
+    assert_ne!(
+        upper_name.to_ascii_lowercase(),
+        lower_name.to_ascii_lowercase()
+    );
+    assert_ne!(
+        lock_name("Case").to_ascii_lowercase(),
+        lock_name("case").to_ascii_lowercase()
+    );
+    assert_eq!(store.state(root(), "Case"), BaselineState::Ready(upper));
+    assert_eq!(store.state(root(), "case"), BaselineState::Ready(lower));
+}
+
+#[test]
 fn ready_record_copied_across_roots_or_missing_owner_is_rejected_as_absent() {
     let t = Temp::new("owner-check");
     let store = FileBaselineStore::in_dir(&t.0);
     let baseline = sample().with_slop(valid_slop_snapshot());
-    store.save(Path::new("/root-a"), "s1", &baseline).unwrap();
+    publish_claimed(&store, Path::new("/root-a"), "s1", &baseline);
 
     let cross_root = store.state(Path::new("/root-b"), "s1");
 
@@ -329,7 +401,7 @@ fn lock_contention_returns_error_without_blocking_other_sessions() {
 }
 
 #[test]
-fn publication_returns_busy_error_when_session_lock_is_held() {
+fn publication_contention_records_durable_failure_and_recovers_on_retry() {
     let t = Temp::new("publish-contention");
     let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
     store.begin(root(), "busy").unwrap();
@@ -343,10 +415,65 @@ fn publication_returns_busy_error_when_session_lock_is_held() {
     held.try_lock().unwrap();
 
     let result = store.publish(root(), "busy", Some(&claim), &Ok(sample()));
+    let state_after_busy = store.state(root(), "busy");
+    drop(held);
+    let reclaimed = store.begin(root(), "busy").unwrap();
 
     assert!(result.is_err());
     assert!(result.unwrap_err().message().contains("busy"));
+    assert_eq!(
+        state_after_busy,
+        BaselineState::Failed("baseline publication is busy".into())
+    );
+    assert!(reclaimed);
+}
+
+#[test]
+fn stale_worker_busy_marker_cannot_poison_newer_generation() {
+    let t = Temp::new("stale-busy-marker");
+    let store = FileBaselineStore::in_dir(&t.0).with_lock_attempts(2);
+    store.begin(root(), "s1").unwrap();
+    let old_claim = store.claim(root(), "s1").unwrap().unwrap();
+    age(
+        &t.0.join(file_name("s1")),
+        STALE_AFTER + Duration::from_secs(60),
+    );
+    assert!(store.begin(root(), "s1").unwrap());
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.0.join(lock_name("s1")))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let _ = store.publish(root(), "s1", Some(&old_claim), &Ok(sample()));
     drop(held);
+    let state = store.state(root(), "s1");
+
+    assert_eq!(state, BaselineState::InProgress);
+}
+
+#[test]
+fn pruning_never_unlinks_an_actively_held_aged_lock() {
+    let t = Temp::new("prune-held-lock");
+    fs::create_dir_all(&t.0).unwrap();
+    let lock_path = t.0.join(lock_name("aged"));
+    let held = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    age(&lock_path, MAX_AGE + Duration::from_secs(24 * 3600));
+
+    prune_in(&t.0, SystemTime::now(), MAX_AGE, Some("other"));
+
+    assert!(lock_path.exists());
+    drop(held);
+    prune_in(&t.0, SystemTime::now(), MAX_AGE, Some("other"));
+    assert!(!lock_path.exists());
 }
 
 #[test]
@@ -393,18 +520,38 @@ fn writes_are_atomic_and_leave_no_temporary_files() {
     );
 }
 
-#[test]
-fn a_corrupt_file_is_absent_and_can_be_claimed_again() {
-    let t = Temp::new("corrupt");
-    let store = FileBaselineStore::in_dir(&t.0);
-    fs::create_dir_all(&t.0).unwrap();
-    for garbage in ["", "{not json", "{\"status\":\"ready\"}", "[]"] {
-        fs::write(t.0.join(file_name("s")), garbage).unwrap();
-        assert_eq!(store.state(root(), "s"), BaselineState::Absent, "{garbage}");
-        assert!(store.begin(root(), "s").unwrap(), "{garbage}");
-        assert_eq!(store.state(root(), "s"), BaselineState::InProgress);
-    }
+macro_rules! corrupt_record_tests {
+    ($(($name:ident, $garbage:expr)),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            let t = Temp::new(stringify!($name));
+            let store = FileBaselineStore::in_dir(&t.0);
+            fs::create_dir_all(&t.0).unwrap();
+            fs::write(t.0.join(file_name("s")), $garbage).unwrap();
+
+            let before = store.state(root(), "s");
+            let claimed = store.begin(root(), "s").unwrap();
+            let after = store.state(root(), "s");
+
+            assert_eq!(before, BaselineState::Absent);
+            assert!(claimed);
+            assert_eq!(after, BaselineState::InProgress);
+        }
+    )*};
 }
+
+corrupt_record_tests!(
+    (corrupt_empty_record_is_absent_and_reclaimable, ""),
+    (
+        corrupt_invalid_json_record_is_absent_and_reclaimable,
+        "{not json"
+    ),
+    (
+        corrupt_missing_counts_record_is_absent_and_reclaimable,
+        "{\"status\":\"ready\"}"
+    ),
+    (corrupt_array_record_is_absent_and_reclaimable, "[]"),
+);
 
 #[test]
 fn a_dead_job_reads_as_failed() {
@@ -471,27 +618,28 @@ fn open_dir(path: &Path) -> File {
 #[test]
 fn prune_ignores_missing_directories_and_subdirectories() {
     let t = Temp::new("prune-odd");
-    prune_in(&t.0, SystemTime::now(), MAX_AGE);
+    prune_in(&t.0, SystemTime::now(), MAX_AGE, None);
     fs::create_dir_all(t.0.join("sub")).unwrap();
     open_dir(&t.0.join("sub"))
         .set_modified(SystemTime::now() - MAX_AGE * 2)
         .unwrap();
-    prune_in(&t.0, SystemTime::now(), MAX_AGE);
+    prune_in(&t.0, SystemTime::now(), MAX_AGE, None);
     assert!(t.0.join("sub").is_dir());
 }
 
 #[test]
-fn file_names_are_safe_and_namespace_separated() {
-    assert_eq!(file_name("abc-123_X"), "id-abc-123_X.json");
-    let hashed = file_name("../../etc/passwd");
-    assert!(hashed.starts_with("sha-") && hashed.ends_with(".json"));
-    assert!(!hashed.contains('/'));
+fn file_names_are_case_independent_sha_hex() {
+    let upper = file_name("Case");
+    let lower = file_name("case");
+    let path_traversal = file_name("../../etc/passwd");
+
+    assert!(upper.starts_with("sha-") && upper.ends_with(".json"));
+    assert!(lower.starts_with("sha-") && lower.ends_with(".json"));
+    assert_ne!(upper, lower);
+    assert!(path_traversal.starts_with("sha-") && !path_traversal.contains('/'));
     assert_ne!(file_name("a b"), file_name("a c"));
     assert_eq!(file_name("a b"), file_name("a b"));
     assert!(file_name("").starts_with("sha-"));
-    let max = "a".repeat(MAX_ID_LEN);
-    assert_eq!(file_name(&max), format!("id-{max}.json"));
-    assert!(file_name(&"a".repeat(MAX_ID_LEN + 1)).starts_with("sha-"));
 }
 
 #[test]
@@ -509,10 +657,9 @@ fn an_unusable_directory_is_an_error_on_write_and_absent_on_read() {
 
 #[test]
 fn the_default_store_resolves_a_directory_under_the_project_cache() {
-    let dir = FileBaselineStore::new().dir(&std::env::temp_dir());
-    if let Ok(dir) = dir {
-        assert_eq!(dir.file_name().unwrap(), "baselines");
-    }
+    let dir = FileBaselineStore::new().dir(&std::env::temp_dir()).unwrap();
+
+    assert_eq!(dir.file_name().unwrap(), "baselines");
 }
 
 #[test]
@@ -543,9 +690,9 @@ fn pruning_starts_strictly_after_the_limit() {
     begin_in(&t.0, root(), "s", true, 1).unwrap();
     let at = SystemTime::now() - Duration::from_secs(10);
     set_modified(&t.0.join(file_name("s")), at);
-    prune_in(&t.0, at + MAX_AGE, MAX_AGE);
+    prune_in(&t.0, at + MAX_AGE, MAX_AGE, None);
     assert!(t.0.join(file_name("s")).exists());
-    prune_in(&t.0, at + MAX_AGE + Duration::from_secs(1), MAX_AGE);
+    prune_in(&t.0, at + MAX_AGE + Duration::from_secs(1), MAX_AGE, None);
     assert!(!t.0.join(file_name("s")).exists());
 }
 
@@ -581,9 +728,7 @@ macro_rules! invalid_snapshots {
         fn $name() {
             let dir = Temp::new(stringify!($name));
             let store = FileBaselineStore::in_dir(&dir.0);
-            store
-                .save(root(), "s", &Baseline::default().with_slop($slop))
-                .unwrap();
+            publish_claimed(&store, root(), "s", &Baseline::default().with_slop($slop));
 
             let state = store.state(root(), "s");
 

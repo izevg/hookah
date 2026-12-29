@@ -37,37 +37,74 @@ impl SlopEvidence {
         let mut projected_buckets = Vec::with_capacity(self.clone_buckets.len());
         for bucket in &self.clone_buckets {
             let state = bucket_state(bucket.status);
-            for (index, path) in bucket.peers.iter().enumerate() {
-                let Some(file) = projected_files.get_mut(path) else {
-                    continue;
-                };
-                let counts = bucket
-                    .coverage
-                    .as_ref()
-                    .and_then(|peers| peers.get(index))
-                    .and_then(Option::as_ref);
-                let mut measurement = CloneMeasurement {
-                    state: state.clone(),
-                    truncated: bucket.clone_search_truncated,
-                    ..CloneMeasurement::default()
-                };
-                if let Some(counts) = counts {
-                    measurement.eligible_lines = counts.eligible.code_lines;
-                    measurement.eligible_tokens = counts.eligible.tokens;
-                    measurement.duplicated_lines = counts.union.code_lines;
-                    measurement.duplicated_tokens = counts.union.tokens;
-                    measurement.exact_lines = counts.exact.code_lines;
-                    measurement.exact_tokens = counts.exact.tokens;
-                    measurement.parameterized_lines = counts.parameterized.code_lines;
-                    measurement.parameterized_tokens = counts.parameterized.tokens;
-                }
-                file.duplication = measurement;
+            if bucket.peers.is_empty() {
+                attribute_unlisted_bucket(bucket, &state, files, &mut projected_files);
+            } else {
+                attribute_bucket_peers(bucket, &state, &mut projected_files);
             }
             projected_buckets.push(project_bucket(bucket));
         }
         NativeEvidence {
             files: projected_files,
             buckets: projected_buckets,
+        }
+    }
+}
+
+fn attribute_bucket_peers(
+    bucket: &CloneBucketReport,
+    state: &AnalysisState,
+    projected_files: &mut std::collections::BTreeMap<std::path::PathBuf, NativeFileEvidence>,
+) {
+    for (index, path) in bucket.peers.iter().enumerate() {
+        let Some(file) = projected_files.get_mut(path) else {
+            continue;
+        };
+        let counts = bucket
+            .coverage
+            .as_ref()
+            .and_then(|peers| peers.get(index))
+            .and_then(Option::as_ref);
+        let mut measurement = CloneMeasurement {
+            state: state.clone(),
+            truncated: bucket.clone_search_truncated,
+            ..CloneMeasurement::default()
+        };
+        if let Some(counts) = counts {
+            measurement.eligible_lines = counts.eligible.code_lines;
+            measurement.eligible_tokens = counts.eligible.tokens;
+            measurement.duplicated_lines = counts.union.code_lines;
+            measurement.duplicated_tokens = counts.union.tokens;
+            measurement.exact_lines = counts.exact.code_lines;
+            measurement.exact_tokens = counts.exact.tokens;
+            measurement.parameterized_lines = counts.parameterized.code_lines;
+            measurement.parameterized_tokens = counts.parameterized.tokens;
+        }
+        file.duplication = measurement;
+    }
+}
+
+fn attribute_unlisted_bucket(
+    bucket: &CloneBucketReport,
+    state: &AnalysisState,
+    files: &[FileSlop],
+    projected_files: &mut std::collections::BTreeMap<std::path::PathBuf, NativeFileEvidence>,
+) {
+    let bucket_is_test = bucket.role == FileRole::Test;
+    let bucket_language = Some(language_name(bucket.language));
+    for file in files {
+        if file.is_test != bucket_is_test {
+            continue;
+        }
+        let Some(projected) = projected_files.get_mut(&file.path) else {
+            continue;
+        };
+        if projected.language == bucket_language {
+            projected.duplication = CloneMeasurement {
+                state: state.clone(),
+                truncated: bucket.clone_search_truncated,
+                ..CloneMeasurement::default()
+            };
         }
     }
 }

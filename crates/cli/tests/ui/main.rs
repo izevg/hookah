@@ -630,8 +630,7 @@ fn ui_t3_install_and_project_setup_refuse_config_symlinks() {
     }
 }
 
-#[test]
-fn ui_reports_saved_checks_and_detected_project_tools() {
+fn setup_node_ui_fixture() -> Fixture {
     let fixture = Fixture::new();
     let project = fixture.0.join("project");
     fixture.git(&["init", "-b", "main"]);
@@ -643,52 +642,77 @@ fn ui_reports_saved_checks_and_detected_project_tools() {
     fixture.git(&["add", "package.json"]);
     fixture.git(&["commit", "-m", "initial"]);
     fs::write(project.join("uncommitted.ts"), "export const value = 1;\n").unwrap();
+    fixture
+}
+
+fn wait_for_ui_check(server: &Server, timeout: Duration) -> Option<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let report = server.json("GET", "/api/overview", "", "", "200 OK");
+        if report["check"]["running"] == false {
+            return Some(report);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn ui_reports_initial_worktree_and_detected_project_tools() {
+    let fixture = setup_node_ui_fixture();
     let server = fixture.serve();
-    let data = || server.json("GET", "/api/overview", "", "", "200 OK");
-    let first = data();
-    assert_eq!(first["branch"], "main");
+
+    let first = server.json("GET", "/api/overview", "", "", "200 OK");
     let trees = server.json("GET", "/api/worktrees", "", "", "200 OK");
+
     let trees = trees.as_array().unwrap();
+    let rows = first["status"]["projects"].as_array().unwrap();
+    let row = rows[0].as_object().unwrap();
+    assert_eq!(first["branch"], "main");
     assert_eq!(trees.len(), 1);
     assert_eq!(trees[0]["current"], true);
     assert_eq!(trees[0]["path"], first["root"]);
-    let rows = first["status"]["projects"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["root"], first["root"]);
-    assert_eq!(rows[0]["ecosystem"], "node");
-    assert_eq!(rows[0]["status"], Value::Null);
-    assert!(rows[0]["tools"].is_array());
-    assert!(rows[0]["missing"].is_array());
+    assert_eq!(row["root"], first["root"]);
+    assert_eq!(row["ecosystem"], "node");
+    assert!(row.contains_key("status"), "{first}");
+    assert_eq!(row["status"], Value::Null);
+    assert!(row["tools"].is_array());
+    assert!(row["missing"].is_array());
+}
+
+#[test]
+fn ui_reports_saved_check_status_and_matching_snapshot() {
+    let fixture = setup_node_ui_fixture();
+    let server = fixture.serve();
     server.json("POST", "/api/check", CSRF, "", "202 Accepted");
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        let report = data();
-        if report["check"]["running"] == false {
-            let status = &report["status"];
-            assert_eq!(status["overall"], "pass", "{report}");
-            assert!(status["at_ms"].is_u64());
-            assert_eq!(status["projects"][0]["status"]["standing"], "pass");
-            assert_eq!(status["projects"][0]["status"]["phase"], "stop");
-            let snapshot = server.json("GET", "/api/snapshot", "", "", "200 OK");
-            let snapshot_obj = snapshot.as_object().unwrap();
-            let project_status_obj = status["projects"][0]["status"].as_object().unwrap();
-            assert!(snapshot_obj.contains_key("slop"), "{snapshot}");
-            assert!(project_status_obj.contains_key("slop"), "{status}");
-            assert!(snapshot_obj["slop"].is_object(), "{snapshot}");
-            assert_eq!(snapshot["status"]["overall"], "pass");
-            assert_eq!(snapshot["status"]["at_ms"], status["at_ms"]);
-            assert_eq!(snapshot_obj["slop"], project_status_obj["slop"]);
-            assert_eq!(snapshot["check"]["running"], false);
-            assert_eq!(report["check"]["last_error"], Value::Null);
-            assert!(
-                report["check"]["last_output"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("ok .")
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "check did not complete");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+
+    let report = wait_for_ui_check(&server, Duration::from_secs(4)).expect("check completed");
+    let snapshot = server.json("GET", "/api/snapshot", "", "", "200 OK");
+
+    let status = &report["status"];
+    let snapshot_obj = snapshot.as_object().unwrap();
+    let project_status_obj = status["projects"][0]["status"].as_object().unwrap();
+    let check_obj = report["check"].as_object().unwrap();
+    assert_eq!(status["overall"], "pass", "{report}");
+    assert!(status["at_ms"].is_u64());
+    assert_eq!(project_status_obj["standing"], "pass");
+    assert_eq!(project_status_obj["phase"], "stop");
+    assert!(snapshot_obj.contains_key("slop"), "{snapshot}");
+    assert!(project_status_obj.contains_key("slop"), "{status}");
+    assert!(snapshot_obj["slop"].is_object(), "{snapshot}");
+    assert_eq!(snapshot["status"]["overall"], "pass");
+    assert_eq!(snapshot["status"]["at_ms"], status["at_ms"]);
+    assert_eq!(snapshot_obj["slop"], project_status_obj["slop"]);
+    assert_eq!(snapshot["check"]["running"], false);
+    assert!(check_obj.contains_key("last_error"), "{report}");
+    assert_eq!(check_obj["last_error"], Value::Null);
+    assert!(
+        check_obj["last_output"]
+            .as_str()
+            .unwrap()
+            .starts_with("ok .")
+    );
 }

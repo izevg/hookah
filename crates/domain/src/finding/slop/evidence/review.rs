@@ -203,6 +203,7 @@ impl TestAccumulator {
                 file.state,
                 AnalysisState::Unsupported | AnalysisState::NotApplicable
             )
+            || !file_measured_by_rules(file, config)
         {
             return;
         }
@@ -239,18 +240,79 @@ impl TestAccumulator {
     }
 }
 
+pub(super) fn file_measured_by_rules(file: &FileSlop, config: &SlopConfig) -> bool {
+    if config.mode == super::SlopMode::Off {
+        return false;
+    }
+    if config.rules.complexity
+        || config.rules.duplication
+        || config.rules.comments
+        || config.rules.escapes
+    {
+        return true;
+    }
+    config.rules.ui_a11y
+        && file
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "tsx" | "jsx"))
+}
+
 pub(super) fn filter_buckets(
     buckets: &[CloneBucketEvidence],
     selected: Option<&BTreeSet<PathBuf>>,
+    selected_scopes: &BTreeSet<(bool, &'static str)>,
 ) -> Vec<CloneBucketEvidence> {
     match selected {
         None => buckets.to_vec(),
         Some(paths) => buckets
             .iter()
             .filter(|bucket| {
-                bucket.peers.is_empty() || bucket.peers.iter().any(|peer| paths.contains(peer))
+                if bucket.peers.is_empty() {
+                    selected_scopes.contains(&(bucket.is_test, bucket.language))
+                } else {
+                    bucket.peers.iter().any(|peer| paths.contains(peer))
+                }
             })
             .cloned()
             .collect(),
+    }
+}
+
+impl super::FileEvidenceRow {
+    pub fn measure(
+        file: &FileSlop,
+        native: Option<&NativeFileEvidence>,
+        config: &SlopConfig,
+    ) -> Self {
+        let structural_excess = if config.rules.complexity {
+            StructuralExcess::measure(file, &config.thresholds).total()
+        } else {
+            0
+        };
+        let status = if native.is_some_and(|facts| {
+            matches!(facts.duplication.state, AnalysisState::Incomplete(_))
+                || facts.decision_incomplete()
+        }) {
+            "incomplete"
+        } else {
+            file.state.name()
+        };
+        Self {
+            path: file.path.clone(),
+            is_test: file.is_test,
+            language: native.and_then(|native| native.language),
+            status,
+            sloc: file.sloc,
+            max_cc: file.functions.iter().map(|function| function.cc).max(),
+            decision_load: native.map_or(0, NativeFileEvidence::decision_load),
+            structural_excess,
+            duplicated_lines: native.map_or(u64::from(file.duplicated_lines), |native| {
+                native.duplication.duplicated_lines
+            }),
+            review_sites: native.map_or(0, |native| native.review().sites()),
+            findings: file.findings.len(),
+        }
     }
 }

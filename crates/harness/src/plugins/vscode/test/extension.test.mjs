@@ -156,6 +156,10 @@ const statusCases = [
     status: passed,
     slop: slopSummary(emptyRole(0), emptyRole(0)),
   }, '$(pass) Hookah · unmeasured'],
+  ['never labels fully disabled rules with unmeasured files as clean', {
+    status: passed,
+    slop: slopSummary(emptyRole(1, 0), emptyRole(1, 0)),
+  }, '$(pass) Hookah · unmeasured'],
   ['labels empty partial exposure as partial', {
     status: passed,
     slop: slopSummary(emptyRole(0), emptyRole(0), { partial: true }),

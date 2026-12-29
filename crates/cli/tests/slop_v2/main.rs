@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod round2;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,13 +15,13 @@ use hookah_adapters::store::baseline::FileBaselineStore;
 use hookah_application::ports::BaselineStore;
 use serde_json::{Value, json};
 
-struct NodeProject {
-    root: PathBuf,
-    cache: PathBuf,
+pub(crate) struct NodeProject {
+    pub(crate) root: PathBuf,
+    pub(crate) cache: PathBuf,
 }
 
 impl NodeProject {
-    fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = format!(
             "slop-v2-{tag}-{}-{}",
@@ -41,7 +43,7 @@ impl NodeProject {
         project
     }
 
-    fn write(&self, rel: &str, content: &str) {
+    pub(crate) fn write(&self, rel: &str, content: &str) {
         let path = self.root.join(rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -49,7 +51,7 @@ impl NodeProject {
         fs::write(path, content).unwrap();
     }
 
-    fn git(&self, args: &[&str]) {
+    pub(crate) fn git(&self, args: &[&str]) {
         let status = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -68,7 +70,7 @@ impl NodeProject {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    fn run(&self, args: &[&str], stdin: &str, foreground: bool) -> Output {
+    pub(crate) fn run(&self, args: &[&str], stdin: &str, foreground: bool) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
         cmd.current_dir(&self.root)
             .args(args)
@@ -93,17 +95,44 @@ impl NodeProject {
         child.wait_with_output().expect("wait hookah")
     }
 
-    fn start_session(&self, session: &str) -> Output {
+    pub(crate) fn spawn_hook(&self, payload: &str, foreground: bool) -> std::process::Child {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+        cmd.current_dir(&self.root)
+            .args(["hook", "claude"])
+            .env("HOOKAH_CACHE_DIR", &self.cache)
+            .env("HOOKAH_CONFIG", self.cache.join("no-user-config.toml"))
+            .env(
+                "HOOKAH_BASELINE_FOREGROUND",
+                if foreground { "1" } else { "" },
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn hookah");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        child
+    }
+
+    pub(crate) fn start_session_with_source(&self, session: &str, source: &str) -> Output {
         let payload = json!({
             "cwd": self.root,
             "session_id": session,
             "hook_event_name": "SessionStart",
-            "source": "startup"
+            "source": source
         });
         self.run(&["hook", "claude"], &payload.to_string(), true)
     }
 
-    fn gate(&self, session: &str) -> Output {
+    pub(crate) fn start_session(&self, session: &str) -> Output {
+        self.start_session_with_source(session, "startup")
+    }
+
+    pub(crate) fn gate(&self, session: &str) -> Output {
         self.run(
             &[
                 "slop",
@@ -117,7 +146,7 @@ impl NodeProject {
         )
     }
 
-    fn baseline_dir(&self) -> PathBuf {
+    pub(crate) fn baseline_dir(&self) -> PathBuf {
         fs::read_dir(&self.cache)
             .unwrap()
             .flatten()
@@ -126,121 +155,96 @@ impl NodeProject {
             .expect("baselines dir")
     }
 
-    fn baseline_file(&self, name: &str) -> PathBuf {
-        self.baseline_dir().join(name)
+    pub(crate) fn record_path(&self, session: &str) -> PathBuf {
+        self.baseline_dir()
+            .join(FileBaselineStore::record_file_name(session))
+    }
+
+    pub(crate) fn lock_path(&self, session: &str) -> PathBuf {
+        self.baseline_dir()
+            .join(FileBaselineStore::lock_file_name(session))
     }
 }
 
-fn js_cc(name: &str, cc: usize) -> String {
+pub(crate) fn js_cc(name: &str, cc: usize) -> String {
     let branches = "  if (x) return 1;\n".repeat(cc.saturating_sub(1));
     format!("export function {name}(x) {{\n{branches}  return 0;\n}}\n")
 }
 
-fn stderr(out: &Output) -> String {
+pub(crate) fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn stdout(out: &Output) -> String {
+pub(crate) fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn json_out(out: &Output) -> Value {
+pub(crate) fn json_out(out: &Output) -> Value {
     serde_json::from_slice(&out.stdout).expect("valid json stdout")
 }
 
-// --- B01: Claim-bound pre-edit manifest defeats restored-mtime post-edit publication ---
+fn require_ok(out: &Output, label: &str) {
+    assert!(out.status.success(), "{label}: {}", stderr(out));
+}
 
-#[test]
-fn b01_delayed_baseline_with_restored_mtime_abstains_instead_of_false_blocking() {
+fn claim_generation(store: &FileBaselineStore, root: &Path, session: &str) -> String {
+    let claimed = store.begin(root, session).unwrap();
+    assert!(claimed, "expected claim for {session}");
+    store.claim(root, session).unwrap().unwrap().generation
+}
+
+fn publish_generation(project: &NodeProject, root: &Path, session: &str, generation: &str) {
+    let out = project.run(
+        &[
+            "baseline",
+            "--root",
+            root.to_str().unwrap(),
+            "--session",
+            session,
+            "--generation",
+            generation,
+        ],
+        "",
+        true,
+    );
+    require_ok(&out, session);
+}
+
+fn setup_b01_project() -> NodeProject {
     let project = NodeProject::new("b01");
     project.write("peer.js", &js_cc("peer", 1));
     project.write("src.js", &js_cc("calc", 20));
     let src_path = project.root.join("src.js");
     let original_mtime = fs::metadata(&src_path).unwrap().modified().unwrap();
 
-    // Seed cache directory so we know where baselines live for this project.
-    let seed = project.start_session("seed");
-    assert!(seed.status.success(), "{}", stderr(&seed));
+    require_ok(&project.start_session("seed"), "seed");
     let store = FileBaselineStore::in_dir(project.baseline_dir());
     let root = hookah_harness::protocol::canonical_dir(&project.root);
 
-    // Acquire three pre-edit claims while src.js is at CC 20.
-    assert!(store.begin(&root, "before-edit").unwrap());
-    let g1 = store
-        .claim(&root, "before-edit")
-        .unwrap()
-        .unwrap()
-        .generation;
-    assert!(store.begin(&root, "newer-mtime").unwrap());
-    let g2 = store
-        .claim(&root, "newer-mtime")
-        .unwrap()
-        .unwrap()
-        .generation;
-    assert!(store.begin(&root, "restored-mtime").unwrap());
-    let g3 = store
-        .claim(&root, "restored-mtime")
-        .unwrap()
-        .unwrap()
-        .generation;
+    let g1 = claim_generation(&store, &root, "before-edit");
+    let g2 = claim_generation(&store, &root, "newer-mtime");
+    let g3 = claim_generation(&store, &root, "restored-mtime");
 
-    // 1. Control: publish before any edit.
-    let pub1 = project.run(
-        &[
-            "baseline",
-            "--root",
-            root.to_str().unwrap(),
-            "--session",
-            "before-edit",
-            "--generation",
-            &g1,
-        ],
-        "",
-        true,
-    );
-    assert!(pub1.status.success());
-
-    // 2. Edit src.js to CC 1 and publish with ordinary newer mtime.
+    publish_generation(&project, &root, "before-edit", &g1);
     project.write("src.js", &js_cc("calc", 1));
-    let pub2 = project.run(
-        &[
-            "baseline",
-            "--root",
-            root.to_str().unwrap(),
-            "--session",
-            "newer-mtime",
-            "--generation",
-            &g2,
-        ],
-        "",
-        true,
-    );
-    assert!(pub2.status.success());
-
-    // 3. Restore original mtime (utime) and publish the third pre-edit claim.
+    publish_generation(&project, &root, "newer-mtime", &g2);
     File::options()
         .write(true)
         .open(&src_path)
         .unwrap()
         .set_modified(original_mtime)
         .unwrap();
-    let pub3 = project.run(
-        &[
-            "baseline",
-            "--root",
-            root.to_str().unwrap(),
-            "--session",
-            "restored-mtime",
-            "--generation",
-            &g3,
-        ],
-        "",
-        true,
-    );
-    assert!(pub3.status.success());
-
-    // 4. Write CC 14 (improvement from 20 -> 14) and run gate on all three sessions + absent.
+    publish_generation(&project, &root, "restored-mtime", &g3);
     project.write("src.js", &js_cc("calc", 14));
+    project
+}
+
+// --- B01: Claim-bound pre-edit manifest defeats restored-mtime post-edit publication ---
+
+#[test]
+fn b01_delayed_baseline_with_restored_mtime_abstains_instead_of_false_blocking() {
+    let project = setup_b01_project();
+
     let res_before = project.gate("before-edit");
     let res_newer = project.gate("newer-mtime");
     let res_restored = project.gate("restored-mtime");
@@ -278,32 +282,25 @@ fn b01_delayed_baseline_with_restored_mtime_abstains_instead_of_false_blocking()
 fn b02_hashed_session_cannot_bleed_into_literal_id_or_another_root() {
     let project = NodeProject::new("b02-a");
     project.write("src.js", &js_cc("calc", 1));
-    assert!(project.start_session("task/project").status.success());
-
-    let files: Vec<String> = fs::read_dir(project.baseline_dir())
-        .unwrap()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            name.ends_with(".json").then_some(name)
-        })
-        .collect();
-    assert_eq!(files.len(), 1);
-    let stem = files[0].strip_suffix(".json").unwrap();
-    assert!(stem.starts_with("sha-"), "{stem}");
-
+    require_ok(&project.start_session("task/project"), "start");
+    let record_name = FileBaselineStore::record_file_name("task/project");
+    let stem = record_name.strip_suffix(".json").unwrap();
     project.write("src.js", &js_cc("calc", 14));
-    let literal_gate = project.gate(stem);
-    let own_gate = project.gate("task/project");
 
-    // Copy the Ready record into a second project's cache under the same session name.
     let other = NodeProject::new("b02-b");
     other.write("src.js", &js_cc("calc", 14));
-    assert!(other.start_session("seed").status.success());
-    let copied_dest = other.baseline_file(&files[0]);
-    fs::copy(project.baseline_file(&files[0]), &copied_dest).unwrap();
+    require_ok(&other.start_session("seed"), "seed other");
+    fs::copy(
+        project.record_path("task/project"),
+        other.baseline_dir().join(&record_name),
+    )
+    .unwrap();
+
+    let literal_gate = project.gate(stem);
+    let own_gate = project.gate("task/project");
     let cross_root_gate = other.gate("task/project");
 
+    assert!(stem.starts_with("sha-"), "{stem}");
     assert_eq!(
         literal_gate.status.code(),
         Some(0),
@@ -335,14 +332,13 @@ fn b02_hashed_session_cannot_bleed_into_literal_id_or_another_root() {
 fn b03_inconsistent_ready_snapshot_with_incomplete_and_measured_same_file_abstains() {
     let project = NodeProject::new("b03");
     project.write("source.js", &js_cc("calc", 1));
-    assert!(project.start_session("s1").status.success());
-
-    let record_path = project.baseline_file("id-s1.json");
+    require_ok(&project.start_session("s1"), "start");
+    let record_path = project.record_path("s1");
     let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
     record["slop"]["incomplete_files"] = json!(["source.js"]);
     fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-
     project.write("source.js", &js_cc("calc", 14));
+
     let gate = project.gate("s1");
 
     assert_eq!(gate.status.code(), Some(0), "{}", stderr(&gate));
@@ -359,7 +355,7 @@ fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed
     project.write("src/app.js", &js_cc("app", 1));
     project.git(&["add", "-A"]);
     project.git(&["commit", "-q", "-m", "baseline files"]);
-    assert!(project.start_session("roles").status.success());
+    require_ok(&project.start_session("roles"), "start");
 
     project.write("test/helper.js", &js_cc("helper", 14));
     project.write("src/foo.test.util.js", &js_cc("util", 14));
@@ -400,7 +396,6 @@ fn b04_node_test_dir_and_middle_test_segments_agree_across_edit_stop_and_changed
     );
     let changed_doc = json_out(&changed_tests_only);
 
-    // Positive control: mutating production src/app.js MUST block Stop and changed gate.
     project.write("src/app.js", &js_cc("app", 14));
     let stop_with_source = project.run(
         &["hook", "claude"],
@@ -464,9 +459,9 @@ fn b05_js_property_named_catch_does_not_trigger_structural_block() {
         format!("export function inspect(x) {{\n{branches}  return {{ value: 42 }};\n}}\n");
     let after = before.replace("value: 42", "catch: 42");
     project.write("inspect.js", &before);
-    assert!(project.start_session("catch-key").status.success());
-
+    require_ok(&project.start_session("catch-key"), "start");
     project.write("inspect.js", &after);
+
     let gate = project.gate("catch-key");
     let doc = json_out(&gate);
 
@@ -482,14 +477,14 @@ fn b05_js_property_named_catch_does_not_trigger_structural_block() {
 fn b09_outer_version_variants_fail_open_as_schema_while_intact_v2_blocks() {
     let project = NodeProject::new("b09");
     project.write("src.js", &js_cc("calc", 1));
-    assert!(project.start_session("intact").status.success());
-    let intact_bytes = fs::read(project.baseline_file("id-intact.json")).unwrap();
+    require_ok(&project.start_session("intact"), "start");
+    let intact_bytes = fs::read(project.record_path("intact")).unwrap();
     let template: Value = serde_json::from_slice(&intact_bytes).unwrap();
 
     let write_variant = |session: &str, mut doc: Value| {
         doc["owner"]["session"] = json!(session);
         fs::write(
-            project.baseline_file(&format!("id-{session}.json")),
+            project.record_path(session),
             serde_json::to_vec(&doc).unwrap(),
         )
         .unwrap();
@@ -576,14 +571,13 @@ fn b09_outer_version_variants_fail_open_as_schema_while_intact_v2_blocks() {
 fn m01_per_session_flock_contention_degrades_busy_session_without_blocking_other_session() {
     let project = NodeProject::new("m01");
     project.write("src.js", &js_cc("calc", 1));
-    assert!(project.start_session("seed").status.success());
+    require_ok(&project.start_session("seed"), "seed");
 
-    let lock_path = project.baseline_file("id-busy.lock");
     let held = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&lock_path)
+        .open(project.lock_path("busy"))
         .unwrap();
     held.try_lock().unwrap();
 
@@ -605,7 +599,7 @@ fn m01_per_session_flock_contention_degrades_busy_session_without_blocking_other
         "{}",
         stderr(&other_start)
     );
-    assert!(project.baseline_file("id-other.json").is_file());
+    assert!(project.record_path("other").is_file());
 }
 
 // --- M04, M05, M06: Full public Evidence Vector v2 wire, role separation, zero debt score ---

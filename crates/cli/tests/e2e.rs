@@ -630,38 +630,58 @@ fn slop_overload_reordering_abstains_and_keeps_independent_regressions() {
     );
 }
 
-#[test]
-fn slop_legacy_disk_records_fail_open_without_synthesizing_evidence() {
-    let f = Fixture::new("slop-legacy", CLEAN_LIB);
-    let start = f.hookah(&["hook", "claude"], &f.start_payload("legacy"));
+fn seed_legacy_cache_dir(f: &Fixture, session: &str) -> PathBuf {
+    let start = f.hookah(&["hook", "claude"], &f.start_payload(session));
     assert!(start.status.success(), "{}", stderr(&start));
-    let f_stop = f.stop_payload(false);
-    assert!(f.hookah(&["hook", "claude"], &f_stop).status.success());
-    let cache_dir = fs::read_dir(f.cache())
+    let stop = f.hookah(&["hook", "claude"], &f.stop_payload(false));
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    let record_name =
+        hookah_adapters::store::baseline::FileBaselineStore::record_file_name(session);
+    fs::read_dir(f.cache())
         .unwrap()
         .flatten()
         .map(|dir| dir.path())
-        .find(|dir| dir.join("baselines/id-legacy.json").is_file())
-        .unwrap();
+        .find(|dir| dir.join("baselines").join(&record_name).is_file())
+        .unwrap()
+}
+
+#[test]
+fn slop_legacy_status_record_drops_v1_score_without_synthesizing_evidence() {
+    let f = Fixture::new("slop-legacy-status", CLEAN_LIB);
+    let cache_dir = seed_legacy_cache_dir(&f, "legacy-status");
     fs::write(
-        cache_dir.join("baselines/id-legacy.json"),
-        r#"{"v":1,"status":"ready","counts":{},"slop":{"index":1,"functions":[],"file_sloc":{}}}"#,
+        cache_dir.join("status.json"),
+        r#"{"v":1,"at_ms":123,"phase":"stop","standing":"pass","problems":0,"detail":null,"lines":[],"slop_index":95}"#,
     )
     .unwrap();
-    fs::write(cache_dir.join("status.json"),
-        r#"{"v":1,"at_ms":123,"phase":"stop","standing":"pass","problems":0,"detail":null,"lines":[],"slop_index":95}"#).unwrap();
+
     let status = status_doc(&f);
+
     let project = status["projects"][0]["status"].as_object().unwrap();
     assert_eq!(project["at_ms"], 123);
     assert!(project.contains_key("slop"), "{status}");
     assert!(project["slop"].is_null());
     assert!(!project.contains_key("slop_index"));
+}
 
+#[test]
+fn slop_legacy_baseline_record_fails_open_as_schema() {
+    let f = Fixture::new("slop-legacy-base", CLEAN_LIB);
+    let cache_dir = seed_legacy_cache_dir(&f, "legacy");
+    let record_name =
+        hookah_adapters::store::baseline::FileBaselineStore::record_file_name("legacy");
+    fs::write(
+        cache_dir.join("baselines").join(record_name),
+        r#"{"v":1,"status":"ready","counts":{},"slop":{"index":1,"functions":[],"file_sloc":{}}}"#,
+    )
+    .unwrap();
     f.write("src/lib.rs", &slop_cc_function("dispatch", 25));
+
     let output = audit(
         &f,
         &["--fail-on-regression", "--session", "legacy", "--json"],
     );
+
     let evidence = audit_json(&output, 0);
     assert!(evidence["summary"]["structural_excess"].as_u64().unwrap() > 0);
     assert!(stderr(&output).contains("Schema"));
@@ -1008,13 +1028,15 @@ fn cursor_stop_hook_continues_the_agent_once_with_a_followup_message() {
 #[test]
 fn detect_prints_the_crate_and_its_tools() {
     let f = Fixture::new("detect", CLEAN_LIB);
+
     let out = f.hookah(&["detect", "src/lib.rs"], "");
-    assert_eq!(out.status.code(), Some(0));
+
     let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0));
     assert!(text.contains("ecosystem: rust"), "{text}");
-    for tool in ["rustfmt", "clippy", "cargo-test"] {
-        assert!(text.contains(tool), "{text}");
-    }
+    assert!(text.contains("rustfmt"), "{text}");
+    assert!(text.contains("clippy"), "{text}");
+    assert!(text.contains("cargo-test"), "{text}");
 }
 
 #[test]
@@ -1132,22 +1154,36 @@ fn a_lazy_baseline_from_the_first_edit_filters_the_next_one() {
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
 }
 
+fn poll_edit_until_pass(
+    f: &Fixture,
+    edit_payload: &str,
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let out = f.hookah_with(&["hook", "claude"], edit_payload, env);
+        if out.status.code() == Some(0) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 #[test]
 fn the_background_job_outlives_the_hook_and_finishes_the_baseline() {
     let f = old_error_fixture("background");
     let env: &[(&str, &str)] = &[("HOOKAH_BASELINE_FOREGROUND", "")];
     let start = f.hookah_with(&["hook", "claude"], &f.start_payload("sess-bg"), env);
-    assert_eq!(start.status.code(), Some(0));
     let edit = f.session_edit_payload("src/lib.rs", "sess-bg");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    loop {
-        let out = f.hookah_with(&["hook", "claude"], &edit, env);
-        if out.status.code() == Some(0) {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "no baseline in time");
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+
+    let settled = poll_edit_until_pass(&f, &edit, env, std::time::Duration::from_secs(300));
+
+    assert_eq!(start.status.code(), Some(0));
+    assert!(settled, "no baseline in time");
 }
 
 #[test]
@@ -1155,23 +1191,26 @@ fn the_hidden_baseline_command_records_a_failure_for_a_missing_project() {
     let f = Fixture::new("nobaseproj", CLEAN_LIB);
     let empty = std::env::temp_dir().join(format!("hookah-noproj-{}", std::process::id()));
     fs::create_dir_all(&empty).unwrap();
+    let record_name = hookah_adapters::store::baseline::FileBaselineStore::record_file_name("x");
+
     let out = f.hookah(
         &["baseline", "--session=x", "--root", empty.to_str().unwrap()],
         "",
     );
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
     let record = fs::read_dir(f.cache())
         .unwrap()
-        .map(|dir| dir.unwrap().path().join("baselines/id-x.json"))
+        .map(|dir| dir.unwrap().path().join("baselines").join(&record_name))
         .find(|p| p.exists())
         .expect("a record");
     let text = fs::read_to_string(record).unwrap();
+    let _ = fs::remove_dir_all(&empty);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
     assert!(
         text.contains("\"failed\"") && text.contains("no project"),
         "{text}"
     );
-    let _ = fs::remove_dir_all(&empty);
 }
 
 fn status_doc(f: &Fixture) -> serde_json::Value {

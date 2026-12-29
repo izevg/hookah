@@ -271,23 +271,27 @@ tools such as eslint, biome, and ruff; none for tools whose command is already p
 
 When native sloppiness analysis is enabled, session start captures a claim-bound pre-edit
 content manifest (eligible file membership, byte lengths, and SHA-256 digests, bounded by file
-and byte limits) on the baseline claim. During `ComputeBaseline`, native analysis verifies that
-the discovered file set and the actual bytes read match that manifest, then stores discrete
-advisory fingerprints and a v2 `SlopSnapshot`. The nominal snapshot records schema and rule
-versions, production scope, a rules and thresholds fingerprint, file SLOC by path, and CC,
-nesting, SLOC, and parameter count by unique `(file, name)`, with ambiguous keys, incomplete
-files, and test files tracked in disjoint sets.
+and byte limits and verified for capture-window coherence) on the baseline claim. During
+`ComputeBaseline`, native analysis verifies that the discovered file set and the actual bytes
+read match that manifest, then stores discrete advisory fingerprints and a v2 `SlopSnapshot`.
+The nominal snapshot records schema and rule versions, production scope, a rules and thresholds
+fingerprint, file SLOC by path, and CC, nesting, SLOC, and parameter count by unique
+`(file, name)`, with ambiguous keys, incomplete files, and test files tracked in disjoint sets.
 
-If a baseline runs without a pre-edit claim (such as a lazy first-edit claim), if pre-edit
-manifest capture could not complete within bounds, or if file membership or content changed
-before analysis finished, `ComputeBaseline` records an incomplete snapshot
-(`population_complete = false`) so structural regression gating visibly abstains (`Partial`)
-rather than comparing against post-edit bytes. `FileBaselineStore` isolates hashed fallback
-filenames from literal session IDs, verifies `(root, session)` ownership on `InProgress`,
-`Ready`, and `Failed` records, and rejects legacy envelopes, incompatible snapshot schemas,
-duplicate entity keys, or contradictory measured/incomplete/test sets as `Schema`. The domain
-checks global envelope compatibility, per-file role scope, policy, and completeness before
-comparing excess for each eligible entity.
+An absent pre-edit epoch (such as a lazy first-edit claim with no `SessionStart`, or an
+unclaimed baseline job) stores a counts-only `Ready` record with no slop snapshot so structural
+regression gating visibly abstains as `Absent` (exit 0). When a pre-edit epoch is present but
+manifest capture exceeds its bounds, fails capture-window coherence (for example, a concurrent
+edit during capture), or file membership or content changes before analysis finishes,
+`ComputeBaseline` records an incomplete snapshot (`population_complete = false`) so structural
+regression gating visibly abstains as `Partial` (exit 0) rather than comparing against post-edit
+bytes. `FileBaselineStore` derives case-independent `sha-<sha256>` record and lock filenames
+from the exact raw UTF-8 session ID bytes, verifies `(root, session)` ownership on `InProgress`,
+`Ready`, and `Failed` records, requires non-empty `owner.generation` provenance on numeric
+`Ready` snapshots, and rejects legacy envelopes, incompatible snapshot schemas, duplicate entity
+keys, or contradictory measured/incomplete/test sets as `Schema`. The domain checks global
+envelope compatibility, per-file role scope, policy, and completeness before comparing excess
+for each eligible entity.
 
 Spawning: on Unix the child leads its own process group and its three standard streams are the null
 device, so a harness waiting for the hook's pipes never waits for it. On Windows the same code
@@ -333,15 +337,20 @@ Mutation findings pass through unfiltered. Without a baseline (none, still runni
 changed-lines filter described above applies. Both phases use it: the edit phase filters the
 edited file's findings, the stop phase the findings over all changed files.
 
-**Lifetime.** Baselines live in `<project cache dir>/baselines/<session>.json` (see
-`project_cache_dir`), one file per (project root, session). One JSON record holds the state:
-`in_progress`, `failed` with a reason, or `ready` with the fingerprint counts. Claiming creates the
-file exclusively, so only one job runs per pair; results are written to a temporary file and
-renamed. An unreadable or corrupt file counts as absent. An `in_progress` record older than 30
-minutes belongs to a dead job and reads as failed. Any failure of any tool fails the whole
-baseline, because a baseline missing a tool's findings would make old problems look new; so does a
-project without any static tool. Records older than 7 days are deleted whenever a baseline is
-claimed.
+**Lifetime.** Baselines live in `<project cache dir>/baselines/sha-<sha256>.json` (see
+`project_cache_dir`), where `<sha256>` is the lowercase hex SHA-256 digest of the raw UTF-8
+session ID bytes so distinct and case-differing IDs never collide on case-insensitive
+filesystems. A per-session lock file (`sha-<sha256>.lock`) fences claims and publications so
+distinct sessions do not block each other and stale workers cannot overwrite newer claims; if
+publication exhausts lock retries, a generation-bound `.failed` marker records the failure so
+the session does not stay stuck `in_progress`. One JSON record holds the state: `in_progress`,
+`failed` with a reason, or `ready` with the fingerprint counts (and optional v2 slop snapshot).
+All writes go to a temporary file in the same directory and are atomically renamed into place.
+An unreadable or corrupt file counts as absent. An `in_progress` record older than 30 minutes
+belongs to a dead job and reads as failed. Any failure of any tool fails the whole baseline,
+because a baseline missing a tool's findings would make old problems look new; so does a project
+without any static tool. Unheld records older than 7 days are pruned whenever a baseline is
+claimed; actively held lock files are never unlinked.
 
 ## Failure handling
 

@@ -62,7 +62,7 @@ DESCRIPTIONS = {
     "configuration.md": "[policy] modes, per-project tool environment, models filter, slop tuning, budgets, shell guard, and cache",
     "slop/index.md": "native source quality rules, scoring math, heuristics, false positives, tuning, and the hookah slop command",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",
-    "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, and PHP",
+    "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, PHP, and C/C++",
     "architecture.md": "layers, request flow, baseline, and failure handling",
     "mutation.md": "mutation testing of hookah itself",
     "changelog.md": "every release, generated from Conventional Commits",

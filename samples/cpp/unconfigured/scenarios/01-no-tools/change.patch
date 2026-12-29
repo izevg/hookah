@@ -1,0 +1,6 @@
+diff --git a/src/hello.cpp b/src/hello.cpp
+--- a/src/hello.cpp
++++ b/src/hello.cpp
+@@ -1 +1 @@
+-int greet() { return 0; }
++int greet() { return 1; }

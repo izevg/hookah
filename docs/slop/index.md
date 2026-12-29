@@ -10,14 +10,16 @@ compilers, linters, or language runtimes. Hook analysis fails open on internal e
 The analyzer runs in four stages on every audit, without starting a compiler or language runtime:
 
 1. **Lexing and classification.** Each supported source file (Rust, TypeScript, JavaScript, JSX, TSX,
-   Python, Java, PHP) is tokenized by a native Rust lexer. Comments, strings, template literals, raw
-   strings, and JSX/TSX elements are tracked directly so keywords inside strings or comments never
-   inflate complexity.
-2. **Structural extraction.** A lightweight parser walks the token stream to find functions, measure
-   source lines of code (SLOC), count parameters, track maximum nesting depth, and compute
-   cyclomatic complexity (CC). In Rust files, inline `#[cfg(test)]` items are separated from
-   production code using three-valued logic (`test` is true, `not(test)` is false, other `cfg`
-   flags are unknown), so unit tests living in `src/*.rs` do not distort production metrics.
+   Python, Java, PHP, C, C++) is tokenized by a native Rust lexer. Comments, strings, template
+   literals, raw strings, preprocessor directives (for C/C++), and JSX/TSX elements are tracked
+   directly so keywords inside strings or comments never inflate metrics.
+2. **Structural extraction.** A lightweight parser walks the token stream for Rust, TypeScript,
+   JavaScript, Python, Java, and PHP to find functions, measure source lines of code (SLOC), count
+   parameters, track maximum nesting depth, and compute cyclomatic complexity (CC). In Rust files,
+   inline `#[cfg(test)]` items are separated from production code using three-valued logic (`test`
+   is true, `not(test)` is false, other `cfg` flags are unknown), so unit tests living in
+   `src/*.rs` do not distort production metrics. C and C++ skip heuristic brace-function extraction
+   in 0.9.0 and report lexical metrics only.
 3. **Rule and clone evaluation.** Independent checks inspect function metrics, comment patterns,
    safety escapes (blanket lint/type suppressions, unchecked operations, and swallowed errors),
    optional `ui_a11y` checks, and duplicated blocks across files.
@@ -150,9 +152,10 @@ names or literal values differ.
 1. **Token normalization.** Identifiers and literals are mapped to placeholder token classes while
    keywords, operators, and punctuation stay distinct. Comments and whitespace are ignored.
 2. **Per-language bucketing and boilerplate filtering.** Files are grouped by language family
-   (TypeScript, JavaScript, TSX, and JSX share one family; Rust, Python, Java, and PHP are separate) so
-   unrelated languages never produce cross-language matches. Static import prologues and highly
-   periodic data tables are skipped so lookup tables and import headers do not inflate duplication.
+   (TypeScript, JavaScript, TSX, and JSX share one family; Rust, Python, Java, PHP, and C/C++ are
+   separate) so unrelated languages never produce cross-language matches. Static import prologues
+   and highly periodic data tables are skipped so lookup tables and import headers do not inflate
+   duplication.
 3. **Rolling Rabin–Karp windowing.** Hookah hashes every contiguous window of `min_clone_tokens`
    tokens (default `100`) using polynomial rolling hashes, extends matching windows greedily to their
    maximal non-overlapping span, keeps matches spanning at least `min_clone_lines` (default `3`),
@@ -160,7 +163,13 @@ names or literal values differ.
 4. **Production vs. test isolation.** Production files are matched against production files, and
    test files are matched separately, so repeated test fixtures never affect the production score.
 
-Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, Java, and PHP.
+Supported source languages are Rust, TypeScript, JavaScript, JSX, TSX, Python, Java, PHP, C, and
+C++. For C and C++ (`.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`,
+`.inl`), the native scanner handles SLOC, `//` and `/* ... */` comments, line splicing, raw and
+prefixed string literals, C++14 digit separators, preprocessor directives, and Type-2 token clones.
+Function-level structural metrics (CC, nesting, parameter count, function size) are deferred until a
+parser lands, so C/C++ files avoid heuristic mis-parses around templates, constructors, and `#ifdef`
+blocks.
 The optional `ui_a11y` rule family checks common accessibility issues in HTML, CSS, JSX, and TSX.
 It reports findings without adding a fifth score dimension.
 
@@ -299,10 +308,12 @@ analyzer without changing the built-in 0-100 Sloppiness Index or `scoring_versio
 - **`pyscn`** for Python projects (`pyscn analyze --json --output - <targets>`). Detected from
   the project virtual environment (`.venv/bin/pyscn`, `venv/bin/pyscn`, or `$UV_PROJECT_ENVIRONMENT`)
   and then `PATH`.
-- **`polyscan`** for Node (TypeScript/JavaScript), Rust, and Java projects
+- **`polyscan`** for C++, Node (TypeScript/JavaScript), Rust, and Java projects
   (`polyscan analyze --format json [--config polyscan.toml] <targets>`). Detected from
   `node_modules/.bin/polyscan` (Node) and then `PATH`. When `polyscan.toml` is present without
-  `.polyscan.toml`, Hookah forwards `--config polyscan.toml` so project thresholds apply.
+  `.polyscan.toml`, Hookah forwards `--config polyscan.toml` so project thresholds apply. For C/C++
+  projects, Hookah sends only upstream-supported C++ extensions (`.cpp`, `.cc`, `.cxx`, `.hpp`,
+  `.hh`, `.hxx`, `.h`, `.ipp`, and `.inl`) and excludes `.c` and `.tpp`.
 
 Hookah never installs `pyscn` or `polyscan`, and never invokes `uvx` or `npx` to download them.
 By default, an external analyzer activates only when the project configures it (`.pyscn.toml`,

@@ -20,7 +20,7 @@ Deterministic quality checks, architecture rules, and mutation testing inside ag
 
 A coding agent can report a task done after passing weak tests, skipping linters, or breaking layer boundaries, leaving broken call sites or unwanted imports until review or CI.
 
-Hookah runs your project's own checks from edit and stop hooks and returns compact, baseline-filtered findings. It complements agent runtimes and standalone analyzers without replacing them. A single static Rust binary covers Rust, Node (TypeScript/JavaScript), Python, Java (Maven and Gradle), and PHP across 11 harnesses and 3 companion dashboards.
+Hookah runs your project's own checks from edit and stop hooks and returns compact, baseline-filtered findings. It complements agent runtimes and standalone analyzers without replacing them. A single static Rust binary covers Rust, Node (TypeScript/JavaScript), Python, Java (Maven and Gradle), PHP, and C/C++ across 11 harnesses and 3 companion dashboards.
 
 <!-- hookah:include workflow -->
 
@@ -93,12 +93,13 @@ Hookah runs only the tools your project already configures (or `.hookah.toml` na
 | Rust | rustfmt | Clippy | compiler errors via Clippy | n/a | `cargo test` | cargo-mutants |
 | Java (Maven, Gradle) | Spotless | Checkstyle, PMD, SpotBugs | `javac` (via build) | ArchUnit (with tests) | JUnit (light unit tests) | PIT |
 | PHP (Composer, Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCBF | Mago, PHPCS | PHPStan, Psalm, Mago | Mago Guard, Deptrac | Pest, PHPUnit | Infection |
+| C / C++ | `clang-format` | `clang-tidy` | `clang -fsyntax-only` (opt-in) | n/a (tidy include-cleaner) | CMake + CTest (mapped build barrier) | n/a |
 
 ## How it works
 
 <!-- hookah:include timeline -->
 
-1. **Locate.** Walk up to the nearest manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `composer.json`, `mago.toml`), so monorepos resolve per package.
+1. **Locate.** Walk up to the nearest manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `composer.json`, `mago.toml`, `CMakeLists.txt`, `meson.build`, `compile_commands.json`), so monorepos resolve per package.
 2. **Detect.** Read project configs and scripts first; `.hookah.toml` overrides auto-detection.
 3. **Target.** Check the edited file on edit. At stop, run related tests (`vitest related`, `jest --findRelatedTests`, per-package or per-crate runs) and skip when none match.
 4. **Report.** Filter pre-existing static findings against the session baseline and print compact `file:line: message` lines plus `+N more` when capped.

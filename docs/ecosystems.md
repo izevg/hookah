@@ -1,6 +1,6 @@
 # Ecosystems
 
-For each ecosystem (Node, Python, Rust, Java, PHP): how its manifests are recognized, which tools are detected and in what order
+For each ecosystem (Node, Python, Rust, Java, PHP, C/C++): how its manifests are recognized, which tools are detected and in what order
 of preference, how output is parsed, and how related tests are selected.
 
 ## Node (TypeScript / JavaScript)
@@ -764,5 +764,70 @@ a coverage driver such as Xdebug or PCOV.
 docblocks, heredocs, and nowdocs. Methods, closures, and arrow functions get separate
 complexity metrics. The analyzer also records empty catches, tool suppressions, and
 the PHP `@` error control operator.
+
+## C / C++
+
+One `cpp` ecosystem covers both C and C++ projects, so mixed repositories share a single project
+root, compilation database, and test map. Recognized file extensions (case-sensitive) are `.c`,
+`.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, and `.inl`. Uppercase variants
+such as `.C` and `.CPP`, CUDA files, Objective-C files, and C++ modules are not included in 0.9.0.
+
+**Manifests and discovery.** Hookah recognizes a C/C++ root from:
+
+- `CMakeLists.txt` containing a top-level `project(...)` call (nested `add_subdirectory` lists
+  without `project(...)` are ignored as fragments);
+- `meson.build` containing a `project(...)` call;
+- `compile_commands.json` at the source root;
+- a standalone `.hookah.toml` that defines a `[cpp]` table.
+
+Generic files such as `Makefile` and `.hookah.toml` without `[cpp]` do not claim a project root
+by name alone. Generated build directories are skipped during nested project discovery.
+
+| Check | Tool | Activation | Notes |
+| --- | --- | --- | --- |
+| Format | `clang-format` | `.clang-format` / `_clang-format` | In-place rewrite on edit; Hookah hashes before and after and tells the agent to re-read rewritten files |
+| Lint | `clang-tidy` | `.clang-tidy` or `[cpp].lint = "clang-tidy"` with `compile_commands.json` | Single translation unit (TU) check; include hygiene checks such as `misc-include-cleaner` run here when enabled in `.clang-tidy` |
+| Typecheck | `clang -fsyntax-only` | Opt-in via `[cpp].typecheck = "clang"` with `compile_commands.json` | Disabled by default when `clang-tidy` is configured, so edits run one semantic pass instead of two |
+| Architecture | None | n/a | No inferred layering rules; use `clang-tidy` checks for include hygiene |
+| Unused | None | n/a | No standalone whole-program unused-code claim in 0.9.0 |
+| Test | CMake + CTest | `[cpp].tests = "ctest"` with `[[cpp.test]]` mappings | Ordered build barrier at stop: builds each mapped target before inspecting and running exact CTest registrations |
+| Mutation | None | n/a | Returns `MutationSelection::None` in 0.9.0 |
+| Slop | Native lexer, `polyscan` | Built-in; `polyscan` when configured or listed in `[slop.external].engines` | Native lexical metrics cover all 11 extensions; `polyscan` covers `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, `.ipp`, and `.inl` (not `.c` or `.tpp`) |
+
+**Single-TU checks and compilation database.** Semantic tools read an existing
+`compile_commands.json` (for example from `cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
+Hookah never configures CMake, installs packages, or runs `make` inside a hook. When
+`compile_commands.json` is missing or stale, semantic checks skip cleanly instead of guessing flags
+or synthesizing a fake command line. Single-TU tools (`clang-tidy`, `clang`) never receive `.` as a
+session baseline target.
+
+**Ordered test barrier.** C/C++ tests run only at `stop` and only for explicit `[[cpp.test]]`
+mappings (see [configuration](configuration.md#the-cpp-table-and-test-mappings)). Hookah never
+guesses a build target from a file name. Before executing CTest, Hookah runs prerequisite steps in
+order:
+
+1. Build each distinct mapped CMake target (`cmake --build <build_dir> --target <target>`).
+2. Re-list registered tests with CTest after the build succeeds and verify the mapped names.
+3. Run only the verified exact test names through CTest.
+
+If a build or inspection step fails, Hookah records a `test` error immediately and never runs a
+stale test executable.
+
+**File roles.** Explicit `test_sources` entries in `[[cpp.test]]` classify files as tests first.
+Otherwise Hookah classifies files under `tests/`, `test/`, or `__tests__/`, and files matching
+`test_*`, `*_test`, `*_tests`, `*Test`, or `*Tests`, as tests. Everything else is source.
+
+**Limitations in 0.9.0.**
+
+- Headers are formatted and lexed directly, but semantic checks require a mapped translation unit
+  context; Hookah never synthesizes standalone header compilations.
+- Missing or stale `compile_commands.json` skips semantic checks cleanly and never counts as a pass.
+- Only Clang drivers (`clang-tidy`, opt-in `clang -fsyntax-only`) are supported in 0.9.0. GCC,
+  `clang-cl`, and MSVC driver profiles are follow-ups.
+- Automatic CMake File API test mapping, Meson test execution, and mutation testing (such as Mull)
+  are not included in 0.9.0.
+- Native sloppiness analysis for C and C++ is lexical only (SLOC, comments, raw strings,
+  preprocessor directives, and token clones); function-level complexity and nesting metrics wait on
+  a parser.
 
 [php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

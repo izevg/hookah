@@ -1,0 +1,10 @@
+[cpp]
+build_dir = "build"
+typecheck = "clang"
+tests = "ctest"
+
+[[cpp.test]]
+sources = ["src/calc.c", "include/calc.h"]
+test_sources = ["tests/calc_test.c"]
+target = "calc_test"
+names = ["Calc.Basic"]

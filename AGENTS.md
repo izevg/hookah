@@ -74,7 +74,7 @@ Keeps the tree shallow enough to read and deep enough to mean something.
   It starts fast (every hook call is a cold start) and needs no runtime on the user's machine.
 - Keep dependencies few and justified. Add a crate only when writing the code yourself would be
   worse.
-- The tool *checks* TypeScript/JavaScript, Python, Rust, Java, and PHP projects. That target list
+- The tool *checks* TypeScript/JavaScript, Python, Rust, Java, PHP, and C/C++ projects. That target list
   is separate from the implementation language.
 
 ## Architecture: DDD + Clean + Hexagonal
@@ -112,9 +112,10 @@ cli ──► harness ──► application ──► domain
   `ProjectLocator`, `ToolchainDetector` (detect, classify, select tests and mutants, parse),
   `CommandRunner`, `BaselineStore`, `SessionStore`,
   `Clock`.
-- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`, `php`)
+- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`, `php`, `cpp`)
   is its own module behind `ToolchainDetector`.
-- **harness**: Claude Code, Codex CLI, Cursor, opencode, OpenClaw, Kimi Code, Qoder, and Orca. Each one translates
+- **harness**: Claude Code, Codex CLI, Cursor, Qoder, ZCode, Kimi Code, Antigravity CLI, opencode,
+  Hermes Agent, Pi, OpenClaw, Orca, and VS Code/Cursor. Each one translates
   that harness's hook protocol into a use-case call and a harness-specific response (exit codes,
   stdout/stderr, JSON). No business logic here.
 - **cli**: argument parsing, config loading, wiring. No business logic here either.
@@ -150,7 +151,7 @@ cargo test --workspace
 
 - CI (`.github/workflows/ci.yml`) runs the same gates on Linux, macOS, and Windows, plus the
   sample runner (Linux, macOS, and the Rust samples on Windows under Git Bash), the rule-of-four check (`.github/scripts/rule-of-four.sh`), and
-  `cargo mutants --in-diff` on pull requests. A commit that fails them locally fails there too.
+  sharded `cargo mutants --in-diff` on pull requests. A commit that fails them locally fails there too.
 - The docs site build and its link check run in CI (the `site` job) and locally via
   `.github/scripts/build-site.sh`.
 - Domain and application code are unit-tested without I/O, using in-memory fakes of the ports.

@@ -176,6 +176,22 @@ pub(super) fn project_cache_path(project_root: &Path) -> Result<PathBuf, PortErr
     Ok(project_path_in(&sessions_cache_path()?, project_root))
 }
 
+/// Side-effect-free path of the project's cache directory, or `None` when no cache base is set.
+pub(crate) fn try_project_cache_path(project_root: &Path) -> Option<PathBuf> {
+    let base = cache_base(|key| std::env::var_os(key), Platform::current())?;
+    Some(project_path_in(&base, project_root))
+}
+
+/// The cache directory of the project at `project_root`, or `None` when no cache base is set.
+///
+/// Filesystem creation failures still return an error when a cache base is configured.
+pub(crate) fn try_project_cache_dir(project_root: &Path) -> Result<Option<PathBuf>, PortError> {
+    let Some(path) = try_project_cache_path(project_root) else {
+        return Ok(None);
+    };
+    private_dir(&path).map(Some)
+}
+
 /// The directory under which `hookah` keeps its caches, from the environment accessor `env`.
 fn cache_base(env: impl Fn(&str) -> Option<OsString>, os: Platform) -> Option<PathBuf> {
     let absolute = |key: &str| env(key).map(PathBuf::from).filter(|p| p.is_absolute());

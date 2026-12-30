@@ -13,7 +13,7 @@ use hookah_domain::session::LineRange;
 
 use super::git::{GitChanges, git_ok, nul_paths};
 use contents::{Blobs, working_source};
-use patch::{Change, Diff, Side};
+use patch::{Change, Diff, IndexAccess, Side};
 use scratch::Scratch;
 
 impl BranchSource for GitChanges {
@@ -40,18 +40,25 @@ impl BranchSource for GitChanges {
             })?;
         let resolved_base = resolved_name(root, base).unwrap_or(base_commit);
         // Git can refresh cached stat data while diffing against the working tree.
-        let scratch = include_uncommitted
-            .then(|| Scratch::new(root))
-            .transpose()?;
-        let index = scratch
+        let scratch = if include_uncommitted {
+            Scratch::try_new(root)?
+        } else {
+            None
+        };
+        let index_copy = scratch
             .as_ref()
             .map(|temp| temp.copy_index(root))
             .transpose()?;
+        let index = match (include_uncommitted, index_copy.as_deref()) {
+            (false, _) => IndexAccess::Committed,
+            (true, Some(copy)) => IndexAccess::Copied(copy),
+            (true, None) => IndexAccess::ReadOnly,
+        };
         let diff = Diff {
             root,
             merge_base: &merge_base,
             head: (!include_uncommitted).then_some(head.as_str()),
-            index: index.as_deref(),
+            index,
         };
         let changes = diff.list_changes()?;
         let mut snapshot = BranchSnapshot {
@@ -207,15 +214,7 @@ fn record_working_tree(
     blobs: &Blobs,
 ) -> Result<(), PortError> {
     let root = diff.root;
-    let output = diff.git(&[
-        "ls-files",
-        "-z",
-        "--others",
-        "--exclude-standard",
-        "--",
-        ".",
-    ])?;
-    let mut untracked: BTreeSet<PathBuf> = nul_paths(&output).collect();
+    let mut untracked = untracked_paths(diff)?;
     for change in changes {
         if change.before.as_ref().is_some_and(|old| {
             change.after.as_ref().is_none_or(|new| new.path != old.path)
@@ -242,6 +241,21 @@ fn record_working_tree(
         }
     }
     Ok(())
+}
+
+fn untracked_paths(diff: &Diff<'_>) -> Result<BTreeSet<PathBuf>, PortError> {
+    let output = diff.git(&[
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ".",
+    ])?;
+    let excluded = Scratch::excluded_prefixes(diff.root);
+    Ok(nul_paths(&output)
+        .filter(|path| !excluded.iter().any(|prefix| path.starts_with(prefix)))
+        .collect())
 }
 
 fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {

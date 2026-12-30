@@ -141,6 +141,29 @@ function createLoadWaiter(browser, timeoutMs) {
   return { markLoaded, wait };
 }
 
+function normalizeHandlerError(reason) {
+  if (reason instanceof Error) return reason;
+  return new Error(`Fixture HTTP handler rejected with ${String(reason)}`, { cause: reason });
+}
+
+async function settleOperation(run) {
+  return Promise.resolve().then(run).then(
+    () => ({ rejected: false, reason: undefined }),
+    reason => ({ rejected: true, reason }),
+  );
+}
+
+async function teardownFixtureServer(server, waitActiveHandlers, serverErrors) {
+  const teardownErrors = [];
+  const closeResult = await settleOperation(() => closeServer(server));
+  if (closeResult.rejected) teardownErrors.push(closeResult.reason);
+  const waitResult = await settleOperation(() => waitActiveHandlers());
+  if (waitResult.rejected) teardownErrors.push(waitResult.reason);
+  teardownErrors.push(...serverErrors.splice(0));
+  const failure = combineErrors(teardownErrors, 'Fixture server teardown failed');
+  if (failure !== null) throw failure;
+}
+
 async function waitForHandlers(activeHandlers, timeoutMs = 2000) {
   if (activeHandlers.size === 0) return;
   let timer = null;
@@ -193,7 +216,7 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
       try {
         await handler(req, res);
       } catch (error) {
-        onServerError(error);
+        onServerError(normalizeHandlerError(error));
         if (!res.headersSent && !res.destroyed) {
           sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
         } else if (!res.writableEnded && !res.destroyed) {
@@ -329,15 +352,7 @@ export async function mountDashboard(t, {
         }
       },
     });
-    rollbacks.push(async () => {
-      const closeError = await closeServer(server).then(() => null, error => error);
-      const handlerTimeoutError = await waitActiveHandlers().then(() => null, error => error);
-      const failure = combineErrors(
-        [closeError, handlerTimeoutError, ...serverErrors.splice(0)].filter(Boolean),
-        'Fixture server teardown failed',
-      );
-      if (failure !== null) throw failure;
-    });
+    rollbacks.push(() => teardownFixtureServer(server, waitActiveHandlers, serverErrors));
     onServer?.(server);
 
     const { browserContextId } = await send('Target.createBrowserContext', { disposeOnDetach: true });

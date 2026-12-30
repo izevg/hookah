@@ -1,5 +1,6 @@
 use super::{NodeProject, Value, fs, json};
 
+mod cache;
 mod working;
 
 const CLEAN: &str =

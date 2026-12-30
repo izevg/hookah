@@ -9,6 +9,30 @@ function routeByProbe(appJsByProbe) {
   return (req, res, sendDefault) => (appJsByProbe.get(req.headers['x-probe']) ?? defaultAppJs)(req, res, sendDefault);
 }
 
+async function runProbeRejection(t, probeName, handler) {
+  const routes = overviewRoutes();
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  let server = null;
+  process.on('unhandledRejection', onUnhandled);
+
+  try {
+    const app = await mountDashboard(t, {
+      routes,
+      onServer: created => { server = created; },
+      onAppJs: routeByProbe(new Map([[probeName, handler]])),
+    });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/app.js`, {
+      headers: { 'x-probe': probeName },
+      signal: AbortSignal.timeout(1500),
+    });
+    const closeError = await captureRejection(app.close());
+    return { status: response.status, closeError, unhandled: [...unhandled] };
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+}
+
 test('fixture HTTP handler failing after partial write destroys response without ERR_HTTP_HEADERS_SENT and surfaces error at close', async t => {
   const routes = overviewRoutes();
   const unhandled = [];
@@ -138,4 +162,71 @@ test('fixture HTTP handler empty AggregateError is preserved with its message at
   assert.ok(closeError instanceof AggregateError);
   assert.equal(closeError.errors.length, 0);
   assert.equal(closeError.message, 'empty-handler-aggregate');
+});
+
+test('fixture HTTP handler rejecting with undefined returns 500 without unhandled rejection and surfaces normalized Error at close', async t => {
+  const { status, closeError, unhandled } = await runProbeRejection(t, 'reject-undefined', () => Promise.reject());
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof Error);
+  assert.equal(closeError.cause, undefined);
+  assert.match(closeError.message, /Fixture HTTP handler rejected with undefined/);
+});
+
+test('fixture HTTP handler throwing empty string returns 500 without unhandled rejection and surfaces normalized Error at close', async t => {
+  const { status, closeError, unhandled } = await runProbeRejection(t, 'throw-empty', async () => {
+    await Promise.resolve();
+    throw '';
+  });
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof Error);
+  assert.equal(closeError.cause, '');
+  assert.match(closeError.message, /Fixture HTTP handler rejected with /);
+});
+
+test('dashboard close rejects with handler timeout when an active HTTP handler stays pending past the real deadline', async t => {
+  const routes = overviewRoutes();
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  const handlerEntered = deferred();
+  const releaseHandler = deferred();
+  const appJsByProbe = new Map([
+    ['stuck', async () => {
+      handlerEntered.resolve();
+      await releaseHandler.promise;
+    }],
+  ]);
+  let server = null;
+  process.on('unhandledRejection', onUnhandled);
+
+  let clientError;
+  let closeError;
+  let unhandledAfterClose;
+  try {
+    const app = await mountDashboard(t, {
+      routes,
+      onServer: created => { server = created; },
+      onAppJs: routeByProbe(appJsByProbe),
+    });
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const clientFailure = captureRejection(fetch(origin + '/app.js', { headers: { 'x-probe': 'stuck' } }));
+    await withTimeout(handlerEntered.promise, 5000, 'stuck handler did not enter');
+    const closing = captureRejection(
+      withTimeout(app.close(), 5000, 'app.close exceeded independent outer deadline'),
+    );
+    clientError = await withTimeout(clientFailure, 5000, 'stuck client did not disconnect');
+    closeError = await closing;
+    unhandledAfterClose = [...unhandled];
+  } finally {
+    releaseHandler.resolve();
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.ok(clientError instanceof Error);
+  assert.deepEqual(unhandledAfterClose, []);
+  assert.ok(closeError instanceof Error);
+  assert.match(closeError.message, /Timed out waiting for active fixture HTTP handlers to settle\./);
 });

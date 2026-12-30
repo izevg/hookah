@@ -1,5 +1,5 @@
 import type {
-  CloneBucket, DecisionBin, DuplicationContext, EvidenceFamily, EvidenceSummary, FamilyStatus,
+  CloneBucket, DecisionBin, DuplicationContext, EvidenceFamily, EvidenceSummary, ExternalAnalyzer, FamilyStatus,
   MetricPopulation, ReviewContext, ReviewSitesContext, RoleEvidenceSummary, SlopEvidence,
   SlopFileRow, SlopSelection, StructuralContext
 } from '../protocol'
@@ -11,8 +11,9 @@ const familyStatuses = ['complete', 'empty', 'disabled', 'unsupported', 'incompl
 const fileStatuses = ['complete', 'incomplete', 'unsupported', 'not_applicable'] as const
 const bucketStatuses = ['complete', 'disabled', 'incomplete_peer', 'truncated'] as const
 const bucketRoles = ['production', 'test'] as const
-const scopes = ['project', 'changed', 'path'] as const
-const peerUniverses = ['project', 'local'] as const
+const externalStatuses = ['pass', 'ok', 'fail', 'skipped', 'timeout', 'error', 'unavailable'] as const
+const scopes = ['project', 'changed', 'path', 'branch'] as const
+const peerUniverses = ['project', 'local', 'branch'] as const
 const metricNames = ['cc', 'nesting', 'arity', 'function_sloc', 'file_sloc'] as const
 const fileCounters = ['sloc', 'decision_load', 'structural_excess', 'duplicated_lines', 'review_sites', 'findings'] as const
 const bucketCounters = [
@@ -57,6 +58,14 @@ function isNullableCount(value: unknown): value is number | null {
 
 function isRate(value: unknown): value is number | null {
   return value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+}
+
+function isFraction(value: unknown): value is number | null {
+  return isRate(value) && (value === null || value <= 1)
+}
+
+function isHealthScore(value: unknown): value is number | null {
+  return isNullableCount(value) && (value === null || value <= 100)
 }
 
 function isBoolean(value: unknown): value is boolean {
@@ -157,7 +166,8 @@ function readDecisionBin(value: unknown, invalid: () => Error): DecisionBin {
 
 function readStructuralContext(context: Record<string, unknown>, invalid: () => Error): StructuralContext {
   const counts = readFields(context, ['functions', 'files', 'sloc'], isCount, invalid)
-  const rates = readFields(context, ['cc_p50', 'cc_p90', 'cc_max', 'over_limit_fraction', 'excess_per_ksloc'], isRate, invalid)
+  const rates = readFields(context, ['cc_p50', 'cc_p90', 'cc_max', 'excess_per_ksloc'], isRate, invalid)
+  if (!isFraction(context.over_limit_fraction)) throw invalid()
   if (!isRecord(context.metrics) || !Array.isArray(context.decision_histogram)) throw invalid()
   const metrics = Object.fromEntries(
     metricNames.map((name) => [name, readMetricPopulation((context.metrics as Record<string, unknown>)[name], invalid)])
@@ -165,14 +175,14 @@ function readStructuralContext(context: Record<string, unknown>, invalid: () => 
   return {
     functions: counts.functions, files: counts.files, sloc: counts.sloc,
     cc_p50: rates.cc_p50, cc_p90: rates.cc_p90, cc_max: rates.cc_max,
-    over_limit_fraction: rates.over_limit_fraction, excess_per_ksloc: rates.excess_per_ksloc,
+    over_limit_fraction: context.over_limit_fraction, excess_per_ksloc: rates.excess_per_ksloc,
     metrics, decision_histogram: context.decision_histogram.map((bin) => readDecisionBin(bin, invalid))
   }
 }
 
 function readDuplicationContext(context: Record<string, unknown>, invalid: () => Error): DuplicationContext {
   const counts = readFields(context, ['eligible_lines', 'eligible_tokens'], isCount, invalid)
-  if (!isRate(context.duplicated_fraction) || !isBoolean(context.clone_search_truncated)) throw invalid()
+  if (!isFraction(context.duplicated_fraction) || !isBoolean(context.clone_search_truncated)) throw invalid()
   return {
     eligible_lines: counts.eligible_lines, eligible_tokens: counts.eligible_tokens,
     duplicated_fraction: context.duplicated_fraction, clone_search_truncated: context.clone_search_truncated
@@ -246,6 +256,22 @@ function validEnvelopeLists(doc: Record<string, unknown>): boolean {
     && isStringList(doc.findings) && isStringList(doc.reasons)
 }
 
+function readExternal(value: unknown, invalid: () => Error): ExternalAnalyzer[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw invalid()
+  return value.map((entry: unknown) => readAnalyzer(entry, invalid))
+}
+
+function readAnalyzer(value: unknown, invalid: () => Error): ExternalAnalyzer {
+  if (!isRecord(value)) throw invalid()
+  const { engine, status, health_score, findings_count, findings, detail } = value
+  if (!isNonEmptyString(engine) || !isOneOf(status, externalStatuses)) throw invalid()
+  if (!isHealthScore(health_score)) throw invalid()
+  if (!isCount(findings_count) || !isStringList(findings)) throw invalid()
+  if (detail !== null && typeof detail !== 'string') throw invalid()
+  return { engine, status, healthScore: health_score, findingsCount: findings_count, findings, detail }
+}
+
 export function readEvidence(doc: Record<string, unknown>, invalid: () => Error): SlopEvidence {
   if (!validEnvelopeFields(doc) || !validEnvelopeLists(doc)) throw invalid()
   const selection = readSelection(doc.selection, invalid)
@@ -258,6 +284,7 @@ export function readEvidence(doc: Record<string, unknown>, invalid: () => Error)
     families: readFamilies(doc.families as unknown[], invalid),
     reasons: doc.reasons as string[], topFiles: topFiles(rows),
     filesCount: selection.totalFiles, totalFindings: doc.total_findings as number,
-    findingsTruncated: doc.findings_truncated as boolean, findings: doc.findings as string[]
+    findingsTruncated: doc.findings_truncated as boolean, findings: doc.findings as string[],
+    external: readExternal(doc.external, invalid)
   }
 }

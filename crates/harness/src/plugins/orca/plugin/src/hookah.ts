@@ -1,8 +1,9 @@
 // Everything that talks to the `hookah` binary, and the pure functions that read its output.
 // The worker injects the process runner, so tests run without hookah installed.
 import type {
-  ProjectRow, SlopDisplay, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
+  BranchReport, ProjectRow, SlopDisplay, SlopSummary, Standing, StatusEntry, ToolchainInfo, ToolHealthRow
 } from './protocol'
+import { readBranch, type BranchTarget } from './branch/report'
 import { compareSummaries, EVIDENCE_SCHEMA, formatChangedEvidence, isEmptyScope, readEvidence } from './slop/evidence'
 import { normalizePosixRoot, verifyRootMatch } from './wsl/bridge'
 
@@ -168,6 +169,14 @@ export function parseSlop(text: string, expectedRoot?: string): SlopSummary {
   }
 }
 
+export function parseSlopBranch(text: string, expectedRoot?: string, target?: BranchTarget): BranchReport {
+  const doc: unknown = JSON.parse(text)
+  const invalid = () => new Error('unexpected `hookah slop --base` output')
+  if (!isRecord(doc)) throw invalid()
+  assertRoot(doc, expectedRoot, 'slop --base')
+  return readBranch(doc, invalid, target)
+}
+
 const STANDINGS: readonly string[] = ['pass', 'degraded', 'fail']
 
 function asStatus(value: unknown): StatusEntry | null {
@@ -274,6 +283,22 @@ export function hookahClient(run: Exec, bin: string, options: { verifyRoot?: boo
       } catch {
         return null
       }
+    },
+    async slopBranch(dir: string, base: string, includeUncommitted: boolean): Promise<BranchReport> {
+      if (base.trim() === '' || base.startsWith('-')) throw new Error('Enter a valid Git base ref.')
+      const args = ['slop', '--base', base, ...(includeUncommitted ? ['--include-uncommitted'] : []),
+        '--json', '--root', dir, '--report-limit', '4294967295']
+      const result = await run(bin, args, { cwd: dir, timeoutMs: 60_000 })
+      if (result.code !== 0) throw new Error(reason(result))
+      return parseSlopBranch(result.stdout, expected(dir), { base, includeUncommitted })
+    },
+    async branchRefs(dir: string): Promise<string[]> {
+      const args = ['for-each-ref', '--sort=-committerdate', '--format=%(refname:short)%09%(symref)',
+        'refs/heads', 'refs/remotes']
+      const result = await run('git', args, { cwd: dir, timeoutMs: QUICK_MS })
+      if (result.code !== 0) throw new Error(reason(result))
+      return result.stdout.split(/\r?\n/).map((line) => line.split('\t'))
+        .filter(([ref, target]) => ref !== '' && target === '').map(([ref]) => ref)
     },
     /** Which harnesses are installed and configured, seen from `dir`. */
     async detect(dir: string): Promise<Detection[]> {

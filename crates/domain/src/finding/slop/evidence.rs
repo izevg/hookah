@@ -178,6 +178,7 @@ pub struct EvidenceVector {
     production_findings: u32,
     test_summary: RoleSlopSummary,
     test_issues: BTreeSet<String>,
+    source_issues: BTreeSet<String>,
 }
 
 impl EvidenceVector {
@@ -327,8 +328,13 @@ impl EvidenceVector {
         }
     }
 
+    pub fn record_source_issue(&mut self, reason: String) {
+        self.source_issues.insert(reason);
+    }
+
     pub fn partial(&self) -> bool {
-        !self.test_issues.is_empty()
+        !self.source_issues.is_empty()
+            || !self.test_issues.is_empty()
             || self
                 .buckets
                 .iter()
@@ -344,6 +350,7 @@ impl EvidenceVector {
             .iter()
             .flat_map(|coverage| &coverage.reasons)
             .chain(&self.test_issues)
+            .chain(&self.source_issues)
             .chain(
                 self.buckets
                     .iter()
@@ -407,4 +414,18 @@ fn count(value: usize) -> u32 {
 
 fn narrow(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod source_issue_tests {
+    use super::*;
+
+    #[test]
+    fn record_source_issue_marks_evidence_partial_and_exposes_reason() {
+        let mut evidence = EvidenceVector::default();
+        assert!(!evidence.partial());
+        evidence.record_source_issue("src/bin.dat: Binary file".into());
+        assert!(evidence.partial());
+        assert_eq!(evidence.reasons(), vec!["src/bin.dat: Binary file"]);
+    }
 }

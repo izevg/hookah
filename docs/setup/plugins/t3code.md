@@ -56,10 +56,11 @@ The terminal displays the selected URL. An explicit port must be available.
 ![Hookah dashboard Slop tab showing dimension bars, sortable hotspots, and findings explorer](../../assets/panels/t3-slop.png)
 
 - **Overview** shows the last recorded check, active findings, detected tools and agent hooks,
-  and overall and changed-file Sloppiness Index scores.
-- **Slop** breaks down the score and lets you sort file hotspots and search findings for either
-  the whole project or the changed files.
-- **Worktrees** lists check state and diff scores for Git worktrees in the same repository.
+  project and changed-file evidence, and a **Branch diff** action.
+- **Slop** shows structural, duplication, and review evidence for **Project**, **Branch**,
+  and **Changed**. Sort file hotspots and filter findings by category, search text, or file.
+  In [Branch](../../slop/index.md#branch-comparison), you can also limit findings to changed lines.
+- **Worktrees** lists check state and diff evidence for Git worktrees in the same repository.
   Select **Inspect** to open a sibling worktree.
 - **Setup & Config** shows agent hook status, missing tool instructions, the effective Slop
   configuration, and a copyable T3 Code action. You can apply project-scoped hooks here.

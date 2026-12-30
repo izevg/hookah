@@ -2,45 +2,70 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
+import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import extension from '../extension/extension.js';
+import { closeServer, disconnectSharedBrowser, mountDashboard } from './browser.mjs';
+import { makeOverview } from './dashboard.mjs';
+import { captureRejection, withTimeout } from './lifecycle/chrome.mjs';
 
 const { bridgeApi, isApiRequest, parsePort, renderDashboard, statusText } = extension;
 const asset = name => readFileSync(
   new URL('../../../../../cli/src/ui/assets/' + name, import.meta.url), 'utf8'
 );
+const appSource = ['branch/picker.js', 'branch/metrics.js', 'slop/evidence.js', 'branch.js', 'app.js'].map(asset).join('\n');
 const extensionSource = readFileSync(new URL('../extension/extension.js', import.meta.url), 'utf8');
+const branchPath = '/api/slop/branch?worktree=C%3A%5Cproject+name&base=release%2F0.9.0&include_uncommitted=true';
 
-test('accepts only a complete loopback startup announcement with a valid port', () => {
-  assert.equal(parsePort('hookah ui: http://127.0.0.1:43117'), 43117);
-  assert.equal(parsePort('hookah ui: http://127.0.0.1:9\r'), 9);
-  for (const line of [
-    'hookah ui: http://localhost:43117',
-    'hookah ui: http://127.0.0.1:0',
-    'hookah ui: http://127.0.0.1:65536',
-    'hookah ui: http://127.0.0.1:9/',
-    'prefix hookah ui: http://127.0.0.1:9',
-  ]) assert.equal(parsePort(line), null, line);
-});
+for (const [label, line, expected] of [
+  ['accepts a complete loopback startup announcement with a standard port', 'hookah ui: http://127.0.0.1:43117', 43117],
+  ['accepts a loopback startup announcement terminated by CR', 'hookah ui: http://127.0.0.1:9\r', 9],
+  ['rejects a localhost hostname announcement', 'hookah ui: http://localhost:43117', null],
+  ['rejects port zero', 'hookah ui: http://127.0.0.1:0', null],
+  ['rejects an out-of-range port', 'hookah ui: http://127.0.0.1:65536', null],
+  ['rejects a trailing slash after the port', 'hookah ui: http://127.0.0.1:9/', null],
+  ['rejects leading text before the announcement', 'prefix hookah ui: http://127.0.0.1:9', null],
+]) {
+  test(`parsePort ${label}`, () => {
+    const actual = parsePort(line);
 
-test('restricts the bridge to GET and POST under /api/', () => {
-  assert.equal(isApiRequest('GET', '/api/overview?worktree=C%3A%5Cproject+name'), true);
-  assert.equal(isApiRequest('POST', '/api/check'), true);
-  for (const path of [
-    '/', '/api/', '/api', '/apiish/x', '//127.0.0.1/api/check',
-    'http://127.0.0.1/api/check', '/api/../style.css', '/api/%2e%2e/x',
-    '/api/overview?x=1\n', '/api/overview#fragment', '/api/overview?worktree=a\\b',
-  ]) assert.equal(isApiRequest('GET', path), false, path);
-  for (const method of ['get', 'HEAD', 'PUT', 'CONNECT']) {
-    assert.equal(isApiRequest(method, '/api/check'), false, method);
-  }
-});
+    assert.equal(actual, expected);
+  });
+}
+
+for (const [method, path, expected] of [
+  ['GET', '/api/overview?worktree=C%3A%5Cproject+name', true],
+  ['GET', branchPath, true],
+  ['GET', '/api/slop/refs?worktree=../sibling', true],
+  ['POST', '/api/check', true],
+  ['GET', '/', false],
+  ['GET', '/api/', false],
+  ['GET', '/api', false],
+  ['GET', '/apiish/x', false],
+  ['GET', '//127.0.0.1/api/check', false],
+  ['GET', 'http://127.0.0.1/api/check', false],
+  ['GET', '/api/../style.css', false],
+  ['GET', '/api/%2e%2e/x', false],
+  ['GET', '/api/overview?x=1\n', false],
+  ['GET', '/api/overview#fragment', false],
+  ['GET', '/api/overview?worktree=a\\b', false],
+  ['get', '/api/check', false],
+  ['HEAD', '/api/check', false],
+  ['PUT', '/api/check', false],
+  ['CONNECT', '/api/check', false],
+]) {
+  test(`isApiRequest ${expected ? 'allows' : 'rejects'} ${method} ${JSON.stringify(path)}`, () => {
+    const actual = isApiRequest(method, path);
+
+    assert.equal(actual, expected);
+  });
+}
 
 test('inlines the real assets with a nonce and leaves the dashboard markup intact', () => {
   const html = asset('index.html');
   const css = asset('style.css');
-  const js = asset('app.js');
+  const js = appSource;
   const page = renderDashboard(html, css, js, 'test-nonce');
   assert.ok(page.includes("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-test-nonce'"));
   assert.ok(page.includes('<style>' + css + '</style>'));
@@ -51,32 +76,44 @@ test('inlines the real assets with a nonce and leaves the dashboard markup intac
 
 test('forwards HTTP verb, path, host, and POST authorization and returns JSON outcomes', async t => {
   const seen = [];
+  const replies = new Map([
+    ['POST /api/check', { status: 202, body: '{"started":true}' }],
+    ['GET /api/overview', { status: 403, body: '{"error":"Forbidden"}' }],
+    ['GET ' + branchPath, { status: 200, body: JSON.stringify({ v: 2, branch: { target: 'working_tree' }, after_finding_details: [] }) }],
+  ]);
   const server = createServer(async (request, response) => {
-    let body = '';
-    for await (const chunk of request) body += chunk;
+    const body = await text(request);
     seen.push([request.method, request.url, request.headers.host, request.headers['x-hookah-ui'], body]);
+    const reply = replies.get(request.method + ' ' + request.url) ?? { status: 500, body: '{"error":"Unexpected"}' };
     response.setHeader('Content-Type', 'application/json');
-    response.statusCode = request.method === 'POST' ? 202 : 403;
-    response.end(request.method === 'POST' ? '{"started":true}' : '{"error":"Forbidden"}');
+    response.statusCode = reply.status;
+    response.end(reply.body);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(() => closeServer(server));
   const { port } = server.address();
 
   const body = '{"worktree":"résumé"}';
-  assert.deepEqual(await bridgeApi(port, { id: 1, method: 'POST', path: '/api/check', body }), {
+  const check = await bridgeApi(port, { id: 1, method: 'POST', path: '/api/check', body });
+  const forbidden = await bridgeApi(port, { id: 2, method: 'GET', path: '/api/overview' });
+  const rejected = await bridgeApi(port, { id: 3, method: 'POST', path: '/style.css' });
+  const branch = await bridgeApi(port, { id: 4, method: 'GET', path: branchPath });
+
+  assert.deepEqual(check, {
     type: 'hookah:api:response', id: 1, ok: true, status: 202, data: { started: true }, error: null,
   });
-  assert.deepEqual(await bridgeApi(port, { id: 2, method: 'GET', path: '/api/overview' }), {
+  assert.deepEqual(forbidden, {
     type: 'hookah:api:response', id: 2, ok: false, status: 403, data: { error: 'Forbidden' }, error: 'Forbidden',
   });
-  const rejected = await bridgeApi(port, { id: 3, method: 'POST', path: '/style.css' });
   assert.equal(rejected.status, 400);
   assert.equal(rejected.ok, false);
+  assert.equal(branch.ok, true);
+  assert.deepEqual(branch.data, { v: 2, branch: { target: 'working_tree' }, after_finding_details: [] });
   assert.deepEqual(seen, [
     ['POST', '/api/check', '127.0.0.1:' + port, '1', body],
     ['GET', '/api/overview', '127.0.0.1:' + port, undefined, ''],
+    ['GET', branchPath, '127.0.0.1:' + port, undefined, ''],
   ]);
 });
 
@@ -289,92 +326,106 @@ test('maintains one child per workspace folder and retries an unexpected exit', 
   assert.equal(timers.size, 0);
 });
 
-test('shared app keeps the browser fetch and clipboard transport', async () => {
-  const calls = [];
-  const dashboard = runDashboard({
-    fetch: async (path, options) => {
-      calls.push([path, options]);
-      return { ok: true, json: async () => ({ result: 'browser' }) };
-    },
-    navigator: { clipboard: { writeText: async text => calls.push(text) } },
-  });
-
-  assert.equal((await dashboard.run("request('/api/overview')")).result, 'browser');
-  await dashboard.run("copy('fixture finding')");
-  assert.deepEqual(calls, [['/api/overview', undefined], 'fixture finding']);
+const findingOverview = () => makeOverview({
+  projects: [{
+    root: '/repo', tools: [], missing: [],
+    status: { phase: 'stop', standing: 'fail', problems: 1, lines: ['src/app.ts:1: fixture finding'], check_kinds: ['lint'] },
+  }],
 });
 
-test('shared app sends API requests and clipboard messages and follows the editor theme', async () => {
-  const sent = [];
-  let settings;
-  let observedTheme;
-  const dashboard = runDashboard({
-    acquireVsCodeApi: () => ({
-      getState: () => settings,
-      setState: next => { settings = next; },
-      postMessage: message => sent.push(message),
-    }),
-    MutationObserver: class {
-      constructor(callback) { observedTheme = callback; }
-      observe() {}
-    },
-  });
-  assert.equal(dashboard.theme(), 'light');
-  dashboard.classes.delete('vscode-light');
-  dashboard.classes.add('vscode-high-contrast');
-  observedTheme();
-  assert.equal(dashboard.theme(), 'dark');
-  dashboard.buttons.get('theme')();
-  observedTheme();
-  assert.equal(dashboard.theme(), 'light');
-  assert.equal(settings['hookah.theme'], 'light');
+test('shared app keeps the browser fetch and clipboard transport', async t => {
+  const routes = new Map([['GET /api/overview', { ok: true, status: 200, body: findingOverview() }]]);
 
-  const pending = dashboard.run("post('check', '/fixture')");
-  assert.equal(sent[0].type, 'hookah:api');
-  assert.equal(sent[0].method, 'POST');
-  assert.equal(sent[0].path, '/api/check');
-  assert.equal(sent[0].body, '{"worktree":"/fixture"}');
-  dashboard.deliver({ type: 'hookah:api:response', id: sent[0].id, ok: true, data: { started: true } });
-  assert.equal((await pending).started, true);
-  await dashboard.run("copy('fixture finding')");
-  assert.equal(sent[1].type, 'hookah:copy');
-  assert.equal(sent[1].text, 'fixture finding');
-  dashboard.deliver({ type: 'hookah:refresh' });
-  assert.equal(sent[2].path, '/api/overview');
-  dashboard.deliver({ type: 'hookah:api:response', id: sent[2].id, ok: false, error: 'Fixture failure' });
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(dashboard.element('error').textContent, 'Fixture failure');
-  assert.equal(dashboard.run('pending.size'), 0);
+  const app = await mountDashboard(t, { routes });
+  await app.waitFor("Boolean([...document.querySelectorAll('button')].find(b => b.textContent === 'Copy'))");
+  await app.clickButton('Copy');
+  await app.waitFor("document.getElementById('toast')?.textContent === 'Copied'");
+  const copied = await app.evalJs('navigator.clipboard.readText()');
+  const name = await app.text('#name');
+
+  assert.deepEqual(app.requests, [{ method: 'GET', path: '/api/overview' }]);
+  assert.equal(name, 'repo');
+  assert.equal(copied, 'src/app.ts:1: fixture finding');
 });
 
-function runDashboard(environment) {
-  const classes = new Set(['vscode-light']);
-  const buttons = new Map();
-  const elements = new Map();
-  const element = id => {
-    if (!elements.has(id)) elements.set(id, {
-      dataset: {}, lastElementChild: {}, addEventListener: (_, callback) => buttons.set(id, callback),
-    });
-    return elements.get(id);
-  };
-  let message;
-  const context = {
-    document: {
-      hidden: true,
-      body: { classList: { contains: name => classes.has(name) } },
-      documentElement: { dataset: {} },
-      getElementById: element,
-      querySelectorAll: () => [],
-      addEventListener() {},
-    },
-    window: { addEventListener: (_, callback) => { message = callback; } },
-    matchMedia: () => ({ matches: false }),
-    setTimeout() {},
-    clearTimeout() {},
-    setInterval() {},
-    ...environment,
-  };
-  const run = script => runInNewContext(script, context);
-  run(asset('app.js'));
-  return { run, buttons, classes, element, theme: () => run('theme()'), deliver: data => message({ data }) };
-}
+test('shared app sends API requests and clipboard messages and follows the editor theme', async t => {
+  const routes = new Map([
+    ['GET /api/overview', { ok: true, status: 200, body: findingOverview() }],
+    ['POST /api/check', { ok: true, status: 202, body: { started: true } }],
+  ]);
+
+  const app = await mountDashboard(t, { routes, editor: true, bodyClass: 'vscode-light' });
+  const initialTheme = await app.evalJs('document.documentElement.dataset.theme');
+  await app.evalJs("document.body.classList.remove('vscode-light'); document.body.classList.add('vscode-high-contrast');");
+  await app.waitFor("document.documentElement.dataset.theme === 'dark'");
+  const highContrastTheme = await app.evalJs('document.documentElement.dataset.theme');
+
+  await app.click('#theme');
+  await app.waitFor("document.documentElement.dataset.theme === 'light'");
+  await app.evalJs("document.body.classList.remove('vscode-high-contrast'); document.body.classList.add('vscode-dark');");
+  await app.settle();
+  const explicitTheme = await app.evalJs('document.documentElement.dataset.theme');
+  const savedTheme = await app.storageGet('hookah.theme');
+
+  await app.click('#check');
+  await app.waitFor("window.__sentApi.some(msg => msg.method === 'POST' && msg.path === '/api/check') && !document.getElementById('check').disabled");
+  await app.clickButton('Copy');
+  await app.waitFor("document.getElementById('toast')?.textContent === 'Copied'");
+  const sentApi = await app.evalJs('window.__sentApi');
+  const copied = await app.evalJs('window.__copied');
+
+  routes.set('GET /api/overview', { ok: false, status: 400, body: { error: 'Fixture failure' } });
+  await app.deliver({ type: 'hookah:refresh' });
+  await app.waitFor("document.getElementById('error')?.hidden === false");
+  const errorText = await app.text('#error');
+
+  routes.set('GET /api/overview', {
+    ok: true,
+    status: 200,
+    body: { ...makeOverview({ root: '/repo' }), name: 'recovered-repo' },
+  });
+  const requestsBeforeRecovery = app.requests.length;
+  await app.deliver({ type: 'hookah:refresh' });
+  await app.waitFor("document.getElementById('error')?.hidden === true && document.getElementById('name')?.textContent === 'recovered-repo'");
+  const errorHiddenAfterRecovery = await app.evalJs("document.getElementById('error')?.hidden");
+  const recoveredName = await app.text('#name');
+  const recoveryRequests = app.requests.slice(requestsBeforeRecovery);
+
+  assert.equal(initialTheme, 'light');
+  assert.equal(highContrastTheme, 'dark');
+  assert.equal(explicitTheme, 'light');
+  assert.equal(savedTheme, 'light');
+  const checkCall = sentApi.find(msg => msg.path === '/api/check');
+  assert.equal(checkCall?.type, 'hookah:api');
+  assert.equal(checkCall?.method, 'POST');
+  assert.equal(checkCall?.body, '{"worktree":"/repo"}');
+  assert.deepEqual(copied, ['src/app.ts:1: fixture finding']);
+  assert.equal(errorText, 'Fixture failure');
+  assert.equal(errorHiddenAfterRecovery, true);
+  assert.equal(recoveredName, 'recovered-repo');
+  assert.deepEqual(recoveryRequests, [{ method: 'GET', path: '/api/overview' }]);
+});
+
+test('shared browser recovers cleanly and closes the fixture server after a mid-test DevTools disconnect', async t => {
+  const routes = new Map([['GET /api/overview', { ok: true, status: 200, body: findingOverview() }]]);
+  const first = await mountDashboard(t, { routes });
+  const origin = await first.evalJs('location.origin');
+  await first.evalJs("console.error('disconnect-diagnostic')");
+  await first.settle();
+
+  await disconnectSharedBrowser();
+  const closeError = await captureRejection(withTimeout(first.close(), 5000, 'first.close timed out'));
+  const staleFetchError = await captureRejection(fetch(origin + '/api/overview'));
+  const recovered = await mountDashboard(t, { routes });
+  const recoveredName = await recovered.text('#name');
+  const recoveredCloseError = await captureRejection(recovered.close());
+
+  assert.ok(closeError instanceof AggregateError);
+  assert.equal(closeError.errors.length, 3);
+  assert.match(closeError.errors[0].message, /disconnect-diagnostic/);
+  assert.match(closeError.errors[1].message, /CDP WebSocket closed before Target\.closeTarget/);
+  assert.match(closeError.errors[2].message, /CDP WebSocket closed before Target\.disposeBrowserContext/);
+  assert.ok(staleFetchError instanceof Error);
+  assert.equal(recoveredName, 'repo');
+  assert.equal(recoveredCloseError, null);
+});

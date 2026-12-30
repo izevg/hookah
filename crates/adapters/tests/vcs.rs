@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use hookah_adapters::vcs::GitChanges;
 use hookah_application::ports::ChangeSource;
+use hookah_application::ports::slop::branch::BranchSource;
 use hookah_domain::session::{ChangedLines, LineRange};
 
 fn fresh_dir(base: &Path, name: &str) -> PathBuf {
@@ -229,4 +230,111 @@ fn line_count_counts_the_lines_of_a_file() {
     assert_eq!(count("open.txt", "a\nb"), 2);
     assert_eq!(count("blank.txt", "\n"), 1);
     assert!(vcs.line_count(&dir.join("missing.txt")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_snapshot_reads_working_files_under_a_symlinked_root() {
+    let dir = repo("branch-root");
+    fs::write(dir.join("read.rs"), "fn before() {}\n").unwrap();
+    commit_all(&dir);
+    fs::write(dir.join("read.rs"), "fn after() {}\n").unwrap();
+    let alias_dir = fresh_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "branch-root-alias");
+    let alias = alias_dir.join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+
+    let snapshot = GitChanges::new()
+        .branch_snapshot(&alias, "HEAD", true)
+        .unwrap();
+
+    assert_eq!(
+        snapshot.after[Path::new("read.rs")].as_deref().unwrap(),
+        "fn after() {}\n"
+    );
+    assert_eq!(snapshot.changed_lines[Path::new("read.rs")], [range(1, 1)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_snapshot_refuses_a_committed_git_symlink_without_reading_its_target() {
+    let dir = repo("branch-committed-link");
+    git(&dir, &["commit", "--allow-empty", "-qm", "base"]);
+    let outside =
+        fresh_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "branch-outside").join("outside.rs");
+    fs::write(&outside, "fn outside() {}\n").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("linked.rs")).unwrap();
+    commit_all(&dir);
+
+    let snapshot = GitChanges::new()
+        .branch_snapshot(&dir, "HEAD^", false)
+        .unwrap();
+
+    let error = snapshot.after[Path::new("linked.rs")].as_ref().unwrap_err();
+    assert_eq!(error.to_string(), "Git entry is not a regular file");
+    assert!(snapshot.changed_lines.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn branch_snapshot_refuses_an_untracked_working_symlink() {
+    let dir = repo("branch-working-link");
+    git(&dir, &["commit", "--allow-empty", "-qm", "base"]);
+    let outside =
+        fresh_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "branch-link-target").join("outside.rs");
+    fs::write(&outside, "fn outside() {}\n").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("linked.rs")).unwrap();
+
+    let snapshot = GitChanges::new()
+        .branch_snapshot(&dir, "HEAD", true)
+        .unwrap();
+
+    let error = snapshot.after[Path::new("linked.rs")].as_ref().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("not a regular file inside the worktree")
+    );
+    assert!(snapshot.changed_lines.is_empty());
+}
+
+#[test]
+fn branch_snapshot_counts_a_recreated_file_with_edits_as_modified() {
+    let dir = repo("branch-recreated-modified");
+    let path = Path::new("restored.rs");
+    fs::write(dir.join(path), "fn original() {}\n").unwrap();
+    commit_all(&dir);
+    git(&dir, &["rm", "--", "restored.rs"]);
+    fs::write(dir.join(path), "fn modified() {\n    todo!();\n}\n").unwrap();
+
+    let snapshot = GitChanges::new()
+        .branch_snapshot(&dir, "HEAD", true)
+        .unwrap();
+
+    assert_eq!(
+        (
+            snapshot.touched_files.modified,
+            snapshot.touched_files.deleted,
+            snapshot.touched_files.added
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(snapshot.changed_lines[path], [range(1, 3)]);
+}
+
+#[test]
+fn branch_snapshot_counts_an_empty_untracked_file_without_inventing_lines() {
+    let dir = repo("branch-empty-untracked");
+    git(&dir, &["commit", "--allow-empty", "-qm", "base"]);
+    fs::write(dir.join("empty.rs"), "").unwrap();
+
+    let snapshot = GitChanges::new()
+        .branch_snapshot(&dir, "HEAD", true)
+        .unwrap();
+
+    assert_eq!(snapshot.touched_files.added, 1);
+    assert_eq!(
+        snapshot.after[Path::new("empty.rs")].as_deref().unwrap(),
+        ""
+    );
+    assert!(snapshot.changed_lines.is_empty());
 }

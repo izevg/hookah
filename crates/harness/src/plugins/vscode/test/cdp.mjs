@@ -211,13 +211,31 @@ export async function withRollbacks(rollbacks, work, onFailure = () => {}) {
   }
 }
 
+function signalChildTree(child, signal) {
+  if (!child?.pid) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall back to the direct child when process-group signaling is unavailable.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Process already exited.
+  }
+}
+
 async function stopChild(child) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  const timeout = setTimeout(() => { if (child.exitCode === null) child.kill('SIGKILL'); }, 2000);
+  signalChildTree(child, 'SIGTERM');
+  const timeout = setTimeout(() => { if (child.exitCode === null) signalChildTree(child, 'SIGKILL'); }, 2000);
   await exited;
   clearTimeout(timeout);
+  signalChildTree(child, 'SIGKILL');
 }
 
 async function startBrowser(onBroken) {
@@ -230,7 +248,7 @@ async function startBrowser(onBroken) {
   let child = null;
   const forceCleanup = () => {
     liveBrowsers.delete(forceCleanup);
-    if (child && child.exitCode === null) child.kill('SIGKILL');
+    if (child && child.exitCode === null) signalChildTree(child, 'SIGKILL');
     rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   };
   const rollbacks = [() => {
@@ -248,9 +266,10 @@ async function startBrowser(onBroken) {
   return withRollbacks(rollbacks, async () => {
     child = spawn(chromeBin, [
       '--headless=new', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-crash-reporter', '--disable-breakpad',
       '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`, 'about:blank',
-    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    ], { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' });
     rollbacks.push(() => stopChild(child));
     const wsUrl = await waitForDevToolsUrl(child);
     const cdp = await openCdpSocket(wsUrl, () => {

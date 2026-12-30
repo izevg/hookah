@@ -183,11 +183,19 @@ pub(super) fn working_source(root: &Path, path: &Path) -> Result<String, PortErr
         ));
     }
     check_size(metadata.len())?;
-    let mut file = std::fs::File::open(resolved)
-        .map_err(unreadable)?
-        .take(MAX_SOURCE_BYTES + 1);
+    let file = std::fs::File::open(resolved).map_err(unreadable)?;
+    read_bounded(file, unreadable)
+}
+
+fn read_bounded(
+    reader: impl Read,
+    map_err: impl FnOnce(std::io::Error) -> PortError,
+) -> Result<String, PortError> {
     let mut bytes = Vec::new();
-    let read = file.read_to_end(&mut bytes).map_err(unreadable)?;
+    let read = reader
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(map_err)?;
     check_size(read as u64)?;
     decode(&bytes)
 }
@@ -277,5 +285,13 @@ mod tests {
             MAX_SOURCE_BYTES as usize
         );
         assert!(working_source(&root, Path::new("over.rs")).is_err());
+
+        // Exercises the post-open read bound independently of metadata.len() (TOCTOU growth).
+        let to_err = |e: std::io::Error| PortError::new(e.to_string());
+        assert_eq!(
+            read_bounded(exact.as_slice(), to_err).unwrap().len(),
+            MAX_SOURCE_BYTES as usize
+        );
+        assert!(read_bounded(over.as_slice(), to_err).is_err());
     }
 }

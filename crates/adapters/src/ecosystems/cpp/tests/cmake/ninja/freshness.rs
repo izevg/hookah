@@ -319,8 +319,14 @@ fn probe_one_ninja_object(
     let direct_hit = historical_deps.is_some_and(|deps| deps.contains_key(input_key));
     let has_depfile = snap.edges[ei].has_depfile;
     let is_compiler = snap.edges[ei].rule.contains("_COMPILER__");
-    if direct_hit && !has_depfile {
-        return Ok(false);
+    if direct_hit {
+        let needs_alias = has_depfile
+            && historical_deps.is_some_and(|deps| {
+                probe_cache.direct_hit_needs_alias_probe(req.project_root, deps, input_key)
+            });
+        if !needs_alias {
+            return Ok(false);
+        }
     }
     if !has_depfile && !is_compiler {
         return Ok(false);
@@ -337,6 +343,7 @@ fn probe_one_ninja_object(
         input_mtime,
         historical_deps,
         test_name: req.name,
+        is_direct_hit: direct_hit,
     };
     let probe_match = probe_cache.verify_object_excludes_input(&probe_req, || {
         lookup_ninja_probe_command(snap, req.abs_build, &primary_key, &primary_out)

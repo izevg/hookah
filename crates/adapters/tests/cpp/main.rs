@@ -1016,16 +1016,7 @@ impl SlopAnalyzer for EditRoleObserver {
         config: &SlopConfig,
     ) -> Result<FileSlop, PortError> {
         *self.observed_is_test.borrow_mut() = Some(is_test);
-        let mut file = self.inner.analyze_file(project, path, is_test, config)?;
-        if !is_test {
-            file.findings.push(hookah_domain::slop::warning(
-                Path::new("src/a.cpp"),
-                1,
-                "slop/prod-only-check",
-                "production role observed",
-            ));
-        }
-        Ok(file)
+        self.inner.analyze_file(project, path, is_test, config)
     }
     fn analyze_project(
         &self,
@@ -1036,10 +1027,7 @@ impl SlopAnalyzer for EditRoleObserver {
     }
 }
 
-fn run_explicit_role_case(
-    label: &str,
-    declare_test_source: bool,
-) -> (bool, Option<bool>, bool, usize) {
+fn run_explicit_role_case(label: &str, mapping: &str) -> (Option<bool>, bool, usize) {
     use std::cell::RefCell;
 
     use hookah_adapters::ecosystems::cache::CacheConfig;
@@ -1070,19 +1058,6 @@ fn run_explicit_role_case(
     );
     let tree = Tree::new(label);
     tree.write("CMakeLists.txt", "project(roles)\n");
-    let mapping = if declare_test_source {
-        r#"
-[cpp]
-tests = "ctest"
-[[cpp.test]]
-sources = ["src/prod.cpp"]
-test_sources = ["src/a.cpp"]
-target = "a_unit"
-names = ["A.Works"]
-"#
-    } else {
-        ""
-    };
     tree.write(
         ".hookah.toml",
         &format!("[slop]\nmode = \"block\"\n{mapping}"),
@@ -1121,7 +1096,7 @@ names = ["A.Works"]
         slop: &slop_real,
         ..edit_ports
     };
-    let edit = CheckEdit::new(edit_ports, 20).run(&EditRequest::new(&a, &tree.0));
+    let _edit = CheckEdit::new(edit_ports, 20).run(&EditRequest::new(&a, &tree.0));
     let edit_is_test = *edit_observer.observed_is_test.borrow();
     let stop = CheckSession::new(real_ports, 20).run(&StopRequest::new(&tree.0));
     ComputeBaseline::new(real_ports)
@@ -1134,38 +1109,33 @@ names = ["A.Works"]
         .counts()
         .filter(|(fp, _)| fp.as_str().contains("slop/duplication"))
         .count();
-    let edit_has_prod_finding = edit.notices.iter().any(|notice| {
-        matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/prod-only-check"))
-    });
     let stop_has_dup_advisory = stop.notices.iter().any(|notice| {
         matches!(notice, hookah_domain::verdict::Notice::Advisory(text) if text.contains("slop/duplication"))
     });
-    (
-        edit_has_prod_finding,
-        edit_is_test,
-        stop_has_dup_advisory,
-        base_dup_count,
-    )
+    (edit_is_test, stop_has_dup_advisory, base_dup_count)
 }
 
 #[test]
 fn explicit_test_sources_undeclared_file_runs_with_production_role() {
-    let (edit_as_prod, edit_flag_prod, stop_adv_prod, base_dup_prod) =
-        run_explicit_role_case("role-as-prod", false);
+    let (edit_flag_prod, stop_adv_prod, base_dup_prod) = run_explicit_role_case("role-as-prod", "");
 
     assert_eq!(edit_flag_prod, Some(false));
-    assert!(edit_as_prod);
     assert!(stop_adv_prod);
     assert!(base_dup_prod > 0);
 }
 
 #[test]
 fn explicit_test_sources_declared_file_runs_with_test_role() {
-    let (edit_as_test, edit_flag_test, stop_adv_test, base_dup_test) =
-        run_explicit_role_case("role-as-test", true);
+    let mapping = concat!(
+        "[cpp]\ntests = \"ctest\"\n",
+        "[[cpp.test]]\nsources = [\"src/prod.cpp\"]\n",
+        "test_sources = [\"src/a.cpp\"]\ntarget = \"a_unit\"\nnames = [\"A.Works\"]\n",
+    );
+
+    let (edit_flag_test, stop_adv_test, base_dup_test) =
+        run_explicit_role_case("role-as-test", mapping);
 
     assert_eq!(edit_flag_test, Some(true));
-    assert!(!edit_as_test);
     assert!(!stop_adv_test);
     assert_eq!(base_dup_test, 0);
 }

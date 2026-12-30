@@ -1513,73 +1513,229 @@ fn real_tidy_source_containing_compdb_error_string_reports_genuine_warning() {
     );
 }
 
+struct PassiveTidySpecObserver {
+    inner: Ecosystems,
+    specializations: std::cell::RefCell<Vec<(Vec<Vec<String>>, usize)>>,
+    cleaned_args: std::cell::RefCell<Vec<Vec<String>>>,
+}
+
+impl hookah_application::ports::ToolchainDetector for PassiveTidySpecObserver {
+    fn detect(
+        &self,
+        project: &hookah_domain::project::Project,
+    ) -> Result<hookah_domain::toolchain::Toolchain, hookah_application::error::PortError> {
+        self.inner.detect(project)
+    }
+
+    fn classify(
+        &self,
+        project: &hookah_domain::project::Project,
+        file: &std::path::Path,
+        changed: &hookah_domain::session::ChangedLines,
+    ) -> hookah_domain::session::FileRole {
+        self.inner.classify(project, file, changed)
+    }
+
+    fn select_tests(
+        &self,
+        p: &hookah_domain::project::Project,
+        c: &[std::path::PathBuf],
+    ) -> Result<hookah_domain::toolchain::TestSelection, hookah_application::error::PortError> {
+        self.inner.select_tests(p, c)
+    }
+
+    fn select_mutants(
+        &self,
+        p: &hookah_domain::project::Project,
+        t: &[std::path::PathBuf],
+        s: &[std::path::PathBuf],
+    ) -> hookah_domain::toolchain::MutationSelection {
+        self.inner.select_mutants(p, t, s)
+    }
+
+    fn baseline_targets_with_coverage(
+        &self,
+        p: &hookah_domain::project::Project,
+        tool: &hookah_domain::toolchain::Tool,
+    ) -> hookah_application::ports::BaselineTargets {
+        self.inner.baseline_targets_with_coverage(p, tool)
+    }
+
+    fn specialize_with_coverage(
+        &self,
+        p: &hookah_domain::project::Project,
+        tool: &hookah_domain::toolchain::Tool,
+        targets: &[String],
+    ) -> hookah_domain::toolchain::Specialization {
+        let spec = self.inner.specialize_with_coverage(p, tool, targets);
+        let cmd_args = spec
+            .commands
+            .iter()
+            .map(|item| item.tool.command.expand_args(&item.covered))
+            .collect();
+        self.specializations
+            .borrow_mut()
+            .push((cmd_args, spec.skipped.len()));
+        spec
+    }
+
+    fn cleanup_tool(
+        &self,
+        p: &hookah_domain::project::Project,
+        tool: &hookah_domain::toolchain::Tool,
+    ) {
+        self.cleaned_args
+            .borrow_mut()
+            .push(tool.command.expand_args(&[]));
+        self.inner.cleanup_tool(p, tool);
+    }
+
+    fn parse(
+        &self,
+        p: &hookah_domain::project::Project,
+        tool: &hookah_domain::toolchain::Tool,
+        out: &hookah_application::ports::ProcessOutput,
+    ) -> Result<Vec<hookah_domain::finding::Finding>, hookah_application::error::PortError> {
+        self.inner.parse(p, tool, out)
+    }
+}
+
+fn run_partial_baseline_leak_check_isolated() {
+    const CHILD_FLAG: &str = "HOOKAH_TEST_PARTIAL_BASELINE_ISOLATED_CACHE";
+    if let Some(isolated_root) = std::env::var_os(CHILD_FLAG).map(std::path::PathBuf::from) {
+        let tidy_bin = require_llvm_bin("clang-tidy");
+        use hookah_adapters::ecosystems::cache::CacheConfig;
+        use hookah_adapters::fs::FsLocator;
+        use hookah_adapters::process::ProcessRunner;
+        use hookah_adapters::store::baseline::FileBaselineStore;
+        use hookah_adapters::store::cache_dir::project_cache_dir;
+        use hookah_application::ports::{BaselineState, BaselineStore, Ports};
+        use hookah_application::usecases::baseline::ComputeBaseline;
+
+        let tree = Tree::new("r3-n1-leak");
+        tree.write("CMakeLists.txt", "project(n1)\n");
+        tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
+        tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
+        let a = tree.write("a.cpp", "int ok() { return 0; }\n");
+        let b = tree.write("b.cpp", "int other() { return 1; }\n");
+        tree.write(
+            "compile_commands.json",
+            &serde_json::json!([
+                {"directory": ".", "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
+                {"directory": ".", "file": "b.cpp", "arguments": ["clang++", "-c", "a.cpp"]}
+            ])
+            .to_string(),
+        );
+        let cache_dir = project_cache_dir(&tree.0)
+            .expect("isolated HOOKAH_CACHE_DIR must create writable project cache dir");
+        let cache_inside_isolated = cache_dir.starts_with(&isolated_root);
+        let detector = PassiveTidySpecObserver {
+            inner: Ecosystems::with_cache_and_host(
+                CacheConfig::from_lookup(|_| Some("1".into())),
+                llvm_host_path(&tidy_bin),
+            ),
+            specializations: std::cell::RefCell::new(Vec::new()),
+            cleaned_args: std::cell::RefCell::new(Vec::new()),
+        };
+        let locator = FsLocator::with_home(None);
+        let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
+        let changes = super::StaticChanges { files: vec![a, b] };
+        let noop = super::NoopPorts;
+        let slop = hookah_adapters::slop::ConfiguredSlopAnalyzer::new(llvm_host_path(&tidy_bin));
+        let ports = Ports {
+            locator: &locator,
+            detector: &detector,
+            runner: &ProcessRunner,
+            changes: &changes,
+            hasher: &noop,
+            baselines: &baselines,
+            spawner: &noop,
+            statuses: &noop,
+            slop: &slop,
+        };
+
+        ComputeBaseline::new(ports).run(&tree.0, "s-n1").unwrap();
+        let state = baselines.state(&tree.0, "s-n1");
+        let specs = detector.specializations.borrow().clone();
+        let cleaned = detector.cleaned_args.borrow().clone();
+        let post_entries: Vec<String> = std::fs::read_dir(&cache_dir)
+            .expect("project cache dir must be readable after partial baseline")
+            .map(|entry| {
+                entry
+                    .expect("project cache dir entry must be readable")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+
+        let BaselineState::Ready(base) = state else {
+            panic!("expected ready baseline with uncovered Lint");
+        };
+        assert!(
+            cache_inside_isolated,
+            "project_cache_dir {} must reside inside isolated cache {}",
+            cache_dir.display(),
+            isolated_root.display()
+        );
+        assert!(!base.covers_kind(CheckKind::Lint));
+        let expected_prefix = cache_dir.join("tidy-db-").to_string_lossy().into_owned();
+        assert!(
+            specs.iter().any(|(cmds, skipped)| {
+                *skipped > 0
+                    && cmds.iter().any(|args| {
+                        args.windows(2)
+                            .any(|pair| pair[0] == "-p" && pair[1].starts_with(&expected_prefix))
+                    })
+            }),
+            "expected partial specialization to allocate tidy-db-* under {} and skip invalid row: {specs:?}",
+            cache_dir.display()
+        );
+        assert!(
+            cleaned.iter().any(|args| {
+                args.windows(2)
+                    .any(|pair| pair[0] == "-p" && pair[1].starts_with(&expected_prefix))
+            }),
+            "expected cleanup_tool to run for allocated tidy-db-* dir under {}: {cleaned:?}",
+            cache_dir.display()
+        );
+        let leaked: Vec<&String> = post_entries
+            .iter()
+            .filter(|name| name.starts_with("tidy-db-"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "leaked tidy-db-* cache dirs after partial baseline: {leaked:?}"
+        );
+        return;
+    }
+
+    let _ = require_llvm_bin("clang-tidy");
+    let isolated_tree = Tree::new("r3-n1-leak-cache");
+    let isolated_cache = isolated_tree.0.join("cache");
+    std::fs::create_dir_all(&isolated_cache).expect("create isolated cache root");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "compilation::partial_baseline_with_relative_directory_rows_leaks_zero_tidy_db_dirs",
+        ])
+        .env(CHILD_FLAG, &isolated_cache)
+        .env("HOOKAH_CACHE_DIR", &isolated_cache)
+        .output()
+        .expect("spawn isolated cache child test");
+    assert!(
+        output.status.success(),
+        "isolated cache child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn partial_baseline_with_relative_directory_rows_leaks_zero_tidy_db_dirs() {
-    let tidy_bin = require_llvm_bin("clang-tidy");
-    use hookah_adapters::ecosystems::cache::CacheConfig;
-    use hookah_adapters::fs::FsLocator;
-    use hookah_adapters::process::ProcessRunner;
-    use hookah_adapters::store::baseline::FileBaselineStore;
-    use hookah_adapters::store::cache_dir::project_cache_dir;
-    use hookah_application::ports::{BaselineState, BaselineStore, Ports};
-    use hookah_application::usecases::baseline::ComputeBaseline;
-
-    let tree = Tree::new("r3-n1-leak");
-    tree.write("CMakeLists.txt", "project(n1)\n");
-    tree.write(".clang-tidy", "Checks: '-*,modernize-use-nullptr'\n");
-    tree.write(".hookah.toml", "[slop]\nmode = \"warn\"\n");
-    let a = tree.write("a.cpp", "int ok() { return 0; }\n");
-    let b = tree.write("b.cpp", "int other() { return 1; }\n");
-    tree.write(
-        "compile_commands.json",
-        &serde_json::json!([
-            {"directory": ".", "file": "a.cpp", "arguments": ["clang++", "-c", "a.cpp"]},
-            {"directory": ".", "file": "b.cpp", "arguments": ["clang++", "-c", "a.cpp"]}
-        ])
-        .to_string(),
-    );
-    let detector = Ecosystems::with_cache_and_host(
-        CacheConfig::from_lookup(|_| Some("1".into())),
-        llvm_host_path(&tidy_bin),
-    );
-    let locator = FsLocator::with_home(None);
-    let baselines = FileBaselineStore::in_dir(tree.0.join(".cache"));
-    let changes = super::StaticChanges { files: vec![a, b] };
-    let noop = super::NoopPorts;
-    let slop = hookah_adapters::slop::ConfiguredSlopAnalyzer::new(llvm_host_path(&tidy_bin));
-    let ports = Ports {
-        locator: &locator,
-        detector: &detector,
-        runner: &ProcessRunner,
-        changes: &changes,
-        hasher: &noop,
-        baselines: &baselines,
-        spawner: &noop,
-        statuses: &noop,
-        slop: &slop,
-    };
-
-    ComputeBaseline::new(ports).run(&tree.0, "s-n1").unwrap();
-    let BaselineState::Ready(base) = baselines.state(&tree.0, "s-n1") else {
-        panic!("expected ready baseline with uncovered Lint");
-    };
-    assert!(!base.covers_kind(CheckKind::Lint));
-    let leaked_count = project_cache_dir(&tree.0)
-        .ok()
-        .filter(|dir| dir.is_dir())
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("tidy-db-"))
-                .count()
-        })
-        .unwrap_or(0);
-    assert_eq!(
-        leaked_count, 0,
-        "leaked tidy-db-* cache dirs after partial baseline"
-    );
+    run_partial_baseline_leak_check_isolated();
 }
 
 fn assert_clang_format_ignore_foo_bar_parity(label: &str, ignore_text: &str) {

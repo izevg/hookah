@@ -9,6 +9,8 @@ use hookah_domain::toolchain::CommandSpec;
 
 use super::{Host, resolve};
 
+type WarningSink = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Runs commands through `inner` with the variables [`resolve`] finds for the command's working
 /// directory. Config wins over the variables the detector put on the command, which win over the
 /// inherited environment. Each warning is printed to stderr once per process.
@@ -16,6 +18,7 @@ pub struct ProjectEnvRunner<R> {
     inner: R,
     host: Host,
     warned: Mutex<HashSet<String>>,
+    emit_warning: WarningSink,
 }
 
 impl<R> ProjectEnvRunner<R> {
@@ -25,6 +28,21 @@ impl<R> ProjectEnvRunner<R> {
             inner,
             host,
             warned: Mutex::new(HashSet::new()),
+            emit_warning: Box::new(|w| eprintln!("hookah: warning: config: {w}")),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_warning_sink(
+        inner: R,
+        host: Host,
+        emit_warning: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner,
+            host,
+            warned: Mutex::new(HashSet::new()),
+            emit_warning: Box::new(emit_warning),
         }
     }
 
@@ -53,7 +71,7 @@ impl<R: CheckRunner> CheckRunner for ProjectEnvRunner<R> {
             .cloned()
             .collect();
         for w in self.unseen(&runner_warnings) {
-            eprintln!("hookah: warning: config: {w}");
+            (self.emit_warning)(&w);
         }
         if found.entries.is_empty() {
             return self.inner.run(spec, targets);
@@ -98,20 +116,26 @@ mod tests {
 
     #[test]
     fn cpp_config_warnings_are_not_emitted_by_env_runner() {
+        use std::sync::Arc;
+
         let dir = std::env::temp_dir().join(format!("hookah-runner-cpp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(".hookah.toml"),
             "[cpp]\nlint = \"cppcheck\"\n[slop]\nmode = \"bogus\"\n",
         )
         .unwrap();
+        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&emitted);
+        let runner = ProjectEnvRunner::with_warning_sink(Echo, quiet(), move |w| {
+            sink.lock().unwrap().push(w.to_owned());
+        });
+        let spec = CommandSpec::new("x", vec![], &dir, std::time::Duration::from_secs(1));
+
+        let _ = runner.run(&spec, &[]).unwrap();
         let found = resolve(&dir, &quiet());
-        let runner_warnings: Vec<String> = found
-            .warnings
-            .iter()
-            .filter(|w| !found.cpp.warnings.contains(w))
-            .cloned()
-            .collect();
+        let warnings = emitted.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
@@ -122,11 +146,15 @@ mod tests {
                 .any(|w| w.contains("cpp.lint") && w.contains("cppcheck"))
         );
         assert!(
-            !runner_warnings
+            !warnings
                 .iter()
-                .any(|w| w.contains("cpp.lint") || w.contains("cppcheck"))
+                .any(|w| w.contains("cpp.lint") || w.contains("cppcheck")),
+            "ProjectEnvRunner::run must not emit [cpp] warnings: {warnings:?}"
         );
-        assert!(runner_warnings.iter().any(|w| w.contains("slop.mode")));
+        assert!(
+            warnings.iter().any(|w| w.contains("slop.mode")),
+            "ProjectEnvRunner::run must still emit non-[cpp] config warnings: {warnings:?}"
+        );
     }
 
     #[test]

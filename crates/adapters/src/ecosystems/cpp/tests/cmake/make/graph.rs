@@ -18,7 +18,7 @@ use super::super::{
 };
 use super::vars::{
     MakeFlagsTable, extract_make_compile_command, load_make_flags, parse_make_vars_into,
-    split_make_rule_header, split_make_words, strip_make_comment,
+    split_make_rule_header, split_make_words, split_recipe_tokens, strip_make_comment,
 };
 
 pub(super) struct MakeObjectNode {
@@ -334,16 +334,22 @@ fn build_make_object_nodes(
             let (key, raw) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
             deps.entry(key).or_default().push(raw);
         }
-        let mut has_compiler_deps =
-            merge_optional_dep_table(&mut deps, compiler_obj_deps, &obj_key);
-        let has_scanner_only = merge_optional_dep_table(&mut deps, scanner_obj_deps, &obj_key);
-        has_compiler_deps |= merge_dot_d_deps(abs_build, subdir_base, &obj_path, &mut deps)?;
         let recipes = parsed
             .rule_recipes
             .get(rule_target)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let compile_command = extract_make_compile_command(rule_target, recipes, flags_table);
+        let uses_compiler_dep = compile_command.as_deref().is_some_and(|cmd| {
+            compile_command_writes_dot_d(abs_build, subdir_base, &obj_path, cmd)
+        });
+        let allow_compiler_table = compile_command.is_none() || uses_compiler_dep;
+        let mut has_compiler_deps = allow_compiler_table
+            && merge_optional_dep_table(&mut deps, compiler_obj_deps, &obj_key);
+        let has_scanner_only = merge_optional_dep_table(&mut deps, scanner_obj_deps, &obj_key);
+        if uses_compiler_dep {
+            has_compiler_deps |= merge_dot_d_deps(abs_build, subdir_base, &obj_path, &mut deps)?;
+        }
         objects.push(MakeObjectNode {
             path: obj_path,
             deps,
@@ -352,6 +358,48 @@ fn build_make_object_nodes(
         });
     }
     Ok(objects)
+}
+
+fn compile_command_writes_dot_d(
+    abs_build: &Path,
+    subdir_base: &Path,
+    obj_path: &Path,
+    cmd: &str,
+) -> bool {
+    let dot_d_key = canonical_key(&PathBuf::from(format!("{}.d", obj_path.to_string_lossy())));
+    let tokens = split_recipe_tokens(cmd);
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let mf_raw = if tokens[idx] == "-MF" {
+            idx += 1;
+            tokens.get(idx).map(String::as_str)
+        } else {
+            tokens[idx]
+                .strip_prefix("-MF")
+                .filter(|rest| !rest.is_empty())
+        };
+        if let Some(raw) = mf_raw
+            && mf_target_matches_dot_d(abs_build, subdir_base, raw, &dot_d_key)
+        {
+            return true;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn mf_target_matches_dot_d(
+    abs_build: &Path,
+    subdir_base: &Path,
+    raw: &str,
+    dot_d_key: &Path,
+) -> bool {
+    let path = Path::new(raw);
+    if path.is_absolute() || has_drive_prefix(raw) {
+        return canonical_key(&normalize(path)) == dot_d_key;
+    }
+    canonical_key(&normalize(&abs_build.join(path))) == dot_d_key
+        || canonical_key(&normalize(&subdir_base.join(path))) == dot_d_key
 }
 
 fn merge_optional_dep_table(

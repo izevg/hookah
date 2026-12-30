@@ -833,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_marks_same_file_in_different_directories_as_ambiguous_and_rejects_bad_json() {
+    fn parse_marks_same_file_in_different_directories_as_ambiguous() {
         let json = rooted(
             r#"[
               {"directory":"/ws/proj/b1","file":"/ws/proj/src/a.cpp","arguments":["clang++","a.cpp"]},
@@ -845,48 +845,106 @@ mod tests {
             build_dir: abs("/ws/proj/build"),
         };
 
-        let db = CompilationDatabase::parse(&json, loc.clone()).unwrap();
+        let db = CompilationDatabase::parse(&json, loc).unwrap();
         let lookup = db.lookup(&abs("/ws/proj/src/a.cpp"));
-        let bad = CompilationDatabase::parse("not json", loc);
 
         assert_eq!(lookup, LookupResult::Ambiguous);
-        assert!(bad.is_err());
     }
 
     #[test]
-    fn locate_database_covers_explicit_unsafe_default_and_ambiguous_cases() {
-        let dir = std::env::temp_dir().join(format!("hookah-cpp-db-loc-{}", std::process::id()));
+    fn parse_rejects_invalid_json() {
+        let loc = DatabaseLocation {
+            db_path: abs("/ws/proj/build/compile_commands.json"),
+            build_dir: abs("/ws/proj/build"),
+        };
+
+        let bad = CompilationDatabase::parse("not json", loc);
+
+        assert!(bad.is_err());
+    }
+
+    fn temp_locate_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hookah-cpp-db-loc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("build")).unwrap();
-        let missing_default = locate_database(&dir, &CppConfig::default());
+        dir
+    }
+
+    #[test]
+    fn locate_database_returns_missing_default_when_absent() {
+        let dir = temp_locate_dir("missing-default");
+
+        let found = locate_database(&dir, &CppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(found, DatabaseDiscovery::MissingDefault);
+    }
+
+    #[test]
+    fn locate_database_rejects_unsafe_relative_build_dir() {
+        let dir = temp_locate_dir("unsafe-rel");
         let unsafe_cfg = CppConfig {
             build_dir: Some(PathBuf::from("../outside")),
             ..CppConfig::default()
         };
-        let missing_unsafe = locate_database(&dir, &unsafe_cfg);
+
+        let found = locate_database(&dir, &unsafe_cfg);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(found, DatabaseDiscovery::MissingExplicit(_)));
+    }
+
+    #[test]
+    fn locate_database_finds_root_compile_commands_by_default() {
+        let dir = temp_locate_dir("root-default");
         fs::write(dir.join("compile_commands.json"), "[]").unwrap();
-        let root_found = locate_database(&dir, &CppConfig::default());
+
+        let found = locate_database(&dir, &CppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(found, DatabaseDiscovery::Found(_)));
+    }
+
+    #[test]
+    fn locate_database_reports_ambiguous_when_root_and_build_both_exist() {
+        let dir = temp_locate_dir("ambiguous");
+        fs::write(dir.join("compile_commands.json"), "[]").unwrap();
         fs::write(dir.join("build/compile_commands.json"), "[]").unwrap();
-        let ambig = locate_database(&dir, &CppConfig::default());
+
+        let found = locate_database(&dir, &CppConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(found, DatabaseDiscovery::Ambiguous(paths) if paths.len() == 2));
+    }
+
+    #[test]
+    fn locate_database_uses_explicit_build_dir_even_when_root_exists() {
+        let dir = temp_locate_dir("explicit-build");
+        fs::write(dir.join("compile_commands.json"), "[]").unwrap();
+        fs::write(dir.join("build/compile_commands.json"), "[]").unwrap();
         let explicit_cfg = CppConfig {
             build_dir: Some(PathBuf::from("build")),
             ..CppConfig::default()
         };
-        let explicit_found = locate_database(&dir, &explicit_cfg);
-        let load_missing = CompilationDatabase::load(&DatabaseLocation {
+
+        let found = locate_database(&dir, &explicit_cfg);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(found, DatabaseDiscovery::Found(_)));
+    }
+
+    #[test]
+    fn load_returns_error_for_missing_database_file() {
+        let dir = temp_locate_dir("load-missing");
+
+        let result = CompilationDatabase::load(&DatabaseLocation {
             db_path: dir.join("nope/compile_commands.json"),
             build_dir: dir.join("nope"),
         });
         let _ = fs::remove_dir_all(&dir);
 
-        assert_eq!(missing_default, DatabaseDiscovery::MissingDefault);
-        assert!(matches!(
-            missing_unsafe,
-            DatabaseDiscovery::MissingExplicit(_)
-        ));
-        assert!(matches!(root_found, DatabaseDiscovery::Found(_)));
-        assert!(matches!(ambig, DatabaseDiscovery::Ambiguous(paths) if paths.len() == 2));
-        assert!(matches!(explicit_found, DatabaseDiscovery::Found(_)));
-        assert!(load_missing.is_err());
+        assert!(result.is_err());
     }
 
     #[test]

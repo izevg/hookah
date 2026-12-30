@@ -198,16 +198,17 @@ impl PostBuildVerificationCache {
     }
 
     /// Re-stats every fingerprinted CMake, Makefile2, and Ninja manifest before reusing this cache
-    /// in `finalize_tests`. If any manifest changed, disappeared, or cannot be stat'd, discards
-    /// the stale cache and returns a fresh one so build-graph mutations during `ctest --show-only`
-    /// are never masked.
+    /// in `finalize_tests`. When manifests are unchanged, preserves the cached build-graph
+    /// snapshots while resetting [`ObjectDepProbeCache`] so post-inspection symlink or path changes
+    /// are always re-resolved against the live filesystem.
     pub(super) fn validate_for_reuse(
-        self,
+        mut self,
         abs_build: &Path,
         configuration: Option<&str>,
         project_env: &[(String, String)],
     ) -> Self {
         if self.is_valid_for(abs_build, configuration) {
+            self.probe_cache = ObjectDepProbeCache::with_env(project_env.to_vec());
             self
         } else {
             Self::with_env(configuration, project_env.to_vec())

@@ -5,6 +5,10 @@
 
 #![cfg(unix)]
 
+mod r18_cache;
+mod r18_make;
+mod r18_probes;
+
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;

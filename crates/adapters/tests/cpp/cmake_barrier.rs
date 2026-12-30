@@ -15,8 +15,52 @@ use hookah_domain::verdict::Verdict;
 use super::{CtestInjectedDetector, Tree, run_session};
 
 struct ScriptedStep {
+    label: &'static str,
     output: ProcessOutput,
-    junit_xml: Option<String>,
+    on_run: fn(&[String], &str) -> Result<(), PortError>,
+    payload: String,
+}
+
+fn no_step_effect(_: &[String], _: &str) -> Result<(), PortError> {
+    Ok(())
+}
+
+fn write_junit_effect(args: &[String], xml: &str) -> Result<(), PortError> {
+    let path = junit_arg(args).ok_or_else(|| PortError::new("missing --output-junit argument"))?;
+    fs::write(path, xml).map_err(|e| PortError::new(e.to_string()))
+}
+
+impl ScriptedStep {
+    fn build(output: ProcessOutput) -> Self {
+        Self {
+            label: "build",
+            output,
+            on_run: no_step_effect,
+            payload: String::new(),
+        }
+    }
+
+    fn inspect(stdout: String) -> Self {
+        Self {
+            label: "inspect",
+            output: ProcessOutput {
+                exit_code: Some(0),
+                stdout,
+                ..ProcessOutput::default()
+            },
+            on_run: no_step_effect,
+            payload: String::new(),
+        }
+    }
+
+    fn run_junit(output: ProcessOutput, xml: impl Into<String>) -> Self {
+        Self {
+            label: "run",
+            output,
+            on_run: write_junit_effect,
+            payload: xml.into(),
+        }
+    }
 }
 
 struct KeyedBarrierRunner {
@@ -44,28 +88,13 @@ impl KeyedBarrierRunner {
 impl CheckRunner for KeyedBarrierRunner {
     fn run(&self, spec: &CommandSpec, targets: &[String]) -> Result<ProcessOutput, PortError> {
         let args = spec.expand_args(targets);
-        let key = classify_step(&args);
-        self.recorded.borrow_mut().push((key, args.clone()));
-        let step = self
-            .steps
-            .get(key)
-            .ok_or_else(|| PortError::new(format!("unexpected barrier step: {key}")))?;
-        if let Some(xml) = &step.junit_xml
-            && let Some(path) = junit_arg(&args)
-        {
-            fs::write(path, xml).map_err(|e| PortError::new(e.to_string()))?;
-        }
+        let step = args
+            .iter()
+            .find_map(|arg| self.steps.get(arg.as_str()))
+            .ok_or_else(|| PortError::new(format!("unexpected barrier step: {args:?}")))?;
+        self.recorded.borrow_mut().push((step.label, args.clone()));
+        (step.on_run)(&args, &step.payload)?;
         Ok(step.output.clone())
-    }
-}
-
-fn classify_step(args: &[String]) -> &'static str {
-    if args.first().map(String::as_str) == Some("--build") {
-        "build"
-    } else if args.iter().any(|a| a == "--show-only=json-v1") {
-        "inspect"
-    } else {
-        "run"
     }
 }
 
@@ -137,38 +166,22 @@ fn deterministic_barrier_builds_inspects_and_reports_failing_test_without_stale_
     .to_string();
     let runner = KeyedBarrierRunner::new(BTreeMap::from([
         (
-            "build",
-            ScriptedStep {
-                output: ProcessOutput {
-                    exit_code: Some(0),
-                    ..ProcessOutput::default()
-                },
-                junit_xml: None,
-            },
+            "--build",
+            ScriptedStep::build(ProcessOutput {
+                exit_code: Some(0),
+                ..ProcessOutput::default()
+            }),
         ),
+        ("--show-only=json-v1", ScriptedStep::inspect(show_only)),
         (
-            "inspect",
-            ScriptedStep {
-                output: ProcessOutput {
-                    exit_code: Some(0),
-                    stdout: show_only,
-                    ..ProcessOutput::default()
-                },
-                junit_xml: None,
-            },
-        ),
-        (
-            "run",
-            ScriptedStep {
-                output: ProcessOutput {
+            "--output-junit",
+            ScriptedStep::run_junit(
+                ProcessOutput {
                     exit_code: Some(8),
                     ..ProcessOutput::default()
                 },
-                junit_xml: Some(
-                    r#"<testsuite tests="1" failures="1"><testcase name="Math.Adds" status="fail"><failure message="Failed">add(2,2) returned 5</failure></testcase></testsuite>"#
-                        .into(),
-                ),
-            },
+                r#"<testsuite tests="1" failures="1"><testcase name="Math.Adds" status="fail"><failure message="Failed">add(2,2) returned 5</failure></testcase></testsuite>"#,
+            ),
         ),
     ]));
     let detector = injected_detector();
@@ -212,15 +225,12 @@ fn deterministic_barrier_builds_inspects_and_reports_failing_test_without_stale_
 fn deterministic_barrier_aborts_before_ctest_when_cmake_build_fails() {
     let (tree, src, _) = setup_mapped_project("barrier-build-fail");
     let runner = KeyedBarrierRunner::new(BTreeMap::from([(
-        "build",
-        ScriptedStep {
-            output: ProcessOutput {
-                exit_code: Some(2),
-                stderr: "src/math.cpp:1:10: error: expected ';'\n".into(),
-                ..ProcessOutput::default()
-            },
-            junit_xml: None,
-        },
+        "--build",
+        ScriptedStep::build(ProcessOutput {
+            exit_code: Some(2),
+            stderr: "src/math.cpp:1:10: error: expected ';'\n".into(),
+            ..ProcessOutput::default()
+        }),
     )]));
     let detector = injected_detector();
     let locator = FsLocator::with_home(None);
@@ -278,36 +288,23 @@ fn deterministic_barrier_cleans_up_partial_junit_file_after_timeout() {
     .to_string();
     let runner = KeyedBarrierRunner::new(BTreeMap::from([
         (
-            "build",
-            ScriptedStep {
-                output: ProcessOutput {
-                    exit_code: Some(0),
-                    ..ProcessOutput::default()
-                },
-                junit_xml: None,
-            },
+            "--build",
+            ScriptedStep::build(ProcessOutput {
+                exit_code: Some(0),
+                ..ProcessOutput::default()
+            }),
         ),
+        ("--show-only=json-v1", ScriptedStep::inspect(show_only)),
         (
-            "inspect",
-            ScriptedStep {
-                output: ProcessOutput {
-                    exit_code: Some(0),
-                    stdout: show_only,
-                    ..ProcessOutput::default()
-                },
-                junit_xml: None,
-            },
-        ),
-        (
-            "run",
-            ScriptedStep {
-                output: ProcessOutput {
+            "--output-junit",
+            ScriptedStep::run_junit(
+                ProcessOutput {
                     exit_code: None,
                     timed_out: true,
                     ..ProcessOutput::default()
                 },
-                junit_xml: Some("<testsuite tests=\"1\"><testcase name=\"Math.Adds\">".into()),
-            },
+                "<testsuite tests=\"1\"><testcase name=\"Math.Adds\">",
+            ),
         ),
     ]));
     let detector = injected_detector();
@@ -774,38 +771,22 @@ names = ["One"]
         .to_string();
         let runner = KeyedBarrierRunner::new(BTreeMap::from([
             (
-                "build",
-                ScriptedStep {
-                    output: ProcessOutput {
-                        exit_code: Some(0),
-                        ..ProcessOutput::default()
-                    },
-                    junit_xml: None,
-                },
+                "--build",
+                ScriptedStep::build(ProcessOutput {
+                    exit_code: Some(0),
+                    ..ProcessOutput::default()
+                }),
             ),
+            ("--show-only=json-v1", ScriptedStep::inspect(show_only)),
             (
-                "inspect",
-                ScriptedStep {
-                    output: ProcessOutput {
-                        exit_code: Some(0),
-                        stdout: show_only,
-                        ..ProcessOutput::default()
-                    },
-                    junit_xml: None,
-                },
-            ),
-            (
-                "run",
-                ScriptedStep {
-                    output: ProcessOutput {
+                "--output-junit",
+                ScriptedStep::run_junit(
+                    ProcessOutput {
                         exit_code: Some(8),
                         ..ProcessOutput::default()
                     },
-                    junit_xml: Some(
-                        r#"<testsuite tests="1" failures="1"><testcase name="One" status="fail"><failure message="Failed">assertion failed</failure></testcase></testsuite>"#
-                            .into(),
-                    ),
-                },
+                    r#"<testsuite tests="1" failures="1"><testcase name="One" status="fail"><failure message="Failed">assertion failed</failure></testcase></testsuite>"#,
+                ),
             ),
         ]));
         (tree, unrelated, a, runner)
@@ -2459,32 +2440,6 @@ names = ["One"]
     }
 
     #[cfg(unix)]
-    struct StaleBuildRunner(String);
-
-    #[cfg(unix)]
-    impl hookah_application::ports::CheckRunner for StaleBuildRunner {
-        fn run(
-            &self,
-            spec: &hookah_domain::toolchain::CommandSpec,
-            targets: &[String],
-        ) -> Result<ProcessOutput, hookah_application::error::PortError> {
-            let args = spec.expand_args(targets);
-            let stdout = if args.iter().any(|a| a == "--show-only=json-v1") {
-                self.0.clone()
-            } else {
-                String::new()
-            };
-            Ok(ProcessOutput {
-                exit_code: Some(0),
-                stdout,
-                stderr: String::new(),
-                timed_out: false,
-                output_incomplete: false,
-            })
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
     fn deterministic_makefiles_stale_object_always_fails_freshness_even_after_relink() {
         use std::time::{Duration, UNIX_EPOCH};
@@ -2551,12 +2506,20 @@ names = ["One"]
         use hookah_application::usecases::request::StopRequest;
         use hookah_domain::light::CheckPolicy;
 
-        let runner = StaleBuildRunner(
-            serde_json::json!({
-                "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
-            })
-            .to_string(),
-        );
+        let show_only = serde_json::json!({
+            "tests": [{"name": "One", "command": [exe.to_string_lossy()]}]
+        })
+        .to_string();
+        let runner = KeyedBarrierRunner::new(BTreeMap::from([
+            (
+                "--build",
+                ScriptedStep::build(ProcessOutput {
+                    exit_code: Some(0),
+                    ..ProcessOutput::default()
+                }),
+            ),
+            ("--show-only=json-v1", ScriptedStep::inspect(show_only)),
+        ]));
         let bin_dir = tree.0.join("bin").to_string_lossy().into_owned();
         let detector = Ecosystems::with_cache_and_host(
             CacheConfig::from_lookup(|_| Some("1".into())),

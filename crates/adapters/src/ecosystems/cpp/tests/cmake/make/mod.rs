@@ -423,7 +423,10 @@ fn probe_one_make_object(
         return Ok(false);
     }
     let direct_hit = obj.deps.contains_key(input_key);
-    if direct_hit && !obj.has_scanner_deps {
+    if direct_hit
+        && (!obj.has_scanner_deps
+            || !probe_cache.direct_hit_needs_alias_probe(ctx.project_root, &obj.deps, input_key))
+    {
         return Ok(false);
     }
     let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
@@ -436,6 +439,7 @@ fn probe_one_make_object(
         input_mtime,
         historical_deps: Some(&obj.deps),
         test_name: ctx.name,
+        is_direct_hit: direct_hit,
     };
     let probe_match = probe_cache.verify_object_excludes_input(&probe_req, || {
         let raw = obj.compile_command.as_deref().ok_or_else(|| {

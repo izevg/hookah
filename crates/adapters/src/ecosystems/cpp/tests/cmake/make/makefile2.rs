@@ -29,8 +29,10 @@ pub(in crate::ecosystems::cpp::tests::cmake) struct Makefile2 {
 struct Makefile2Builder {
     deps: HashMap<String, Vec<String>>,
     recipes: HashMap<String, Vec<String>>,
+    recipe_owner: HashMap<String, usize>,
     makesilent_safe: bool,
     current_targets: Vec<String>,
+    current_rule_id: usize,
 }
 
 impl Makefile2Builder {
@@ -38,8 +40,10 @@ impl Makefile2Builder {
         Self {
             deps: HashMap::new(),
             recipes: HashMap::new(),
+            recipe_owner: HashMap::new(),
             makesilent_safe: true,
             current_targets: Vec::new(),
+            current_rule_id: 0,
         }
     }
 
@@ -61,11 +65,23 @@ impl Makefile2Builder {
     }
 
     fn record_recipe_line(&mut self, line: &str) {
+        let rule_id = self.current_rule_id;
+        let mut conflict = false;
         for rule_target in &self.current_targets {
+            let owner = *self
+                .recipe_owner
+                .entry(rule_target.clone())
+                .or_insert(rule_id);
+            if owner != rule_id {
+                conflict = true;
+            }
             self.recipes
                 .entry(rule_target.clone())
                 .or_default()
                 .push(line.to_owned());
+        }
+        if conflict {
+            self.mark_unsafe();
         }
     }
 
@@ -132,6 +148,7 @@ impl Makefile2Builder {
                 .or_default()
                 .extend(rhs_words.iter().cloned());
         }
+        self.current_rule_id += 1;
         self.current_targets = lhs_keys;
         if let Some(recipe) = inline_recipe {
             if has_make_function_call(recipe) {

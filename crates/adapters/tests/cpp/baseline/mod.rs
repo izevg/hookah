@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use hookah_adapters::config::env::Host;
 use hookah_adapters::ecosystems::Ecosystems;
@@ -27,29 +27,7 @@ struct KeyedTidyRunner {
 }
 
 impl KeyedTidyRunner {
-    fn for_tu_range(
-        tree: &Tree,
-        tu_count: usize,
-        header: &Path,
-        extra_header_line: Option<u32>,
-    ) -> Self {
-        let mut responses = BTreeMap::new();
-        for i in 0..tu_count {
-            let tu = tree.0.join(format!("src/f{i}.cpp"));
-            let tu_key = tu.to_string_lossy().into_owned();
-            let mut stdout = format!(
-                "{tu_key}:10:5: warning: use nullptr [modernize-use-nullptr]\n\
-                 {}:10:5: warning: use nullptr [modernize-use-nullptr]\n",
-                header.display()
-            );
-            if let Some(line) = extra_header_line {
-                stdout.push_str(&format!(
-                    "{}:{line}:5: warning: use nullptr [modernize-use-nullptr]\n",
-                    header.display()
-                ));
-            }
-            responses.insert(tu_key, stdout);
-        }
+    fn new(responses: BTreeMap<String, String>) -> Self {
         Self {
             responses,
             calls: RefCell::new(Vec::new()),
@@ -206,8 +184,29 @@ impl TuBaselineFixture {
         }
     }
 
+    fn build_responses(&self, extra_header_line: Option<u32>) -> BTreeMap<String, String> {
+        let mut responses = BTreeMap::new();
+        for i in 0..self.tu_count {
+            let tu = self.tree.0.join(format!("src/f{i}.cpp"));
+            let tu_key = tu.to_string_lossy().into_owned();
+            let mut stdout = format!(
+                "{tu_key}:10:5: warning: use nullptr [modernize-use-nullptr]\n\
+                 {}:10:5: warning: use nullptr [modernize-use-nullptr]\n",
+                self.h0.display()
+            );
+            if let Some(line) = extra_header_line {
+                stdout.push_str(&format!(
+                    "{}:{line}:5: warning: use nullptr [modernize-use-nullptr]\n",
+                    self.h0.display()
+                ));
+            }
+            responses.insert(tu_key, stdout);
+        }
+        responses
+    }
+
     fn runner(&self, extra_header_line: Option<u32>) -> KeyedTidyRunner {
-        KeyedTidyRunner::for_tu_range(&self.tree, self.tu_count, &self.h0, extra_header_line)
+        KeyedTidyRunner::new(self.build_responses(extra_header_line))
     }
 
     fn compute_claimed_baseline(&self, session: &str) {

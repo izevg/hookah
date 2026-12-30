@@ -1,9 +1,11 @@
-//! Real compiler dependency verification for older compiled objects.
+//! Real compiler dependency verification for compiled objects.
 //!
 //! When an object file predates a changed input and its recorded dependency list does not directly
-//! match that input, the object is verified directly by running its actual compile command with
-//! `-M -MT probe -MF -`. Any probe failure, missing compile command, or budget exhaustion fails
-//! closed.
+//! match that input (or when a direct-hit object has a plausible collapsed symlink/parent alias),
+//! the object is verified directly by running its actual compile command with `-M -MT probe -MF -`.
+//! Any probe failure, missing compile command, or unmatched budget exhaustion fails closed.
+
+mod alias;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -54,7 +56,7 @@ struct ProbeDepEntry {
     raw_path: PathBuf,
 }
 
-/// Request context for verifying an unmatched compiled object against a changed input.
+/// Request context for verifying a compiled object against a changed input.
 pub(super) struct ObjectProbeRequest<'a> {
     pub(super) project_root: &'a Path,
     pub(super) obj_path: &'a Path,
@@ -64,6 +66,7 @@ pub(super) struct ObjectProbeRequest<'a> {
     pub(super) input_mtime: SystemTime,
     pub(super) historical_deps: Option<&'a BTreeMap<PathBuf, Vec<PathBuf>>>,
     pub(super) test_name: &'a str,
+    pub(super) is_direct_hit: bool,
 }
 
 /// Per-verification bounded cache of real compiler `-M` dependency probes keyed by canonical
@@ -71,6 +74,7 @@ pub(super) struct ObjectProbeRequest<'a> {
 #[derive(Default)]
 pub(super) struct ObjectDepProbeCache {
     results: HashMap<PathBuf, Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String>>,
+    include_scan: HashMap<PathBuf, bool>,
     probes_run: usize,
     deadline: Option<Instant>,
     project_env: Vec<(String, String)>,
@@ -84,6 +88,20 @@ impl ObjectDepProbeCache {
         }
     }
 
+    pub(super) fn direct_hit_needs_alias_probe(
+        &mut self,
+        project_root: &Path,
+        historical_deps: &BTreeMap<PathBuf, Vec<PathBuf>>,
+        input_key: &Path,
+    ) -> bool {
+        alias::direct_hit_needs_alias_probe(
+            &mut self.include_scan,
+            project_root,
+            historical_deps,
+            input_key,
+        )
+    }
+
     /// Verifies that `req.obj_path` does NOT depend on `req.input_key` under its current real
     /// compile command, or (when a symlink traversal was lexically collapsed into
     /// `req.historical_deps`) evaluates the shared leaf, symlink, and ancestor freshness metadata.
@@ -94,7 +112,12 @@ impl ObjectDepProbeCache {
     ) -> Result<ProbeMatch, PortError> {
         let obj_key = canonical_key(req.obj_path);
         if !self.results.contains_key(&obj_key) {
-            let outcome = self.run_probe_for_object(req.obj_path, req.test_name, command_lookup);
+            let outcome = self.run_probe_for_object(
+                req.obj_path,
+                req.test_name,
+                !req.is_direct_hit,
+                command_lookup,
+            );
             self.results.insert(obj_key.clone(), outcome);
         }
         match self.results.get(&obj_key) {
@@ -118,9 +141,10 @@ impl ObjectDepProbeCache {
         &mut self,
         obj_path: &Path,
         test_name: &str,
+        count_against_budget: bool,
         command_lookup: impl FnOnce() -> Result<ProbeCommand, PortError>,
     ) -> Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String> {
-        if self.probes_run >= MAX_SUSPECT_PROBES {
+        if count_against_budget && self.probes_run >= MAX_SUSPECT_PROBES {
             return Err(format!(
                 "older object dependency probe budget ({MAX_SUSPECT_PROBES}) exhausted for ctest {test_name:?}"
             ));
@@ -136,37 +160,56 @@ impl ObjectDepProbeCache {
             ));
         }
         let cmd = command_lookup().map_err(|err| err.message().to_owned())?;
-        let timeout = remaining.min(PROBE_TIMEOUT);
-        let (cwd, spec) = match cmd {
-            ProbeCommand::Raw { cwd, command } => {
-                let spec = build_dep_probe_spec(&cwd, &command, timeout)?;
-                (cwd, spec)
-            }
-            ProbeCommand::Argv { cwd, argv } => {
-                let spec = build_dep_probe_spec_from_argv(&cwd, &argv, timeout)?;
-                (cwd, spec)
-            }
-        };
-        let spec = if self.project_env.is_empty() {
-            spec
-        } else {
-            spec.with_env(self.project_env.clone())
-        };
-        self.probes_run += 1;
-        let output = ProcessRunner
-            .run_until(&spec, &[], deadline)
-            .map_err(|err| format!("compiler dependency probe failed to start: {err}"))?;
-        if output.timed_out || output.output_incomplete {
-            return Err("compiler dependency probe timed out or returned incomplete output".into());
+        let (cwd, spec) =
+            build_probe_command_spec(cmd, remaining.min(PROBE_TIMEOUT), &self.project_env)?;
+        if count_against_budget {
+            self.probes_run += 1;
         }
-        if output.exit_code != Some(0) {
-            return Err(format!(
-                "compiler dependency probe exited with {:?}",
-                output.exit_code
-            ));
-        }
-        parse_dep_probe_output(&cwd, &output.stdout)
+        execute_probe_command(&cwd, &spec, deadline)
     }
+}
+
+fn build_probe_command_spec(
+    cmd: ProbeCommand,
+    timeout: Duration,
+    project_env: &[(String, String)],
+) -> Result<(PathBuf, CommandSpec), String> {
+    let (cwd, spec) = match cmd {
+        ProbeCommand::Raw { cwd, command } => {
+            let spec = build_dep_probe_spec(&cwd, &command, timeout)?;
+            (cwd, spec)
+        }
+        ProbeCommand::Argv { cwd, argv } => {
+            let spec = build_dep_probe_spec_from_argv(&cwd, &argv, timeout)?;
+            (cwd, spec)
+        }
+    };
+    let spec = if project_env.is_empty() {
+        spec
+    } else {
+        spec.with_env(project_env.to_vec())
+    };
+    Ok((cwd, spec))
+}
+
+fn execute_probe_command(
+    cwd: &Path,
+    spec: &CommandSpec,
+    deadline: Instant,
+) -> Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String> {
+    let output = ProcessRunner
+        .run_until(spec, &[], deadline)
+        .map_err(|err| format!("compiler dependency probe failed to start: {err}"))?;
+    if output.timed_out || output.output_incomplete {
+        return Err("compiler dependency probe timed out or returned incomplete output".into());
+    }
+    if output.exit_code != Some(0) {
+        return Err(format!(
+            "compiler dependency probe exited with {:?}",
+            output.exit_code
+        ));
+    }
+    parse_dep_probe_output(cwd, &output.stdout)
 }
 
 fn build_dep_probe_spec(

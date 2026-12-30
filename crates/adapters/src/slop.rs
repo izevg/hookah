@@ -70,6 +70,15 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         NativeSlopAnalyzer.analyze_project(project, config)
     }
 
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
+        NativeSlopAnalyzer.analyze_project_with_roles(project, config, is_test_override)
+    }
+
     fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
         crate::ecosystems::external_slop::health_score(tool, output)
     }
@@ -92,6 +101,15 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         NativeSlopAnalyzer.analyze_project_evidence(project, config)
     }
 
+    fn analyze_project_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        NativeSlopAnalyzer.analyze_project_evidence_with_roles(project, config, is_test_override)
+    }
+
     fn analyze_baseline_evidence(
         &self,
         project: &Project,
@@ -99,6 +117,21 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
         claim: Option<&BaselineClaim>,
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
         NativeSlopAnalyzer.analyze_baseline_evidence(project, config, claim)
+    }
+
+    fn analyze_baseline_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        claim: Option<&BaselineClaim>,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        NativeSlopAnalyzer.analyze_baseline_evidence_with_roles(
+            project,
+            config,
+            claim,
+            is_test_override,
+        )
     }
 }
 
@@ -236,6 +269,7 @@ mod tests {
             stdout: stdout.into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         analyzer.external_health_score(&tool, &output)
     }

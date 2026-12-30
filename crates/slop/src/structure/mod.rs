@@ -55,7 +55,9 @@ pub(super) fn extract(lexed: &Lexed<'_>, language: Language) -> Structure {
         Language::Ui => return Structure::default(),
         _ => brace::extract(lexed, language, &pairs),
     };
-    structure.incomplete |= pairs.incomplete;
+    if language != Language::Cpp {
+        structure.incomplete |= pairs.incomplete;
+    }
     if language == Language::Rust {
         structure.placeholders = placeholders::rust_macros(&lexed.tokens, &pairs);
     }
@@ -78,15 +80,15 @@ impl Delimiters {
         let mut links = vec![usize::MAX; tokens.len()];
         let mut incomplete = false;
         for (index, token) in tokens.iter().enumerate() {
-            if token.literal() {
+            if token.literal() || token.directive {
                 continue;
             }
-            match token.text {
+            match token.spelling() {
                 "(" | "[" | "{" | "${" => stack.push(index),
                 ")" | "]" | "}" => {
                     let open = stack.last().copied().filter(|&open| {
                         matches!(
-                            (tokens[open].text, token.text),
+                            (tokens[open].spelling(), token.spelling()),
                             ("(", ")") | ("[", "]") | ("{" | "${", "}")
                         )
                     });
@@ -128,10 +130,10 @@ fn angle_end(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> Option<u
     let mut depth = 1_usize;
     while let Some(token) = tokens.get(at) {
         if !token.literal() {
-            match token.text {
+            match token.spelling() {
                 "<" => depth += 1,
                 ">" | ">>" | ">>>" => {
-                    depth = depth.saturating_sub(token.text.len());
+                    depth = depth.saturating_sub(token.spelling().len());
                     if depth == 0 {
                         return Some(at + 1);
                     }
@@ -154,6 +156,11 @@ fn parameter_count(
     end: usize,
     language: Language,
 ) -> u32 {
+    if language == Language::Cpp
+        && matches!(tokens.get(start..end), Some([only]) if only.is("void"))
+    {
+        return 0;
+    }
     let mut at = start;
     let mut part = start;
     let mut count = 0;

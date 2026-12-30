@@ -17,6 +17,7 @@ use hookah_domain::verdict::CheckStatus;
 use super::PreparedProject;
 use crate::ports::Ports;
 use crate::usecases::request::{ExternalSlopContext, RunLog, elapsed_ms};
+use crate::usecases::slop::ProjectRoleClassifier;
 
 pub(crate) struct StopSlopInput<'a> {
     pub ports: &'a Ports<'a>,
@@ -58,11 +59,12 @@ fn run_builtin_slop(input: &StopSlopInput<'_>, log: &mut RunLog) -> Option<SlopS
         .collect();
     let started = Instant::now();
     let mode = input.policy.effective_slop_mode(input.config.mode);
-    let (project, evidence) = match input
-        .ports
-        .slop
-        .analyze_project_evidence(input.project, input.config)
-    {
+    let classifier = ProjectRoleClassifier::new(input.ports, input.project);
+    let (project, evidence) = match input.ports.slop.analyze_project_evidence_with_roles(
+        input.project,
+        input.config,
+        &|rel| classifier.is_test(rel),
+    ) {
         Ok(measured) => measured,
         Err(e) => {
             log.report_slop_analysis_error(

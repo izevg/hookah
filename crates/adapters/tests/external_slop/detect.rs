@@ -208,14 +208,16 @@ fn polyscan_omits_config_flag_when_hidden_dot_polyscan_toml_exists() {
 }
 
 #[test]
-fn polyscan_is_detected_on_path_for_rust_and_java_when_configured() {
-    let scratch = Scratch::new("det-polyscan-rust-java");
+fn polyscan_is_detected_on_path_for_cpp_rust_and_java_when_configured() {
+    let scratch = Scratch::new("det-polyscan-cpp-rust-java");
     scratch.write(".polyscan.toml", "");
     let bin = scratch.executable("bin/polyscan", "#!/bin/sh\n");
 
+    let cpp_found = detect_with_bin(&scratch, Ecosystem::Cpp, &ExternalSlopConfig::default());
     let rust_found = detect_with_bin(&scratch, Ecosystem::Rust, &ExternalSlopConfig::default());
     let java_found = detect_with_bin(&scratch, Ecosystem::Java, &ExternalSlopConfig::default());
 
+    assert_eq!(Path::new(&cpp_found.tools[0].command.program), bin);
     assert_eq!(Path::new(&rust_found.tools[0].command.program), bin);
     assert_eq!(Path::new(&java_found.tools[0].command.program), bin);
 }

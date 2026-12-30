@@ -30,6 +30,7 @@ use std::time::Instant;
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
 
+use crate::config::cpp::{CppSection, CppSetting};
 pub use policy::{POLICY_MODE_VAR, PolicySetting};
 pub use runner::ProjectEnvRunner;
 
@@ -189,6 +190,8 @@ pub struct ProjectEnv {
     pub slop: SlopSetting,
     /// The effective verification policy settings.
     pub policy: PolicySetting,
+    /// The effective C/C++ settings.
+    pub cpp: CppSetting,
     /// Problems that made a file or value be skipped.
     pub warnings: Vec<String>,
 }
@@ -222,6 +225,12 @@ pub fn shell_guard_enabled(dir: Option<&Path>, host: &Host) -> bool {
     })
     .or_else(|| host.user_config().as_deref().and_then(enabled))
     .unwrap_or(true)
+}
+
+/// Resolves the layered `[cpp]` configuration and its validation warnings for `dir`.
+pub fn resolve_cpp(dir: &Path, host: &Host) -> (crate::config::cpp::CppConfig, Vec<String>) {
+    let resolved = resolve(dir, host);
+    (resolved.cpp.config, resolved.cpp.warnings)
 }
 
 /// Resolves the session-start harness hint switch without preparing any tool environment.
@@ -277,6 +286,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                 parsed.models,
                 parsed.slop,
                 parsed.policy,
+                parsed.cpp,
                 parsed.env,
             );
         }
@@ -294,6 +304,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
         out.slop.apply(parsed.slop, &user_text, &mut out.warnings);
         out.policy
             .apply(parsed.policy, &user_text, &mut out.warnings);
+        out.cpp.apply(parsed.cpp, &user_text, &mut out.warnings);
         for section in parsed.project {
             let pattern = expand(&section.path, &ctx);
             if matches(&pattern, &root_text, host.windows) {
@@ -303,6 +314,7 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
                     section.models,
                     section.slop,
                     section.policy,
+                    section.cpp,
                     section.env,
                 );
             }
@@ -310,6 +322,9 @@ pub fn resolve(dir: &Path, host: &Host) -> ProjectEnv {
     }
     for (source, section) in acc.slop_layers {
         out.slop.apply(section, &source, &mut out.warnings);
+    }
+    for (source, section) in acc.cpp_layers {
+        out.cpp.apply(section, &source, &mut out.warnings);
     }
     policy::finalize(
         &mut out.policy,
@@ -327,6 +342,7 @@ struct LayerAccum {
     env_layers: Vec<(String, BTreeMap<String, String>)>,
     slop_layers: Vec<(String, file::SlopSection)>,
     policy_layers: Vec<(String, file::PolicySection)>,
+    cpp_layers: Vec<(String, CppSection)>,
     user_models: Option<ModelSetting>,
     models: Option<ModelSetting>,
 }
@@ -338,6 +354,7 @@ impl LayerAccum {
         models: Option<Vec<String>>,
         slop: file::SlopSection,
         policy: file::PolicySection,
+        cpp: CppSection,
         env: BTreeMap<String, String>,
     ) {
         if let Some(list) = models {
@@ -348,6 +365,7 @@ impl LayerAccum {
         }
         self.slop_layers.push((source.clone(), slop));
         self.policy_layers.push((source.clone(), policy));
+        self.cpp_layers.push((source.clone(), cpp));
         self.env_layers.push((source, env));
     }
 }
@@ -3514,6 +3532,126 @@ duplication = true
             false,
         );
         assert!(!shell_guard_enabled(None, &invalid));
+    }
+
+    #[test]
+    fn invalid_cpp_field_in_project_layer_preserves_strict_policy_env_models_and_slop() {
+        use hookah_domain::light::PolicyMode;
+        use hookah_domain::toolchain::CheckKind;
+
+        let d = Scratch::new();
+        d.write(
+            ".hookah.toml",
+            concat!(
+                "models = [\"claude-*\"]\n",
+                "[env]\n",
+                "CC = \"clang\"\n",
+                "[policy]\n",
+                "mode = \"strict\"\n",
+                "required_checks = [\"typecheck\"]\n",
+                "[slop]\n",
+                "mode = \"block\"\n",
+                "[cpp]\n",
+                "lint = 2\n",
+                "typecheck = \"clang\"\n",
+            ),
+        );
+
+        let resolved = resolve(&d.0, &host(&[], false));
+
+        assert_eq!(resolved.policy.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            resolved.policy.policy.required_checks,
+            vec![CheckKind::Typecheck]
+        );
+        assert_eq!(resolved.pairs(), vec![("CC".into(), "clang".into())]);
+        assert!(!resolved.models.filter.is_all());
+        assert_eq!(resolved.slop.config.mode, SlopMode::Block);
+        assert_eq!(
+            resolved.cpp.config.typecheck,
+            Some(crate::config::cpp::CppTypecheckTool::Clang)
+        );
+        assert_eq!(resolved.cpp.config.lint, None);
+        assert!(resolved.cpp.warnings.iter().any(|w| w.contains("cpp.lint")));
+        assert!(resolved.warnings.iter().any(|w| w.contains("cpp.lint")));
+    }
+
+    #[test]
+    fn invalid_cpp_field_in_user_project_layer_preserves_strict_policy_and_required_checks() {
+        use hookah_domain::light::PolicyMode;
+        use hookah_domain::toolchain::CheckKind;
+
+        let d = Scratch::new();
+        let repo = d.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let user = d.write(
+            "user.toml",
+            &format!(
+                concat!(
+                    "[[project]]\n",
+                    "path = {:?}\n",
+                    "[project.env]\n",
+                    "CXX = \"clang++\"\n",
+                    "[project.policy]\n",
+                    "mode = \"strict\"\n",
+                    "required_checks = [\"lint\", \"typecheck\"]\n",
+                    "[project.cpp]\n",
+                    "lint = 99\n",
+                    "build_dir = \"out/debug\"\n",
+                ),
+                repo.display().to_string()
+            ),
+        );
+        let user_str = user.to_string_lossy().into_owned();
+
+        let resolved = resolve(&repo, &host(&[(CONFIG_VAR, &user_str)], false));
+
+        assert_eq!(resolved.policy.policy.mode, PolicyMode::Strict);
+        assert_eq!(
+            resolved.policy.policy.required_checks,
+            vec![CheckKind::Lint, CheckKind::Typecheck]
+        );
+        assert_eq!(resolved.pairs(), vec![("CXX".into(), "clang++".into())]);
+        assert_eq!(
+            resolved.cpp.config.build_dir,
+            Some(PathBuf::from("out/debug"))
+        );
+        assert!(resolved.cpp.warnings.iter().any(|w| w.contains("cpp.lint")));
+    }
+
+    #[test]
+    fn resolve_cpp_applies_local_and_matching_user_project_overrides() {
+        let d = Scratch::new();
+        let repo = d.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        d.write("repo/.hookah.toml", "[cpp]\nbuild_dir = \"build\"\n");
+        d.write(
+            "repo/.hookah.local.toml",
+            "[cpp]\nbuild_dir = \"out/local\"\ntypecheck = \"clang\"\n",
+        );
+        let user = d.write(
+            "user.toml",
+            &format!(
+                concat!(
+                    "[[project]]\n",
+                    "path = {:?}\n",
+                    "[project.cpp]\n",
+                    "lint = \"clang-tidy\"\n",
+                ),
+                repo.display().to_string()
+            ),
+        );
+        let user_str = user.to_string_lossy().into_owned();
+
+        let (cfg, warnings) = resolve_cpp(&repo, &host(&[(CONFIG_VAR, &user_str)], false));
+
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.build_dir, Some(PathBuf::from("out/local")));
+        assert_eq!(
+            cfg.typecheck,
+            Some(crate::config::cpp::CppTypecheckTool::Clang)
+        );
+        assert_eq!(cfg.lint, Some(crate::config::cpp::CppLintTool::ClangTidy));
     }
 
     #[test]

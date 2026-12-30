@@ -261,6 +261,7 @@ mod tests {
             stderr: "\n   \nFatal error: boom\nsecond line".into(),
             stdout: "ignored".into(),
             timed_out: false,
+            output_incomplete: false,
         };
         assert_eq!(
             failed(&output).to_string(),

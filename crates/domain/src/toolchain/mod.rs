@@ -13,8 +13,10 @@ pub use recommend::{
     DISCLAIMER, HarnessGap, REQUIRED_HARNESS_CHECKS, RecommendationEntry, StackId,
     StackRecommendation, all_stacks, assess_harness, format_session_hint, recommendation_for,
 };
-pub use selection::{MutationSelection, TestSelection};
-pub use tool::{Arg, CommandSpec, MissingTool, Tool, ToolNote};
+pub use selection::{MutationSelection, TestPreparation, TestSelection};
+pub use tool::{
+    Arg, CommandSpec, MissingTool, SkippedTargets, Specialization, SpecializedTool, Tool, ToolNote,
+};
 
 /// The tools configured for a project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

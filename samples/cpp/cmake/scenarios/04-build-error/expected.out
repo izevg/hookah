@@ -1,0 +1,6 @@
+exit: 0
+--- stdout
+{
+  "systemMessage": "hookah: checks incomplete: cmake-build: <root>/src/math.cpp:5:37: error: expected ';' after return statement"
+}
+--- stderr

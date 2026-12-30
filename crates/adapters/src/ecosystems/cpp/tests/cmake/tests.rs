@@ -1,0 +1,398 @@
+//! Unit tests for CMake build-dir validation, command builders, regex escaping, and target checks.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hookah_application::error::PortError;
+
+use crate::config::cpp::{CppConfig, CppTestMapping};
+use crate::ecosystems::cpp::output::ctest::RegisteredTest;
+
+use super::{
+    RegistrationCheck, allocate_junit_path_in, anchored_exact_regex, inspect_command,
+    parse_anchored_exact_regex, run_command, validated_build_dir, verify_configured_build_target,
+    verify_registrations_checked,
+};
+
+fn scratch_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "hookah-cmake-test-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dunce::canonicalize(dir).unwrap()
+}
+
+#[test]
+fn validated_build_dir_rejects_cmake_cache_pointing_elsewhere() {
+    let proj = scratch_dir("proj");
+    let other = scratch_dir("other");
+    let build = proj.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(
+        build.join("CMakeCache.txt"),
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", other.display()),
+    )
+    .unwrap();
+    let cfg = CppConfig {
+        build_dir: Some(PathBuf::from("build")),
+        ..CppConfig::default()
+    };
+
+    let err = validated_build_dir(&proj, &cfg).unwrap_err();
+    let _ = fs::remove_dir_all(&proj);
+    let _ = fs::remove_dir_all(&other);
+
+    assert!(err.message().contains("CMAKE_HOME_DIRECTORY"));
+}
+
+#[test]
+fn anchored_exact_regex_round_trips_all_metacharacters() {
+    let names = vec![r"Foo.Case[0]+(a|b)?*\^${}".to_owned(), "Bar.Two".to_owned()];
+
+    let regex = anchored_exact_regex(&names);
+    let parsed = parse_anchored_exact_regex(&regex).unwrap();
+
+    assert_eq!(
+        regex,
+        r"^(Foo\.Case\[0\]\+\(a\|b\)\?\*\\\^\$\{\}|Bar\.Two)$"
+    );
+    assert_eq!(parsed, names);
+}
+
+#[test]
+fn verify_registrations_rejects_unmapped_fixture_dependency_in_filtered_plan() {
+    let proj = scratch_dir("fixture-extra");
+    let exe = proj.join("build/unit_bin");
+    fs::create_dir_all(proj.join("build")).unwrap();
+    fs::write(&exe, "").unwrap();
+    let cfg = CppConfig {
+        test: vec![CppTestMapping {
+            target: "unit".into(),
+            executable: Some(PathBuf::from("build/unit_bin")),
+            names: vec!["CaseC".into()],
+            ..CppTestMapping::default()
+        }],
+        ..CppConfig::default()
+    };
+    let planned = vec![
+        RegisteredTest {
+            name: "FixtureSetup".into(),
+            command: vec![exe.to_string_lossy().into_owned()],
+            working_directory: None,
+        },
+        RegisteredTest {
+            name: "CaseC".into(),
+            command: vec![exe.to_string_lossy().into_owned()],
+            working_directory: None,
+        },
+        RegisteredTest {
+            name: "FixtureCleanup".into(),
+            command: vec![exe.to_string_lossy().into_owned()],
+            working_directory: None,
+        },
+    ];
+
+    let build = proj.join("build");
+    let empty = BTreeMap::new();
+    let targets = vec!["CaseC".into()];
+    let err = verify_registrations_checked(&RegistrationCheck {
+        project_root: &proj,
+        abs_build: &build,
+        cfg: &cfg,
+        configuration: None,
+        targets: &targets,
+        planned: &planned,
+        matched_inputs: &empty,
+        project_env: &[],
+    })
+    .unwrap_err();
+    let _ = fs::remove_dir_all(&proj);
+
+    assert!(err.message().contains("FixtureSetup"));
+    assert!(err.message().contains("FixtureCleanup"));
+}
+
+fn setup_make_target_fixture(proj: &Path) -> PathBuf {
+    let make_build = proj.join("make_build");
+    fs::create_dir_all(make_build.join("CMakeFiles/math_test.dir")).unwrap();
+    fs::write(
+        make_build.join("CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n",
+    )
+    .unwrap();
+    fs::write(
+        make_build.join("CMakeFiles/Makefile2"),
+        concat!(
+            "CMakeFiles/math_test.dir/all:\n",
+            "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/depend\n",
+            "\t$(MAKE) -f CMakeFiles/math_test.dir/build.make CMakeFiles/math_test.dir/build\n",
+            "CMakeFiles/math_test.dir/rule:\n",
+            "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/math_test.dir/all\n",
+            "math_test: CMakeFiles/math_test.dir/rule\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        make_build.join("CMakeFiles/math_test.dir/build.make"),
+        concat!(
+            "math_test: CMakeFiles/math_test.dir/a.cpp.o\n",
+            "\t$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/math_test.dir/link.txt\n",
+            "CMakeFiles/math_test.dir/build: math_test\n",
+        ),
+    )
+    .unwrap();
+    make_build
+}
+
+fn setup_ninja_target_fixture(proj: &Path) -> PathBuf {
+    let ninja_build = proj.join("ninja_build");
+    fs::create_dir_all(&ninja_build).unwrap();
+    fs::write(
+        ninja_build.join("CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Ninja\n",
+    )
+    .unwrap();
+    fs::write(
+        ninja_build.join("build.ninja"),
+        concat!(
+            "build bin/math_test: CXX_EXECUTABLE_LINKER__math_test_ math.o\n",
+            "build math_test: phony bin/math_test\n",
+            "build stale_alias: phony bin/stale_only\n",
+        ),
+    )
+    .unwrap();
+    ninja_build
+}
+
+#[test]
+fn verify_configured_build_target_checks_makefile_and_rejects_helpers() {
+    let proj = scratch_dir("gen-make-target");
+    let make_build = setup_make_target_fixture(&proj);
+
+    let valid = verify_configured_build_target(&proj, &make_build, "math_test", None, None);
+    let helper =
+        verify_configured_build_target(&proj, &make_build, "cmake_check_build_system", None, None);
+    let obj = verify_configured_build_target(&proj, &make_build, "a.o", None, None);
+    let missing = verify_configured_build_target(&proj, &make_build, "missing", None, None);
+    let _ = fs::remove_dir_all(&proj);
+
+    assert!(valid.is_ok());
+    assert!(helper.is_err());
+    assert!(obj.is_err());
+    assert!(missing.is_err());
+}
+
+#[test]
+fn verify_configured_build_target_checks_ninja_and_rejects_mismatched_aliases() {
+    let proj = scratch_dir("gen-ninja-target");
+    let ninja_build = setup_ninja_target_fixture(&proj);
+
+    let valid = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "math_test",
+        Some(Path::new("ninja_build/bin/math_test")),
+        None,
+    );
+    let wrong_exe = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "math_test",
+        Some(Path::new("ninja_build/bin/other_exe")),
+        None,
+    );
+    let stale_alias = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "stale_alias",
+        Some(Path::new("ninja_build/bin/stale_only")),
+        None,
+    );
+    let missing = verify_configured_build_target(&proj, &ninja_build, "missing", None, None);
+    let _ = fs::remove_dir_all(&proj);
+
+    assert!(valid.is_ok());
+    assert!(wrong_exe.is_err());
+    assert!(stale_alias.is_err());
+    assert!(missing.is_err());
+}
+
+#[test]
+fn allocate_junit_path_fails_cleanly_when_cache_dir_is_unavailable() {
+    let err = allocate_junit_path_in(Err(PortError::new("no cache dir"))).unwrap_err();
+
+    assert!(err.message().contains("project cache"));
+}
+
+#[test]
+fn command_builders_include_filtered_regex_and_optional_configuration_flags() {
+    let root = Path::new("/proj");
+    let build = Path::new("build");
+    let junit = Path::new("/cache/j.xml");
+
+    let inspect = inspect_command("ctest", root, build, Some("Rel"), "^(A)$")
+        .command
+        .expand_args(&[]);
+    let run = run_command("ctest", root, build, Some("Rel"), "^(A)$", junit)
+        .command
+        .expand_args(&[]);
+
+    assert_eq!(
+        inspect,
+        vec![
+            "--test-dir",
+            "build",
+            "-C",
+            "Rel",
+            "-R",
+            "^(A)$",
+            "--show-only=json-v1"
+        ]
+    );
+    assert!(run.contains(&"-R".to_owned()));
+    assert!(run.contains(&"^(A)$".to_owned()));
+}
+
+#[test]
+fn verify_configured_build_target_checks_ninja_direct_outputs_noop_and_escaped_spaces() {
+    let proj = scratch_dir("ninja-spaces");
+    let ninja_build = proj.join("build");
+    fs::create_dir_all(ninja_build.join("CMakeFiles")).unwrap();
+    fs::write(
+        ninja_build.join("CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Ninja\n",
+    )
+    .unwrap();
+    fs::write(
+        ninja_build.join("CMakeFiles/TargetDirectories.txt"),
+        format!(
+            "{}\n{}\n{}\n",
+            ninja_build.join("CMakeFiles/unit.dir").display(),
+            ninja_build.join("CMakeFiles/other.dir").display(),
+            ninja_build.join("CMakeFiles/noop.dir").display(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ninja_build.join("build.ninja"),
+        concat!(
+            "build my$ bin/unit: CXX_EXECUTABLE_LINKER__unit_ CMakeFiles/unit.dir/a.cpp.o\n",
+            "build unit: phony my$ bin/unit\n",
+            "build other: CXX_EXECUTABLE_LINKER__other_ CMakeFiles/other.dir/b.cpp.o\n",
+            "build noop: phony\n",
+        ),
+    )
+    .unwrap();
+
+    let unit_ok = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "unit",
+        Some(Path::new("build/my bin/unit")),
+        None,
+    );
+    let other_err = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "other",
+        Some(Path::new("build/my bin/unit")),
+        None,
+    );
+    let noop_err = verify_configured_build_target(
+        &proj,
+        &ninja_build,
+        "noop",
+        Some(Path::new("build/my bin/unit")),
+        None,
+    );
+    let _ = fs::remove_dir_all(&proj);
+
+    assert!(unit_ok.is_ok());
+    assert!(other_err.is_err());
+    assert!(noop_err.is_err());
+}
+
+#[test]
+fn verify_configured_build_target_checks_make_direct_outputs_noop_and_escaped_spaces() {
+    let proj = scratch_dir("make-spaces");
+    let make_build = proj.join("make_build");
+    let unit_dir = make_build.join("CMakeFiles/unit.dir");
+    let noop_dir = make_build.join("CMakeFiles/noop.dir");
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::create_dir_all(&noop_dir).unwrap();
+    fs::write(
+        make_build.join("CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n",
+    )
+    .unwrap();
+    fs::write(
+        make_build.join("CMakeFiles/Makefile2"),
+        concat!(
+            "CMakeFiles/unit.dir/all:\n",
+            "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/depend\n",
+            "\t$(MAKE) -f CMakeFiles/unit.dir/build.make CMakeFiles/unit.dir/build\n",
+            "CMakeFiles/unit.dir/rule:\n",
+            "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/unit.dir/all\n",
+            "unit: CMakeFiles/unit.dir/rule\n",
+            "CMakeFiles/noop.dir/all:\n",
+            "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/depend\n",
+            "\t$(MAKE) -f CMakeFiles/noop.dir/build.make CMakeFiles/noop.dir/build\n",
+            "CMakeFiles/noop.dir/rule:\n",
+            "\t$(MAKE) -f CMakeFiles/Makefile2 CMakeFiles/noop.dir/all\n",
+            "noop: CMakeFiles/noop.dir/rule\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        unit_dir.join("build.make"),
+        concat!(
+            "my\\ bin/unit: CMakeFiles/unit.dir/a.cpp.o\n",
+            "\t$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/unit.dir/link.txt\n",
+            "CMakeFiles/unit.dir/build: my\\ bin/unit\n",
+            ".PHONY : CMakeFiles/unit.dir/build\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        noop_dir.join("build.make"),
+        concat!(
+            "noop: CMakeFiles/noop\n",
+            ".PHONY : noop\n",
+            "CMakeFiles/noop.dir/build: noop\n",
+            ".PHONY : CMakeFiles/noop.dir/build\n",
+        ),
+    )
+    .unwrap();
+
+    let unit_ok = verify_configured_build_target(
+        &proj,
+        &make_build,
+        "unit",
+        Some(Path::new("make_build/my bin/unit")),
+        None,
+    );
+    let noop_self = verify_configured_build_target(
+        &proj,
+        &make_build,
+        "noop",
+        Some(Path::new("make_build/noop")),
+        None,
+    );
+    let noop_other = verify_configured_build_target(
+        &proj,
+        &make_build,
+        "noop",
+        Some(Path::new("make_build/my bin/unit")),
+        None,
+    );
+    let _ = fs::remove_dir_all(&proj);
+
+    assert!(unit_ok.is_ok());
+    assert!(noop_self.is_err());
+    assert!(noop_other.is_err());
+}

@@ -1,6 +1,7 @@
 //! Stop-phase target preparation and sloppiness evaluation helpers for [`super::CheckSession`].
 
 pub(super) mod policy;
+pub(super) mod preparation;
 pub(super) mod slop;
 
 use std::collections::BTreeSet;
@@ -77,22 +78,29 @@ pub(super) fn select_test_targets(
     log: &mut RunLog,
 ) -> Vec<String> {
     let changed: Vec<_> = files.iter().cloned().collect();
-    match ports.detector.select_tests(project, &changed) {
-        Ok(TestSelection::Targets(t)) => match budgets.admit_tests(t.len()) {
-            Admission::Run => t,
-            Admission::Off => {
-                if !t.is_empty() {
-                    log.record_skipped(CheckKind::Test, "tests", t, "disabled by budget=0");
-                }
-                vec![]
+    match ports.detector.select_tests_with_coverage(project, &changed) {
+        Ok(outcome) => {
+            for skip in outcome.skipped {
+                log.record_skipped(CheckKind::Test, skip.tool, skip.targets, skip.reason);
             }
-            Admission::Skip(skip) => {
-                log.skipped(&skip);
-                log.record_skipped(CheckKind::Test, "tests", t, skip.to_string());
-                vec![]
+            match outcome.selection {
+                TestSelection::Targets(t) => match budgets.admit_tests(t.len()) {
+                    Admission::Run => t,
+                    Admission::Off => {
+                        if !t.is_empty() {
+                            log.record_skipped(CheckKind::Test, "tests", t, "disabled by budget=0");
+                        }
+                        vec![]
+                    }
+                    Admission::Skip(skip) => {
+                        log.skipped(&skip);
+                        log.record_skipped(CheckKind::Test, "tests", t, skip.to_string());
+                        vec![]
+                    }
+                },
+                TestSelection::None => vec![],
             }
-        },
-        Ok(TestSelection::None) => vec![],
+        }
         Err(e) => {
             log.record_error(
                 CheckKind::Test,

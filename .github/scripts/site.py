@@ -64,7 +64,7 @@ DESCRIPTIONS = {
     "slop/index.md": "native Evidence Vector, source observations, standalone structural gating, and the hookah slop command",
     "slop/verification.md": "refuted hypotheses, Z3 and TLC checks, Lean proofs, and runtime verification boundaries",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",
-    "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, and PHP",
+    "ecosystems.md": "detection, commands, output parsing, and test selection for Rust, Node, Python, Java, PHP, and C/C++",
     "architecture.md": "layers, request flow, baseline, and failure handling",
     "mutation.md": "mutation testing of hookah itself",
     "changelog.md": "every release, generated from Conventional Commits",

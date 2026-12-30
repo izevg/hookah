@@ -49,6 +49,7 @@ pub(crate) fn output(code: i32, stdout: &str, stderr: &str) -> ProcessOutput {
         stdout: rooted_proj(stdout),
         stderr: rooted_proj(stderr),
         timed_out: false,
+        output_incomplete: false,
     }
 }
 
@@ -247,6 +248,7 @@ fn pyscn_timeout_maps_to_error() {
         stdout: String::new(),
         stderr: String::new(),
         timed_out: true,
+        output_incomplete: false,
     };
 
     let err = parse(&proj, &tool(PYSCN), &out).unwrap_err();

@@ -161,23 +161,77 @@ impl MissingTool {
     }
 }
 
+/// One specialized tool command together with the subset of requested targets it actually covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecializedTool {
+    /// Concrete command to run.
+    pub tool: Tool,
+    /// Subset of input targets checked by this command.
+    pub covered: Vec<String>,
+}
+
+/// A subset of requested targets that a configured tool could not check, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedTargets {
+    /// Uncovered input targets.
+    pub targets: Vec<String>,
+    /// Human-readable reason the targets were not checked.
+    pub reason: String,
+}
+
+/// Outcome of specializing a tool across input targets, carrying both runnable commands (with
+/// their exact covered scopes) and any uncovered targets that had to be skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Specialization {
+    /// Commands to run and the targets each command covers.
+    pub commands: Vec<SpecializedTool>,
+    /// Targets the tool could not check, grouped with their skip reasons.
+    pub skipped: Vec<SkippedTargets>,
+}
+
 /// A heads-up about how a tool runs, for the agent: for example that part of the project is left
-/// out of a check to keep it light. Never blocks; shown as a notice whenever the check runs.
+/// out of a check to keep it light. Never blocks in assist mode; when `skipped_tool` is set, the
+/// note also represents an incomplete check that strict policy enforces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolNote {
     /// The check the note belongs to.
     pub kind: CheckKind,
     /// The message, one short line.
     pub text: String,
+    /// Optional configured tool name that could not run, recorded as a skipped check.
+    pub skipped_tool: Option<String>,
+    /// When `true`, the note applies whenever `kind` belongs to the active phase even if target
+    /// selection for that kind is empty (such as an invalid test configuration).
+    pub always_in_phase: bool,
 }
 
 impl ToolNote {
-    /// Builds a note.
+    /// Builds an informational note.
     pub fn new(kind: CheckKind, text: impl Into<String>) -> Self {
         Self {
             kind,
             text: text.into(),
+            skipped_tool: None,
+            always_in_phase: false,
         }
+    }
+
+    /// Builds a note representing a configured tool that had to be skipped during detection.
+    pub fn skipped_tool(kind: CheckKind, tool: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            skipped_tool: Some(tool.into()),
+            always_in_phase: false,
+        }
+    }
+
+    /// Marks this note to be reported whenever its check kind belongs to the active phase, even
+    /// when target selection for that kind is empty.
+    #[must_use]
+    pub fn always_in_phase(mut self) -> Self {
+        self.always_in_phase = true;
+        self
     }
 }
 

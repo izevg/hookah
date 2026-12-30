@@ -1,7 +1,8 @@
 # Native sloppiness analysis
 
 Hookah's Rust scanner reports structural hotspots, duplication, and review sites in Rust,
-JavaScript and TypeScript, Python, Java, and PHP. Run `hookah slop` for an audit, or use
+JavaScript and TypeScript, Python, Java, PHP, and C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.cxx`,
+`.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, `.inl`). Run `hookah slop` for an audit, or use
 `[slop]` to control its behavior in edit and stop hooks.
 
 ## Evidence Vector v2
@@ -80,18 +81,20 @@ production evidence.
   complete profiles. Raw CC is measured separately.
 - **Production placeholders.** The source scanner records Rust `todo!()` and
   `unimplemented!()` forms, Python functions whose sole body raises `NotImplementedError`,
-  and JavaScript/TypeScript, Java, or PHP functions whose sole body throws a new
+  and JavaScript/TypeScript, Java, PHP, or C/C++ functions whose sole body throws an
   `UnsupportedOperationException`. Test files contribute no placeholder sites.
 - **Handlers.** The scanner records breadth (bare, broad, specific, unknown) and body shape
   (empty, explicit no-op, sole literal fallback, rethrow, log only, other, unknown).
-  Only `catch` and `except` handlers enter this matrix. A `finally` block, including an empty
-  one, contributes no swallowed-handler site.
+  Only `catch` (including C++ `catch (...)`) and `except` handlers enter this matrix. A `finally`
+  block, including an empty one, contributes no swallowed-handler site.
 - **Suppressions.** The scanner records breadth (named, blanket, unknown) and scope
-  (line, file, region, unknown). Examples include TypeScript and ESLint directives and Java
-  `@SuppressWarnings`. Rust evidence records `#[allow(...)]` with region scope on identifiable
-  items and unknown scope otherwise. It records `#![allow(...)]` with file or enclosing-brace
-  scope. Rust escape advisories flag both attribute forms in production code regardless of
-  lint name. An `unsafe` block or `.unwrap()` call alone does not trigger this rule.
+  (line, file, region, unknown). Examples include TypeScript and ESLint directives, Java
+  `@SuppressWarnings`, and C/C++ `NOLINT`/`NOLINTNEXTLINE`/`NOLINTBEGIN` comments and
+  `#pragma clang|GCC diagnostic ignored` directives. Rust evidence records `#[allow(...)]` with
+  region scope on identifiable items and unknown scope otherwise. It records `#![allow(...)]` with
+  file or enclosing-brace scope. Rust escape advisories flag both attribute forms in production
+  code regardless of lint name. An `unsafe` block or `.unwrap()` call alone does not trigger this
+  rule.
 - **Comments.** Prose indicators such as banners, narration, and vague TODOs are advisory
   only. Multiple tags on the same byte span count once in `comment_spans`. Density and long
   comment blocks are tracked as regions. `advisory_comments` counts advisory spans and regions.
@@ -272,11 +275,13 @@ older binary as a labeled v1 value. That fallback supplies no gate input.
 
 ## External analyzers
 
-Configured, locally installed `pyscn` (Python) and `polyscan` (Node, Rust, Java) can report
+Configured, locally installed `pyscn` (Python) and `polyscan` (C++, Node, Rust, Java) can report
 alongside native analysis. Their findings and optional health scores are reported separately.
 They do not affect the Evidence Vector or the standalone structural regression gate. During
 hooks, their findings have separate baseline filtering and check records. The default hook
-phase for external analyzers is stop.
+phase for external analyzers is stop. For C/C++ projects, Hookah passes only upstream-supported
+C++ extensions (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`, `.h`, `.ipp`, and `.inl`) to
+`polyscan` and excludes `.c` and `.tpp`.
 
 See [external analyzer configuration](../configuration.md#external-analyzers-slopexternal).
 

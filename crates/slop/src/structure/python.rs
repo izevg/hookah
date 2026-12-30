@@ -336,7 +336,7 @@ fn function(
 }
 
 fn decision(tokens: &[Token<'_>], at: usize, head: usize, colon: Option<usize>) -> bool {
-    let token = tokens[at];
+    let token = &tokens[at];
     if token.literal() || (at > 0 && is(tokens, at - 1, ".")) {
         return false;
     }
@@ -361,7 +361,7 @@ fn lambda(
     let mut colon = start + 1;
     let mut nested = 0_u32;
     while colon < limit {
-        let token = header[colon];
+        let token = &header[colon];
         if token.is("lambda") {
             nested += 1;
         } else if token.is(":") {

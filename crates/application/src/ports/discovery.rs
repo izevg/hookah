@@ -12,10 +12,56 @@ use std::path::{Path, PathBuf};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Manifest, Project};
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::toolchain::{MutationSelection, TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{
+    MutationSelection, Specialization, SpecializedTool, TestPreparation, TestSelection, Tool,
+    Toolchain,
+};
 
 use super::execution::ProcessOutput;
 use crate::error::PortError;
+
+/// One test-selection gap (such as an invalid test mapping affecting a changed file) recorded
+/// as a skipped test check without discarding valid sibling test selections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelectionSkip {
+    /// Test tool name (for example `ctest`).
+    pub tool: String,
+    /// Project-relative targets affected by the skip.
+    pub targets: Vec<String>,
+    /// Human-readable reason explaining why tests were skipped.
+    pub reason: String,
+}
+
+/// Result of selecting related tests, carrying selected targets alongside any selection skips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestSelectionOutcome {
+    /// Selected test targets to execute.
+    pub selection: TestSelection,
+    /// Targets whose test selection was skipped due to invalid configuration.
+    pub skipped: Vec<TestSelectionSkip>,
+}
+
+/// Targets selected for a whole-project baseline run of one tool, carrying whether target
+/// discovery was complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineTargets {
+    /// Project-relative targets (or `"."`) to pass to the tool.
+    pub targets: Vec<String>,
+    /// True when discovery could not verify full target coverage (for example a header include
+    /// probe timed out), so the check kind must be marked uncovered in the saved baseline.
+    pub incomplete: bool,
+}
+
+/// Parsed output of one tool invocation, preserving verified findings alongside any
+/// incomplete-coverage reason (for example when one requested test failed while a sibling test
+/// was disabled or skipped).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParseOutcome {
+    /// Verified findings extracted from the tool output.
+    pub findings: Vec<Finding>,
+    /// Optional incomplete-coverage detail when requested targets were skipped or not executed.
+    pub incomplete: Option<String>,
+}
 
 /// Finds the manifests that could define the project of a file.
 pub trait ProjectLocator {
@@ -93,12 +139,35 @@ pub trait ToolchainDetector {
         changed: &[PathBuf],
     ) -> Result<TestSelection, PortError>;
 
+    /// Chooses the tests related to `changed` while also surfacing any changed files affected by
+    /// invalid test configuration as skipped test records. Default wraps
+    /// [`ToolchainDetector::select_tests`] with no skips.
+    fn select_tests_with_coverage(
+        &self,
+        project: &Project,
+        changed: &[PathBuf],
+    ) -> Result<TestSelectionOutcome, PortError> {
+        Ok(TestSelectionOutcome {
+            selection: self.select_tests(project, changed)?,
+            skipped: Vec::new(),
+        })
+    }
+
     /// The targets that make `tool` (a lint, typecheck, or architecture tool) cover the whole
     /// project, for the session baseline. Tools whose command already names the whole project
     /// return none. Default: the project root, `.`.
     fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
         let _ = (project, tool);
         vec![".".to_string()]
+    }
+
+    /// Baseline targets alongside whether discovery achieved complete coverage. Default wraps
+    /// [`ToolchainDetector::baseline_targets`] with `incomplete: false`.
+    fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        BaselineTargets {
+            targets: self.baseline_targets(project, tool),
+            incomplete: false,
+        }
     }
 
     /// The commands that run `tool` for `targets` (relative to the project root, or `.` for the
@@ -111,6 +180,69 @@ pub trait ToolchainDetector {
         vec![tool.clone()]
     }
 
+    /// Specializes `tool` for `targets` while preserving per-command target coverage and any
+    /// uncovered targets with skip reasons. Default wraps [`ToolchainDetector::specialize`],
+    /// attributing all `targets` to each returned command.
+    fn specialize_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Specialization {
+        let commands = self
+            .specialize(project, tool, targets)
+            .into_iter()
+            .map(|tool| SpecializedTool {
+                tool,
+                covered: targets.to_vec(),
+            })
+            .collect();
+        Specialization {
+            commands,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Prepares how a test `tool` runs for selected `targets`. Default: [`TestPreparation::Direct`],
+    /// which executes through [`ToolchainDetector::specialize`]. Ecosystems that must build and
+    /// inspect fresh test registrations before running return [`TestPreparation::Ordered`].
+    fn prepare_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<TestPreparation, PortError> {
+        let _ = (project, tool, targets);
+        Ok(TestPreparation::Direct)
+    }
+
+    /// Scans built artifacts across all selected `targets` after the initial
+    /// [`TestPreparation::Ordered::builds`] pass and returns any bounded targeted rebuild
+    /// commands needed before post-build inspection runs. Default returns an empty list.
+    fn post_build_repairs(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        let _ = (project, tool, targets);
+        Ok(Vec::new())
+    }
+
+    /// Produces the final test commands after an [`TestPreparation::Ordered`] barrier succeeds.
+    /// `inspect_outputs` contains the captured outputs of the inspection commands in order.
+    /// Default delegates to [`ToolchainDetector::specialize`].
+    fn finalize_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        inspect_outputs: &[ProcessOutput],
+    ) -> Result<Vec<Tool>, PortError> {
+        let _ = inspect_outputs;
+        Ok(self.specialize(project, tool, targets))
+    }
+
     /// Turns the output of `tool` into findings whose paths are relative to the project root.
     /// Returns an error when the output cannot be understood (for example, the tool crashed).
     fn parse(
@@ -119,6 +251,32 @@ pub trait ToolchainDetector {
         tool: &Tool,
         output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError>;
+
+    /// Turns the output of `tool` into verified findings while also surfacing any
+    /// incomplete-coverage detail without discarding real findings. Default delegates to
+    /// [`ToolchainDetector::parse`] with `incomplete: None`.
+    fn parse_with_coverage(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
+    ) -> Result<ParseOutcome, PortError> {
+        Ok(ParseOutcome {
+            findings: self.parse(project, tool, output)?,
+            incomplete: None,
+        })
+    }
+
+    /// Releases any temporary files allocated for `tool` after execution completes (including
+    /// after process launch errors or timeouts when `parse` is not called). Default is a no-op.
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        let _ = (project, tool);
+    }
+
+    /// Resets request-local failure caches at the start of a new logical check request
+    /// (`CheckEdit`, `CheckSession`, or `ComputeBaseline`) while keeping verified cross-request
+    /// caches intact. Default is a no-op.
+    fn begin_request(&self) {}
 }
 
 /// Reports what changed since the last commit, including untracked files.
@@ -226,5 +384,73 @@ mod tests {
         assert_eq!(result.tools(), &[slop_tool]);
         assert_eq!(result.missing(), &[slop_missing]);
         assert_eq!(result.notes(), &[slop_note]);
+    }
+
+    #[test]
+    fn prepare_tests_defaults_to_direct() {
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+        };
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+
+        let prep = Plain::default()
+            .prepare_tests(&project, &tool, &["Foo.Case".into()])
+            .unwrap();
+
+        assert_eq!(prep, TestPreparation::Direct);
+    }
+
+    #[test]
+    fn finalize_tests_defaults_to_specialize() {
+        struct CustomSpecialize;
+
+        impl ToolchainDetector for CustomSpecialize {
+            fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
+                Ok(Toolchain::default())
+            }
+
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+
+            fn specialize(&self, _: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
+                let mut specialized = tool.clone();
+                specialized.name = format!("{}:{}", tool.name, targets.join(","));
+                vec![specialized]
+            }
+
+            fn parse(
+                &self,
+                _: &Project,
+                _: &Tool,
+                _: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                Ok(vec![])
+            }
+        }
+
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new("ctest", vec![], "/r", Duration::from_secs(1)),
+        };
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+
+        let finalized = CustomSpecialize
+            .finalize_tests(&project, &tool, &["Foo.Case".into()], &[])
+            .unwrap();
+
+        assert_eq!(finalized.len(), 1);
+        assert_eq!(finalized[0].name, "ctest:Foo.Case");
     }
 }

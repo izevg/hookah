@@ -1,5 +1,16 @@
-use std::borrow::Cow;
+//! Structural extraction for brace-delimited languages (C/C++, Rust, JS/TS, Java, PHP).
+//!
+//! For C/C++, structural navigation operates over the non-directive token sequence while retaining
+//! each token's physical source line numbers and original indices, so preprocessor conditionals
+//! between signatures, `try`/`catch` blocks, or control heads never break structural adjacency.
+
+mod cpp;
+mod decisions;
+mod functions;
+
 use std::collections::BTreeMap;
+use std::iter::Peekable;
+use std::vec::IntoIter;
 
 use hookah_domain::slop::FunctionMetrics;
 
@@ -7,10 +18,12 @@ use crate::evidence::{
     BodyShape, HandlerBreadth, HandlerSite, body_shape, brace_handler, placeholders,
 };
 
-use super::{
-    Delimiters, FunctionBody, Language, Lexed, Structure, SwallowedError, Token, angle_end, is,
-    parameter_count, php,
+use super::{Delimiters, FunctionBody, Language, Lexed, Structure, SwallowedError, Token, is, php};
+use decisions::{
+    Control, control, control_body, decision, empty_err_arm, handler_context, keyword, keyword_eq,
+    member_access,
 };
+use functions::functions;
 
 pub(super) struct Span<'a> {
     pub(super) start: usize,
@@ -18,203 +31,367 @@ pub(super) struct Span<'a> {
     pub(super) end: usize,
     pub(super) name: &'a str,
     pub(super) params: u32,
+    pub(super) try_body: bool,
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
-    let tokens = &lexed.tokens;
-    let mut spans = functions(tokens, language, pairs);
+    if language == Language::Cpp {
+        if lexed.tokens.iter().any(|token| token.directive) {
+            let (code_tokens, orig_indices, cond_incomplete) = cpp::filter_cpp_directives(lexed);
+            let code_pairs = Delimiters::new(&code_tokens);
+            let mut result = extract_tokens(
+                lexed,
+                &code_tokens,
+                Some(&orig_indices),
+                language,
+                &code_pairs,
+            );
+            result.incomplete |= cond_incomplete || code_pairs.incomplete;
+            return result;
+        }
+        let mut result = extract_tokens(lexed, &lexed.tokens, None, language, pairs);
+        result.incomplete |= pairs.incomplete;
+        return result;
+    }
+    extract_tokens(lexed, &lexed.tokens, None, language, pairs)
+}
+
+fn extract_tokens(
+    lexed: &Lexed<'_>,
+    tokens: &[Token<'_>],
+    orig_indices: Option<&[usize]>,
+    language: Language,
+    pairs: &Delimiters,
+) -> Structure {
+    let (mut spans, fn_incomplete) = functions(tokens, language, pairs);
     spans.sort_by_key(|span| span.start);
     let php_arms = if language == Language::Php {
         php::match_arms(tokens, pairs, &spans)
     } else {
         Vec::new()
     };
-    let mut spans = spans.into_iter().peekable();
-    let mut result = Structure::default();
-    let mut active: Vec<Active> = Vec::new();
-    let mut controls = Vec::new();
-    let mut braces = Vec::new();
-    let mut brace_controls = vec![None; tokens.len()];
-    let mut skip_while = vec![false; tokens.len()];
-    let mut depths = Vec::new();
-    let mut depth_events = BTreeMap::<usize, Vec<(usize, bool)>>::new();
-
+    let mut ctx = ExtractCtx {
+        lexed,
+        tokens,
+        orig_indices,
+        language,
+        pairs,
+        php_arms,
+        spans: spans.into_iter().peekable(),
+        result: Structure {
+            incomplete: fn_incomplete,
+            ..Structure::default()
+        },
+        active: Vec::new(),
+        controls: Vec::new(),
+        braces: Vec::new(),
+        brace_controls: vec![None; tokens.len()],
+        skip_while: vec![false; tokens.len()],
+        depths: Vec::new(),
+        depth_events: BTreeMap::new(),
+    };
     for (index, token) in tokens.iter().enumerate() {
-        if let Some(events) = depth_events.remove(&index) {
-            for (function, enter) in events {
-                if enter {
-                    depths[function] += 1;
-                } else {
-                    depths[function] -= 1;
-                }
-            }
-        }
-        while let Some(frame) = active.last().filter(|frame| frame.end < index) {
-            controls.truncate(frame.control_base);
-            active.pop();
-        }
-        let control_base = active.last().map_or(0, |frame| frame.control_base);
-        while controls[control_base..]
-            .last()
-            .is_some_and(|&end| end < index)
-        {
-            controls.pop();
-        }
-        while spans.peek().is_some_and(|span| span.start == index) {
-            if let Some(span) = spans.next() {
-                let end_line = tokens[span.end].end_line;
-                active.push(Active {
-                    function: result.functions.len(),
-                    body: span.body,
-                    end: span.end,
-                    control_base: controls.len(),
-                });
-                result.functions.push(FunctionMetrics {
-                    name: if span.name.is_empty() {
-                        format!("<anonymous:{}>", token.line)
-                    } else {
-                        span.name.into()
-                    },
-                    start_line: token.line,
-                    end_line,
-                    sloc: lexed.sloc_between(token.line, end_line),
-                    cc: 1,
-                    max_nesting: 0,
-                    param_count: span.params,
-                });
-                result.add_profile();
-                depths.push(0usize);
-                if is(tokens, span.body, "{")
-                    && !crosses_cut(lexed, span.body, span.end)
-                    && let Some(site) =
-                        placeholders::sole_body(&tokens[span.body + 1..span.end], language)
-                {
-                    result.placeholders.push(site);
-                }
-                result.bodies.push(FunctionBody {
-                    start_line: tokens[span.body].line,
-                    end_line,
-                });
-            }
-        }
+        ctx.step(index, token);
+    }
+    ctx.result
+}
+
+struct Active {
+    function: usize,
+    body: usize,
+    end: usize,
+    control_base: usize,
+}
+
+#[derive(Default)]
+struct ControlOutcome {
+    nested_until: Option<usize>,
+    trailing_while: bool,
+    verified_catch: bool,
+}
+
+struct ExtractCtx<'a, 't> {
+    lexed: &'a Lexed<'t>,
+    tokens: &'a [Token<'t>],
+    orig_indices: Option<&'a [usize]>,
+    language: Language,
+    pairs: &'a Delimiters,
+    php_arms: Vec<bool>,
+    spans: Peekable<IntoIter<Span<'a>>>,
+    result: Structure,
+    active: Vec<Active>,
+    controls: Vec<usize>,
+    braces: Vec<usize>,
+    brace_controls: Vec<Option<Control>>,
+    skip_while: Vec<bool>,
+    depths: Vec<usize>,
+    depth_events: BTreeMap<usize, Vec<(usize, bool)>>,
+}
+
+impl<'a, 't> ExtractCtx<'a, 't> {
+    fn step(&mut self, index: usize, token: &Token<'t>) {
+        self.apply_depth_events(index);
+        self.pop_finished_frames(index);
+        self.open_matching_spans(index, token);
         if token.literal() {
-            continue;
+            return;
         }
-        if matches!(token.text, "{" | "${") {
-            braces.push(index);
-        }
-        let current_brace = braces.last().copied();
-        let current_control = current_brace.and_then(|i| brace_controls[i]);
-        if token.is("}") {
-            braces.pop();
-        }
-        let keyword = keyword(token.text, language);
-        let kind = control(&keyword, language);
-        let member = index
-            .checked_sub(1)
-            .is_some_and(|prior| member_access(tokens[prior].text, language));
-        let arm =
-            language == Language::Rust && token.is("=>") && current_control == Some(Control::Match);
-        if arm && empty_err_arm(tokens, pairs, index) {
-            result.swallowed.push(SwallowedError {
+        let current_control = self.update_brace_stack(index, token);
+        let kw = keyword(token.spelling(), self.language);
+        let kind = control(&kw, self.language);
+        let arm = self.language == Language::Rust
+            && token.is("=>")
+            && current_control == Some(Control::Match);
+        if arm && empty_err_arm(self.tokens, self.pairs, index) {
+            self.result.swallowed.push(SwallowedError {
                 line: token.line,
                 message: "Err match arm ignores the error",
             });
         }
-        let mut nested_until = None;
-        let mut trailing_while = false;
-        let mut verified_catch = false;
-        if let Some(kind) = kind {
-            let in_header = active.last().is_some_and(|frame| index < frame.body);
-            if !(member || in_header) {
-                trailing_while = keyword == "while" && skip_while[index];
-                let catch = kind == Control::Catch;
-                let handler = catch && handler_context(tokens, pairs, &brace_controls, index);
-                verified_catch = handler;
-                if !trailing_while
-                    && let Some((body, end)) = control_body(tokens, pairs, index, kind, language)
-                {
-                    if (!catch || handler)
-                        && let Some(frame) = active.last().filter(|frame| body <= frame.end)
-                    {
-                        depth_events
-                            .entry(body)
-                            .or_default()
-                            .push((frame.function, true));
-                        depth_events
-                            .entry(end.min(frame.end) + 1)
-                            .or_default()
-                            .push((frame.function, false));
-                    }
-                    if handler {
-                        let (breadth, binding) = brace_handler(&tokens[index + 1..body], language);
-                        let shape = if crosses_cut(lexed, body, end) {
-                            BodyShape::Unknown
-                        } else {
-                            body_shape(&tokens[body + 1..end], language, binding)
-                        };
-                        record_handler(&mut result, token.line, breadth, shape);
-                    }
-                    if is(tokens, body, "{") && (!catch || handler) {
-                        brace_controls[body] = Some(kind);
-                    }
-                    if kind == Control::Do
-                        && tokens
-                            .get(end + 1)
-                            .is_some_and(|token| keyword_eq(token, "while", language))
-                    {
-                        skip_while[end + 1] = true;
-                    }
-                    if !matches!(kind, Control::Catch | Control::Finally)
-                        || (language == Language::Php && kind == Control::Finally)
-                    {
-                        nested_until = Some(end);
-                    }
-                } else if handler {
-                    let first = index + 1;
-                    let breadth = if is(tokens, first, "(") {
-                        pairs
-                            .partner(first)
-                            .map_or(HandlerBreadth::Unknown, |close| {
-                                brace_handler(&tokens[first..=close], language).0
-                            })
-                    } else {
-                        brace_handler(&[], language).0
-                    };
-                    record_handler(&mut result, token.line, breadth, BodyShape::Unknown);
+        let outcome = kind
+            .map(|k| self.process_control(index, token, &kw, k))
+            .unwrap_or_default();
+        self.record_body_decision(index, &kw, kind, outcome, arm);
+    }
+
+    fn apply_depth_events(&mut self, index: usize) {
+        if let Some(events) = self.depth_events.remove(&index) {
+            for (function, enter) in events {
+                if enter {
+                    self.depths[function] += 1;
+                } else {
+                    self.depths[function] -= 1;
                 }
             }
         }
+    }
 
-        if let Some(frame) = active.last().filter(|frame| index >= frame.body) {
-            let allow_decision =
-                !trailing_while && (kind != Some(Control::Catch) || verified_catch);
-            if allow_decision
-                && decision(
-                    tokens,
-                    index,
-                    &keyword,
-                    language,
-                    arm || php_arms.get(index) == Some(&true),
-                )
-            {
-                result.record_decision(frame.function, depths[frame.function], &keyword);
-            }
-            if let Some(end) = nested_until {
-                controls.push(end.min(frame.end));
-                let function = &mut result.functions[frame.function];
-                function.max_nesting = function
-                    .max_nesting
-                    .max((controls.len() - frame.control_base) as u32);
+    fn pop_finished_frames(&mut self, index: usize) {
+        while let Some(frame) = self.active.last().filter(|frame| frame.end < index) {
+            self.controls.truncate(frame.control_base);
+            self.active.pop();
+        }
+        let control_base = self.active.last().map_or(0, |frame| frame.control_base);
+        while self.controls[control_base..]
+            .last()
+            .is_some_and(|&end| end < index)
+        {
+            self.controls.pop();
+        }
+    }
+
+    fn open_matching_spans(&mut self, index: usize, token: &Token<'t>) {
+        while self.spans.peek().is_some_and(|span| span.start == index) {
+            if let Some(span) = self.spans.next() {
+                self.enter_function_span(span, token);
             }
         }
     }
-    result
-}
 
-fn crosses_cut(lexed: &Lexed<'_>, start: usize, end: usize) -> bool {
-    let cut = lexed.clone_cuts.partition_point(|&cut| cut <= start);
-    lexed.clone_cuts.get(cut).is_some_and(|&cut| cut <= end)
+    fn enter_function_span(&mut self, span: Span<'a>, token: &Token<'t>) {
+        let end_line = self.tokens[span.end].end_line;
+        self.active.push(Active {
+            function: self.result.functions.len(),
+            body: span.body,
+            end: span.end,
+            control_base: self.controls.len(),
+        });
+        self.result.functions.push(FunctionMetrics {
+            name: if span.name.is_empty() {
+                format!("<anonymous:{}>", token.line)
+            } else {
+                span.name.into()
+            },
+            start_line: token.line,
+            end_line,
+            sloc: self.lexed.sloc_between(token.line, end_line),
+            cc: 1,
+            max_nesting: 0,
+            param_count: span.params,
+        });
+        self.result.add_profile();
+        self.depths.push(0usize);
+        if span.try_body && is(self.tokens, span.body, "{") {
+            self.brace_controls[span.body] = Some(Control::Try);
+        }
+        if !span.try_body
+            && is(self.tokens, span.body, "{")
+            && !self.crosses_cut(span.body, span.end)
+            && let Some(site) =
+                placeholders::sole_body(&self.tokens[span.body + 1..span.end], self.language)
+        {
+            self.result.placeholders.push(site);
+        }
+        self.result.bodies.push(FunctionBody {
+            start_line: self.tokens[span.body].line,
+            end_line,
+        });
+    }
+
+    fn update_brace_stack(&mut self, index: usize, token: &Token<'t>) -> Option<Control> {
+        if matches!(token.spelling(), "{" | "${") {
+            self.braces.push(index);
+        }
+        let current_control = self
+            .braces
+            .last()
+            .copied()
+            .and_then(|i| self.brace_controls[i]);
+        if token.is("}") {
+            self.braces.pop();
+        }
+        current_control
+    }
+
+    fn process_control(
+        &mut self,
+        index: usize,
+        token: &Token<'t>,
+        kw: &str,
+        kind: Control,
+    ) -> ControlOutcome {
+        let member = index
+            .checked_sub(1)
+            .is_some_and(|prior| member_access(self.tokens[prior].spelling(), self.language));
+        let in_header = self.active.last().is_some_and(|frame| index < frame.body);
+        if member || in_header {
+            return ControlOutcome::default();
+        }
+        let trailing_while = kw == "while" && self.skip_while[index];
+        let catch = kind == Control::Catch;
+        let handler =
+            catch && handler_context(self.tokens, self.pairs, &self.brace_controls, index);
+        let mut outcome = ControlOutcome {
+            nested_until: None,
+            trailing_while,
+            verified_catch: handler,
+        };
+        if !trailing_while
+            && let Some((body, end)) =
+                control_body(self.tokens, self.pairs, index, kind, self.language)
+        {
+            outcome.nested_until = self.record_control_body(index, token, kind, body, end, handler);
+        } else if handler {
+            self.record_incomplete_handler(index, token);
+        }
+        outcome
+    }
+
+    fn record_control_body(
+        &mut self,
+        index: usize,
+        token: &Token<'t>,
+        kind: Control,
+        body: usize,
+        end: usize,
+        handler: bool,
+    ) -> Option<usize> {
+        let active_control = kind != Control::Catch || handler;
+        if active_control {
+            self.schedule_depth_span(body, end);
+            if is(self.tokens, body, "{") {
+                self.brace_controls[body] = Some(kind);
+            }
+        }
+        if handler {
+            self.record_verified_handler(index, token.line, body, end);
+        }
+        if kind == Control::Do
+            && self
+                .tokens
+                .get(end + 1)
+                .is_some_and(|tok| keyword_eq(tok, "while", self.language))
+        {
+            self.skip_while[end + 1] = true;
+        }
+        let adds_nesting = !matches!(kind, Control::Catch | Control::Finally)
+            || (self.language == Language::Php && kind == Control::Finally);
+        adds_nesting.then_some(end)
+    }
+
+    fn schedule_depth_span(&mut self, body: usize, end: usize) {
+        if let Some(frame) = self.active.last().filter(|frame| body <= frame.end) {
+            self.depth_events
+                .entry(body)
+                .or_default()
+                .push((frame.function, true));
+            self.depth_events
+                .entry(end.min(frame.end) + 1)
+                .or_default()
+                .push((frame.function, false));
+        }
+    }
+
+    fn record_verified_handler(&mut self, index: usize, line: u32, body: usize, end: usize) {
+        let (breadth, binding) = brace_handler(&self.tokens[index + 1..body], self.language);
+        let shape = if self.crosses_cut(body, end) {
+            BodyShape::Unknown
+        } else {
+            body_shape(&self.tokens[body + 1..end], self.language, binding)
+        };
+        record_handler(&mut self.result, line, breadth, shape);
+    }
+
+    fn record_incomplete_handler(&mut self, index: usize, token: &Token<'t>) {
+        let first = index + 1;
+        let breadth = if is(self.tokens, first, "(") {
+            self.pairs
+                .partner(first)
+                .map_or(HandlerBreadth::Unknown, |close| {
+                    brace_handler(&self.tokens[first..=close], self.language).0
+                })
+        } else {
+            brace_handler(&[], self.language).0
+        };
+        record_handler(&mut self.result, token.line, breadth, BodyShape::Unknown);
+    }
+
+    fn record_body_decision(
+        &mut self,
+        index: usize,
+        kw: &str,
+        kind: Option<Control>,
+        outcome: ControlOutcome,
+        arm: bool,
+    ) {
+        let Some(frame) = self.active.last().filter(|frame| index >= frame.body) else {
+            return;
+        };
+        let allow_decision =
+            !outcome.trailing_while && (kind != Some(Control::Catch) || outcome.verified_catch);
+        if allow_decision
+            && decision(
+                self.tokens,
+                index,
+                kw,
+                self.language,
+                arm || self.php_arms.get(index) == Some(&true),
+            )
+        {
+            self.result
+                .record_decision(frame.function, self.depths[frame.function], kw);
+        }
+        if let Some(end) = outcome.nested_until {
+            self.controls.push(end.min(frame.end));
+            let function = &mut self.result.functions[frame.function];
+            function.max_nesting = function
+                .max_nesting
+                .max((self.controls.len() - frame.control_base) as u32);
+        }
+    }
+
+    fn crosses_cut(&self, start: usize, end: usize) -> bool {
+        let orig_start = self.orig_indices.map_or(start, |map| map[start]);
+        let orig_end = self.orig_indices.map_or(end, |map| map[end]);
+        let cut = self
+            .lexed
+            .clone_cuts
+            .partition_point(|&cut| cut <= orig_start);
+        self.lexed
+            .clone_cuts
+            .get(cut)
+            .is_some_and(|&cut| cut <= orig_end)
+    }
 }
 
 fn record_handler(result: &mut Structure, line: u32, breadth: HandlerBreadth, body: BodyShape) {
@@ -231,744 +408,13 @@ fn record_handler(result: &mut Structure, line: u32, breadth: HandlerBreadth, bo
     }
 }
 
-fn handler_context(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    brace_controls: &[Option<Control>],
-    index: usize,
-) -> bool {
-    index.checked_sub(1).is_some_and(|close| {
-        is(tokens, close, "}")
-            && pairs.partner(close).is_some_and(|open| {
-                matches!(brace_controls[open], Some(Control::Try | Control::Catch))
-            })
-    })
-}
-
-struct Active {
-    function: usize,
-    body: usize,
-    end: usize,
-    control_base: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Conditional,
-    Else,
-    Loop,
-    Do,
-    Match,
-    Try,
-    Catch,
-    Finally,
-}
-
-fn control(text: &str, language: Language) -> Option<Control> {
-    match text {
-        "if" => Some(Control::Conditional),
-        "elseif" if language == Language::Php => Some(Control::Conditional),
-        "else" => Some(Control::Else),
-        "while" | "for" | "loop" => Some(Control::Loop),
-        "foreach" if language == Language::Php => Some(Control::Loop),
-        "do" if language != Language::Rust => Some(Control::Do),
-        "switch" if language != Language::Rust => Some(Control::Match),
-        "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
-        "try" => Some(Control::Try),
-        "catch" if language != Language::Rust => Some(Control::Catch),
-        "finally" if language != Language::Rust => Some(Control::Finally),
-        _ => None,
-    }
-}
-
-fn control_body(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    index: usize,
-    kind: Control,
-    language: Language,
-) -> Option<(usize, usize)> {
-    let next = index + 1;
-    let body = match (language, kind) {
-        (_, Control::Else)
-            if tokens
-                .get(next)
-                .is_some_and(|token| keyword_eq(token, "if", language)) =>
-        {
-            return None;
-        }
-        (_, Control::Else | Control::Do) => next,
-        (Language::Rust, Control::Conditional | Control::Loop | Control::Match) => {
-            let mut body = next;
-            while tokens
-                .get(body)
-                .is_some_and(|token| token.literal() || !matches!(token.text, "{" | "}" | ";"))
-            {
-                let next = pairs.after_group(body);
-                debug_assert!(next > body);
-                body = next;
-            }
-            if !is(tokens, body, "{") {
-                return None;
-            }
-            body
-        }
-        (_, Control::Conditional | Control::Loop | Control::Match) => {
-            let head = if is(tokens, next, "await") {
-                next + 1
-            } else {
-                next
-            };
-            if !is(tokens, head, "(") {
-                return None;
-            }
-            pairs.partner(head)? + 1
-        }
-        (_, Control::Try | Control::Catch) if is(tokens, next, "(") => pairs.partner(next)? + 1,
-        (_, Control::Try | Control::Catch | Control::Finally) => next,
-    };
-    if is(tokens, body, "{") {
-        return Some((body, pairs.partner(body)?));
-    }
-    if matches!(
-        kind,
-        Control::Match | Control::Try | Control::Catch | Control::Finally
-    ) {
-        return None;
-    }
-    unbraced_body_end(tokens, pairs, body, language)
-}
-
-fn unbraced_body_end(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    body: usize,
-    language: Language,
-) -> Option<(usize, usize)> {
-    let mut end = body;
-    while let Some(token) = tokens.get(end) {
-        if token.is(";") {
-            return Some((body, end));
-        }
-        if token.is("}")
-            || (language != Language::Php
-                && end > body
-                && token.line > tokens[end - 1].end_line
-                && !unbraced_line_continues(tokens, pairs, end, language))
-        {
-            return Some((body, end - 1));
-        }
-        if is(tokens, end, "{") {
-            return Some((body, pairs.partner(end)?));
-        }
-        let next = pairs.after_group(end);
-        debug_assert!(next > end);
-        end = next;
-    }
-    None
-}
-
-fn unbraced_line_continues(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    end: usize,
-    language: Language,
-) -> bool {
-    let close = end - 1;
-    let prev = tokens[close];
-    if language == Language::Java || continues_after_close(tokens, pairs, close, language) {
-        return true;
-    }
-    let after_member_access = is_member_property(tokens, close, language);
-    if is_restricted_break(prev, after_member_access) {
-        return false;
-    }
-    let next = tokens[end];
-    (!prev.literal() && (is_infix_continuation(prev.text) || is_prefix_continuation(prev.text)))
-        || (!next.literal() && is_infix_continuation(next.text))
-        || postfix_line_continues(prev, next, after_member_access, language)
-}
-
-fn is_member_property(tokens: &[Token<'_>], index: usize, language: Language) -> bool {
-    index.checked_sub(1).is_some_and(|prior| {
-        member_access(tokens[prior].text, language)
-            || (language == Language::Node
-                && tokens[prior].is("#")
-                && prior
-                    .checked_sub(1)
-                    .is_some_and(|before| member_access(tokens[before].text, language)))
-    })
-}
-
-fn postfix_line_continues(
-    prev: Token<'_>,
-    next: Token<'_>,
-    after_member_access: bool,
-    language: Language,
-) -> bool {
-    let callee = prev.ident()
-        || prev.literal()
-        || (after_member_access && word(&prev))
-        || matches!(prev.text, ")" | "]" | "this" | "super");
-    let opener = (!next.literal() && matches!(next.text, "(" | "["))
-        || (language == Language::Node && next.literal() && next.text.starts_with('`'));
-    callee && opener
-}
-
-fn is_restricted_break(prev: Token<'_>, after_member_access: bool) -> bool {
-    !prev.literal()
-        && !after_member_access
-        && matches!(prev.text, "return" | "throw" | "break" | "continue")
-}
-
-fn continues_after_close(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    close: usize,
-    language: Language,
-) -> bool {
-    let Some(open) = pairs.partner(close) else {
-        return false;
-    };
-    if is(tokens, close, "}") && is(tokens, open, "${") {
-        return true;
-    }
-    is(tokens, close, ")")
-        && open.checked_sub(1).is_some_and(|kw| {
-            matches!(
-                keyword(tokens[kw].text, language).as_ref(),
-                "if" | "for" | "while" | "elseif" | "foreach"
-            )
-        })
-}
-
-fn is_prefix_continuation(text: &str) -> bool {
-    const OPS: &[&str] = &[
-        "=>", "!", "~", "typeof", "void", "delete", "await", "new", "of",
-    ];
-    OPS.contains(&text)
-}
-
-const INFIX_CONTINUATIONS: &str = concat!(
-    "&& || ?? &&= ||= ??= ? : , . ?. = += -= *= /= %= **= &= |= ^= <<= >>= >>>= ",
-    "== != === !== < <= > >= + - * / % ** & | ^ << >> >>> in instanceof as satisfies"
-);
-
-fn is_infix_continuation(text: &str) -> bool {
-    INFIX_CONTINUATIONS.split(' ').any(|op| op == text)
-}
-
-fn keyword(text: &str, language: Language) -> Cow<'_, str> {
-    if language == Language::Php && text.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        Cow::Owned(text.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
-fn keyword_eq(token: &Token<'_>, word: &str, language: Language) -> bool {
-    !token.literal()
-        && (token.text == word
-            || (language == Language::Php && token.text.eq_ignore_ascii_case(word)))
-}
-
-fn member_access(text: &str, language: Language) -> bool {
-    if language == Language::Php {
-        matches!(text, "->" | "?->" | "::" | "\\")
-    } else {
-        matches!(text, "." | "?." | "::")
-    }
-}
-
-fn decision(tokens: &[Token<'_>], at: usize, text: &str, language: Language, arm: bool) -> bool {
-    let previous = at.checked_sub(1).map(|prior| tokens[prior]);
-    if previous.is_some_and(|token| member_access(token.text, language)) && text != "?" {
-        return false;
-    }
-    match language {
-        // Rust's try operator propagates errors and is excluded from CC.
-        Language::Rust => {
-            matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
-                || (arm && previous.is_some_and(|token| !token.is("_")))
-        }
-        Language::Php => {
-            arm || matches!(
-                text,
-                "if" | "elseif"
-                    | "for"
-                    | "foreach"
-                    | "while"
-                    | "do"
-                    | "case"
-                    | "catch"
-                    | "&&"
-                    | "||"
-                    | "and"
-                    | "or"
-                    | "??"
-                    | "??="
-            ) || (text == "?"
-                && previous.is_some_and(|token| {
-                    token.literal() || token.ident() || matches!(token.text, ")" | "]" | "}")
-                }))
-        }
-        // A do-while loop contributes one decision, at its 'do' token.
-        Language::Node | Language::Java => {
-            matches!(
-                text,
-                "if" | "for"
-                    | "while"
-                    | "do"
-                    | "case"
-                    | "catch"
-                    | "&&"
-                    | "||"
-                    | "??"
-                    | "&&="
-                    | "||="
-                    | "??="
-                    | "?"
-                    | "?."
-            ) && !(text == "?"
-                && language == Language::Java
-                && tokens
-                    .get(at + 1)
-                    .is_some_and(|t| matches!(t.text, "extends" | "super" | ">" | ">>" | ">>>")))
-                && !(text == "?"
-                    && language == Language::Node
-                    && tokens
-                        .get(at + 1)
-                        .is_some_and(|t| matches!(t.text, ":" | ")" | "," | ";")))
-        }
-        _ => false,
-    }
-}
-
-fn empty_err_arm(tokens: &[Token<'_>], pairs: &Delimiters, arrow: usize) -> bool {
-    let Some(close) = arrow.checked_sub(1).filter(|&close| is(tokens, close, ")")) else {
-        return false;
-    };
-    let Some(open) = pairs.partner(close).filter(|&open| open >= 1) else {
-        return false;
-    };
-    let pattern = is(tokens, open - 1, "Err")
-        && (open == 1 || matches!(tokens[open - 2].text, "{" | "," | "::"));
-    let body = (is(tokens, arrow + 1, "{") && is(tokens, arrow + 2, "}"))
-        || (is(tokens, arrow + 1, "(")
-            && is(tokens, arrow + 2, ")")
-            && tokens
-                .get(arrow + 3)
-                .is_some_and(|t| matches!(t.text, "," | "}")));
-    pattern && body
-}
-
-fn functions<'a>(tokens: &[Token<'a>], language: Language, pairs: &Delimiters) -> Vec<Span<'a>> {
-    let mut found = Vec::new();
-    let ends = expression_ends(tokens, language, pairs);
-    // Only switch braces track whether an arm is waiting for its separator.
-    let mut java_switch = Vec::new();
-    let mut java_pending_switch = None;
-    let mut type_alias_end = 0;
-    for (index, token) in tokens.iter().enumerate() {
-        if token.literal() {
-            continue;
-        }
-        let text = token.text;
-        if language == Language::Node {
-            if index < type_alias_end {
-                continue;
-            }
-            if text == "type" && tokens.get(index + 1).is_some_and(word) {
-                let next = index + 2;
-                let equals = if is(tokens, next, "<") {
-                    angle_end(tokens, pairs, next).unwrap_or(next)
-                } else {
-                    next
-                };
-                if is(tokens, equals, "=") {
-                    type_alias_end = ends[equals];
-                }
-            }
-        }
-        if language == Language::Java {
-            if text == "switch"
-                && let Some((body, _)) =
-                    control_body(tokens, pairs, index, Control::Match, language)
-            {
-                java_pending_switch = Some(body);
-            }
-            match text {
-                "{" => java_switch.push((java_pending_switch == Some(index)).then_some(false)),
-                "}" => {
-                    java_switch.pop();
-                }
-                "case" | "default" => {
-                    if let Some(Some(arm)) = java_switch.last_mut() {
-                        *arm = true;
-                    }
-                }
-                ":" => {
-                    if let Some(Some(arm)) = java_switch.last_mut() {
-                        *arm = false;
-                    }
-                }
-                "->" => {
-                    if let Some(Some(arm @ true)) = java_switch.last_mut() {
-                        *arm = false;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let function = match (language, keyword(text, language).as_ref()) {
-            (Language::Php, "function" | "fn") => php::function(tokens, pairs, &ends, index),
-            (Language::Rust, "fn") => rust_function(tokens, pairs, index),
-            (Language::Rust, "|" | "||") if expression_prefix(tokens, index) => {
-                rust_closure(tokens, pairs, &ends, index)
-            }
-            (Language::Node, "=>") | (Language::Java, "->") => {
-                arrow(tokens, pairs, &ends, index, language)
-            }
-            (Language::Node | Language::Java, "(") => method(tokens, pairs, index, language),
-            _ => None,
-        };
-        if let Some(function) = function {
-            found.push(function);
-        }
-    }
-    found
-}
-
-fn expression_ends(tokens: &[Token<'_>], language: Language, pairs: &Delimiters) -> Vec<usize> {
-    let mut ends = vec![tokens.len(); tokens.len() + 1];
-    for index in (0..tokens.len()).rev() {
-        let token = tokens[index];
-        let next_index = pairs.after_group(index);
-        let asi = language == Language::Node
-            && tokens.get(next_index).is_some_and(|next| {
-                let previous = tokens[next_index - 1];
-                next.line > previous.end_line
-                    && (next.ident()
-                        || matches!(
-                            next.text,
-                            "const" | "let" | "var" | "function" | "return" | "if"
-                        ))
-                    && (previous.ident()
-                        || previous.literal()
-                        || matches!(previous.text, ")" | "]" | "}" | "++" | "--"))
-                    && !matches!(next.text, "as" | "satisfies" | "in" | "instanceof")
-            });
-        ends[index] = if !token.literal() && matches!(token.text, "," | ";" | ")" | "]" | "}") {
-            index
-        } else if asi {
-            next_index
-        } else {
-            ends[next_index]
-        };
-    }
-    ends
-}
-
-fn expression_prefix(tokens: &[Token<'_>], index: usize) -> bool {
-    index == 0
-        || matches!(
-            tokens[index - 1].text,
-            "=" | "(" | "[" | "{" | "," | ";" | "=>" | "return" | "move" | "async" | ":"
-        )
-}
-
-fn rust_function<'a>(tokens: &[Token<'a>], pairs: &Delimiters, start: usize) -> Option<Span<'a>> {
-    let name = tokens.get(start + 1).filter(|token| word(token))?.text;
-    let mut open = start + 2;
-    if is(tokens, open, "<") {
-        open = angle_end(tokens, pairs, open)?;
-    }
-    if !is(tokens, open, "(") {
-        return None;
-    }
-    let close = pairs.partner(open)?;
-    let body = body_after_type(tokens, pairs, close + 1)?;
-    Some(Span {
-        start,
-        body,
-        end: pairs.partner(body)?,
-        name,
-        params: parameter_count(tokens, pairs, open + 1, close, Language::Rust),
-    })
-}
-
-fn rust_closure<'a>(
-    tokens: &[Token<'a>],
-    pairs: &Delimiters,
-    ends: &[usize],
-    start: usize,
-) -> Option<Span<'a>> {
-    let (mut body, params) = if is(tokens, start, "||") {
-        (start + 1, 0)
-    } else {
-        let mut close = start + 1;
-        while let Some(token) = tokens.get(close) {
-            if token.is("|") {
-                break;
-            }
-            if matches!(token.text, ";" | "}" | ")" | "=>" | "=") {
-                return None;
-            }
-            let next = pairs.after_group(close);
-            debug_assert!(next > close);
-            close = next;
-        }
-        (
-            close + 1,
-            parameter_count(
-                tokens,
-                pairs,
-                start + 1,
-                close.min(tokens.len()),
-                Language::Rust,
-            ),
-        )
-    };
-    if is(tokens, body, "->") {
-        body = body_after_type(tokens, pairs, body)?;
-    }
-    let end = body_end(tokens, pairs, ends, body)?;
-    Some(Span {
-        start,
-        body,
-        end,
-        name: assigned_name(tokens, start),
-        params,
-    })
-}
-
-fn method<'a>(
-    tokens: &[Token<'a>],
-    pairs: &Delimiters,
-    open: usize,
-    language: Language,
-) -> Option<Span<'a>> {
-    let close = pairs.partner(open)?;
-    let start = method_start(tokens, open)?;
-    let name_token = tokens.get(start)?;
-    let name = name_token.text;
-    let prev = start.checked_sub(1).and_then(|i| tokens.get(i));
-    let function_keyword = prev.is_some_and(|token| token.is("function"))
-        || (prev.is_some_and(|token| token.is("*"))
-            && start
-                .checked_sub(2)
-                .is_some_and(|prior| is(tokens, prior, "function")));
-    let anonymous =
-        name == "function" || (name == "*" && prev.is_some_and(|token| token.is("function")));
-    if !anonymous
-        && (!word(name_token)
-            || matches!(
-                name,
-                "if" | "while"
-                    | "for"
-                    | "switch"
-                    | "catch"
-                    | "with"
-                    | "try"
-                    | "synchronized"
-                    | "do"
-                    | "return"
-                    | "new"
-                    | "await"
-                    | "super"
-            ))
-    {
-        return None;
-    }
-    if !function_keyword
-        && !anonymous
-        && prev.is_some_and(|t| {
-            matches!(
-                t.text,
-                "." | "?." | "new" | "@" | "=" | "return" | "=>" | "extends" | "record"
-            )
-        })
-    {
-        return None;
-    }
-    let body = close + 1;
-    let end_of_header = match tokens.get(body)?.text {
-        "{" => Some(body),
-        "throws" if language == Language::Java => body_after_type(tokens, pairs, body),
-        ":" if language == Language::Node => body_after_type(tokens, pairs, body),
-        _ => None,
-    }?;
-    if language == Language::Node && is(tokens, end_of_header + 1, "=>") {
-        return None;
-    }
-    let end = pairs.partner(end_of_header)?;
-    if !function_keyword
-        && !anonymous
-        && body == end_of_header
-        && tokens[body].line > tokens[close].line
-        && prev.is_none_or(|t| matches!(t.text, ";" | "}" | "{" | ")"))
-    {
-        return None;
-    }
-    let start = start - usize::from(function_keyword);
-    let name = if anonymous {
-        assigned_name(tokens, start)
-    } else {
-        name
-    };
-    Some(Span {
-        start,
-        body: end_of_header,
-        end,
-        name,
-        params: parameter_count(tokens, pairs, open + 1, close, language),
-    })
-}
-
-fn method_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
-    let previous = open.checked_sub(1)?;
-    if matches!(tokens[previous].text, ">" | ">>" | ">>>") {
-        generic_open(tokens, previous)?.checked_sub(1)
-    } else {
-        Some(previous)
-    }
-}
-
-fn generic_open(tokens: &[Token<'_>], close: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    for index in (0..=close).rev() {
-        match tokens[index].text {
-            ">" | ">>" | ">>>" => depth += tokens[index].text.len(),
-            "<" => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            ";" | "{" | "}" | ")" | "=" => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn body_after_type(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> Option<usize> {
-    while let Some(token) = tokens.get(at) {
-        if !token.literal() {
-            match token.text {
-                "{" => {
-                    let after = pairs.partner(at)? + 1;
-                    if is(tokens, after, "{") {
-                        return Some(after);
-                    }
-                    if is(tokens, after, "=>") {
-                        return None;
-                    }
-                    return Some(at);
-                }
-                "<" => {
-                    let next = angle_end(tokens, pairs, at)?;
-                    debug_assert!(next > at);
-                    at = next;
-                    continue;
-                }
-                ";" | "}" | ")" | "=>" | "=" => return None,
-                _ => {}
-            }
-        }
-        let next = pairs.after_group(at);
-        debug_assert!(next > at);
-        at = next;
-    }
-    None
-}
-
-fn arrow<'a>(
-    tokens: &[Token<'a>],
-    pairs: &Delimiters,
-    ends: &[usize],
-    at: usize,
-    language: Language,
-) -> Option<Span<'a>> {
-    let previous = at.checked_sub(1)?;
-    let close = if is(tokens, previous, ")") {
-        Some(previous)
-    } else if language == Language::Node {
-        (0..previous)
-            .rev()
-            .take_while(|&index| !matches!(tokens[index].text, "=" | ";" | "{" | "}" | "=>"))
-            .find_map(|index| {
-                let prior = index.checked_sub(1)?;
-                (is(tokens, index, ":") && is(tokens, prior, ")")).then_some(prior)
-            })
-    } else {
-        None
-    };
-    let (start, params) = if let Some(close) = close {
-        let open = pairs.partner(close)?;
-        let start = open
-            .checked_sub(1)
-            .filter(|&prev| matches!(tokens[prev].text, ">" | ">>" | ">>>"))
-            .and_then(|prev| generic_open(tokens, prev))
-            .unwrap_or(open);
-        (
-            start,
-            parameter_count(tokens, pairs, open + 1, close, language),
-        )
-    } else if word(tokens.get(previous)?) {
-        (previous, 1)
-    } else {
-        return None;
-    };
-    let body = at + 1;
-    let end = body_end(tokens, pairs, ends, body)?;
-    Some(Span {
-        start,
-        body,
-        end,
-        name: assigned_name(tokens, start),
-        params,
-    })
-}
-
-fn body_end(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    ends: &[usize],
-    body: usize,
-) -> Option<usize> {
-    if is(tokens, body, "{") {
-        pairs.partner(body)
-    } else {
-        let end = ends.get(body).copied()?.checked_sub(1)?;
-        (end >= body).then_some(end)
-    }
-}
-
-fn assigned_name<'a>(tokens: &[Token<'a>], start: usize) -> &'a str {
-    let at = tokens[..start]
-        .iter()
-        .rposition(|token| !matches!(token.text, "async" | "move"))
-        .map_or(0, |prior| prior + 1);
-    if at >= 2 && matches!(tokens[at - 1].text, "=" | ":") && word(&tokens[at - 2]) {
-        tokens[at - 2].text
-    } else {
-        ""
-    }
-}
-
-fn word(token: &Token<'_>) -> bool {
-    !token.literal()
-        && token
-            .text
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::decisions::{
+        Control, continues_after_close, control, control_body, decision, empty_err_arm,
+        is_member_property, keyword, keyword_eq, unbraced_body_end, unbraced_line_continues,
+    };
+    use super::functions::{body_after_type, expression_ends, generic_open};
     use super::*;
     use crate::lexer::lex;
     use crate::structure::tests::assert_functions;

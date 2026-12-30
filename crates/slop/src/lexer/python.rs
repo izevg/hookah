@@ -134,11 +134,15 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
     let mut previous_line = 0;
     let mut index = 0;
     let mut retained = 0;
-    while let Some(&token) = lexed.tokens.get(index) {
+    while index < lexed.tokens.len() {
         let start = index;
-        let line_start = previous_line < token.line;
+        let token_line = lexed.tokens[index].line;
+        let token_end_line = lexed.tokens[index].end_line;
+        let token_indent = lexed.tokens[index].indent;
+        let token_text = lexed.tokens[index].text;
+        let line_start = previous_line < token_line;
         if let Some((line, indent)) = suite.take()
-            && (line == 0 || token.line == line || token.indent > indent)
+            && (line == 0 || token_line == line || token_indent > indent)
             && let Some(len) = docstring_len(&lexed.tokens[index..])
         {
             let end = index + len;
@@ -159,23 +163,25 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
         }
         if line_start
             && brackets == 0
-            && matches!(token.text, "def" | "class" | "async")
-            && (token.text != "async" || lexed.tokens.get(index + 1).is_some_and(|t| t.is("def")))
+            && matches!(token_text, "def" | "class" | "async")
+            && (token_text != "async" || lexed.tokens.get(index + 1).is_some_and(|t| t.is("def")))
         {
-            header = Some(token.indent);
+            header = Some(token_indent);
         }
-        match token.text {
+        match token_text {
             "(" | "[" | "{" => brackets += 1,
             ")" | "]" | "}" => brackets = brackets.saturating_sub(1),
             ":" if brackets == 0 => {
                 if let Some(indent) = header.take() {
-                    suite = Some((token.line, indent));
+                    suite = Some((token_line, indent));
                 }
             }
             _ => {}
         }
-        previous_line = token.end_line;
-        lexed.tokens[retained] = token;
+        previous_line = token_end_line;
+        if retained != index {
+            lexed.tokens.swap(retained, index);
+        }
         retained += 1;
         index += 1;
         debug_assert!(index > start);
@@ -192,7 +198,7 @@ fn docstring_len(tokens: &[Token<'_>]) -> Option<usize> {
         .windows(2)
         .take_while(|pair| pair[0].end_line == pair[1].line && docstring(pair[1].text))
         .count();
-    let last = tokens[len - 1];
+    let last = &tokens[len - 1];
     tokens
         .get(len)
         .is_none_or(|next| next.line > last.end_line || next.is(";"))

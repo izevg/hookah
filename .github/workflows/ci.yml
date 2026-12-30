@@ -62,6 +62,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --no-fail-fast
+      - name: Install C/C++ host tools for live integration tests
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang clang-tidy clang-format make g++
+      - name: Live C/C++ integration tests
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test -p hookah-adapters --test cpp --no-fail-fast -- --ignored --test-threads=2
 
   # The sample runner (samples/run.sh) is a bash script that applies patches and replays hook
   # events against Rust, Node, Python, Java, and PHP projects. On Windows it runs under Git Bash (the

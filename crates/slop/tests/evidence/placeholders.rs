@@ -156,3 +156,36 @@ fn an_abstract_inline_definition_does_not_consume_the_following_definition() {
 
     assert_eq!(lines, [4]);
 }
+
+#[test]
+fn cpp_placeholder_throw_is_recorded_for_production_files_only() {
+    use super::{SourceInput, Test};
+
+    let cpp = concat!(
+        "void real_work() { throw std::runtime_error(\"boom\"); }\n",
+        "void stub() { throw UnsupportedOperationException(\"todo\"); }\n",
+    );
+    let files = [
+        input("src/impl.cpp", Language::Cpp, cpp),
+        SourceInput {
+            role: Test,
+            ..input("tests/impl_test.cpp", Language::Cpp, cpp)
+        },
+    ];
+
+    let (_, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+
+    assert_eq!(
+        evidence.files[Path::new("src/impl.cpp")]
+            .placeholders
+            .iter()
+            .map(|site| (site.line, site.kind))
+            .collect::<Vec<_>>(),
+        [(2, PlaceholderKind::UnsupportedOperation)]
+    );
+    assert!(
+        evidence.files[Path::new("tests/impl_test.cpp")]
+            .placeholders
+            .is_empty()
+    );
+}

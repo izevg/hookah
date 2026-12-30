@@ -1,7 +1,24 @@
-//! Test selection.
+//! Test selection and preparation.
 //!
 //! `TestSelection` and `MutationSelection`: either the specific tests related to a set of changed files, or `None`. The
 //! rule: if no related test can be found, run nothing. Never fall back to the full suite.
+
+use super::tool::Tool;
+
+/// How a test tool prepares before running selected tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestPreparation {
+    /// Run the test tool directly through `specialize` (default for all existing ecosystems).
+    Direct,
+    /// Run prerequisite build commands (fail-fast) and post-build inspection commands (fail-fast)
+    /// before calling `ToolchainDetector::finalize_tests` to produce the test commands.
+    Ordered {
+        /// Prerequisite build commands executed sequentially before inspection and testing.
+        builds: Vec<Tool>,
+        /// Post-build inspection commands executed sequentially before finalizing tests.
+        inspect: Vec<Tool>,
+    },
+}
 
 /// The tests chosen for a set of changed files.
 #[derive(Debug, Clone, PartialEq, Eq)]

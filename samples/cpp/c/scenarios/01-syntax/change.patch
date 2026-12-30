@@ -1,0 +1,8 @@
+diff --git a/src/calc.c b/src/calc.c
+--- a/src/calc.c
++++ b/src/calc.c
+@@ -1,3 +1,3 @@
+ #include "calc.h"
+ 
+-int square(int x) { return x * x; }
++int square(int x) { return missing_value; }

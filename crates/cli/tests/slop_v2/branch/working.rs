@@ -44,7 +44,9 @@ fn working_tree_comparison_preserves_index_with_stale_stat_and_staged_edits() {
     project.write("staged.rs", DIRTY);
     project.git(&["add", "staged.rs"]);
     let stale = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
-    fs::File::open(project.root.join("clean.rs"))
+    fs::OpenOptions::new()
+        .write(true)
+        .open(project.root.join("clean.rs"))
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(stale))
         .unwrap();

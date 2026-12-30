@@ -111,7 +111,9 @@ fn setup_no_cache_project() -> NodeProject {
     project.git(&["commit", "-qm", "baseline"]);
 
     let stale = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
-    fs::File::open(project.root.join("clean.rs"))
+    fs::OpenOptions::new()
+        .write(true)
+        .open(project.root.join("clean.rs"))
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(stale))
         .unwrap();

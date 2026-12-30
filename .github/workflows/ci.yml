@@ -179,9 +179,9 @@ jobs:
             elif [ "$count" -le 1200 ]; then
               shards=4
             elif [ "$count" -le 2500 ]; then
-              shards=6
-            else
               shards=8
+            else
+              shards=16
             fi
             matrix=$(jq -cn --argjson n "$shards" '{include: [range(0; $n) | {index: ., shard: "\(.)/\($n)", shard_key: "\(.)-\($n)"}]}')
           fi

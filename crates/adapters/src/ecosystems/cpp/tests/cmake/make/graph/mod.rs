@@ -1,29 +1,37 @@
-//! `build.make` artifact verification, target object/link graph extraction, depfile parsing, and
-//! compile-command probe parsing for Unix Makefiles builds.
+//! `build.make` artifact verification, target object/link graph extraction, and object
+//! prerequisite collection for Unix Makefiles builds.
+
+mod depgen;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
 
-use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
-use crate::ecosystems::cpp::compilation::parse_command_string;
+use crate::ecosystems::cpp::compilation::database::canonical_key;
 use crate::ecosystems::output::normalize;
 
-use super::super::probe::ProbeCommand;
 use super::super::{
-    artifact_matches_abs, has_drive_prefix, is_make_ascii_whitespace, join_make_continuations,
-    paths_match_executable, resolve_build_artifact, same_target_token, split_make_dep_words,
+    artifact_matches_abs, is_make_ascii_whitespace, join_make_continuations,
+    paths_match_executable, resolve_build_artifact, same_target_token,
 };
 use super::vars::{
     MakeFlagsTable, extract_make_compile_command, load_make_flags, parse_make_vars_into,
-    split_make_rule_header, split_make_words, split_recipe_tokens, strip_make_comment,
+    split_make_rule_header, split_make_words, strip_make_comment,
+};
+
+pub(super) use depgen::parse_make_probe_command;
+
+use depgen::{
+    DepTable, collect_make_depfile_edges, compile_command_writes_dot_d, merge_dot_d_deps,
+    merge_optional_dep_table, resolve_make_dep_entry,
 };
 
 pub(super) struct MakeObjectNode {
     pub(super) path: PathBuf,
     pub(super) deps: BTreeMap<PathBuf, Vec<PathBuf>>,
+    pub(super) build_prereqs: Vec<PathBuf>,
     pub(super) compile_command: Option<String>,
     pub(super) has_scanner_deps: bool,
 }
@@ -125,52 +133,6 @@ fn lexical_build_path(abs_build: &Path, canon_build: &Path, raw: &str) -> PathBu
     }
 }
 
-/// Parses a `build.make` compile recipe into an explicit `(cwd, argv)` without invoking a shell.
-/// Recognizes ONLY the exact CMake subdirectory prefix `cd <dir> && <rest>` where `<dir>` stays
-/// inside `abs_build`; all other compound or shell-operator forms remain rejected downstream.
-pub(super) fn parse_make_probe_command(
-    abs_build: &Path,
-    expanded: &str,
-) -> Result<ProbeCommand, PortError> {
-    let argv = parse_command_string(expanded)?;
-    if argv.first().map(String::as_str) != Some("cd") {
-        return Ok(ProbeCommand::Argv {
-            cwd: abs_build.to_path_buf(),
-            argv,
-        });
-    }
-    if argv.len() < 4 || argv[2] != "&&" {
-        return Err(PortError::new(
-            "compile command contains unsupported cd shell form",
-        ));
-    }
-    let raw_dir = Path::new(&argv[1]);
-    let candidate = if raw_dir.is_absolute() || has_drive_prefix(&argv[1]) {
-        raw_dir.to_path_buf()
-    } else {
-        abs_build.join(raw_dir)
-    };
-    let canon_dir = dunce::canonicalize(&candidate).map_err(|err| {
-        PortError::new(format!(
-            "cannot resolve compile command working directory {}: {err}",
-            candidate.display()
-        ))
-    })?;
-    if !canon_dir.is_dir()
-        || !canonical_key_from_canonical(canon_dir.clone()).starts_with(canonical_key(abs_build))
-    {
-        return Err(PortError::new(format!(
-            "compile command working directory {} resolves outside build tree {}",
-            canon_dir.display(),
-            abs_build.display()
-        )));
-    }
-    Ok(ProbeCommand::Argv {
-        cwd: canon_dir,
-        argv: argv[3..].to_vec(),
-    })
-}
-
 pub(super) fn parse_make_target_graph(
     abs_build: &Path,
     dir_token: &str,
@@ -201,17 +163,18 @@ pub(super) fn parse_make_target_graph(
         .map(|out| resolve_build_artifact(abs_build, out))
         .collect();
 
-    let mut compiler_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
+    let mut compiler_obj_deps: DepTable = BTreeMap::new();
     if let Ok(text) = fs::read_to_string(target_dir.join("compiler_depend.make")) {
         collect_make_depfile_edges(abs_build, subdir_base, &text, &mut compiler_obj_deps)?;
     }
-    let mut scanner_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
+    let mut scanner_obj_deps: DepTable = BTreeMap::new();
     if let Ok(text) = fs::read_to_string(target_dir.join("depend.make")) {
         collect_make_depfile_edges(abs_build, subdir_base, &text, &mut scanner_obj_deps)?;
     }
 
     let objects = build_make_object_nodes(
         abs_build,
+        &canon_build,
         subdir_base,
         &parsed,
         (&compiler_obj_deps, &scanner_obj_deps),
@@ -295,7 +258,10 @@ fn process_build_make_line(
         return;
     };
     let lhs_words = split_make_words(lhs);
-    let rhs_words = split_make_words(rhs);
+    let rhs_words: Vec<String> = split_make_words(rhs)
+        .into_iter()
+        .take_while(|word| word != "|")
+        .collect();
     if lhs_words
         .iter()
         .any(|word| same_target_token(&word.replace('\\', "/"), build_marker))
@@ -312,10 +278,9 @@ fn process_build_make_line(
     *current_rule_targets = lhs_words;
 }
 
-type DepTable = BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>;
-
 fn build_make_object_nodes(
     abs_build: &Path,
+    canon_build: &Path,
     subdir_base: &Path,
     parsed: &ParsedBuildMake,
     extra_deps: (&DepTable, &DepTable),
@@ -329,11 +294,13 @@ fn build_make_object_nodes(
         }
         let obj_path = resolve_build_artifact(abs_build, rule_target);
         let obj_key = canonical_key(&obj_path);
-        let mut deps: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        for prereq in prereqs {
-            let (key, raw) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
-            deps.entry(key).or_default().push(raw);
-        }
+        let (mut deps, build_prereqs) = collect_object_build_prereqs(
+            abs_build,
+            canon_build,
+            subdir_base,
+            prereqs,
+            &parsed.phony_targets,
+        )?;
         let recipes = parsed
             .rule_recipes
             .get(rule_target)
@@ -353,6 +320,7 @@ fn build_make_object_nodes(
         objects.push(MakeObjectNode {
             path: obj_path,
             deps,
+            build_prereqs,
             compile_command,
             has_scanner_deps: has_scanner_only && !has_compiler_deps,
         });
@@ -360,90 +328,28 @@ fn build_make_object_nodes(
     Ok(objects)
 }
 
-fn compile_command_writes_dot_d(
+type ObjectPrereqs = (BTreeMap<PathBuf, Vec<PathBuf>>, Vec<PathBuf>);
+
+fn collect_object_build_prereqs(
     abs_build: &Path,
+    canon_build: &Path,
     subdir_base: &Path,
-    obj_path: &Path,
-    cmd: &str,
-) -> bool {
-    let dot_d_key = canonical_key(&PathBuf::from(format!("{}.d", obj_path.to_string_lossy())));
-    let tokens = split_recipe_tokens(cmd);
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let mf_raw = if tokens[idx] == "-MF" {
-            idx += 1;
-            tokens.get(idx).map(String::as_str)
-        } else {
-            tokens[idx]
-                .strip_prefix("-MF")
-                .filter(|rest| !rest.is_empty())
-        };
-        if let Some(raw) = mf_raw
-            && mf_target_matches_dot_d(abs_build, subdir_base, raw, &dot_d_key)
-        {
-            return true;
+    prereqs: &[String],
+    phony_targets: &[String],
+) -> Result<ObjectPrereqs, PortError> {
+    let mut deps: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut build_prereqs = Vec::new();
+    for prereq in prereqs {
+        if make_token_matches_any(abs_build, canon_build, prereq, phony_targets) {
+            continue;
         }
-        idx += 1;
-    }
-    false
-}
-
-fn mf_target_matches_dot_d(
-    abs_build: &Path,
-    subdir_base: &Path,
-    raw: &str,
-    dot_d_key: &Path,
-) -> bool {
-    let path = Path::new(raw);
-    if path.is_absolute() || has_drive_prefix(raw) {
-        return canonical_key(&normalize(path)) == dot_d_key;
-    }
-    canonical_key(&normalize(&abs_build.join(path))) == dot_d_key
-        || canonical_key(&normalize(&subdir_base.join(path))) == dot_d_key
-}
-
-fn merge_optional_dep_table(
-    dst: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
-    table: &DepTable,
-    obj_key: &Path,
-) -> bool {
-    if let Some(src) = table.get(obj_key)
-        && !src.is_empty()
-    {
-        merge_dep_map(dst, src);
-        return true;
-    }
-    false
-}
-
-fn merge_dot_d_deps(
-    abs_build: &Path,
-    subdir_base: &Path,
-    obj_path: &Path,
-    deps: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
-) -> Result<bool, PortError> {
-    let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
-    let Ok(text) = fs::read_to_string(&dot_d) else {
-        return Ok(false);
-    };
-    let mut per_obj = BTreeMap::new();
-    collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
-    let mut merged = false;
-    for dep_map in per_obj.values() {
-        if !dep_map.is_empty() {
-            merge_dep_map(deps, dep_map);
-            merged = true;
+        let (key, raw) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
+        if !build_prereqs.contains(&key) {
+            build_prereqs.push(key.clone());
         }
+        deps.entry(key).or_default().push(raw);
     }
-    Ok(merged)
-}
-
-fn merge_dep_map(dst: &mut BTreeMap<PathBuf, Vec<PathBuf>>, src: &BTreeMap<PathBuf, Vec<PathBuf>>) {
-    for (key, raws) in src {
-        dst.entry(key.clone())
-            .or_default()
-            .extend(raws.iter().cloned());
-    }
+    Ok((deps, build_prereqs))
 }
 
 fn collect_make_link_deps(
@@ -474,95 +380,4 @@ fn collect_make_link_deps(
 fn is_object_target(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     lower.ends_with(".o") || lower.ends_with(".obj")
-}
-
-/// Resolves a Make dependency path against its actual working directory (`abs_build`, then
-/// `subdir_base`) using filesystem canonicalization BEFORE any lexical `..` collapse so
-/// symlinked parent traversals such as `link/../a.hpp` resolve to their real physical target,
-/// while retaining the uncanonicalized candidate path for symlink and ancestor freshness checks.
-fn resolve_make_dep_entry(
-    abs_build: &Path,
-    subdir_base: &Path,
-    raw: &str,
-) -> Result<(PathBuf, PathBuf), PortError> {
-    let path = Path::new(raw);
-    if path.is_absolute() || has_drive_prefix(raw) {
-        return resolve_abs_make_dep(path, raw);
-    }
-    let from_build = abs_build.join(path);
-    if let Ok(canon) = dunce::canonicalize(&from_build) {
-        return Ok((canonical_key_from_canonical(canon), from_build));
-    }
-    let from_subdir = subdir_base.join(path);
-    if let Ok(canon) = dunce::canonicalize(&from_subdir) {
-        return Ok((canonical_key_from_canonical(canon), from_subdir));
-    }
-    if path
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        return Err(PortError::new(format!(
-            "cannot resolve Make dependency path {raw:?} against {}; cannot prove freshness",
-            abs_build.display()
-        )));
-    }
-    Ok((
-        canonical_key_from_canonical(normalize(&from_build)),
-        from_build,
-    ))
-}
-
-fn resolve_abs_make_dep(path: &Path, raw: &str) -> Result<(PathBuf, PathBuf), PortError> {
-    if let Ok(canon) = dunce::canonicalize(path) {
-        return Ok((canonical_key_from_canonical(canon), path.to_path_buf()));
-    }
-    if path
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        return Err(PortError::new(format!(
-            "cannot resolve Make dependency path {raw:?}; cannot prove freshness"
-        )));
-    }
-    Ok((
-        canonical_key_from_canonical(normalize(path)),
-        path.to_path_buf(),
-    ))
-}
-
-fn collect_make_depfile_edges(
-    abs_build: &Path,
-    subdir_base: &Path,
-    text: &str,
-    out: &mut BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>,
-) -> Result<(), PortError> {
-    for line in join_make_continuations(text) {
-        let trimmed = line.trim_matches(is_make_ascii_whitespace);
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((lhs, rhs)) = split_make_rule_header(&line) else {
-            continue;
-        };
-        let lhs_words = split_make_dep_words(lhs);
-        let rhs_words = split_make_dep_words(rhs);
-        if rhs_words.is_empty() {
-            continue;
-        }
-        let mut rhs_entries = Vec::with_capacity(rhs_words.len());
-        for dep in &rhs_words {
-            rhs_entries.push(resolve_make_dep_entry(abs_build, subdir_base, dep)?);
-        }
-        for target in lhs_words {
-            let (target_key, _) = resolve_make_dep_entry(abs_build, subdir_base, &target)?;
-            let target_map = out.entry(target_key).or_default();
-            for (dep_key, dep_raw) in &rhs_entries {
-                target_map
-                    .entry(dep_key.clone())
-                    .or_default()
-                    .push(dep_raw.clone());
-            }
-        }
-    }
-    Ok(())
 }

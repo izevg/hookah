@@ -57,7 +57,8 @@ impl Makefile2Builder {
         if trimmed.is_empty() {
             return;
         }
-        if matches!(trimmed, "$(VERBOSE).SILENT:" | "${VERBOSE}.SILENT:") {
+        if inline_recipe.is_none() && matches!(trimmed, "$(VERBOSE).SILENT:" | "${VERBOSE}.SILENT:")
+        {
             self.current_targets.clear();
             return;
         }
@@ -116,8 +117,13 @@ impl Makefile2Builder {
             self.mark_unsafe();
             return;
         }
-        if lhs_words.iter().any(|tok| is_allowed_special_target(tok)) {
-            self.finish_allowed_special_target(inline_recipe);
+        let any_special = lhs_words.iter().any(|tok| is_allowed_special_target(tok));
+        if any_special {
+            if lhs_words.iter().all(|tok| is_allowed_special_target(tok)) {
+                self.finish_allowed_special_target(inline_recipe);
+            } else {
+                self.mark_unsafe();
+            }
             return;
         }
         self.record_rule_targets(lhs_words, rhs, inline_recipe);
@@ -173,28 +179,26 @@ impl Makefile2Builder {
     }
 }
 
-fn is_disallowed_special_target_token(tok: &str) -> bool {
+fn is_special_target_token(tok: &str, list: &[&str]) -> bool {
     let slash = tok.replace('\\', "/");
     let stripped = strip_leading_dot_slashes(&slash);
-    if DISALLOWED_MAKE_SPECIAL_TARGETS.contains(&stripped) {
+    if list.contains(&stripped) {
         return true;
     }
     let lex = normalize(Path::new(&slash))
         .to_string_lossy()
         .replace('\\', "/");
-    DISALLOWED_MAKE_SPECIAL_TARGETS.contains(&lex.as_str())
+    list.contains(&lex.as_str())
 }
 
 fn is_allowed_special_target(tok: &str) -> bool {
-    let slash = tok.replace('\\', "/");
-    let stripped = strip_leading_dot_slashes(&slash);
-    MAKE_SPECIAL_TARGETS.contains(&stripped)
+    is_special_target_token(tok, MAKE_SPECIAL_TARGETS)
 }
 
 fn has_disallowed_special_target(lhs_words: &[String]) -> bool {
     lhs_words
         .iter()
-        .any(|tok| is_disallowed_special_target_token(tok))
+        .any(|tok| is_special_target_token(tok, DISALLOWED_MAKE_SPECIAL_TARGETS))
 }
 
 pub(in crate::ecosystems::cpp::tests::cmake) fn parse_makefile2(

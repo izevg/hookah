@@ -903,7 +903,13 @@ mod tests {
         let found = locate_database(&dir, &CppConfig::default());
         let _ = fs::remove_dir_all(&dir);
 
-        assert!(matches!(found, DatabaseDiscovery::Found(_)));
+        assert_eq!(
+            found,
+            DatabaseDiscovery::Found(DatabaseLocation {
+                db_path: dir.join("compile_commands.json"),
+                build_dir: dir,
+            })
+        );
     }
 
     #[test]
@@ -931,7 +937,13 @@ mod tests {
         let found = locate_database(&dir, &explicit_cfg);
         let _ = fs::remove_dir_all(&dir);
 
-        assert!(matches!(found, DatabaseDiscovery::Found(_)));
+        assert_eq!(
+            found,
+            DatabaseDiscovery::Found(DatabaseLocation {
+                db_path: dir.join("build/compile_commands.json"),
+                build_dir: dir.join("build"),
+            })
+        );
     }
 
     #[test]

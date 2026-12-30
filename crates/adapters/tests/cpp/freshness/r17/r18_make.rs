@@ -14,7 +14,7 @@ use super::super::super::cmake_barrier::real_cmake::{
     write_unit_hookah_toml,
 };
 
-fn run_make_switch_to_scanner_with_leftover_dot_d_case(label: &str, mapping: ExeMapping) {
+fn setup_scanner_switch_initial_project(label: &str) -> (Tree, std::path::PathBuf) {
     ensure_cmake_prereqs(label, false);
     let tree = Tree::new(label);
     fs::create_dir_all(tree.0.join("live/sub")).unwrap();
@@ -38,17 +38,32 @@ fn run_make_switch_to_scanner_with_leftover_dot_d_case(label: &str, mapping: Exe
         ),
     );
     configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+    (tree, new_hdr)
+}
 
+pub(in super::super) fn run_make_switch_to_scanner_with_leftover_dot_d_case(
+    label: &str,
+    mapping: ExeMapping,
+    extra_compile_opts: Option<&str>,
+) {
+    let (tree, new_hdr) = setup_scanner_switch_initial_project(label);
     let ran_marker = tree.0.join("ctest-ran.marker");
+    let opts_line = extra_compile_opts
+        .map(|opts| format!("target_compile_options(unit PRIVATE {opts})\n"))
+        .unwrap_or_default();
     tree.write(
         "CMakeLists.txt",
-        concat!(
-            "cmake_minimum_required(VERSION 3.20)\n",
-            "set(CMAKE_DEPENDS_USE_COMPILER FALSE)\n",
-            "project(r18_b2 CXX)\n",
-            "enable_testing()\n",
-            "add_executable(unit a.cpp)\n",
-            "add_test(NAME One COMMAND unit)\n",
+        &format!(
+            concat!(
+                "cmake_minimum_required(VERSION 3.20)\n",
+                "set(CMAKE_DEPENDS_USE_COMPILER FALSE)\n",
+                "project(r18_b2 CXX)\n",
+                "enable_testing()\n",
+                "add_executable(unit a.cpp)\n",
+                "{opts_line}",
+                "add_test(NAME One COMMAND unit)\n",
+            ),
+            opts_line = opts_line
         ),
     );
     run_checked_cmake(&tree.0, &["-S", ".", "-B", "build", "-G", "Unix Makefiles"]);
@@ -81,6 +96,7 @@ fn run_make_switch_to_scanner_with_leftover_dot_d_case(label: &str, mapping: Exe
     );
 
     let run = run_strict_test_session(&tree, vec![new_hdr], true);
+    let ran_exists = ran_marker.exists();
 
     assert!(
         dot_d_left_on_disk,
@@ -88,7 +104,7 @@ fn run_make_switch_to_scanner_with_leftover_dot_d_case(label: &str, mapping: Exe
     );
     assert_stale_freshness_error(&run, label);
     assert!(
-        !ran_marker.exists(),
+        !ran_exists,
         "{label}: stale executable must never execute when leftover .o.d coexists with scanner Make"
     );
 }
@@ -96,13 +112,13 @@ fn run_make_switch_to_scanner_with_leftover_dot_d_case(label: &str, mapping: Exe
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r18_b2_leftover_dot_d_after_switch_to_scanner_make_explicit() {
-    run_make_switch_to_scanner_with_leftover_dot_d_case("r18-b2-exp", ExeMapping::Explicit);
+    run_make_switch_to_scanner_with_leftover_dot_d_case("r18-b2-exp", ExeMapping::Explicit, None);
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_r18_b2_leftover_dot_d_after_switch_to_scanner_make_omitted() {
-    run_make_switch_to_scanner_with_leftover_dot_d_case("r18-b2-om", ExeMapping::Omitted);
+    run_make_switch_to_scanner_with_leftover_dot_d_case("r18-b2-om", ExeMapping::Omitted, None);
 }
 
 fn setup_b3_makefile2_override_fixture(
@@ -136,7 +152,7 @@ fn setup_b3_makefile2_override_fixture(
         &["-S", ".", "-B", "build", "-G", "Unix Makefiles", "-DANS=1"],
     );
     let attempt = tree.0.join("build/attempt");
-    let _ = fs::remove_file(&attempt);
+    fs::remove_file(&attempt).expect("pre-link marker must exist after initial build");
     let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
     let orig = fs::read_to_string(&mf2_path).unwrap();
     fs::write(&mf2_path, format!("{orig}\n{appended_snippet}\n")).unwrap();
@@ -144,11 +160,16 @@ fn setup_b3_makefile2_override_fixture(
     (tree, a_src, attempt)
 }
 
-fn run_b3_rejected_override_case(label: &str, mapping: ExeMapping, appended_snippet: &str) {
+pub(in super::super) fn run_b3_rejected_override_case(
+    label: &str,
+    mapping: ExeMapping,
+    appended_snippet: &str,
+) {
     let (tree, a_src, attempt) =
         setup_b3_makefile2_override_fixture(label, mapping, appended_snippet);
 
     let run = run_strict_test_session(&tree, vec![a_src], true);
+    let attempt_exists = attempt.exists();
 
     assert!(
         matches!(run.outcome.verdict, Verdict::Fail(_)),
@@ -165,7 +186,7 @@ fn run_b3_rejected_override_case(label: &str, mapping: ExeMapping, appended_snip
         run.checks
     );
     assert!(
-        !attempt.exists(),
+        !attempt_exists,
         "{label}: pre-link attempt marker must remain absent when Makefile2 recipe is overridden"
     );
 }
@@ -173,11 +194,16 @@ fn run_b3_rejected_override_case(label: &str, mapping: ExeMapping, appended_snip
 fn run_b3_benign_assignment_control(label: &str, appended_snippet: &str) {
     let (tree, a_src, attempt) =
         setup_b3_makefile2_override_fixture(label, ExeMapping::Explicit, appended_snippet);
+    fs::remove_file(tree.0.join("build/CMakeFiles/unit.dir/a.cpp.o"))
+        .expect("compiled object must exist before benign control rebuild");
+    fs::remove_file(tree.0.join("build/unit"))
+        .expect("built executable must exist before benign control rebuild");
 
     let run = run_strict_test_session(&tree, vec![a_src], true);
+    let attempt_exists = attempt.exists();
 
     assert!(
-        attempt.exists(),
+        attempt_exists,
         "{label}: benign assignment must allow build and create pre-link marker"
     );
     assert_ctest_one_failure(&run, label);

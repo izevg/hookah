@@ -984,7 +984,7 @@ names = ["Good.Case", "  "]
     }
 
     #[test]
-    fn invalid_selector_rejects_mapping_into_invalid_tests_with_scope_or_global_flag() {
+    fn invalid_scalar_selector_rejects_mapping_into_scoped_invalid_tests() {
         let string_src = r#"
 [cpp]
 tests = "ctest"
@@ -993,7 +993,9 @@ sources = "a.cpp"
 target = "unit"
 names = ["Two"]
 "#;
+
         let (cfg_str, warn_str) = parse_project_toml(string_src, ".hookah.toml");
+
         assert!(cfg_str.test.is_empty());
         assert_eq!(cfg_str.invalid_tests.len(), 1);
         assert!(!cfg_str.invalid_tests[0].applies_to_all);
@@ -1002,7 +1004,10 @@ names = ["Two"]
             vec![PathBuf::from("a.cpp")]
         );
         assert!(!warn_str.is_empty());
+    }
 
+    #[test]
+    fn invalid_traversal_selector_rejects_mapping_into_global_invalid_tests() {
         let traversal = r#"
 [cpp]
 tests = "ctest"
@@ -1011,12 +1016,18 @@ sources = ["../a.cpp"]
 target = "unit"
 names = ["Two"]
 "#;
-        let (cfg_trav, _) = parse_project_toml(traversal, ".hookah.toml");
+
+        let (cfg_trav, warn_trav) = parse_project_toml(traversal, ".hookah.toml");
+
         assert!(cfg_trav.test.is_empty());
         assert_eq!(cfg_trav.invalid_tests.len(), 1);
         assert!(cfg_trav.invalid_tests[0].applies_to_all);
         assert!(cfg_trav.invalid_tests[0].sources.is_empty());
+        assert!(!warn_trav.is_empty());
+    }
 
+    #[test]
+    fn invalid_mixed_selector_rejects_mapping_retaining_valid_scope() {
         let partial = r#"
 [cpp]
 tests = "ctest"
@@ -1026,7 +1037,9 @@ test_sources = ["tests/good_test.cpp"]
 target = "good_unit"
 names = ["Good.Case"]
 "#;
-        let (cfg_part, _) = parse_project_toml(partial, ".hookah.toml");
+
+        let (cfg_part, warn_part) = parse_project_toml(partial, ".hookah.toml");
+
         assert!(cfg_part.test.is_empty());
         assert_eq!(cfg_part.invalid_tests.len(), 1);
         assert!(!cfg_part.invalid_tests[0].applies_to_all);
@@ -1037,6 +1050,7 @@ names = ["Good.Case"]
                 PathBuf::from("tests/good_test.cpp")
             ]
         );
+        assert!(!warn_part.is_empty());
     }
 
     #[test]
@@ -1170,12 +1184,20 @@ lint = "clang-tidy"
     }
 
     #[test]
-    fn cpp_setting_apply_records_source_only_when_section_applies_valid_field() {
+    fn cpp_setting_apply_leaves_source_unset_for_empty_section() {
         let mut setting = CppSetting::default();
         let mut warnings = Vec::new();
 
         setting.apply(CppSection::default(), "empty.toml", &mut warnings);
+
+        assert!(warnings.is_empty());
         assert_eq!(setting.source, None);
+    }
+
+    #[test]
+    fn cpp_setting_apply_records_source_when_section_applies_valid_field() {
+        let mut setting = CppSetting::default();
+        let mut warnings = Vec::new();
 
         setting.apply(
             CppSection {

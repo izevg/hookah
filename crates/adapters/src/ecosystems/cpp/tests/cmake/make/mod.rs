@@ -119,7 +119,53 @@ pub(super) fn verify_unix_makefiles_freshness(
     for input in req.matched_inputs {
         verify_make_input_freshness(&ctx, input, probe_cache, &mut outcome)?;
     }
+    verify_make_object_build_prereqs(&ctx)?;
     Ok(outcome)
+}
+
+fn verify_make_object_build_prereqs(ctx: &MakeFreshnessCtx<'_>) -> Result<(), PortError> {
+    for graph in ctx.graphs {
+        for obj in &graph.objects {
+            let obj_mtime = fs::metadata(&obj.path)
+                .and_then(|meta| meta.modified())
+                .map_err(|_| {
+                    PortError::new(format!(
+                        "built object {} for ctest {:?} is missing after build; cannot prove freshness",
+                        obj.path.display(),
+                        ctx.name
+                    ))
+                })?;
+            check_object_build_prereqs(&obj.path, obj_mtime, &obj.build_prereqs, ctx.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_object_build_prereqs(
+    obj_path: &Path,
+    obj_mtime: SystemTime,
+    build_prereqs: &[PathBuf],
+    name: &str,
+) -> Result<(), PortError> {
+    for prereq in build_prereqs {
+        let prereq_mtime = fs::metadata(prereq)
+            .and_then(|meta| meta.modified())
+            .map_err(|err| {
+                PortError::new(format!(
+                    "cannot read timestamp of build prerequisite {} for object {} (ctest {name:?}): {err}",
+                    prereq.display(),
+                    obj_path.display()
+                ))
+            })?;
+        if prereq_mtime > obj_mtime {
+            return Err(PortError::new(format!(
+                "built object {} for ctest {name:?} predates build prerequisite {}; rebuild did not refresh the object",
+                obj_path.display(),
+                prereq.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Traces downstream data-flow `link_deps` consumers of `ambiguous_objects` across ALL selected

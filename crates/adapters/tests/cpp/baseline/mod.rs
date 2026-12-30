@@ -1,5 +1,7 @@
 //! C++ baseline coverage, deduplication, and 32/33-TU boundary tests.
 
+pub(crate) mod tidy_leak;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;

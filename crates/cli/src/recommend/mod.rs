@@ -119,8 +119,47 @@ fn select_stacks(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    struct FakeLocator {
+        manifests: Vec<hookah_domain::project::Manifest>,
+        nested: Vec<PathBuf>,
+    }
+
+    impl ProjectLocator for FakeLocator {
+        fn manifests_above(
+            &self,
+            _: &Path,
+        ) -> Result<Vec<hookah_domain::project::Manifest>, hookah_application::PortError> {
+            Ok(self.manifests.clone())
+        }
+
+        fn nested_roots(
+            &self,
+            _: &Path,
+            _: usize,
+        ) -> Result<Vec<PathBuf>, hookah_application::PortError> {
+            Ok(self.nested.clone())
+        }
+    }
+
+    #[test]
+    fn discover_projects_deduplicates_repeated_roots_and_keeps_distinct_ones() {
+        let locator = FakeLocator {
+            manifests: vec![
+                hookah_domain::project::Manifest::from_path(Path::new("/r/package.json")).unwrap(),
+                hookah_domain::project::Manifest::from_path(Path::new("/r/sub/pyproject.toml"))
+                    .unwrap(),
+            ],
+            nested: vec![PathBuf::from("/r"), PathBuf::from("/r/sub")],
+        };
+        let found = discover_projects(&locator, Path::new("/r"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].root, PathBuf::from("/r"));
+        assert_eq!(found[1].root, PathBuf::from("/r/sub"));
+    }
 
     #[test]
     fn explicit_ecosystem_overrides_detection() {
@@ -142,5 +181,37 @@ mod tests {
         let scoped = select_stacks(None, false, &detected);
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].id, StackId::Node);
+    }
+
+    #[test]
+    fn resolve_root_and_detect_stacks_cover_single_and_workspace_layouts() {
+        let base =
+            std::env::temp_dir().join(format!("hookah-recommend-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("child")).unwrap();
+        std::fs::write(base.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(
+            base.join("child/pyproject.toml"),
+            "[project]\nname = \"c\"\n",
+        )
+        .unwrap();
+
+        let abs = resolve_root(Some(&base));
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with(base.file_name().unwrap()));
+
+        // Parent empty workspace container is skipped while nested child is detected.
+        let detected = detect_stacks(&abs);
+        assert!(detected.contains_key(&StackId::Python));
+        assert!(!detected.contains_key(&StackId::Node));
+
+        // Standalone single project without nested children is detected directly.
+        let solo = base.join("solo");
+        std::fs::create_dir_all(&solo).unwrap();
+        std::fs::write(solo.join("package.json"), r#"{"name":"solo"}"#).unwrap();
+        let solo_detected = detect_stacks(&solo);
+        assert!(solo_detected.contains_key(&StackId::Node));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

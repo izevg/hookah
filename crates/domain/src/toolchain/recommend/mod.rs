@@ -206,4 +206,16 @@ mod tests {
         assert_eq!(StackId::from_name("cpp"), Some(StackId::Cpp));
         assert_eq!(StackId::from_name("unknown"), None);
     }
+
+    #[test]
+    fn stack_id_display_names_labels_and_lookup_match() {
+        assert_eq!(StackId::Node.name(), "node");
+        assert_eq!(StackId::Node.label(), "TypeScript / JavaScript");
+        assert_eq!(StackId::Node.to_string(), "node");
+        assert_eq!(StackId::Python.name(), "python");
+        assert_eq!(StackId::Python.label(), "Python");
+        assert_eq!(StackId::Python.to_string(), "python");
+        assert_eq!(recommendation_for(StackId::Python).id, StackId::Python);
+        assert_eq!(recommendation_for(StackId::Cpp).id, StackId::Cpp);
+    }
 }

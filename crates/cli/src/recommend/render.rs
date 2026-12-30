@@ -127,10 +127,17 @@ mod tests {
 
         let rendered = text(&[stack], &detected);
         assert!(rendered.contains(DISCLAIMER));
-        assert!(rendered.contains("Unref"));
+        assert!(rendered.contains("Unref (alt: Vulture)"));
+        assert!(!rendered.contains("(alt: none)"));
         assert!(rendered.contains("[configured]"));
         assert!(rendered.contains("[missing: req]"));
+        assert!(rendered.contains("[optional]"));
         assert!(!rendered.contains('\u{2014}'), "no em dashes");
+
+        let generic = text(&[stack], &BTreeMap::new());
+        assert!(generic.contains("[required]"));
+        assert!(generic.contains("[optional]"));
+        assert!(!generic.contains("[missing: req]"));
     }
 
     #[test]

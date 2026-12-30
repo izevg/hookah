@@ -545,6 +545,7 @@ fn recommend_cli_prints_json_and_rejects_unknown_ecosystem() {
     assert_eq!(out.status.code(), Some(0));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["detected_ecosystems"], serde_json::json!([]));
     assert!(
         doc["disclaimer"]
             .as_str()
@@ -562,6 +563,30 @@ fn recommend_cli_prints_json_and_rejects_unknown_ecosystem() {
     let bad = run(&["recommend", "--ecosystem", "cobol"], "");
     assert_eq!(bad.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown ecosystem"));
+
+    // Auto-detection on a directory with a package.json scopes output to node, while --all shows all 6.
+    let dir = std::env::temp_dir().join(format!("hookah-recommend-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    let dir_str = dir.to_string_lossy().into_owned();
+
+    let scoped = run(&["recommend", "--root", &dir_str, "--json"], "");
+    assert_eq!(scoped.status.code(), Some(0));
+    let scoped_doc: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
+    assert_eq!(
+        scoped_doc["detected_ecosystems"],
+        serde_json::json!(["node"])
+    );
+    assert_eq!(scoped_doc["stacks"].as_array().unwrap().len(), 1);
+
+    let all = run(&["recommend", "--root", &dir_str, "--all", "--json"], "");
+    assert_eq!(all.status.code(), Some(0));
+    let all_doc: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(all_doc["detected_ecosystems"], serde_json::json!([]));
+    assert_eq!(all_doc["stacks"].as_array().unwrap().len(), 6);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

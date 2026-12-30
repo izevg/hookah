@@ -33,19 +33,19 @@ function HotspotsTable({ report }: { report: SlopEvidence }) {
       <Table label="Hotspot files" maxHeight="md"
         columns={[
           { key: 'file', label: 'File' },
-          { key: 'excess', label: 'Excess', width: 'xs', align: 'end' },
-          { key: 'dup', label: 'Dup', width: 'xs', align: 'end', hideBelow: 'sm' },
-          { key: 'maxCc', label: 'CC', width: 'xs', align: 'end', hideBelow: 'sm' },
-          { key: 'findings', label: 'Issues', width: 'xs', align: 'end' }
+          { key: 'findings', label: 'Issues', width: 'xs', align: 'end' },
+          { key: 'maxCc', label: 'Max branches', width: 'sm', align: 'end' },
+          { key: 'dup', label: 'Repeated', width: 'xs', align: 'end', hideBelow: 'sm' },
+          { key: 'excess', label: 'Excess', width: 'xs', align: 'end', hideBelow: 'sm' }
         ]}
         rows={hotspots.map((file) => ({
           key: file.path,
           cells: {
             file: compactPath(file.path),
-            excess: file.structuralExcess,
-            dup: file.duplicatedLines,
+            findings: file.findings,
             maxCc: measured(file.maxCc),
-            findings: file.findings
+            dup: file.duplicatedLines,
+            excess: file.structuralExcess
           }
         }))}
       />

@@ -167,7 +167,7 @@
   .dimension .section-head { align-items: start; gap: 5px; flex-wrap: wrap; }
   .dimensions { grid-template-columns: minmax(0, 1fr); }
   .dimension { gap: 8px; }
-  .family-rate { color: var(--text); text-align: right; margin-inline-start: auto; font-size: .85rem; }
+  .family-rate { color: var(--tone, var(--text)); text-align: right; margin-inline-start: auto; font-size: .85rem; }
   .meter, .clone-mix {
     display: flex; height: 6px; border-radius: 3px; overflow: hidden; background: var(--line);
   }

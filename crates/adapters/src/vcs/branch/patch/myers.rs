@@ -216,4 +216,13 @@ mod tests {
             "Recreated source diff exceeds in-memory edit budget"
         );
     }
+
+    #[test]
+    fn myers_trace_handles_identical_and_prefix_only_inputs() {
+        assert_eq!(myers_trace(&["a"], &["a"]), Some((0, vec![1])));
+        let (d_ins, _) = myers_trace(&["a"], &["a", "b"]).unwrap();
+        assert_eq!(d_ins, 1);
+        let (d_del, _) = myers_trace(&["a", "b"], &["a"]).unwrap();
+        assert_eq!(d_del, 1);
+    }
 }

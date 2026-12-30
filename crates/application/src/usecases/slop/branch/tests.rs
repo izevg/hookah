@@ -133,3 +133,110 @@ fn a_snapshot_error_stops_comparison_before_analyzing() {
     assert!(matches!(result, Err(error) if error.message() == "No merge base"));
     assert!(analyzer.slop_configs_used.borrow().is_empty());
 }
+
+#[test]
+fn off_mode_promotes_to_warn_preserves_native_evidence_and_records_non_utf8_issues() {
+    use hookah_domain::slop::{CloneBucketEvidence, NativeEvidence, SlopMode};
+
+    let mut snapshot = fixture();
+    snapshot
+        .after
+        .insert(PathBuf::from("src/a.rs"), Ok("fn a() {}\n".into()));
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'b', b'a', b'd', 0xff]));
+        snapshot
+            .after
+            .insert(non_utf8, Err(PortError::new("File path is not UTF-8")));
+    }
+
+    let mut native = NativeEvidence::default();
+    native.buckets.push(CloneBucketEvidence {
+        is_test: false,
+        language: "rust",
+        status: "complete",
+        clone_search_truncated: false,
+        truncation_reason: None,
+        peers: vec![PathBuf::from("src/a.rs")],
+        unavailable_peers: Vec::new(),
+        eligible_tokens: 10,
+        eligible_lines: 1,
+        exact_tokens: 0,
+        exact_lines: 0,
+        parameterized_tokens: 0,
+        parameterized_lines: 0,
+        union_tokens: 0,
+        union_lines: 0,
+    });
+
+    let mut analyzer = World::new("Cargo.toml", Vec::new());
+    analyzer.slop_config.mode = SlopMode::Off;
+    let after_report = ProjectSlop {
+        files: vec![FileSlop {
+            path: PathBuf::from("src/a.rs"),
+            state: AnalysisState::Complete,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    analyzer.snapshot_responses = vec![
+        analysis(snapshot.before.clone(), &[]),
+        (snapshot.after.clone(), Ok((after_report.clone(), native))),
+    ];
+    let source = BranchFixture {
+        snapshot: Ok(snapshot.clone()),
+        calls: Default::default(),
+    };
+
+    let audit = AuditBranch::new(&source, &analyzer)
+        .run(Path::new("/tree"), "stack", true)
+        .unwrap();
+
+    assert_eq!(
+        analyzer
+            .slop_configs_used
+            .borrow()
+            .iter()
+            .map(|c| c.mode)
+            .collect::<Vec<_>>(),
+        vec![SlopMode::Warn, SlopMode::Warn]
+    );
+    assert_eq!(audit.after.evidence.buckets.len(), 1);
+    #[cfg(unix)]
+    {
+        assert!(audit.after.evidence.partial());
+        assert!(
+            audit
+                .after
+                .evidence
+                .reasons()
+                .iter()
+                .any(|r| r.contains("File path is not UTF-8"))
+        );
+    }
+
+    // Block mode is not downgraded to Warn.
+    let mut block_analyzer = World::new("Cargo.toml", Vec::new());
+    block_analyzer.slop_config.mode = SlopMode::Block;
+    block_analyzer.snapshot_responses = vec![
+        analysis(snapshot.before.clone(), &[]),
+        (
+            snapshot.after.clone(),
+            Ok((after_report, Default::default())),
+        ),
+    ];
+    AuditBranch::new(&source, &block_analyzer)
+        .run(Path::new("/tree"), "stack", false)
+        .unwrap();
+    assert_eq!(
+        block_analyzer
+            .slop_configs_used
+            .borrow()
+            .iter()
+            .map(|c| c.mode)
+            .collect::<Vec<_>>(),
+        vec![SlopMode::Block, SlopMode::Block]
+    );
+}

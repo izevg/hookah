@@ -800,4 +800,52 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn snapshot_language_and_analyze_snapshot_filter_walkable_and_ui_rules() {
+        assert_eq!(
+            snapshot_language(Path::new("src/lib.rs")),
+            Some(Language::Rust)
+        );
+        assert_eq!(snapshot_language(Path::new("node_modules/a.ts")), None);
+        assert_eq!(snapshot_language(Path::new(".git/a.rs")), None);
+
+        let snapshot = std::collections::BTreeMap::from([
+            (
+                PathBuf::from("src/lib.rs"),
+                Ok("pub fn ok(x: i32) -> i32 { x + 1 }\n".to_owned()),
+            ),
+            (
+                PathBuf::from("web/index.html"),
+                Ok("<img src=\"a.png\">\n".to_owned()),
+            ),
+            (
+                PathBuf::from("node_modules/skip.ts"),
+                Ok("export const x = 1;\n".to_owned()),
+            ),
+        ]);
+
+        let mut no_ui = SlopConfig::default();
+        no_ui.rules.ui_a11y = false;
+        let (report_no_ui, _) = analyze_snapshot(&snapshot, &no_ui);
+        let paths_no_ui: Vec<_> = report_no_ui
+            .files
+            .iter()
+            .map(|f| f.path.as_path())
+            .collect();
+        assert_eq!(paths_no_ui, vec![Path::new("src/lib.rs")]);
+
+        let mut with_ui = SlopConfig::default();
+        with_ui.rules.ui_a11y = true;
+        let (report_with_ui, _) = analyze_snapshot(&snapshot, &with_ui);
+        let paths_with_ui: Vec<_> = report_with_ui
+            .files
+            .iter()
+            .map(|f| f.path.as_path())
+            .collect();
+        assert_eq!(
+            paths_with_ui,
+            vec![Path::new("src/lib.rs"), Path::new("web/index.html")]
+        );
+    }
 }

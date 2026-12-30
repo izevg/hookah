@@ -233,4 +233,49 @@ mod tests {
             "Working tree entry is not a regular file inside the worktree"
         );
     }
+
+    #[test]
+    fn blob_submodule_read_entry_path_and_size_bounds_are_enforced() {
+        assert!(
+            Blob {
+                mode: "160000".into(),
+                oid: "0".into(),
+            }
+            .is_submodule()
+        );
+        assert!(
+            !Blob {
+                mode: "100644".into(),
+                oid: "0".into(),
+            }
+            .is_submodule()
+        );
+
+        let (entry, rest) = read_entry("abc", b"abc blob 5\nhello\ntail").unwrap();
+        assert_eq!(entry.unwrap(), "hello");
+        assert_eq!(rest, b"tail");
+
+        assert!(check_path(Path::new("src/a.rs")).is_ok());
+        assert!(check_path(Path::new("")).is_err());
+        assert!(check_path(Path::new("../a.rs")).is_err());
+
+        assert_eq!(MAX_SOURCE_BYTES, 1_048_576);
+        assert!(check_size(MAX_SOURCE_BYTES).is_ok());
+        assert!(check_size(MAX_SOURCE_BYTES + 1).is_err());
+
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let root = dir.path("sizes");
+        std::fs::create_dir(&root).unwrap();
+        let exact = vec![b'x'; MAX_SOURCE_BYTES as usize];
+        std::fs::write(root.join("exact.rs"), &exact).unwrap();
+        let over = vec![b'x'; MAX_SOURCE_BYTES as usize + 1];
+        std::fs::write(root.join("over.rs"), &over).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+
+        assert_eq!(
+            working_source(&root, Path::new("exact.rs")).unwrap().len(),
+            MAX_SOURCE_BYTES as usize
+        );
+        assert!(working_source(&root, Path::new("over.rs")).is_err());
+    }
 }

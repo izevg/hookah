@@ -10,6 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use hookah_adapters::update::SystemClock;
 use hookah_adapters::update::github::GithubReleases;
@@ -23,13 +24,19 @@ use server::{Route, Server};
 const TARGET: Target = Target::LinuxX64;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+// Serialize sandboxes within this test binary: concurrent tests that fork child processes
+// (`Command::new`) can briefly inherit another test's open `flock` descriptor across fork/exec,
+// causing back-to-back `try_lock` calls in the same process to observe transient `WouldBlock`.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Sandbox {
     root: PathBuf,
+    _guard: MutexGuard<'static, ()>,
 }
 
 impl Sandbox {
     fn new() -> Self {
+        let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "hookah-upd-it-{}-{}",
             std::process::id(),
@@ -38,7 +45,10 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin")).unwrap();
         fs::create_dir_all(root.join("state")).unwrap();
-        let sandbox = Self { root };
+        let sandbox = Self {
+            root,
+            _guard: guard,
+        };
         fs::write(sandbox.exe(), script("1.0.0")).unwrap();
         fs::set_permissions(sandbox.exe(), fs::Permissions::from_mode(0o700)).unwrap();
         sandbox

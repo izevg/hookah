@@ -1,0 +1,9 @@
+[cpp]
+build_dir = "build"
+tests = "ctest"
+
+[[cpp.test]]
+sources = ["src/math.cpp", "include/math.hpp"]
+test_sources = ["tests/math_test.cpp"]
+target = "math_test"
+names = ["Math.Add"]

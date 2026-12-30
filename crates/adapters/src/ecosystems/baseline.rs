@@ -17,25 +17,39 @@
 //!   project when invoked without file targets; import-linter reads its contracts from the config
 //!   file. All three get no targets.
 
+//! - C/C++: single-file TU tools (`clang-tidy`, `clang`) must never receive `.`; returns up to
+//!   32 project-owned TUs from a validated `compile_commands.json`, or empty when none/over limit.
+
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::Tool;
+
+use crate::config::env::Host;
 
 use super::node::detect::DEPCRUISE;
 use super::python::detect::{IMPORT_LINTER, MYPY, TY};
 
 /// The targets that make `tool` cover all of `project`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn targets(project: &Project, tool: &Tool) -> Vec<String> {
+    targets_with_host(project, tool, &Host::from_process())
+}
+
+/// The targets that make `tool` cover all of `project`, resolving layered config via `host`.
+pub fn targets_with_host(project: &Project, tool: &Tool, host: &Host) -> Vec<String> {
     let whole = vec![".".to_string()];
     match project.ecosystem {
-        Ecosystem::Python if tool.name == MYPY || tool.name == TY || tool.name == IMPORT_LINTER => {
-            vec![]
-        }
+        Ecosystem::Python if is_python_whole_project_tool(&tool.name) => vec![],
         Ecosystem::Node if tool.name == DEPCRUISE && project.root.join("src").is_dir() => {
             vec!["src".to_string()]
         }
+        Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets_with_host(project, tool, host),
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
         Ecosystem::Java | Ecosystem::Rust | Ecosystem::Node | Ecosystem::Python => whole,
     }
+}
+
+fn is_python_whole_project_tool(name: &str) -> bool {
+    name == MYPY || name == TY || name == IMPORT_LINTER
 }
 
 #[cfg(test)]
@@ -101,5 +115,63 @@ mod tests {
         let p = project(&dir, Ecosystem::Python);
         assert_eq!(targets(&p, &depcruise), ["."]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpp_tools_never_receive_project_root_dot_as_baseline_target() {
+        let p = project("/r".as_ref(), Ecosystem::Cpp);
+
+        let tidy_targets = targets(&p, &tool("clang-tidy", CheckKind::Lint));
+        let clang_targets = targets(&p, &tool("clang", CheckKind::Typecheck));
+
+        assert!(tidy_targets.is_empty());
+        assert!(clang_targets.is_empty());
+    }
+
+    #[test]
+    fn cpp_baseline_returns_bounded_project_tus_and_skips_when_over_limit() {
+        let dir = std::env::temp_dir().join(format!("hookah-bt-cpp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("build")).unwrap();
+        let root = dunce::canonicalize(&dir).unwrap();
+        let build = root.join("build");
+        let small = serde_json::json!([
+            {
+                "directory": build.to_string_lossy(),
+                "file": root.join("src/b.cpp").to_string_lossy(),
+                "arguments": ["clang++", "src/b.cpp"]
+            },
+            {
+                "directory": build.to_string_lossy(),
+                "file": root.join("src/a.cpp").to_string_lossy(),
+                "arguments": ["clang++", "src/a.cpp"]
+            }
+        ]);
+        fs::write(build.join("compile_commands.json"), small.to_string()).unwrap();
+        let p = project(&root, Ecosystem::Cpp);
+
+        let tidy_small = targets(&p, &tool("clang-tidy", CheckKind::Lint));
+        let fmt_small = targets(&p, &tool("clang-format", CheckKind::Format));
+
+        let large: Vec<_> = (0..33)
+            .map(|i| {
+                serde_json::json!({
+                    "directory": build.to_string_lossy(),
+                    "file": root.join(format!("src/f{i}.cpp")).to_string_lossy(),
+                    "arguments": ["clang++", format!("src/f{i}.cpp")]
+                })
+            })
+            .collect();
+        fs::write(
+            build.join("compile_commands.json"),
+            serde_json::Value::Array(large).to_string(),
+        )
+        .unwrap();
+        let tidy_large = targets(&p, &tool("clang-tidy", CheckKind::Lint));
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(tidy_small, vec!["src/a.cpp", "src/b.cpp"]);
+        assert!(fmt_small.is_empty());
+        assert!(tidy_large.is_empty());
     }
 }

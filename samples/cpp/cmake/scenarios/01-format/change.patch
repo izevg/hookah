@@ -1,0 +1,11 @@
+diff --git a/src/math.cpp b/src/math.cpp
+--- a/src/math.cpp
++++ b/src/math.cpp
+@@ -2,6 +2,6 @@
+ 
+ namespace sample {
+ 
+-int add(int a, int b) { return a + b; }
++int   add(int a,int b){return   a+b;}
+ 
+ } // namespace sample

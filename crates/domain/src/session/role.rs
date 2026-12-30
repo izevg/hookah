@@ -42,12 +42,22 @@ pub fn is_test_path(rel: &Path, ecosystem: Ecosystem) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     match ecosystem {
+        Ecosystem::Cpp => is_cpp_test(dirs, name, stem),
         Ecosystem::Node => is_node_test(dirs, name),
         Ecosystem::Python => is_python_test(dirs, name, stem),
         Ecosystem::Php => is_php_test(dirs, name),
         Ecosystem::Java => is_java_test(dirs, stem),
         Ecosystem::Rust => is_rust_test(rel, stem),
     }
+}
+
+fn is_cpp_test(dirs: &Path, name: &str, stem: &str) -> bool {
+    has_dir(dirs, &["test"])
+        || name.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with("Test")
+        || stem.ends_with("Tests")
 }
 
 fn is_node_test(dirs: &Path, name: &str) -> bool {

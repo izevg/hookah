@@ -7,7 +7,7 @@
 //!
 //! `Test` and `Mutation` findings are never compared: their scope is already narrow.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Finding;
 use super::fingerprint::Fingerprint;
@@ -19,6 +19,7 @@ use crate::toolchain::CheckKind;
 pub struct Baseline {
     counts: BTreeMap<Fingerprint, u32>,
     slop: Option<Box<SlopSnapshot>>,
+    uncovered_kinds: BTreeSet<CheckKind>,
 }
 
 impl Baseline {
@@ -41,7 +42,11 @@ impl Baseline {
         for finding in findings.into_iter().filter(|f| Self::covers(f.kind)) {
             *counts.entry(Fingerprint::of(finding)).or_insert(0) += 1;
         }
-        Self { counts, slop: None }
+        Self {
+            counts,
+            slop: None,
+            uncovered_kinds: BTreeSet::new(),
+        }
     }
 
     /// Rebuilds a baseline from stored `(fingerprint, count)` pairs; zero counts are dropped.
@@ -53,7 +58,25 @@ impl Baseline {
         Self {
             counts: map,
             slop: None,
+            uncovered_kinds: BTreeSet::new(),
         }
+    }
+
+    /// Marks check kinds whose baseline coverage was omitted or incomplete, so callers fall back
+    /// to changed-lines filtering for those kinds instead of treating empty counts as clean.
+    pub fn with_uncovered_kinds(mut self, kinds: impl IntoIterator<Item = CheckKind>) -> Self {
+        self.uncovered_kinds.extend(kinds);
+        self
+    }
+
+    /// Whether this baseline completely covered `kind`.
+    pub fn covers_kind(&self, kind: CheckKind) -> bool {
+        Self::covers(kind) && !self.uncovered_kinds.contains(&kind)
+    }
+
+    /// Check kinds whose baseline coverage was omitted or incomplete.
+    pub fn uncovered_kinds(&self) -> impl Iterator<Item = CheckKind> + '_ {
+        self.uncovered_kinds.iter().copied()
     }
 
     /// Attaches the numeric sloppiness measurements taken before the change.

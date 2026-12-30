@@ -66,6 +66,7 @@ impl StackId {
             Ecosystem::Rust => Self::Rust,
             Ecosystem::Java => Self::Java,
             Ecosystem::Php => Self::Php,
+            Ecosystem::Cpp => Self::Cpp,
         }
     }
 }

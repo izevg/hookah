@@ -35,7 +35,9 @@ pub(super) enum Record {
         owner: Option<RecordOwner>,
         counts: BTreeMap<String, u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        slop: Option<StoredSlopSnapshot>,
+        slop: Option<Box<StoredSlopSnapshot>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uncovered_kinds: Vec<String>,
     },
 }
 

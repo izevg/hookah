@@ -18,7 +18,7 @@
 //! lacks become non-blocking `MissingTool` notices. Finding paths are rendered relative to the
 //! request's display root, so projects in a monorepo stay distinguishable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Severity;
@@ -26,7 +26,7 @@ use hookah_domain::light::{Budgets, CheckPolicy};
 use hookah_domain::path::display_path;
 use hookah_domain::project::{Project, locate_project};
 use hookah_domain::session::{ChangeSet, Phase, ProjectChanges, TestRun};
-use hookah_domain::slop::SlopMode;
+use hookah_domain::slop::{SlopMode, SlopSummary};
 use hookah_domain::toolchain::{CheckKind, Toolchain};
 use hookah_domain::verdict::{Notice, Verdict};
 
@@ -34,6 +34,7 @@ use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
 use super::stop::policy::{evaluate_manifestless, is_supported_source, merge_policy};
+use super::stop::preparation::run_prepared_test_tool;
 use super::stop::slop::{StopSlopInput, run_slop};
 use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
@@ -150,6 +151,7 @@ impl<'a> CheckSession<'a> {
         request: &StopRequest,
         policy_for: &dyn Fn(&Path) -> CheckPolicy,
     ) -> CheckRun {
+        self.ports.detector.begin_request();
         let root_policy = policy_for(&request.root);
         let found = match self.collect_changed_files(&request.root) {
             Ok(found) => found,
@@ -173,11 +175,18 @@ impl<'a> CheckSession<'a> {
             } else {
                 CheckPolicy::assist()
             };
-        for group in groups {
-            let project_policy = policy_for(&group.project.root);
-            let log = self.run_project(group, request, &project_policy);
+        let mut by_root: BTreeMap<&Path, Vec<&ProjectChanges>> = BTreeMap::new();
+        for group in &groups {
+            by_root
+                .entry(group.project.root.as_path())
+                .or_default()
+                .push(*group);
+        }
+        for (root, root_groups) in by_root {
+            let project_policy = policy_for(root);
+            let root_log = self.run_root_groups(root, &root_groups, request, &project_policy);
             merge_policy(&mut combined_policy, project_policy);
-            total.absorb(log);
+            total.absorb(root_log);
         }
         let manifestless_failed = !manifestless.log.findings.is_empty();
         merge_policy(&mut combined_policy, manifestless.policy);
@@ -245,17 +254,44 @@ impl<'a> CheckSession<'a> {
         (set, scope)
     }
 
+    fn run_root_groups(
+        &self,
+        root: &Path,
+        root_groups: &[&ProjectChanges],
+        request: &StopRequest,
+        policy: &CheckPolicy,
+    ) -> RunLog {
+        let root_display = display_path(root, &request.display_root);
+        let mut root_log = RunLog::for_project(root_display);
+        let mut root_slop = None;
+        for group in root_groups {
+            let (log, slop) = self.run_project(group, request, policy);
+            root_log.absorb_sibling_root(log);
+            root_slop = root_slop.or(slop);
+        }
+        root_log.apply_policy(policy, Phase::Stop);
+        let root_outcome = root_log.clone().finish(self.report_limit);
+        record(
+            &self.ports,
+            root,
+            Phase::Stop,
+            &root_outcome.verdict,
+            root_slop,
+        );
+        root_log
+    }
+
     fn run_project(
         &self,
         group: &ProjectChanges,
         request: &StopRequest,
         policy: &CheckPolicy,
-    ) -> RunLog {
+    ) -> (RunLog, Option<SlopSummary>) {
         let project = &group.project;
         let project_display = display_path(&project.root, &request.display_root);
         let mut log = RunLog::for_project(project_display);
-        let Some(toolchain) = self.detect_project_toolchain(project, policy, &mut log) else {
-            return log;
+        let Some(toolchain) = self.detect_project_toolchain(project, &mut log) else {
+            return (log, None);
         };
         let prep = prepare_project(
             &self.ports,
@@ -276,7 +312,7 @@ impl<'a> CheckSession<'a> {
         let (slop_config, warnings) = self.ports.slop.config_with_warnings(project);
         log.notices
             .extend(warnings.into_iter().map(Notice::Degraded));
-        log.report_missing(&toolchain, |k| match k {
+        log.report_missing_in_phase(&toolchain, Phase::Stop, |k| match k {
             CheckKind::Format => false,
             CheckKind::Test => !test_targets.is_empty(),
             CheckKind::Mutation => mutants.applies,
@@ -305,24 +341,10 @@ impl<'a> CheckSession<'a> {
             report_limit: self.report_limit,
         };
         let slop = run_slop(&slop_input, &mut log);
-        log.apply_policy(policy, Phase::Stop);
-        let project_outcome = log.clone().finish(self.report_limit);
-        record(
-            &self.ports,
-            &project.root,
-            Phase::Stop,
-            &project_outcome.verdict,
-            slop,
-        );
-        log
+        (log, slop)
     }
 
-    fn detect_project_toolchain(
-        &self,
-        project: &Project,
-        policy: &CheckPolicy,
-        log: &mut RunLog,
-    ) -> Option<Toolchain> {
+    fn detect_project_toolchain(&self, project: &Project, log: &mut RunLog) -> Option<Toolchain> {
         let toolchain = match self.ports.detector.detect(project) {
             Ok(t) => t,
             Err(e) => {
@@ -332,7 +354,6 @@ impl<'a> CheckSession<'a> {
                     Vec::new(),
                     format!("detecting toolchain: {e}"),
                 );
-                log.apply_policy(policy, Phase::Stop);
                 return None;
             }
         };
@@ -399,13 +420,17 @@ impl<'a> CheckSession<'a> {
         let (found_before, failed_before) = (log.findings.len(), log.failure_count());
         let mut ran = false;
         for tool in toolchain.of_kind(kind) {
-            ran = true;
-            log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+            if kind == CheckKind::Test {
+                ran |= run_prepared_test_tool(&self.ports, project, tool, targets, log);
+            } else {
+                log.run_tool(&self.ports, project, Phase::Stop, tool, targets);
+            }
         }
+        let degraded = log.failure_count() > failed_before;
         let errors = log.findings[found_before..]
             .iter()
             .any(|f| f.kind == CheckKind::Test && f.severity == Severity::Error);
-        TestRun::observe(ran, errors, log.failure_count() > failed_before)
+        TestRun::observe(ran || degraded, errors, degraded)
     }
 
     /// Records a clean stop pass for the root project when nothing changed, and clears stale
@@ -2370,5 +2395,48 @@ mod tests {
         assert_eq!(detailed.checks[0].tool, "hookah-slop");
         assert_eq!(detailed.checks[0].status, CheckStatus::Fail);
         assert_eq!(detailed.checks[0].findings_count, 1);
+    }
+
+    #[test]
+    fn strict_stop_preserves_always_in_phase_invalid_test_config_note_when_selection_is_empty() {
+        use hookah_domain::toolchain::{MissingTool, ToolNote, Toolchain};
+
+        let mut invalid = world();
+        invalid.files = vec!["/r/src/a.rs".into()];
+        invalid.selection = TestSelection::None;
+        invalid.toolchain = Toolchain::new(vec![]).with_notes(vec![
+            ToolNote::skipped_tool(
+                CheckKind::Test,
+                "ctest",
+                "ctest skipped: no valid [[cpp.test]] mappings remain after validation",
+            )
+            .always_in_phase(),
+        ]);
+
+        let strict_default = CheckSession::new(invalid.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+        assert!(matches!(strict_default.outcome.verdict, Verdict::Fail(_)));
+        assert!(strict_default.checks.iter().any(|c| {
+            c.kind == CheckKind::Test
+                && c.tool == "ctest"
+                && c.status == CheckStatus::Skipped
+                && c.reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("no valid [[cpp.test]] mappings"))
+        }));
+
+        // Unrelated edit on a valid project with a missing test tool stays silent when no tests are selected.
+        let mut unrelated = world();
+        unrelated.files = vec!["/r/src/a.rs".into()];
+        unrelated.selection = TestSelection::None;
+        unrelated.toolchain = Toolchain::new(vec![]).with_missing(vec![MissingTool::new(
+            "ctest",
+            CheckKind::Test,
+            "install ctest",
+        )]);
+        let clean = CheckSession::new(unrelated.ports(), 20)
+            .run_detailed(&StopRequest::new("/r"), &CheckPolicy::strict());
+        assert_eq!(clean.outcome.verdict, Verdict::Pass);
+        assert!(clean.checks.is_empty());
     }
 }

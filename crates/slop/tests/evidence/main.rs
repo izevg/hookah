@@ -9,6 +9,7 @@ use hookah_domain::session::FileRole::{Source, Test};
 use hookah_domain::slop::{AnalysisState, SlopConfig, SlopThresholds};
 use hookah_slop::evidence::{CloneBucketStatus, CloneTruncation, Language};
 
+mod cpp;
 mod placeholders;
 mod review;
 mod suppressions;
@@ -324,4 +325,159 @@ fn php_compound_include_and_require_once_keywords_stay_fixed_in_clone_detection(
     );
     assert!(matching_report.production_duplicated_lines > 0);
     assert_eq!(matching_ev.clone_buckets[0].pairs.len(), 1);
+}
+
+#[test]
+fn cpp_evidence_vector_v2_covers_structure_and_parameterized_clones() {
+    use hookah_slop::evidence::{DecisionKind, MatchClass};
+
+    let config = SlopConfig {
+        thresholds: SlopThresholds {
+            min_clone_tokens: 14,
+            min_clone_lines: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let a = concat!(
+        "#define SKIP_ME(x) if (x) { return 1; }\n",
+        "class Box {\n",
+        "    int value;\n",
+        "    int extra;\n",
+        "public:\n",
+        "    Box(int v) : value(v), extra{0} {}\n",
+        "    Box(const Box&) = default;\n",
+        "    [[deprecated(\"old\")]] int get(void) const noexcept(true) {\n",
+        "        return value;\n",
+        "    }\n",
+        "};\n",
+        "EXPORT_API(core) auto score(int a, int b) -> int {\n",
+        "    if constexpr (sizeof(int) >= 4) {\n",
+        "        if (a > 0 && b > 0) {\n",
+        "            return a * 2 + b * 3 + 7;\n",
+        "        }\n",
+        "    }\n",
+        "    return a - b;\n",
+        "}\n",
+    );
+    let b = concat!(
+        "auto other_score(int x, int y) -> int {\n",
+        "    if constexpr (sizeof(int) >= 4) {\n",
+        "        if (x > 0 && y > 0) {\n",
+        "            return x * 2 + y * 3 + 7;\n",
+        "        }\n",
+        "    }\n",
+        "    return x - y;\n",
+        "}\n",
+    );
+    let files = [
+        input("src/a.cpp", Language::Cpp, a),
+        input("src/b.cpp", Language::Cpp, b),
+    ];
+
+    let (project, evidence) = analyze_sources(&files, &config).unwrap();
+
+    assert!(
+        project
+            .files
+            .iter()
+            .all(|f| f.state == AnalysisState::Complete)
+    );
+    assert_eq!(evidence.clone_buckets.len(), 1);
+    let bucket = &evidence.clone_buckets[0];
+    assert_eq!(bucket.language, Language::Cpp);
+    assert_eq!(bucket.status, CloneBucketStatus::Complete);
+    assert!(!bucket.pairs.is_empty());
+    assert!(
+        bucket
+            .pairs
+            .iter()
+            .any(|pair| pair.class == MatchClass::Parameterized)
+    );
+    let cov = bucket.coverage.as_ref().unwrap()[0].as_ref().unwrap();
+    assert!(cov.parameterized.tokens > 0);
+    assert!(cov.union.code_lines > 0);
+
+    let a_file = project
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/a.cpp"))
+        .unwrap();
+    let names: Vec<_> = a_file.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Box", "get", "score"]);
+    assert_eq!(a_file.functions[0].param_count, 1);
+    assert_eq!(a_file.functions[1].param_count, 0);
+    assert_eq!(a_file.functions[2].param_count, 2);
+    assert_eq!(a_file.functions[2].cc, 4);
+    assert_eq!(a_file.functions[2].max_nesting, 2);
+
+    let score_profile = &evidence.files[Path::new("src/a.cpp")].decisions[2];
+    assert!(score_profile.complete);
+    assert_eq!(
+        score_profile.histogram.get(&(0, DecisionKind::Conditional)),
+        Some(&1)
+    );
+    assert_eq!(
+        score_profile.histogram.get(&(1, DecisionKind::Conditional)),
+        Some(&1)
+    );
+    assert_eq!(
+        score_profile.histogram.get(&(1, DecisionKind::Logical)),
+        Some(&1)
+    );
+}
+
+#[test]
+fn js_object_shorthand_methods_and_java_delete_retain_release_grammar() {
+    let config = SlopConfig::default();
+    let js = concat!(
+        "const api = {\n",
+        "  read() { return 0; },\n",
+        "  write(x) {\n",
+        "    if (x == 0) return 0;\n",
+        "    if (x == 1) return 1;\n",
+        "    if (x == 2) return 2;\n",
+        "    return x;\n",
+        "  }\n",
+        "};\n",
+    );
+    let java = concat!(
+        "class Cache {\n",
+        "  int delete(int x) {\n",
+        "    if (x == 0) return 0;\n",
+        "    if (x == 1) return 1;\n",
+        "    return x;\n",
+        "  }\n",
+        "}\n",
+    );
+    let files = [
+        input("src/api.js", Language::Node, js),
+        input("src/Cache.java", Language::Java, java),
+    ];
+
+    let (project, _) = analyze_sources(&files, &config).unwrap();
+
+    let js_file = project
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/api.js"))
+        .unwrap();
+    let js_summary: Vec<_> = js_file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(js_summary, [("read", 1), ("write", 4)]);
+
+    let java_file = project
+        .files
+        .iter()
+        .find(|f| f.path == Path::new("src/Cache.java"))
+        .unwrap();
+    let java_summary: Vec<_> = java_file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.cc))
+        .collect();
+    assert_eq!(java_summary, [("delete", 3)]);
 }

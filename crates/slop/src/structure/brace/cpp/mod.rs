@@ -1,0 +1,268 @@
+//! C++-specific header tail, `requires`-clause, function-try-block, `if consteval`, and
+//! preprocessor conditional directive helpers.
+
+mod directives;
+mod expr;
+mod literals;
+
+pub(super) use directives::filter_cpp_directives;
+
+use super::super::{Delimiters, Language, Token, angle_end, is};
+use super::decisions::{Control, control_body};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CppTail {
+    Qualifiers,
+    TrailingReturn,
+    Requires,
+    InitList,
+}
+
+pub(super) enum CppBodyOutcome {
+    Found { body: usize, try_body: bool },
+    Incomplete,
+    NotFunction,
+}
+
+pub(super) fn cpp_body_after_params(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    mut at: usize,
+) -> CppBodyOutcome {
+    let mut state = CppTail::Qualifiers;
+    let mut expect_requires_body = false;
+    let mut saw_try = false;
+    while let Some(token) = tokens.get(at) {
+        if !token.literal() && token.spelling() == "{" {
+            match cpp_brace_step(tokens, pairs, at, state, &mut expect_requires_body, saw_try) {
+                BraceStep::Advance(next) => {
+                    at = next;
+                    continue;
+                }
+                BraceStep::Finish(outcome) => return outcome,
+            }
+        }
+        if expect_requires_body {
+            let Some(next) = skip_requires_params(tokens, pairs, at) else {
+                return CppBodyOutcome::Incomplete;
+            };
+            at = next;
+            continue;
+        }
+        let Some(next) = cpp_tail_step(
+            tokens,
+            pairs,
+            at,
+            &mut state,
+            &mut expect_requires_body,
+            &mut saw_try,
+        ) else {
+            return CppBodyOutcome::NotFunction;
+        };
+        at = next;
+    }
+    if expect_requires_body {
+        CppBodyOutcome::Incomplete
+    } else {
+        CppBodyOutcome::NotFunction
+    }
+}
+
+enum BraceStep {
+    Advance(usize),
+    Finish(CppBodyOutcome),
+}
+
+fn cpp_brace_step(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    state: CppTail,
+    expect_requires_body: &mut bool,
+    saw_try: bool,
+) -> BraceStep {
+    if state == CppTail::Requires && *expect_requires_body {
+        let Some(close) = pairs.partner(at) else {
+            return BraceStep::Finish(CppBodyOutcome::Incomplete);
+        };
+        *expect_requires_body = false;
+        return BraceStep::Advance(close + 1);
+    }
+    if state == CppTail::InitList {
+        let Some(close) = pairs.partner(at) else {
+            return BraceStep::Finish(CppBodyOutcome::Incomplete);
+        };
+        if is(tokens, close + 1, ",") {
+            return BraceStep::Advance(close + 2);
+        }
+        if is(tokens, close + 1, "{") {
+            return BraceStep::Finish(CppBodyOutcome::Found {
+                body: close + 1,
+                try_body: saw_try,
+            });
+        }
+    }
+    BraceStep::Finish(CppBodyOutcome::Found {
+        body: at,
+        try_body: saw_try,
+    })
+}
+
+fn skip_requires_params(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> Option<usize> {
+    is(tokens, at, "(")
+        .then(|| pairs.partner(at).map(|close| close + 1))
+        .flatten()
+}
+
+fn cpp_tail_step(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    state: &mut CppTail,
+    expect_requires_body: &mut bool,
+    saw_try: &mut bool,
+) -> Option<usize> {
+    let token = &tokens[at];
+    if token.literal() {
+        return matches!(state, CppTail::InitList | CppTail::Requires).then_some(at + 1);
+    }
+    let text = token.spelling();
+    if matches!(text, ";" | "}" | ")" | "]" | "=") {
+        return None;
+    }
+    if let Some(next) = cpp_tail_transition(text, at, state, expect_requires_body, saw_try) {
+        return Some(next);
+    }
+    cpp_tail_group_or_word(tokens, pairs, at, text, *state)
+}
+
+fn cpp_tail_transition(
+    text: &str,
+    at: usize,
+    state: &mut CppTail,
+    expect_requires_body: &mut bool,
+    saw_try: &mut bool,
+) -> Option<usize> {
+    match text {
+        ":" if *state != CppTail::TrailingReturn => *state = CppTail::InitList,
+        "->" => *state = CppTail::TrailingReturn,
+        "requires" => {
+            if *state == CppTail::Requires {
+                *expect_requires_body = true;
+            } else {
+                *state = CppTail::Requires;
+            }
+        }
+        "try" if *state != CppTail::InitList => {
+            *saw_try = true;
+            *state = CppTail::Qualifiers;
+        }
+        _ => return None,
+    }
+    Some(at + 1)
+}
+
+fn cpp_tail_group_or_word(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    text: &str,
+    state: CppTail,
+) -> Option<usize> {
+    match text {
+        "noexcept" | "throw" | "__attribute__" => Some(if is(tokens, at + 1, "(") {
+            pairs.after_group(at + 1)
+        } else {
+            at + 1
+        }),
+        "[" => Some(pairs.after_group(at)),
+        "<" if state != CppTail::Qualifiers => angle_end(tokens, pairs, at),
+        "(" => cpp_tail_paren(tokens, pairs, at, state),
+        _ if state != CppTail::Qualifiers || is_cpp_qualifier(text) => Some(at + 1),
+        _ => None,
+    }
+}
+
+fn cpp_tail_paren(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    at: usize,
+    state: CppTail,
+) -> Option<usize> {
+    let allowed = matches!(state, CppTail::InitList | CppTail::Requires)
+        || (state == CppTail::TrailingReturn
+            && at
+                .checked_sub(1)
+                .is_some_and(|prev| matches!(tokens[prev].spelling(), "decltype" | "typeof")));
+    allowed.then(|| pairs.after_group(at))
+}
+
+fn is_cpp_qualifier(text: &str) -> bool {
+    matches!(
+        text,
+        "const" | "volatile" | "override" | "final" | "mutable" | "&" | "&&"
+    )
+}
+
+pub(super) fn extend_function_try_catches(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    mut end: usize,
+) -> usize {
+    while tokens.get(end + 1).is_some_and(|t| t.is("catch")) {
+        let Some((_, catch_end)) =
+            control_body(tokens, pairs, end + 1, Control::Catch, Language::Cpp)
+        else {
+            break;
+        };
+        end = catch_end;
+    }
+    end
+}
+
+pub(super) fn cpp_consteval_body(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    next: usize,
+) -> Option<(usize, usize)> {
+    let body = if is(tokens, next, "consteval") {
+        next + 1
+    } else if (is(tokens, next, "!") || is(tokens, next, "not"))
+        && is(tokens, next + 1, "consteval")
+    {
+        next + 2
+    } else {
+        return None;
+    };
+    is(tokens, body, "{")
+        .then_some(body)
+        .and_then(|b| Some((b, pairs.partner(b)?)))
+}
+
+pub(super) fn is_cpp_disallowed_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "delete"
+            | "sizeof"
+            | "alignof"
+            | "decltype"
+            | "typeid"
+            | "static_assert"
+            | "noexcept"
+            | "requires"
+            | "throw"
+            | "else"
+            | "co_return"
+            | "co_yield"
+            | "co_await"
+            | "constexpr"
+            | "consteval"
+    )
+}
+
+pub(super) fn is_cpp_disallowed_method_prev(prev: &str) -> bool {
+    matches!(
+        prev,
+        "->" | "->*" | ".*" | "delete" | "throw" | "," | "(" | "?" | "&&" | "||"
+    )
+}

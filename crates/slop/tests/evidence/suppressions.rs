@@ -321,3 +321,62 @@ fn php_suppression_comments_target_the_current_or_following_line() {
     );
     assert_eq!(report.affected_code_lines, [3, 4, 6]);
 }
+
+#[test]
+fn cpp_nolint_comments_and_diagnostic_pragmas_record_breadth_and_scope() {
+    let text = concat!(
+        "#pragma clang diagnostic ignored \"-Wunused-variable\"\n",
+        "#pragma GCC diagnostic ignored \"-Wall\"\n",
+        "int a = 0; // NOLINT\n",
+        "// NOLINTNEXTLINE(modernize-use-nullptr)\n",
+        "int* p = 0;\n",
+        "// NOLINTBEGIN(readability-magic-numbers)\n",
+        "int x = 42;\n",
+        "// NOLINTEND(readability-magic-numbers)\n",
+        "int y = 7;\n",
+    );
+
+    let (legacy, mut evidence) = analyze_sources(
+        &[input("src/a.cpp", Language::Cpp, text)],
+        &SlopConfig::default(),
+    )
+    .unwrap();
+    let report = evidence
+        .files
+        .remove(Path::new("src/a.cpp"))
+        .unwrap()
+        .suppressions;
+    let sites = breadth_by_scope(&report);
+
+    assert_eq!(
+        sites,
+        [
+            (
+                SuppressionScope::Unknown,
+                SuppressionBreadth::Named(vec!["-Wunused-variable".into()])
+            ),
+            (SuppressionScope::Unknown, SuppressionBreadth::Blanket),
+            (SuppressionScope::Line(3), SuppressionBreadth::Blanket),
+            (
+                SuppressionScope::Line(5),
+                SuppressionBreadth::Named(vec!["modernize-use-nullptr".into()])
+            ),
+            (
+                SuppressionScope::Region {
+                    start_line: 6,
+                    end_line: 7,
+                },
+                SuppressionBreadth::Named(vec!["readability-magic-numbers".into()])
+            ),
+        ]
+    );
+    assert_eq!(report.affected_code_lines, [3, 5, 7]);
+    assert!(
+        legacy.files[0]
+            .findings
+            .iter()
+            .filter(|f| f.rule.as_deref() == Some("slop/escape-hatch"))
+            .count()
+            >= 5
+    );
+}

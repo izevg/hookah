@@ -1,7 +1,9 @@
 //! `Manifest` value object.
 //!
-//! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`, `build.gradle`, `composer.json`, `mago.toml`): its path and
-//! the ecosystem it implies. It does not parse file contents; adapters do that.
+//! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`,
+//! `build.gradle`, `composer.json`, `mago.toml`, `CMakeLists.txt`, `meson.build`,
+//! `compile_commands.json`): its path and the ecosystem it implies. It does not parse file
+//! contents; adapters do that.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +22,7 @@ impl Manifest {
     /// Recognizes a manifest by its file name. Returns `None` for any other file.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ecosystem = match path.file_name()?.to_str()? {
+            "CMakeLists.txt" | "meson.build" | "compile_commands.json" => Ecosystem::Cpp,
             "package.json" => Ecosystem::Node,
             "composer.json" | "mago.toml" => Ecosystem::Php,
             "pyproject.toml" => Ecosystem::Python,
@@ -72,5 +75,27 @@ mod tests {
             let java = Manifest::from_path(&Path::new("/p").join(name)).unwrap();
             assert_eq!(java.ecosystem, Ecosystem::Java, "{name}");
         }
+    }
+
+    #[test]
+    fn recognizes_cpp_manifests_by_exact_filename() {
+        let cmake = Manifest::from_path(Path::new("/p/CMakeLists.txt"));
+        let meson = Manifest::from_path(Path::new("/p/meson.build"));
+        let compdb = Manifest::from_path(Path::new("/p/compile_commands.json"));
+
+        assert_eq!(cmake.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
+        assert_eq!(meson.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
+        assert_eq!(compdb.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
+    }
+
+    #[test]
+    fn rejects_generic_build_and_hookah_files_as_name_only_manifests() {
+        let results = (
+            Manifest::from_path(Path::new("/p/Makefile")),
+            Manifest::from_path(Path::new("/p/.hookah.toml")),
+            Manifest::from_path(Path::new("/p/cmakelists.txt")),
+        );
+
+        assert_eq!(results, (None, None, None));
     }
 }

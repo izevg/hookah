@@ -4,6 +4,7 @@ use hookah_domain::finding::Finding;
 use hookah_domain::slop::warning;
 
 use super::lexer::{Language, Lexed, Token};
+use crate::evidence::{CppNolintKind, cpp_comment_nolints, cpp_pragma_sites};
 
 pub(super) fn findings(
     path: &Path,
@@ -15,8 +16,21 @@ pub(super) fn findings(
     for comment in lexed
         .comments
         .iter()
-        .filter(|comment| !comment.doc || language == Language::Php)
+        .filter(|comment| !comment.doc || matches!(language, Language::Php | Language::Cpp))
     {
+        if language == Language::Cpp {
+            for found in cpp_comment_nolints(comment) {
+                if found.kind != CppNolintKind::End {
+                    findings.push(warning(
+                        path,
+                        found.line,
+                        "slop/escape-hatch",
+                        "Suppresses clang-tidy checking",
+                    ));
+                }
+            }
+            continue;
+        }
         let body = comment.text.trim_start_matches(['/', '#']);
         for (line, text) in body.lines().enumerate() {
             let text = text.trim().trim_start_matches('*').trim_start();
@@ -101,9 +115,21 @@ pub(super) fn findings(
                 ));
             }
         }
+        Language::Cpp => cpp_pragmas(path, lexed, &mut findings),
         _ => {}
     }
     findings
+}
+
+fn cpp_pragmas(path: &Path, lexed: &Lexed<'_>, findings: &mut Vec<Finding>) {
+    for site in cpp_pragma_sites(lexed) {
+        findings.push(warning(
+            path,
+            site.line,
+            "slop/escape-hatch",
+            "Suppresses C/C++ compiler diagnostics",
+        ));
+    }
 }
 
 fn directive<'a>(text: &'a str, name: &str) -> Option<&'a str> {

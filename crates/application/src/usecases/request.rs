@@ -280,7 +280,9 @@ impl RunLog {
     }
 
     /// Runs `tool` on `targets` for `phase`, then parses its output. The detector may turn the
-    /// tool into several commands, or none. Every error becomes a failure entry and check record.
+    /// tool into several commands with narrowed scopes, or skip uncovered targets. Every error
+    /// becomes a failure entry and check record; uncovered targets become skipped check records.
+    /// Returns whether at least one specialized command executed.
     pub fn run_tool(
         &mut self,
         ports: &Ports<'_>,
@@ -288,14 +290,65 @@ impl RunLog {
         phase: Phase,
         tool: &Tool,
         targets: &[String],
-    ) {
+    ) -> bool {
         let scoped = tool.for_phase(phase);
-        for tool in &ports.detector.specialize(project, &scoped, targets) {
-            let started = Instant::now();
-            let result = ports.runner.run(&tool.command, targets);
-            let duration_ms = elapsed_ms(started);
-            self.record_tool_result(ports, project, tool, targets, duration_ms, result);
+        let spec = ports
+            .detector
+            .specialize_with_coverage(project, &scoped, targets);
+        for item in &spec.commands {
+            self.run_tool_direct(ports, project, &item.tool, &item.covered);
         }
+        for skip in spec.skipped {
+            self.record_skipped(tool.kind, &tool.name, skip.targets, skip.reason);
+        }
+        !spec.commands.is_empty()
+    }
+
+    /// Runs one already-specialized `tool` on `targets` without calling `specialize` again.
+    pub fn run_tool_direct(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+    ) {
+        struct ToolCleanupGuard<'a> {
+            detector: &'a dyn crate::ports::ToolchainDetector,
+            project: &'a Project,
+            tool: &'a Tool,
+        }
+        impl Drop for ToolCleanupGuard<'_> {
+            fn drop(&mut self) {
+                self.detector.cleanup_tool(self.project, self.tool);
+            }
+        }
+        let _cleanup = ToolCleanupGuard {
+            detector: ports.detector,
+            project,
+            tool,
+        };
+        let started = Instant::now();
+        let result = ports.runner.run(&tool.command, targets);
+        let duration_ms = elapsed_ms(started);
+        self.record_tool_result(ports, project, tool, targets, duration_ms, result);
+    }
+
+    /// Records a timed-out or errored check with its duration, scope, and failure reason.
+    pub fn record_problem(
+        &mut self,
+        kind: CheckKind,
+        tool: impl Into<String>,
+        status: CheckStatus,
+        duration_ms: u64,
+        scope: Vec<String>,
+        reason: String,
+    ) {
+        self.fail(reason.clone());
+        let rec = CheckRecord::new(&self.project_display, kind, tool, status)
+            .with_duration_ms(duration_ms)
+            .with_scope(scope)
+            .with_reason(reason);
+        self.push_check(rec);
     }
 
     /// Runs external sloppiness tools for `ctx.phase` when enabled by `config`.
@@ -323,7 +376,13 @@ impl RunLog {
         }
         let effective_mode = ctx.policy.effective_slop_mode(ctx.mode);
         for tool in toolchain.of_kind(CheckKind::Slop) {
-            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, ctx.targets);
+            let eco_targets: Vec<String> = ctx
+                .targets
+                .iter()
+                .filter(|rel| ctx.project.ecosystem.can_check(Path::new(rel.as_str())))
+                .cloned()
+                .collect();
+            let tool_targets = ExternalSlopEngine::filter_targets(&tool.name, &eco_targets);
             if tool_targets.is_empty() {
                 continue;
             }
@@ -381,23 +440,31 @@ impl RunLog {
         duration_ms: u64,
         result: Result<crate::ports::ProcessOutput, crate::PortError>,
     ) {
-        let Some(found) =
-            self.parse_tool_result(ports, project, tool, targets, duration_ms, result)
+        let Some(outcome) =
+            self.parse_tool_outcome(ports, project, tool, targets, duration_ms, result)
         else {
             return;
         };
-        let count = found.len();
-        let status = if count > 0 {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Pass
-        };
-        let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
-            .with_duration_ms(duration_ms)
-            .with_scope(targets.to_vec())
-            .with_findings_count(count);
-        let idx = self.push_check(rec);
-        self.push_findings(found, Some(idx));
+        let has_findings = !outcome.findings.is_empty();
+        if has_findings || outcome.incomplete.is_none() {
+            let count = outcome.findings.len();
+            let status = if count > 0 {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Pass
+            };
+            let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
+                .with_duration_ms(duration_ms)
+                .with_scope(targets.to_vec())
+                .with_findings_count(count);
+            let idx = self.push_check(rec);
+            self.push_findings(outcome.findings, Some(idx));
+        }
+        if let Some(reason) = outcome.incomplete {
+            let detail = prefixed_error(&tool.name, &reason);
+            self.fail(detail.clone());
+            self.record_skipped(tool.kind, &tool.name, targets.to_vec(), detail);
+        }
     }
 
     fn parse_tool_result(
@@ -409,6 +476,19 @@ impl RunLog {
         duration_ms: u64,
         result: Result<crate::ports::ProcessOutput, crate::PortError>,
     ) -> Option<Vec<Finding>> {
+        self.parse_tool_outcome(ports, project, tool, targets, duration_ms, result)
+            .map(|outcome| outcome.findings)
+    }
+
+    fn parse_tool_outcome(
+        &mut self,
+        ports: &Ports<'_>,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        duration_ms: u64,
+        result: Result<crate::ports::ProcessOutput, crate::PortError>,
+    ) -> Option<crate::ports::ParseOutcome> {
         let scope = targets.to_vec();
         match result {
             Err(e) => {
@@ -435,8 +515,8 @@ impl RunLog {
                 );
                 None
             }
-            Ok(out) => match ports.detector.parse(project, tool, &out) {
-                Ok(found) => Some(found),
+            Ok(out) => match ports.detector.parse_with_coverage(project, tool, &out) {
+                Ok(outcome) => Some(outcome),
                 Err(e) => {
                     self.record_tool_problem(
                         tool,
@@ -459,12 +539,7 @@ impl RunLog {
         scope: Vec<String>,
         reason: String,
     ) {
-        self.fail(reason.clone());
-        let rec = CheckRecord::new(&self.project_display, tool.kind, &tool.name, status)
-            .with_duration_ms(duration_ms)
-            .with_scope(scope)
-            .with_reason(reason);
-        self.push_check(rec);
+        self.record_problem(tool.kind, &tool.name, status, duration_ms, scope, reason);
     }
 
     /// Records the execution outcome of the native slop analyzer.
@@ -492,6 +567,35 @@ impl RunLog {
         self.push_check(rec);
     }
 
+    /// Drops duplicate findings at the exact same location emitted across distinct check runs of
+    /// the same tool (such as multiple C/C++ translation units including the same header), keeping
+    /// the first occurrence while preserving distinct locations and within-process findings.
+    pub fn dedup_cross_check_findings(&mut self) {
+        let findings = std::mem::take(&mut self.findings);
+        let mut owners = std::mem::take(&mut self.finding_checks);
+        owners.resize(findings.len(), None);
+        let mut kept_findings = Vec::with_capacity(findings.len());
+        let mut kept_owners = Vec::with_capacity(owners.len());
+        let mut seen: Vec<(String, Finding, Option<usize>)> = Vec::new();
+        for (finding, owner) in findings.into_iter().zip(owners) {
+            let tool_name = owner
+                .and_then(|idx| self.checks.get(idx))
+                .map(|record| record.tool.as_str())
+                .unwrap_or_default();
+            let duplicate = seen.iter().any(|(prev_tool, prev_finding, prev_owner)| {
+                prev_tool == tool_name && prev_owner != &owner && prev_finding == &finding
+            });
+            if duplicate {
+                continue;
+            }
+            seen.push((tool_name.to_owned(), finding.clone(), owner));
+            kept_findings.push(finding);
+            kept_owners.push(owner);
+        }
+        self.findings = kept_findings;
+        self.finding_checks = kept_owners;
+    }
+
     /// Keeps reportable findings (by project-relative path), drops waived findings, updates
     /// post-filter per-check counts, and renders finding paths relative to `display_root`.
     pub fn filter(
@@ -501,6 +605,7 @@ impl RunLog {
         project_root: &Path,
         display_root: &Path,
     ) {
+        self.dedup_cross_check_findings();
         let findings = std::mem::take(&mut self.findings);
         let mut owners = std::mem::take(&mut self.finding_checks);
         owners.resize(findings.len(), None);
@@ -570,15 +675,47 @@ impl RunLog {
     }
 
     /// Adds a `MissingTool` notice and `Skipped` check record for each missing tool whose kind
-    /// satisfies `wanted`, and a notice for each tool note of such a kind.
+    /// satisfies `wanted`, and a notice (plus `Skipped` record when `skipped_tool` is set) for
+    /// each tool note of such a kind.
     pub fn report_missing(&mut self, toolchain: &Toolchain, wanted: impl Fn(CheckKind) -> bool) {
-        for note in toolchain.notes().iter().filter(|n| wanted(n.kind)) {
-            let notice = Notice::Degraded(note.text.clone());
-            if !self.notices.contains(&notice) {
-                self.notices.push(notice);
-            }
+        self.report_missing_matching(toolchain, &wanted, &wanted);
+    }
+
+    /// Like [`RunLog::report_missing`], also preserving notes flagged with
+    /// [`hookah_domain::toolchain::ToolNote::always_in_phase`] whenever their kind belongs to
+    /// `phase` (for example an explicitly invalid test configuration even with zero selected
+    /// tests).
+    pub fn report_missing_in_phase(
+        &mut self,
+        toolchain: &Toolchain,
+        phase: Phase,
+        wanted: impl Fn(CheckKind) -> bool,
+    ) {
+        let phase_kinds = phase.check_kinds();
+        self.report_missing_matching(toolchain, &wanted, &wanted);
+        for note in toolchain
+            .notes()
+            .iter()
+            .filter(|n| n.always_in_phase && phase_kinds.contains(&n.kind) && !wanted(n.kind))
+        {
+            self.record_note(note);
         }
-        for tool in toolchain.missing().iter().filter(|t| wanted(t.kind)) {
+    }
+
+    fn report_missing_matching(
+        &mut self,
+        toolchain: &Toolchain,
+        wanted_note: impl Fn(CheckKind) -> bool,
+        wanted_missing: impl Fn(CheckKind) -> bool,
+    ) {
+        for note in toolchain.notes().iter().filter(|n| wanted_note(n.kind)) {
+            self.record_note(note);
+        }
+        for tool in toolchain
+            .missing()
+            .iter()
+            .filter(|t| wanted_missing(t.kind))
+        {
             let notice = Notice::MissingTool(tool.clone());
             if !self.notices.contains(&notice) {
                 self.notices.push(notice);
@@ -589,6 +726,42 @@ impl RunLog {
                 Vec::new(),
                 format!("tool not installed: {}", tool.hint),
             );
+        }
+    }
+
+    fn record_note(&mut self, note: &hookah_domain::toolchain::ToolNote) {
+        let notice = Notice::Degraded(note.text.clone());
+        if !self.notices.contains(&notice) {
+            self.notices.push(notice);
+        }
+        if let Some(tool_name) = &note.skipped_tool {
+            self.record_skipped(note.kind, tool_name.clone(), Vec::new(), note.text.clone());
+        }
+    }
+
+    /// Moves everything from `other` into `self`, deduplicating root-wide `slop/regression`
+    /// findings emitted when sibling ecosystems share one project root.
+    pub fn absorb_sibling_root(&mut self, other: RunLog) {
+        let base = self.checks.len();
+        self.checks.extend(other.checks);
+        let mut owners = other.finding_checks;
+        owners.resize(other.findings.len(), None);
+        for (finding, owner) in other.findings.into_iter().zip(owners) {
+            let duplicate_regression = finding.rule.as_deref() == Some("slop/regression")
+                && self.findings.contains(&finding);
+            if duplicate_regression {
+                continue;
+            }
+            self.findings.push(finding);
+            self.finding_checks.push(owner.map(|i| i + base));
+        }
+        for n in other.notices {
+            if !self.notices.contains(&n) {
+                self.notices.push(n);
+            }
+        }
+        for f in other.failures {
+            self.fail(f);
         }
     }
 
@@ -650,7 +823,7 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn prefixed_error(tool_name: &str, message: &str) -> String {
+pub(crate) fn prefixed_error(tool_name: &str, message: &str) -> String {
     if message.starts_with(&format!("{tool_name} "))
         || message.starts_with(&format!("{tool_name}:"))
     {

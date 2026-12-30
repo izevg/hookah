@@ -44,6 +44,19 @@ pub trait SlopAnalyzer {
         config: &SlopConfig,
     ) -> Result<ProjectSlop, PortError>;
 
+    /// Like [`SlopAnalyzer::analyze_project`], allowing the caller to mark additional files as
+    /// tests (using project-relative paths) from adapter-level configuration without coupling the
+    /// analyzer to any adapter. Default delegates to [`SlopAnalyzer::analyze_project`].
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
+        let _ = is_test_override;
+        self.analyze_project(project, config)
+    }
+
     fn analyze_file_evidence(
         &self,
         project: &Project,
@@ -64,6 +77,19 @@ pub trait SlopAnalyzer {
             .map(|report| (report, NativeEvidence::new()))
     }
 
+    /// Like [`SlopAnalyzer::analyze_project_evidence`], honoring caller-supplied explicit test
+    /// role overrides (e.g. C++ `[[cpp.test]]` `test_sources`) without coupling the analyzer to
+    /// any ecosystem adapter. Default delegates to [`SlopAnalyzer::analyze_project_evidence`].
+    fn analyze_project_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        let _ = is_test_override;
+        self.analyze_project_evidence(project, config)
+    }
+
     /// Measures the native baseline and verifies its claim-bound pre-edit manifest when available.
     ///
     /// Default implementations cannot certify pre-edit coherence and therefore return `false`.
@@ -75,6 +101,19 @@ pub trait SlopAnalyzer {
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
         self.analyze_project_evidence(project, config)
             .map(|(report, native)| (report, native, false))
+    }
+
+    /// Like [`SlopAnalyzer::analyze_baseline_evidence`], honoring caller-supplied explicit test
+    /// role overrides. Default delegates to [`SlopAnalyzer::analyze_baseline_evidence`].
+    fn analyze_baseline_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        claim: Option<&BaselineClaim>,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        let _ = is_test_override;
+        self.analyze_baseline_evidence(project, config, claim)
     }
 
     /// Extracts an optional 0-100 health score from an external sloppiness analyzer output.

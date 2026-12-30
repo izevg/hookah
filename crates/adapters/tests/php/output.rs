@@ -93,6 +93,7 @@ fn parses_real_tool_diagnostic_shapes() {
             stdout: payload.into(),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         let findings = adapter.parse(&tree.project(), &tool, &output).unwrap();
         assert_eq!(findings.len(), 1, "{name}");
@@ -118,6 +119,7 @@ fn phpcbf_exit_one_is_a_success_and_phpstan_global_errors_are_visible() {
         stdout: "PHPCBF RESULT SUMMARY".into(),
         stderr: String::new(),
         timed_out: false,
+        output_incomplete: false,
     };
     assert!(
         adapter

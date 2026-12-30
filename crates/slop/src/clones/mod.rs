@@ -38,7 +38,7 @@ impl Source {
         budget.tokens(tokens.len())?;
         let spelling = tokens.iter().try_fold(0usize, |bytes, token| {
             bytes
-                .checked_add(token.text.len())
+                .checked_add(token.spelling().len())
                 .ok_or(CloneTruncation::Arithmetic)
         })?;
         let total_symbols = interner
@@ -70,14 +70,15 @@ impl Source {
         let mut symbols = budget.alloc_vec(tokens.len())?;
         let mut lines = budget.alloc_vec(tokens.len())?;
         for token in tokens {
-            let code = if let Some(&code) = interner.0.get(token.text) {
+            let text = token.spelling();
+            let code = if let Some(&code) = interner.0.get(text) {
                 code
             } else {
                 let len = interner.0.len();
                 let code = u32::try_from(len).map_err(|_| CloneTruncation::Arithmetic)?;
                 budget.tree_entry::<Box<str>, u32>(len)?;
-                budget.storage(token.text.len(), 1)?;
-                interner.0.insert(token.text.into(), code);
+                budget.storage(text.len(), 1)?;
+                interner.0.insert(text.into(), code);
                 code
             };
             symbols.push(if token.ident() {

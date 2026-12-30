@@ -3,14 +3,16 @@
 pub mod branch;
 mod external;
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Finding;
 use hookah_domain::light::CheckPolicy;
 use hookah_domain::path::{normalize, slashed};
-use hookah_domain::project::{Ecosystem, Project, locate_project};
+use hookah_domain::project::{Ecosystem, Manifest, Project, locate_project};
+use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::{
     EvidenceVector, ExternalSlopReport, NativeEvidence, PROJECT_SCOPE, ProjectSlop, SlopConfig,
     SlopMode, clone_findings, compare, is_hotspot_rule,
@@ -52,6 +54,43 @@ pub struct SlopAudit {
     pub external: Vec<ExternalSlopReport>,
     pub gate_failures: Vec<String>,
     pub diagnostics: Vec<String>,
+}
+
+/// Resolves each file's nearest owning project (caching candidate manifests per parent directory
+/// so co-located manifests select the right ecosystem per file extension regardless of visitation
+/// order) and classifies the file using that project's relative path and resolved configuration.
+/// Shared by `AuditSlop`, stop-phase slop, and `ComputeBaseline` so nested projects never lose
+/// explicit test roles.
+pub(crate) struct ProjectRoleClassifier<'a> {
+    ports: &'a Ports<'a>,
+    fallback: &'a Project,
+    manifests_by_dir: RefCell<BTreeMap<PathBuf, Vec<Manifest>>>,
+}
+
+impl<'a> ProjectRoleClassifier<'a> {
+    pub(crate) fn new(ports: &'a Ports<'a>, fallback: &'a Project) -> Self {
+        Self {
+            ports,
+            fallback,
+            manifests_by_dir: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn is_test(&self, rel: &Path) -> bool {
+        let abs = self.fallback.root.join(rel);
+        let dir = abs.parent().unwrap_or(&self.fallback.root).to_path_buf();
+        let owner = {
+            let mut cache = self.manifests_by_dir.borrow_mut();
+            let manifests = cache
+                .entry(dir)
+                .or_insert_with(|| self.ports.locator.manifests_above(&abs).unwrap_or_default());
+            locate_project(&abs, manifests).unwrap_or_else(|| self.fallback.clone())
+        };
+        self.ports
+            .detector
+            .classify(&owner, &abs, &ChangedLines::All)
+            == FileRole::Test
+    }
 }
 
 pub struct AuditSlop<'a> {
@@ -180,7 +219,7 @@ impl<'a> AuditSlop<'a> {
         let (report, native) = if touched.is_empty() {
             Default::default()
         } else {
-            self.ports.slop.analyze_project_evidence(project, config)?
+            self.analyze_project_evidence_classified(project, config)?
         };
         Ok(Measurement {
             report,
@@ -214,10 +253,12 @@ impl<'a> AuditSlop<'a> {
                 .collect()
         };
         if let [SlopTarget::File { path, is_test }] = targets.as_slice() {
-            let (file, native) = self
-                .ports
-                .slop
-                .analyze_file_evidence(project, path, *is_test, config)?;
+            let classifier = ProjectRoleClassifier::new(&self.ports, project);
+            let effective_is_test = *is_test || classifier.is_test(path);
+            let (file, native) =
+                self.ports
+                    .slop
+                    .analyze_file_evidence(project, path, effective_is_test, config)?;
             let (production_clones, test_clones) = if file.is_test {
                 (Vec::new(), file.clones.clone())
             } else {
@@ -237,7 +278,7 @@ impl<'a> AuditSlop<'a> {
                 ..Measurement::default()
             });
         }
-        let (report, native) = self.ports.slop.analyze_project_evidence(project, config)?;
+        let (report, native) = self.analyze_project_evidence_classified(project, config)?;
         let discovered_files = report.files.iter().map(|file| file.path.clone()).collect();
         let selected = (!targets.is_empty()).then(|| {
             report
@@ -260,6 +301,17 @@ impl<'a> AuditSlop<'a> {
             external_targets,
             discovered_files,
         })
+    }
+
+    fn analyze_project_evidence_classified(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        let classifier = ProjectRoleClassifier::new(&self.ports, project);
+        self.ports
+            .slop
+            .analyze_project_evidence_with_roles(project, config, &|rel| classifier.is_test(rel))
     }
 }
 
@@ -564,13 +616,7 @@ mod tests {
 
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
-        assert_eq!(
-            world.calls(),
-            [format!(
-                "polyscan {}",
-                Path::new("src").join("new.rs").display()
-            )]
-        );
+        assert_eq!(world.calls(), ["polyscan src/new.rs"]);
         assert_eq!(audit.external.len(), 1);
     }
 
@@ -782,5 +828,62 @@ mod tests {
         let compared = audit.run(&request).unwrap();
         assert_eq!(compared.gate_failures.len(), 1);
         assert!(compared.gate_failures[0].contains("cyclomatic complexity 13"));
+    }
+
+    #[test]
+    fn project_role_classifier_handles_colocated_manifests_in_both_visitation_orders() {
+        use crate::ports::{ProcessOutput, ToolchainDetector};
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct EcoAwareClassifier;
+        impl ToolchainDetector for EcoAwareClassifier {
+            fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
+                Ok(Toolchain::default())
+            }
+            fn classify(&self, project: &Project, file: &Path, _: &ChangedLines) -> FileRole {
+                if project.ecosystem == Ecosystem::Cpp && file.ends_with("t.cpp") {
+                    FileRole::Test
+                } else {
+                    FileRole::Source
+                }
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn parse(
+                &self,
+                _: &Project,
+                _: &Tool,
+                _: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut world = World::new("/r/package.json", vec![]);
+        world
+            .manifests
+            .push(Manifest::from_path(Path::new("/r/sub/package.json")).unwrap());
+        world
+            .manifests
+            .push(Manifest::from_path(Path::new("/r/sub/CMakeLists.txt")).unwrap());
+        let detector = EcoAwareClassifier;
+        let mut ports = world.ports();
+        ports.detector = &detector;
+        let root_proj = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Node,
+            manifests: vec![],
+        };
+
+        // Order 1: a.js before t.cpp
+        let c1 = ProjectRoleClassifier::new(&ports, &root_proj);
+        assert!(!c1.is_test(Path::new("sub/a.js")));
+        assert!(c1.is_test(Path::new("sub/t.cpp")));
+
+        // Order 2: t.cpp before z.js
+        let c2 = ProjectRoleClassifier::new(&ports, &root_proj);
+        assert!(c2.is_test(Path::new("sub/t.cpp")));
+        assert!(!c2.is_test(Path::new("sub/z.js")));
     }
 }

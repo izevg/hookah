@@ -7,11 +7,15 @@
 //!
 //! Post-MVP: cache results by manifest mtime so repeated hook calls skip the walk.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
 use hookah_application::ports::ProjectLocator;
 use hookah_domain::project::Manifest;
+
+use crate::config::env::{self, Host, LOCAL_FILE, PROJECT_FILE};
+use crate::ecosystems::cpp::compilation::database::canonical_key;
 
 use super::manifest::manifests_in;
 
@@ -71,12 +75,21 @@ impl ProjectLocator for FsLocator {
     fn nested_roots(&self, dir: &Path, max_depth: usize) -> Result<Vec<PathBuf>, PortError> {
         let dir = std::path::absolute(dir)
             .map_err(|e| PortError::new(format!("cannot resolve {}: {e}", dir.display())))?;
+        let host = Host::from_process();
+        let mut excluded = BTreeSet::new();
+        record_configured_build_dir(&dir, &host, &mut excluded);
         let mut found = Vec::new();
         let mut level = vec![dir];
         for _ in 0..max_depth {
             let mut next = Vec::new();
             for parent in &level {
                 for child in subdirectories(parent) {
+                    if excluded.contains(&canonical_key(&child)) {
+                        continue;
+                    }
+                    if child.join(PROJECT_FILE).is_file() || child.join(LOCAL_FILE).is_file() {
+                        record_configured_build_dir(&child, &host, &mut excluded);
+                    }
                     if !manifests_in(&child).is_empty() {
                         found.push(child.clone());
                     }
@@ -89,8 +102,15 @@ impl ProjectLocator for FsLocator {
     }
 }
 
+fn record_configured_build_dir(root: &Path, host: &Host, excluded: &mut BTreeSet<PathBuf>) {
+    let resolved = env::resolve(root, host);
+    if let Some(build_dir) = resolved.cpp.config.build_dir {
+        excluded.insert(canonical_key(&resolved.root.join(build_dir)));
+    }
+}
+
 /// Directory names never searched for nested projects: dependencies, build output, caches.
-const SKIPPED: [&str; 7] = [
+const SKIPPED: [&str; 9] = [
     "node_modules",
     "target",
     "venv",
@@ -98,10 +118,12 @@ const SKIPPED: [&str; 7] = [
     "build",
     "__pycache__",
     "vendor",
+    "CMakeFiles",
+    "_deps",
 ];
 
-/// The subdirectories of `dir` worth searching, sorted by name; hidden ones and `SKIPPED` are
-/// left out, and so are symlinks (they could loop).
+/// The subdirectories of `dir` worth searching, sorted by name; hidden ones, `SKIPPED`, and
+/// generated C++ build directories (`cmake-build-*`) are left out, and so are symlinks.
 fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -112,7 +134,9 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            !name.starts_with('.') && !SKIPPED.contains(&name.as_ref())
+            !name.starts_with('.')
+                && !name.starts_with("cmake-build-")
+                && !SKIPPED.contains(&name.as_ref())
         })
         .map(|e| e.path())
         .collect();

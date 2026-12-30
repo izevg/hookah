@@ -141,10 +141,19 @@ impl NativeSlopAnalyzer {
         project: &Project,
         config: &SlopConfig,
     ) -> Result<(ProjectSlop, SlopEvidence), PortError> {
+        self.analyze_project_with_evidence_and_roles(project, config, None)
+    }
+
+    fn analyze_project_with_evidence_and_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: Option<&dyn Fn(&Path) -> bool>,
+    ) -> Result<(ProjectSlop, SlopEvidence), PortError> {
         if config.mode == SlopMode::Off {
             return Ok((ProjectSlop::default(), SlopEvidence::default()));
         }
-        let discovery = discover(&project.root, config)?;
+        let discovery = discover_with_roles(&project.root, config, is_test_override)?;
         Ok(analyze::scan(discovery.files, config, |path| {
             read(&project.root.join(path))
         }))
@@ -273,12 +282,34 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
             .map(|(report, _)| report)
     }
 
+    fn analyze_project_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<ProjectSlop, PortError> {
+        self.analyze_project_with_evidence_and_roles(project, config, Some(is_test_override))
+            .map(|(report, _)| report)
+    }
+
     fn analyze_project_evidence(
         &self,
         project: &Project,
         config: &SlopConfig,
     ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
         let (report, evidence) = self.analyze_project_with_evidence(project, config)?;
+        let facts = evidence.project(&report.files);
+        Ok((report, facts))
+    }
+
+    fn analyze_project_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        let (report, evidence) =
+            self.analyze_project_with_evidence_and_roles(project, config, Some(is_test_override))?;
         let facts = evidence.project(&report.files);
         Ok((report, facts))
     }
@@ -291,6 +322,23 @@ impl SlopAnalyzer for NativeSlopAnalyzer {
     ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
         let (report, evidence, coherent) =
             analyze::manifest::analyze_baseline(&project.root, config, claim)?;
+        let facts = evidence.project(&report.files);
+        Ok((report, facts, coherent))
+    }
+
+    fn analyze_baseline_evidence_with_roles(
+        &self,
+        project: &Project,
+        config: &SlopConfig,
+        claim: Option<&BaselineClaim>,
+        is_test_override: &dyn Fn(&Path) -> bool,
+    ) -> Result<(ProjectSlop, NativeEvidence, bool), PortError> {
+        let (report, evidence, coherent) = analyze::manifest::analyze_baseline_with_roles(
+            &project.root,
+            config,
+            claim,
+            Some(is_test_override),
+        )?;
         let facts = evidence.project(&report.files);
         Ok((report, facts, coherent))
     }
@@ -316,8 +364,17 @@ pub(crate) struct Discovery {
     pub(crate) dirs: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 pub(crate) fn discover(root: &Path, config: &SlopConfig) -> Result<Discovery, PortError> {
-    Ok(discover_with_limit(root, config, None)?.unwrap_or_default())
+    discover_with_roles(root, config, None)
+}
+
+pub(crate) fn discover_with_roles(
+    root: &Path,
+    config: &SlopConfig,
+    is_test_override: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<Discovery, PortError> {
+    Ok(discover_with_limit(root, config, None, is_test_override)?.unwrap_or_default())
 }
 
 pub(crate) fn discover_bounded(
@@ -325,13 +382,14 @@ pub(crate) fn discover_bounded(
     config: &SlopConfig,
     max_non_ui_files: usize,
 ) -> Result<Option<Discovery>, PortError> {
-    discover_with_limit(root, config, Some(max_non_ui_files))
+    discover_with_limit(root, config, Some(max_non_ui_files), None)
 }
 
 fn discover_with_limit(
     root: &Path,
     config: &SlopConfig,
     max_non_ui_files: Option<usize>,
+    is_test_override: Option<&dyn Fn(&Path) -> bool>,
 ) -> Result<Option<Discovery>, PortError> {
     let mut dirs = vec![PathBuf::new()];
     let mut discovery = Discovery::default();
@@ -365,7 +423,8 @@ fn discover_with_limit(
                 return Ok(None);
             }
             discovery.files.push(SourceFile {
-                is_test: is_test(&path, language),
+                is_test: is_test(&path, language)
+                    || is_test_override.is_some_and(|check| check(&path)),
                 language,
                 path,
             });
@@ -376,6 +435,7 @@ fn discover_with_limit(
 
 fn walkable(name: &str) -> bool {
     !name.starts_with('.')
+        && !name.starts_with("cmake-build-")
         && !matches!(
             name,
             "node_modules"
@@ -387,6 +447,8 @@ fn walkable(name: &str) -> bool {
                 | "venv"
                 | "__pycache__"
                 | "vendor"
+                | "CMakeFiles"
+                | "_deps"
         )
 }
 
@@ -412,6 +474,7 @@ fn language_for_path(path: &Path) -> Option<Language> {
 fn is_test(path: &Path, language: Language) -> bool {
     use hookah_domain::project::Ecosystem;
     let ecosystem = match language {
+        Language::Cpp => Ecosystem::Cpp,
         Language::Node => Ecosystem::Node,
         Language::Python => Ecosystem::Python,
         Language::Rust => Ecosystem::Rust,
@@ -673,6 +736,56 @@ mod tests {
     }
 
     #[test]
+    fn cpp_test_filenames_and_directories_are_classified_consistently() {
+        let recognized = (
+            is_test(Path::new("src/foo_test.cpp"), Language::Cpp),
+            is_test(Path::new("src/foo_tests.cc"), Language::Cpp),
+            is_test(Path::new("src/test_foo.c"), Language::Cpp),
+            is_test(Path::new("src/FooTest.cxx"), Language::Cpp),
+            is_test(Path::new("src/FooTests.hpp"), Language::Cpp),
+            is_test(Path::new("tests/helper.cpp"), Language::Cpp),
+            is_test(Path::new("pkg/test/helper.c"), Language::Cpp),
+        );
+        let production = (
+            is_test(Path::new("src/foo.cpp"), Language::Cpp),
+            is_test(Path::new("include/foo.hpp"), Language::Cpp),
+            is_test(Path::new("src/contest.cpp"), Language::Cpp),
+        );
+
+        assert_eq!(recognized, (true, true, true, true, true, true, true));
+        assert_eq!(production, (false, false, false));
+    }
+
+    #[test]
+    fn cpp_file_analysis_measures_sloc_and_comments_without_bogus_functions() {
+        let source = concat!(
+            "template <typename T>\n",
+            "struct Box {\n",
+            "    Box() : value{0} {}\n",
+            "    ~Box() = default;\n",
+            "    auto get() const noexcept -> T { return value; }\n",
+            "    T value;\n",
+            "};\n",
+            "// trailing comment\n",
+        );
+
+        let (report, _) = analyze::file_with_evidence(
+            Path::new("include/box.hpp"),
+            false,
+            Language::Cpp,
+            source,
+            &SlopConfig::default(),
+        );
+
+        assert_eq!(report.state, AnalysisState::Complete);
+        assert_eq!(report.sloc, 7);
+        assert_eq!(report.comment_lines, 1);
+        let names: Vec<&str> = report.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box", "get"]);
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
     fn test_directories_apply_across_ecosystems() {
         for (language, file) in [
             (Language::Node, "checkout.ts"),
@@ -799,6 +912,69 @@ mod tests {
                 .analyze_file(&project, Path::new("../check.py"), false, &config)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cpp_project_evidence_vector_v2_reports_complete_families_and_review_sites() {
+        use hookah_domain::slop::{EvidenceStatus, EvidenceVector};
+
+        let fixture = Fixture::new("cpp-ev-v2");
+        let a = concat!(
+            "// TODO\n",
+            "#pragma clang diagnostic ignored \"-Wunused-variable\"\n",
+            "int compute(int x, int y) {\n",
+            "    int unused = 0; // NOLINT\n",
+            "    try { work(x, y); } catch (...) {}\n",
+            "    if (x > 0 && y > 0) {\n",
+            "        return x * 2 + y * 3 + 7;\n",
+            "    }\n",
+            "    return x - y;\n",
+            "}\n",
+            "void stub() { throw UnsupportedOperationException(\"later\"); }\n",
+        );
+        let b = concat!(
+            "int compute_copy(int a, int b) {\n",
+            "    if (a > 0 && b > 0) {\n",
+            "        return a * 2 + b * 3 + 7;\n",
+            "    }\n",
+            "    return a - b;\n",
+            "}\n",
+        );
+        fs::create_dir_all(fixture.path().join("src")).unwrap();
+        fs::write(fixture.path().join("src/a.cpp"), a).unwrap();
+        fs::write(fixture.path().join("src/b.cpp"), b).unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: Vec::new(),
+        };
+        let config = SlopConfig {
+            thresholds: SlopThresholds {
+                min_clone_tokens: 14,
+                min_clone_lines: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (report, native) = NativeSlopAnalyzer
+            .analyze_project_evidence(&project, &config)
+            .unwrap();
+        let vector = EvidenceVector::from_project(&report, &native, &config, None);
+
+        assert!(!vector.partial());
+        assert_eq!(vector.structural.coverage.status, EvidenceStatus::Complete);
+        assert_eq!(vector.duplication.coverage.status, EvidenceStatus::Complete);
+        assert_eq!(vector.review.coverage.status, EvidenceStatus::Complete);
+        assert_eq!(vector.structural.files, 2);
+        assert_eq!(vector.structural.functions, 3);
+        assert!(vector.duplication.counts.duplicated_lines > 0);
+        assert_eq!(vector.buckets.len(), 1);
+        assert_eq!(vector.buckets[0].language, "cpp");
+        assert_eq!(vector.review.counts.handlers, 1);
+        assert_eq!(vector.review.counts.placeholders, 1);
+        assert_eq!(vector.review.counts.suppressions, 2);
+        assert_eq!(vector.review.counts.comment_spans, 1);
+        assert_eq!(vector.review.counts.sites(), 4);
     }
 
     #[test]

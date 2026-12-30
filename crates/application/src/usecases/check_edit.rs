@@ -48,6 +48,7 @@ impl<'a> CheckEdit<'a> {
 
     /// Checks `request.file` under `policy` and returns full per-check execution evidence.
     pub fn run_detailed(&self, request: &EditRequest, policy: &CheckPolicy) -> CheckRun {
+        self.ports.detector.begin_request();
         let scope = vec![request.shown_file()];
         let (project, rel, toolchain) = match self.prepare(request, policy, &scope) {
             Ok(Some(prepared)) => prepared,
@@ -339,17 +340,8 @@ fn edit_slop_advisories(
     );
     policy.apply_finding_waivers(Some("hookah-slop"), advisories)
 }
-
-const ALL_ECOSYSTEMS: [Ecosystem; 5] = [
-    Ecosystem::Java,
-    Ecosystem::Node,
-    Ecosystem::Php,
-    Ecosystem::Python,
-    Ecosystem::Rust,
-];
-
 fn is_supported_source(file: &Path) -> bool {
-    ALL_ECOSYSTEMS.iter().any(|eco| eco.can_check(file))
+    Ecosystem::ALL.iter().any(|eco| eco.can_check(file))
 }
 
 #[cfg(test)]

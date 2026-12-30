@@ -1,7 +1,7 @@
 # Configuration
 
-> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[hints]`, `[slop]`, and `[update]` tables and `models` filtering
-> work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
+> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[hints]`, `[slop]`, `[cpp]`, and `[update]` tables and `models` filtering
+> work today. General tool commands, disabled checks, time budgets, report limits, and ignore globs
 > are planned for the same files.
 
 ## The `[policy]` table: Assist and Strict modes
@@ -430,7 +430,7 @@ setting, when present.
 
 ### External analyzers (`[slop.external]`)
 
-Configure external sloppiness analyzers (`pyscn` for Python; `polyscan` for Node, Rust, and Java)
+Configure external sloppiness analyzers (`pyscn` for Python; `polyscan` for C++, Node, Rust, and Java)
 under `[slop.external]` in `.hookah.toml`, `.hookah.local.toml`, or the user config, or under
 `[project.slop.external]` in a matching `[[project]]` section:
 
@@ -449,6 +449,68 @@ phase = "stop"
 
 `[slop.external]` follows the same layering precedence as `[slop]`. Setting `[slop].profile`
 resets built-in rules and thresholds without clearing `[slop.external]` settings.
+
+## The `[cpp]` table and test mappings
+
+Set `[cpp]` in `<project root>/.hookah.toml` to configure C and C++ tool selection, build
+directory discovery, and explicit CMake/CTest test mappings. A standalone `.hookah.toml` with a
+`[cpp]` table also marks a C/C++ project root when no `CMakeLists.txt`, `meson.build`, or
+`compile_commands.json` is present.
+
+```toml
+[cpp]
+build_dir = "out/debug"
+configuration = "Debug"
+lint = "clang-tidy"
+# typecheck = "clang"   # optional opt-in (-fsyntax-only)
+tests = "ctest"
+
+[[cpp.test]]
+sources = ["src/math.cpp", "include/math.hpp"]
+test_sources = ["tests/math_test.cpp"]
+target = "math_test"
+executable = "out/debug/math_test"
+names = ["Math.Add"]
+```
+
+| Field | Accepted values | Meaning |
+| --- | --- | --- |
+| `build_dir` | Project-relative path | Directory containing the preconfigured build tree (`CMakeCache.txt` using `Unix Makefiles`, `Ninja`, or `Ninja Multi-Config`) and `compile_commands.json` |
+| `configuration` | Non-empty name (no leading `-`, `/`, `\`, or NUL) | Generator configuration for multi-config CMake builds (such as `Debug` or `Release` under `Ninja Multi-Config`) |
+| `lint` | `"clang-tidy"` | Enables `clang-tidy` single-TU linting |
+| `typecheck` | `"clang"` | Opts into `clang -fsyntax-only` syntax and type checking |
+| `tests` | `"ctest"` | Enables the ordered CMake rebuild barrier and CTest runner at stop (requires a verified active build graph for `Unix Makefiles`, `Ninja`, or `Ninja Multi-Config`; unsupported or unverifiable generators such as Xcode report incomplete coverage instead of running unverified CTest binaries) |
+
+Each `[[cpp.test]]` entry maps changed files to a concrete CMake target and exact CTest names:
+
+| Field | Accepted values | Meaning |
+| --- | --- | --- |
+| `sources` | List of project-relative paths | Production source or header files that select this mapping when edited |
+| `test_sources` | List of project-relative paths | Test source files classified as `test` and mapped to this target |
+| `target` | Single concrete target name | CMake build target rebuilt before CTest runs |
+| `executable` | Optional project-relative path | Expected built executable path checked after the build |
+| `names` | List of non-empty strings | Exact registered CTest test names to run |
+
+**Validation and fail-open behavior.** Hookah validates every `[cpp]` field before use:
+
+- All paths (`build_dir`, `executable`, `sources`, and `test_sources`) must be non-empty,
+  project-relative paths written with forward slashes (`/`) on every platform, including Windows
+  (for example, `build_dir = "out/debug"` and `executable = "out/debug/math_test"`, not
+  `out\debug`). Paths containing `..` traversal, leading `/`, raw backslashes `\`, NUL bytes, or
+  Windows drive prefixes (such as `C:`) are rejected.
+- `target` must be a single concrete build target: empty strings, names with leading or trailing
+  whitespace, option-like strings starting with `-`, and broad pseudo-targets (`all`, `ALL_BUILD`,
+  `test`, `install`, `clean`) are rejected.
+- Unknown tool names, invalid top-level fields, and empty entries in `names` emit a warning and
+  are ignored without breaking the remaining valid settings.
+- Inside a `[[cpp.test]]` entry, an invalid `target` or `executable`, any wrong-type or unsafe
+  selector in `sources` or `test_sources`, zero usable selectors, zero valid `names`, or
+  conflicting owners for the same CTest name invalidates that mapping. When valid project-relative
+  paths can be recovered from the invalidated entry, Hookah scopes the skipped `ctest` record to
+  edits matching those paths so unrelated edits are unaffected. When a malformed `cpp.test` entry
+  has no recoverable source scope (such as a non-table entry or only unsafe selectors), the skipped
+  `ctest` notice applies project-wide. Malformed TOML fails open with a warning and ignores
+  `[cpp]`.
 
 ## The `[update]` table: self-update
 

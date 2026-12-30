@@ -1,6 +1,6 @@
 # Continuous verification for AI coding agents
 
-Continuous verification runs your project's own deterministic checks inside the coding agent's execution loop instead of waiting for pull request CI or manual review. Hookah splits work across two phases, tracks a session baseline so pre-existing debt stays quiet, and separates fast assistive hooks from strict CI gates.
+Continuous verification runs your project's own deterministic checks inside the coding agent's execution loop instead of waiting for pull request CI or manual review. Across Rust, Node (TypeScript/JavaScript), Python, Java, PHP, and C/C++, Hookah splits work across two phases, tracks a session baseline so pre-existing debt stays quiet, and separates fast assistive hooks from strict CI gates.
 
 For architectural internals, see [Architecture](../architecture.md). For per-harness blocking behavior, see the [Harness compatibility matrix](../harnesses/matrix.md).
 

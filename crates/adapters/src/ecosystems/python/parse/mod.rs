@@ -166,6 +166,7 @@ pub mod testing {
             stdout: stdout.into(),
             stderr: stderr.into(),
             timed_out: false,
+            output_incomplete: false,
         }
     }
 }

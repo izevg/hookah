@@ -199,6 +199,7 @@ mod tests {
             ),
             stderr: String::new(),
             timed_out: false,
+            output_incomplete: false,
         };
         let found = eco.parse(&p, javac, &out).unwrap();
         assert_eq!(found.len(), 1);

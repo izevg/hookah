@@ -36,6 +36,7 @@ use hookah_application::error::PortError;
 use hookah_application::ports::{BaselineClaim, BaselineState, BaselineStore};
 use hookah_domain::finding::baseline::Baseline;
 use hookah_domain::finding::fingerprint::Fingerprint;
+use hookah_domain::light::parse_check_kind;
 
 use super::cache_dir::project_cache_dir;
 use io::{clear_failure_markers, lock, prune_in, write_failure_marker, write_record};
@@ -256,7 +257,13 @@ fn write_outcome(
                 .counts()
                 .map(|(f, c)| (f.as_str().to_string(), c))
                 .collect(),
-            slop: baseline.slop().map(StoredSlopSnapshot::from),
+            slop: baseline
+                .slop()
+                .map(|s| Box::new(StoredSlopSnapshot::from(s))),
+            uncovered_kinds: baseline
+                .uncovered_kinds()
+                .map(|kind| kind.name().to_owned())
+                .collect(),
         },
         Err(reason) => Record::Failed {
             v: CURRENT_VERSION,
@@ -320,14 +327,24 @@ fn decode_record(
             }
         }
         Record::Failed { reason, .. } => BaselineState::Failed(reason),
-        Record::Ready { counts, slop, .. } => {
+        Record::Ready {
+            counts,
+            slop,
+            uncovered_kinds,
+            ..
+        } => {
             let baseline = Baseline::from_counts(
                 counts
                     .into_iter()
                     .map(|(f, c)| (Fingerprint::from_stored(f), c)),
+            )
+            .with_uncovered_kinds(
+                uncovered_kinds
+                    .iter()
+                    .filter_map(|name| parse_check_kind(name)),
             );
             BaselineState::Ready(match slop {
-                Some(slop) => baseline.with_slop(slop.into()),
+                Some(slop) => baseline.with_slop((*slop).into()),
                 None => baseline,
             })
         }

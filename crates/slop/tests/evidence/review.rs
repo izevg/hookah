@@ -724,3 +724,40 @@ fn wrapped_unbraced_continuation_preserves_depth_and_load_while_terminated_state
         Some(&1)
     );
 }
+
+#[test]
+fn cpp_catch_handlers_classify_breadth_and_body_shapes() {
+    let text = concat!(
+        "void run() {\n",
+        "    try { work(); } catch (...) {}\n",
+        "    try { work(); } catch (const std::exception& e) { return; }\n",
+        "    try { work(); } catch (const MyError& e) { throw; }\n",
+        "    try { work(); } catch (const std::runtime_error& e) { recover(e); }\n",
+        "}\n",
+    );
+    let files = [input("src/run.cpp", Language::Cpp, text)];
+
+    let (legacy, evidence) = analyze_sources(&files, &SlopConfig::default()).unwrap();
+    let sites: Vec<_> = evidence.files[Path::new("src/run.cpp")]
+        .handlers
+        .iter()
+        .map(|site| (site.line, site.breadth, site.body))
+        .collect();
+
+    assert_eq!(
+        sites,
+        [
+            (2, HandlerBreadth::Broad, BodyShape::Empty),
+            (3, HandlerBreadth::Broad, BodyShape::Other),
+            (4, HandlerBreadth::Specific, BodyShape::Rethrow),
+            (5, HandlerBreadth::Specific, BodyShape::Other),
+        ]
+    );
+    assert_eq!(legacy.files[0].swallowed_error_count, 1);
+    assert!(
+        legacy.files[0]
+            .findings
+            .iter()
+            .any(|f| f.rule.as_deref() == Some("slop/swallowed-error"))
+    );
+}

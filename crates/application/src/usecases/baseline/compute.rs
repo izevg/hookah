@@ -17,12 +17,13 @@ use hookah_domain::session::Phase;
 use hookah_domain::slop::{
     ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project, unavailable_snapshot,
 };
-use hookah_domain::toolchain::CheckKind;
+use hookah_domain::toolchain::{CheckKind, SpecializedTool};
 
 use super::probe;
 use crate::error::PortError;
 use crate::ports::{BaselineClaim, Ports};
 use crate::usecases::request::RunLog;
+use crate::usecases::slop::ProjectRoleClassifier;
 
 /// The kinds a baseline covers, in the order they run.
 const KINDS: [CheckKind; 4] = [
@@ -75,6 +76,7 @@ impl<'a> ComputeBaseline<'a> {
     }
 
     fn compute(&self, root: &Path, claim: Option<&BaselineClaim>) -> Result<Baseline, String> {
+        self.ports.detector.begin_request();
         let file = probe(root);
         let manifests = self
             .ports
@@ -93,12 +95,49 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut log = RunLog::default();
         let mut ran = false;
-        let slop_snapshot = self.collect_slop(&project, &mut log, &mut ran, claim);
+        let mut incomplete_discovery = false;
+        let mut uncovered_kinds = BTreeSet::new();
+        let slop_snapshot =
+            self.collect_slop(&project, &mut log, &mut ran, &mut uncovered_kinds, claim);
+        for missing in toolchain.missing() {
+            if KINDS.contains(&missing.kind) {
+                uncovered_kinds.insert(missing.kind);
+            }
+        }
+        for note in toolchain.notes() {
+            if note.skipped_tool.is_some() && KINDS.contains(&note.kind) {
+                uncovered_kinds.insert(note.kind);
+            }
+        }
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
+                let plan = self
+                    .ports
+                    .detector
+                    .baseline_targets_with_coverage(&project, tool);
+                if plan.incomplete {
+                    incomplete_discovery = true;
+                    uncovered_kinds.insert(kind);
+                    continue;
+                }
+                let targets = plan.targets;
+                let scoped = tool.for_phase(Phase::Stop);
+                let spec = self
+                    .ports
+                    .detector
+                    .specialize_with_coverage(&project, &scoped, &targets);
+                if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                    for item in &spec.commands {
+                        self.ports.detector.cleanup_tool(&project, &item.tool);
+                    }
+                    incomplete_discovery = true;
+                    uncovered_kinds.insert(kind);
+                    continue;
+                }
                 ran = true;
-                let targets = self.ports.detector.baseline_targets(&project, tool);
-                log.run_tool(&self.ports, &project, Phase::Stop, tool, &targets);
+                for item in &spec.commands {
+                    log.run_tool_direct(&self.ports, &project, &item.tool, &item.covered);
+                }
             }
         }
         // Nothing to compare against would make every later finding look new.
@@ -106,9 +145,19 @@ impl<'a> ComputeBaseline<'a> {
             return Err(log.failures().join("; "));
         }
         if !ran {
+            if !uncovered_kinds.is_empty() {
+                let kinds: Vec<&str> = uncovered_kinds.iter().map(|k| k.name()).collect();
+                let detail = if incomplete_discovery {
+                    format!("baseline discovery was incomplete for {}", kinds.join(", "))
+                } else {
+                    format!("baseline coverage unavailable for {}", kinds.join(", "))
+                };
+                return Err(detail);
+            }
             return Err("the project has no static check tools".into());
         }
-        let baseline = Baseline::from_findings(&log.findings);
+        log.dedup_cross_check_findings();
+        let baseline = Baseline::from_findings(&log.findings).with_uncovered_kinds(uncovered_kinds);
         Ok(match slop_snapshot {
             Some(snapshot) => baseline.with_slop(snapshot),
             None => baseline,
@@ -120,6 +169,7 @@ impl<'a> ComputeBaseline<'a> {
         project: &Project,
         log: &mut RunLog,
         ran: &mut bool,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
         claim: Option<&BaselineClaim>,
     ) -> Option<hookah_domain::slop::SlopSnapshot> {
         let slop_config = self.ports.slop.config_for(project);
@@ -128,12 +178,14 @@ impl<'a> ComputeBaseline<'a> {
         }
         let mut slop_snapshot = None;
         let mut discovered_files = Vec::new();
+        let classifier = ProjectRoleClassifier::new(&self.ports, project);
         let has_pre_edit_epoch = claim.is_some_and(|claim| claim.pre_edit_at.is_some());
-        match self
-            .ports
-            .slop
-            .analyze_baseline_evidence(project, &slop_config, claim)
-        {
+        match self.ports.slop.analyze_baseline_evidence_with_roles(
+            project,
+            &slop_config,
+            claim,
+            &|rel| classifier.is_test(rel),
+        ) {
             Ok((project_slop, evidence, coherent)) => {
                 *ran = true;
                 discovered_files = project_slop
@@ -158,7 +210,7 @@ impl<'a> ComputeBaseline<'a> {
             Err(e) => log.fail(format!("slop: {e}")),
         }
         if slop_config.external.enabled && !discovered_files.is_empty() {
-            self.collect_external_slop(project, &discovered_files, log, ran);
+            self.collect_external_slop(project, &discovered_files, log, ran, uncovered_kinds);
         }
         slop_snapshot
     }
@@ -169,36 +221,137 @@ impl<'a> ComputeBaseline<'a> {
         discovered_files: &[PathBuf],
         log: &mut RunLog,
         ran: &mut bool,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
     ) {
-        let mut seen = BTreeSet::new();
+        let mut planned = Vec::new();
         for ecosystem in root_ecosystems(project) {
-            let eco_project = Project {
-                root: project.root.clone(),
+            self.plan_ecosystem_external_slop(
+                project,
                 ecosystem,
-                manifests: project.manifests.clone(),
-            };
-            match self.ports.detector.detect_external_slop(&eco_project) {
-                Ok(external) => {
-                    for tool in external.of_kind(CheckKind::Slop) {
-                        if !has_supported_file(&tool.name, discovered_files)
-                            || !seen.insert(tool.name.clone())
-                        {
-                            continue;
-                        }
-                        *ran = true;
-                        let targets = self.ports.detector.baseline_targets(&eco_project, tool);
-                        log.run_tool(&self.ports, &eco_project, Phase::Stop, tool, &targets);
-                    }
+                discovered_files,
+                log,
+                uncovered_kinds,
+                &mut planned,
+            );
+        }
+        let whole_root_engines: BTreeSet<(String, PathBuf)> = planned
+            .iter()
+            .filter(|entry| entry.covers_root)
+            .map(|entry| (entry.tool_name.clone(), entry.cwd.clone()))
+            .collect();
+        let mut executed = BTreeSet::new();
+        for entry in planned {
+            if !entry.covers_root
+                && whole_root_engines.contains(&(entry.tool_name.clone(), entry.cwd.clone()))
+            {
+                self.ports
+                    .detector
+                    .cleanup_tool(&entry.project, &entry.item.tool);
+                continue;
+            }
+            let key = (entry.tool_name, entry.cwd, entry.expanded_args);
+            if !executed.insert(key) {
+                self.ports
+                    .detector
+                    .cleanup_tool(&entry.project, &entry.item.tool);
+                continue;
+            }
+            *ran = true;
+            log.run_tool_direct(
+                &self.ports,
+                &entry.project,
+                &entry.item.tool,
+                &entry.item.covered,
+            );
+        }
+    }
+
+    fn plan_ecosystem_external_slop(
+        &self,
+        project: &Project,
+        ecosystem: Ecosystem,
+        discovered_files: &[PathBuf],
+        log: &mut RunLog,
+        uncovered_kinds: &mut BTreeSet<CheckKind>,
+        planned: &mut Vec<PlannedExternal>,
+    ) {
+        let eco_project = Project {
+            root: project.root.clone(),
+            ecosystem,
+            manifests: project.manifests.clone(),
+        };
+        let external = match self.ports.detector.detect_external_slop(&eco_project) {
+            Ok(external) => external,
+            Err(err) => {
+                log.fail(format!("detecting external slop: {err}"));
+                return;
+            }
+        };
+        for missing in external.missing() {
+            if missing.kind == CheckKind::Slop
+                && has_supported_file(ecosystem, &missing.name, discovered_files)
+            {
+                uncovered_kinds.insert(CheckKind::Slop);
+            }
+        }
+        for note in external.notes() {
+            if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
+                uncovered_kinds.insert(CheckKind::Slop);
+            }
+        }
+        for tool in external.of_kind(CheckKind::Slop) {
+            if !has_supported_file(ecosystem, &tool.name, discovered_files) {
+                continue;
+            }
+            let targets = self.ports.detector.baseline_targets(&eco_project, tool);
+            if targets.is_empty() && ecosystem == Ecosystem::Cpp {
+                continue;
+            }
+            let scoped = tool.for_phase(Phase::Stop);
+            let spec =
+                self.ports
+                    .detector
+                    .specialize_with_coverage(&eco_project, &scoped, &targets);
+            if spec.commands.is_empty() || !spec.skipped.is_empty() {
+                for item in &spec.commands {
+                    self.ports.detector.cleanup_tool(&eco_project, &item.tool);
                 }
-                Err(err) => log.fail(format!("detecting external slop: {err}")),
+                if !spec.skipped.is_empty() {
+                    uncovered_kinds.insert(CheckKind::Slop);
+                }
+                continue;
+            }
+            for item in spec.commands {
+                let covers_root = item.covered.iter().any(|t| t == ".");
+                let expanded_args = item.tool.command.expand_args(&item.covered);
+                planned.push(PlannedExternal {
+                    project: eco_project.clone(),
+                    tool_name: item.tool.name.clone(),
+                    cwd: item.tool.command.cwd.clone(),
+                    expanded_args,
+                    covers_root,
+                    item,
+                });
             }
         }
     }
 }
 
-fn has_supported_file(tool_name: &str, files: &[PathBuf]) -> bool {
-    ExternalSlopEngine::from_name(tool_name)
-        .is_none_or(|engine| files.iter().any(|path| engine.supports_file(path)))
+struct PlannedExternal {
+    project: Project,
+    tool_name: String,
+    cwd: PathBuf,
+    expanded_args: Vec<String>,
+    covers_root: bool,
+    item: SpecializedTool,
+}
+
+fn has_supported_file(ecosystem: Ecosystem, tool_name: &str, files: &[PathBuf]) -> bool {
+    ExternalSlopEngine::from_name(tool_name).is_none_or(|engine| {
+        files
+            .iter()
+            .any(|path| ecosystem.can_check(path) && engine.supports_file(path))
+    })
 }
 
 fn root_ecosystems(project: &Project) -> Vec<Ecosystem> {
@@ -732,5 +885,217 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(w.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn baseline_colocated_cmake_and_node_preserves_node_polyscan_coverage() {
+        use crate::ports::{ProcessOutput, ToolchainDetector};
+        use hookah_domain::project::Manifest;
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct MixedDetector<'a> {
+            inner: &'a World,
+            cpp_targets: Vec<String>,
+        }
+        impl ToolchainDetector for MixedDetector<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.inner.detect(project)
+            }
+            fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.inner.detect_external_slop(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+                if project.ecosystem == Ecosystem::Cpp && tool.name == "polyscan" {
+                    self.cpp_targets.clone()
+                } else {
+                    vec![".".into()]
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.inner.parse(project, tool, out)
+            }
+        }
+
+        // Case 1: Cpp has only generated/obj/a.cpp (0 eligible targets) alongside app.js.
+        // Node polyscan baseline MUST still run.
+        let mut w1 = World::new("/r/CMakeLists.txt", vec![]);
+        w1.manifests
+            .push(Manifest::from_path(Path::new("/r/package.json")).unwrap());
+        w1.slop_config.mode = SlopMode::Warn;
+        w1.slop_project.files = vec![
+            FileSlop {
+                path: "app.js".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+            FileSlop {
+                path: "generated/obj/a.cpp".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+        ];
+        let poly = Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]));
+        w1.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
+        w1.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), poly.clone());
+        let det1 = MixedDetector {
+            inner: &w1,
+            cpp_targets: vec![],
+        };
+        let mut p1 = w1.ports();
+        p1.detector = &det1;
+        ComputeBaseline::new(p1).run(Path::new("/r"), "s1").unwrap();
+        assert_eq!(w1.calls(), ["polyscan ."]);
+
+        // Case 2: Cpp has real a.cpp alongside app.js.
+        // Node's whole-project "." invocation runs (not narrowed to only a.cpp).
+        let mut w2 = World::new("/r/CMakeLists.txt", vec![]);
+        w2.manifests
+            .push(Manifest::from_path(Path::new("/r/package.json")).unwrap());
+        w2.slop_config.mode = SlopMode::Warn;
+        w2.slop_project.files = vec![
+            FileSlop {
+                path: "app.js".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+            FileSlop {
+                path: "a.cpp".into(),
+                sloc: 5,
+                ..Default::default()
+            },
+        ];
+        w2.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
+        w2.external_slop_by_project
+            .insert(("/r".into(), Ecosystem::Node), poly);
+        let det2 = MixedDetector {
+            inner: &w2,
+            cpp_targets: vec!["a.cpp".into()],
+        };
+        let mut p2 = w2.ports();
+        p2.detector = &det2;
+        ComputeBaseline::new(p2).run(Path::new("/r"), "s2").unwrap();
+        assert_eq!(w2.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn incomplete_baseline_discovery_marks_kind_uncovered_without_running_tool() {
+        use crate::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
+        use hookah_domain::slop::{FileSlop, SlopMode};
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct IncompleteLintDetector<'a>(&'a World);
+        impl ToolchainDetector for IncompleteLintDetector<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.0.detect(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets_with_coverage(&self, _: &Project, tool: &Tool) -> BaselineTargets {
+                BaselineTargets {
+                    targets: vec!["a.cpp".into()],
+                    incomplete: tool.kind == CheckKind::Lint,
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.0.parse(project, tool, out)
+            }
+        }
+
+        let mut w = World::new(
+            "/r/CMakeLists.txt",
+            vec![tool("clang-tidy", CheckKind::Lint)],
+        );
+        w.slop_config.mode = SlopMode::Warn;
+        w.slop_project.files = vec![FileSlop {
+            path: "a.cpp".into(),
+            sloc: 5,
+            ..Default::default()
+        }];
+        let det = IncompleteLintDetector(&w);
+        let mut ports = w.ports();
+        ports.detector = &det;
+
+        ComputeBaseline::new(ports)
+            .run(Path::new("/r"), "s")
+            .unwrap();
+
+        let BaselineState::Ready(base) = w.baseline_state("s") else {
+            panic!("expected ready baseline");
+        };
+        assert!(w.calls().is_empty());
+        assert_eq!(
+            base.uncovered_kinds().collect::<Vec<_>>(),
+            vec![CheckKind::Lint]
+        );
+    }
+
+    #[test]
+    fn incomplete_baseline_discovery_as_sole_tool_does_not_claim_no_static_tools() {
+        use crate::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
+        use hookah_domain::slop::SlopMode;
+        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+
+        struct IncompleteSoleLint<'a>(&'a World);
+        impl ToolchainDetector for IncompleteSoleLint<'_> {
+            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+                self.0.detect(project)
+            }
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+            fn baseline_targets_with_coverage(&self, _: &Project, tool: &Tool) -> BaselineTargets {
+                BaselineTargets {
+                    targets: vec!["a.cpp".into()],
+                    incomplete: tool.kind == CheckKind::Lint,
+                }
+            }
+            fn parse(
+                &self,
+                project: &Project,
+                tool: &Tool,
+                out: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                self.0.parse(project, tool, out)
+            }
+        }
+
+        let mut w = World::new(
+            "/r/CMakeLists.txt",
+            vec![tool("clang-tidy", CheckKind::Lint)],
+        );
+        w.slop_config.mode = SlopMode::Off;
+        let det = IncompleteSoleLint(&w);
+        let mut ports = w.ports();
+        ports.detector = &det;
+
+        let err = ComputeBaseline::new(ports)
+            .run(Path::new("/r"), "s-r7n3")
+            .unwrap_err();
+        let BaselineState::Failed(saved_reason) = w.baseline_state("s-r7n3") else {
+            panic!("expected failed baseline state");
+        };
+
+        assert!(!saved_reason.contains("no static check tools"));
+        assert!(saved_reason.contains("incomplete"));
+        assert!(saved_reason.contains("lint"));
+        assert_eq!(err.message(), saved_reason);
     }
 }

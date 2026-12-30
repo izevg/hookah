@@ -15,7 +15,7 @@ use hookah_domain::session::{ChangedLines, FileRole};
 use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig, SlopMode};
 use hookah_domain::status::{RecordedStatus, Status};
 use hookah_domain::toolchain::{
-    Arg, CheckKind, CommandSpec, MutationSelection, TestSelection, Tool, Toolchain,
+    Arg, CheckKind, CommandSpec, MutationSelection, TestPreparation, TestSelection, Tool, Toolchain,
 };
 
 use super::*;
@@ -45,6 +45,16 @@ pub struct World {
     pub external_slop_by_project: HashMap<(PathBuf, Ecosystem), Result<Toolchain, PortError>>,
     /// What `specialize` returns, keyed by tool name; other tools stay as they are.
     pub specialized: HashMap<String, Vec<Tool>>,
+    /// What `prepare_tests` returns, keyed by tool name; other tools default to `Direct`.
+    pub test_preparations: HashMap<String, Result<TestPreparation, PortError>>,
+    /// What `post_build_repairs` returns, keyed by tool name; other tools default to empty.
+    pub post_build_repairs: HashMap<String, Result<Vec<Tool>, PortError>>,
+    /// What `finalize_tests` returns, keyed by tool name; other tools delegate to `specialize`.
+    pub finalized_tests: HashMap<String, Result<Vec<Tool>, PortError>>,
+    /// Captured `inspect_outputs` passed into each `finalize_tests` invocation.
+    pub finalized_inspect_outputs: RefCell<Vec<Vec<ProcessOutput>>>,
+    /// Explicit `CheckRunner::run` outputs keyed by program name.
+    pub run_outputs: HashMap<String, ProcessOutput>,
     pub run_fails: Vec<String>,
     pub timeouts: Vec<String>,
     pub calls: RefCell<Vec<String>>,
@@ -100,6 +110,11 @@ impl World {
             external_health_scores: HashMap::new(),
             external_slop_by_project: HashMap::new(),
             specialized: HashMap::new(),
+            test_preparations: HashMap::new(),
+            post_build_repairs: HashMap::new(),
+            finalized_tests: HashMap::new(),
+            finalized_inspect_outputs: RefCell::new(vec![]),
+            run_outputs: HashMap::new(),
             run_fails: vec![],
             timeouts: vec![],
             calls: RefCell::new(vec![]),
@@ -243,6 +258,46 @@ impl ToolchainDetector for World {
             .unwrap_or_else(|| vec![tool.clone()])
     }
 
+    fn prepare_tests(
+        &self,
+        _: &Project,
+        tool: &Tool,
+        _: &[String],
+    ) -> Result<TestPreparation, PortError> {
+        self.test_preparations
+            .get(&tool.name)
+            .cloned()
+            .unwrap_or(Ok(TestPreparation::Direct))
+    }
+
+    fn post_build_repairs(
+        &self,
+        _: &Project,
+        tool: &Tool,
+        _: &[String],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.post_build_repairs
+            .get(&tool.name)
+            .cloned()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    fn finalize_tests(
+        &self,
+        project: &Project,
+        tool: &Tool,
+        targets: &[String],
+        inspect_outputs: &[ProcessOutput],
+    ) -> Result<Vec<Tool>, PortError> {
+        self.finalized_inspect_outputs
+            .borrow_mut()
+            .push(inspect_outputs.to_vec());
+        self.finalized_tests
+            .get(&tool.name)
+            .cloned()
+            .unwrap_or_else(|| Ok(self.specialize(project, tool, targets)))
+    }
+
     fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
         self.external_slop_by_project
             .get(&(project.root.clone(), project.ecosystem))
@@ -288,6 +343,9 @@ impl CheckRunner for World {
             .push((spec.program.clone(), spec.expand_args(targets)));
         if self.run_fails.contains(&spec.program) {
             return Err(PortError::new("not found"));
+        }
+        if let Some(output) = self.run_outputs.get(&spec.program) {
+            return Ok(output.clone());
         }
         Ok(ProcessOutput {
             timed_out: self.timeouts.contains(&spec.program),

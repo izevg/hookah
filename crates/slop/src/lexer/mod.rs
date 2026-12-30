@@ -1,8 +1,10 @@
 mod brace;
+mod cpp;
 mod php;
 mod python;
 mod types;
 
+pub(crate) use cpp::unsplice_cpp;
 pub use types::Language;
 pub(super) use types::{Comment, Lexed, Token};
 use types::{Scanner, TokenClass, symbol_class, word_class};
@@ -14,6 +16,7 @@ pub(super) fn lex(source: &str, language: Language) -> Lexed<'_> {
 
 pub(super) fn lex_jsx(source: &str, language: Language, jsx: bool) -> Lexed<'_> {
     match language {
+        Language::Cpp => cpp::lex(source),
         Language::Python => python::lex(source),
         Language::Php => php::lex(source),
         _ => brace::lex(source, language, jsx),
@@ -186,5 +189,24 @@ mod tests {
         assert_eq!(lexed.comments.iter().filter(|c| c.doc).count(), 3);
         assert_eq!(lexed.comments.iter().filter(|c| !c.doc).count(), 1);
         assert_eq!(lexed.sloc(), 3);
+    }
+
+    #[test]
+    fn lex_jsx_dispatches_cpp_to_native_cpp_scanner() {
+        let source = r#"auto s = R"tag(// inside raw)tag"; auto n = 1'000'000;"#;
+
+        let lexed = lex(source, Language::Cpp);
+
+        assert!(!lexed.incomplete);
+        assert!(lexed.comments.is_empty());
+        assert_eq!(
+            lexed
+                .tokens
+                .iter()
+                .filter(|t| t.literal())
+                .map(|t| t.text)
+                .collect::<Vec<_>>(),
+            [r#"R"tag(// inside raw)tag""#, "1'000'000"]
+        );
     }
 }

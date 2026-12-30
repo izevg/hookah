@@ -12,8 +12,10 @@ use hookah_application::ports::{BaselineClaim, FileDigest, PreEditManifest};
 use hookah_domain::slop::{ProjectSlop, SlopConfig, SlopMode};
 
 use super::sha256::{Sha256Hasher, sha256};
+#[cfg(test)]
+use crate::discover;
 use crate::evidence::{Language, SlopEvidence};
-use crate::{SourceFile, analyze, discover, discover_bounded, io_error, read};
+use crate::{SourceFile, analyze, discover_bounded, discover_with_roles, io_error, read};
 
 /// Upper bounds for synchronous pre-edit manifest capture at session start.
 const MAX_MANIFEST_FILES: usize = 10_000;
@@ -357,10 +359,20 @@ pub(crate) fn analyze_baseline(
     config: &SlopConfig,
     claim: Option<&BaselineClaim>,
 ) -> Result<(ProjectSlop, SlopEvidence, bool), PortError> {
+    analyze_baseline_with_roles(root, config, claim, None)
+}
+
+/// Like [`analyze_baseline`], honoring caller-supplied explicit test-role overrides.
+pub(crate) fn analyze_baseline_with_roles(
+    root: &Path,
+    config: &SlopConfig,
+    claim: Option<&BaselineClaim>,
+    is_test_override: Option<&dyn Fn(&Path) -> bool>,
+) -> Result<(ProjectSlop, SlopEvidence, bool), PortError> {
     if config.mode == SlopMode::Off {
         return Ok((ProjectSlop::default(), SlopEvidence::default(), false));
     }
-    let discovery = discover(root, config)?;
+    let discovery = discover_with_roles(root, config, is_test_override)?;
     let Some(manifest) = claim
         .filter(|claim| claim.pre_edit_at.is_some())
         .and_then(|claim| claim.pre_edit_manifest.as_ref())

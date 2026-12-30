@@ -3,6 +3,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use super::worktrees::parse_trees;
 use super::*;
 
 fn wait_for_check(dashboard: &Dashboard, path: &Path) -> Check {

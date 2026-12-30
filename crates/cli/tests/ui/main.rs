@@ -2,187 +2,22 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod branch;
+mod fixture;
+mod setup;
+mod t3;
 mod vscode;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{Ipv4Addr, TcpListener};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use fixture::{Fixture, Server};
 use serde_json::{Value, json};
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "dashboard-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(root.join("project")).unwrap();
-        Self(root)
-    }
-
-    fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
-        cmd.arg("ui")
-            .current_dir(self.0.join("project"))
-            .env("HOME", self.0.join("home"))
-            .env("USERPROFILE", self.0.join("home"))
-            .env("XDG_CONFIG_HOME", self.0.join("home/config"))
-            .env("PI_CODING_AGENT_DIR", self.0.join("home/pi"))
-            .env("HERMES_HOME", self.0.join("home/hermes"))
-            .env("OPENCLAW_STATE_DIR", self.0.join("home/openclaw"))
-            .env("HOOKAH_CACHE_DIR", self.0.join("cache"));
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        let mut child = self
-            .command()
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
-            if child.try_wait().unwrap().is_some() {
-                return child.wait_with_output().unwrap();
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let output = child.wait_with_output().unwrap();
-                panic!("UI command {args:?} should exit: {output:?}");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn git(&self, args: &[&str]) {
-        let output = Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", self.0.join("no-git-config"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .current_dir(self.0.join("project"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "git {args:?}: {:?}", output);
-    }
-
-    fn serve(&self) -> Server {
-        let mut server = Server {
-            child: self
-                .command()
-                .args(["--port", "0"])
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap(),
-            port: 0,
-        };
-        let stdout = server.child.stdout.take().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            BufReader::new(stdout).read_line(&mut line).unwrap();
-            let _ = tx.send(line);
-        });
-        let line = rx.recv_timeout(Duration::from_secs(15)).unwrap();
-        server.port = line
-            .trim_end()
-            .strip_prefix("hookah ui: http://127.0.0.1:")
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_ne!(server.port, 0);
-        server
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Server {
-    child: Child,
-    port: u16,
-}
-
-impl Server {
-    fn fetch(&self, method: &str, route: &str, headers: &str, body: &str) -> (String, String) {
-        let request = format!(
-            "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n{headers}\r\n{body}",
-            self.port,
-            body.len()
-        );
-        self.raw(&request)
-    }
-
-    fn raw(&self, request: &str) -> (String, String) {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .unwrap_or_else(|err| panic!("{request:?}: {err}"));
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(headers.contains("X-Content-Type-Options: nosniff"));
-        assert!(headers.contains("Cache-Control: no-store"));
-        assert!(headers.contains("Connection: close"));
-        assert!(headers.contains("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"));
-        assert!(!headers.contains("Access-Control-Allow-Origin"));
-        assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
-        (headers.to_owned(), body.to_owned())
-    }
-
-    fn json(&self, method: &str, route: &str, headers: &str, input: &str, status: &str) -> Value {
-        let (headers, body) = self.fetch(method, route, headers, input);
-        assert!(
-            headers.starts_with(&format!("HTTP/1.1 {status}\r\n")),
-            "{headers}\n{body}"
-        );
-        assert!(headers.contains("Content-Type: application/json; charset=utf-8"));
-        serde_json::from_str(&body).unwrap()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use t3::snippet;
 
 const CSRF: &str = "X-Hookah-UI: 1\r\n";
-
-fn snippet(port: u16) -> Value {
-    json!({
-        "name": "Hookah Dashboard",
-        "command": format!("hookah ui --port {port}"),
-        "icon": "lint",
-        "stopOnSettle": true,
-        "previewUrl": format!("http://127.0.0.1:{port}"),
-        "autoOpenPreview": true,
-    })
-}
 
 fn assert_json_null(obj: &Value, key: &str) {
     assert_eq!(
@@ -200,138 +35,6 @@ fn assert_asset(server: &Server, route: &str, media: &str, expected: &str) {
 }
 
 #[test]
-fn ui_print_emits_only_a_t3_entry_and_accepts_an_explicit_port() {
-    let fixture = Fixture::new();
-
-    let default_out = fixture.run(&["--print-t3-json"]);
-    let explicit_out = fixture.run(&["--print-t3-json", "--port", "4242"]);
-
-    assert!(default_out.status.success(), "{default_out:?}");
-    assert!(default_out.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&default_out.stdout).unwrap(),
-        snippet(43117)
-    );
-    assert!(explicit_out.status.success(), "{explicit_out:?}");
-    assert!(explicit_out.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&explicit_out.stdout).unwrap(),
-        snippet(4242)
-    );
-    assert!(!fixture.0.join("project/t3.json").exists());
-}
-
-#[test]
-fn ui_install_creates_t3_config_at_root_and_updates_it_in_place() {
-    let fixture = Fixture::new();
-    let root = fixture.0.join("explicit root");
-    fs::create_dir(&root).unwrap();
-    let config = root.join("t3.json");
-    let install = |port| {
-        fixture.run(&[
-            "--root",
-            root.to_str().unwrap(),
-            "--install-t3",
-            "--port",
-            port,
-        ])
-    };
-    let created = install("4141");
-    assert!(created.status.success(), "{created:?}");
-    assert!(
-        String::from_utf8(created.stdout)
-            .unwrap()
-            .contains("created")
-    );
-    let read = || serde_json::from_slice::<Value>(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(read(), json!({"scripts": [snippet(4141)]}));
-
-    let unrelated = json!({"name":"Dev", "command":"cargo run", "runOnSettle":true});
-    let mut with_custom = snippet(4141);
-    with_custom["custom"] = json!("keep");
-    fs::write(
-        &config,
-        json!({"iconPath":"logo.svg", "scripts":[unrelated, with_custom, {"name":"Test"}]})
-            .to_string(),
-    )
-    .unwrap();
-    let updated = install("4142");
-    assert!(updated.status.success(), "{updated:?}");
-    assert!(
-        String::from_utf8(updated.stdout)
-            .unwrap()
-            .contains("updated")
-    );
-    let mut expected = snippet(4142);
-    expected["custom"] = json!("keep");
-    assert_eq!(
-        read(),
-        json!({"iconPath":"logo.svg", "scripts":[unrelated, expected, {"name":"Test"}]})
-    );
-    let installed = fs::read(&config).unwrap();
-    let unchanged = install("4142");
-    assert!(unchanged.status.success(), "{unchanged:?}");
-    assert!(
-        String::from_utf8(unchanged.stdout)
-            .unwrap()
-            .contains("unchanged")
-    );
-    assert_eq!(fs::read(&config).unwrap(), installed);
-}
-
-macro_rules! malformed_t3_config_tests {
-    ($(($name:ident, $text:expr)),* $(,)?) => {$(
-        #[test]
-        fn $name() {
-            let fixture = Fixture::new();
-            let path = fixture.0.join("project/t3.json");
-            fs::write(&path, $text).unwrap();
-
-            let output = fixture.run(&["--install-t3"]);
-
-            assert_eq!(output.status.code(), Some(1));
-            assert!(
-                String::from_utf8(output.stderr)
-                    .unwrap()
-                    .contains("t3.json")
-            );
-            assert_eq!(fs::read_to_string(&path).unwrap(), $text);
-            assert!(!fixture.0.join("project/.t3.json.hookah.tmp").exists());
-        }
-    )*};
-}
-
-malformed_t3_config_tests!(
-    (ui_install_leaves_broken_json_config_untouched, "{ broken"),
-    (ui_install_leaves_array_json_config_untouched, "[]"),
-    (
-        ui_install_leaves_object_scripts_config_untouched,
-        "{\"scripts\":{}}"
-    ),
-);
-
-#[test]
-fn ui_t3_commands_require_a_fixed_port() {
-    let fixture = Fixture::new();
-
-    let print_zero = fixture.run(&["--print-t3-json", "--port", "0"]);
-    let install_zero = fixture.run(&["--install-t3", "--port", "0"]);
-
-    assert_eq!(print_zero.status.code(), Some(1));
-    assert!(
-        String::from_utf8(print_zero.stderr)
-            .unwrap()
-            .contains("fixed port")
-    );
-    assert_eq!(install_zero.status.code(), Some(1));
-    assert!(
-        String::from_utf8(install_zero.stderr)
-            .unwrap()
-            .contains("fixed port")
-    );
-}
-
-#[test]
 fn ui_server_rejects_a_busy_port() {
     let fixture = Fixture::new();
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -344,20 +47,6 @@ fn ui_server_rejects_a_busy_port() {
         String::from_utf8(output.stderr)
             .unwrap()
             .contains(&format!("cannot bind 127.0.0.1:{port}"))
-    );
-}
-
-#[test]
-fn ui_install_t3_rejects_a_missing_root() {
-    let fixture = Fixture::new();
-
-    let output = fixture.run(&["--root", "absent", "--install-t3"]);
-
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("absent is not a directory")
     );
 }
 
@@ -408,6 +97,7 @@ fn ui_reports_overview_worktrees_and_check_results_for_a_non_git_root() {
     assert_eq!(data["name"], "project");
     assert!(data["root"].as_str().unwrap().ends_with("/project"));
     assert_json_null(&data, "branch");
+    assert_json_null(&data, "branch_base");
     assert_eq!(data["current"], true);
     assert_json_null(&data["status"], "overall");
     assert_eq!(data["status"]["problems"], 0);
@@ -508,6 +198,21 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
             .len(),
         3
     );
+    rejects_outside_worktrees(&server);
+    let setup = server.json(
+        "POST",
+        "/api/setup",
+        CSRF,
+        &json!({"worktree":other["path"]}).to_string(),
+        "200 OK",
+    );
+    assert_eq!(setup["ok"], true);
+    assert!(setup["messages"].is_array());
+
+    rejects_replaced_worktree(&server, &sibling, &query);
+}
+
+fn rejects_outside_worktrees(server: &Server) {
     server.json("GET", "/api/overview?worktree=", "", "", "403 Forbidden");
     server.json("GET", "/api/overview?worktree=..", "", "", "403 Forbidden");
     server.json(
@@ -531,16 +236,9 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
         r#"{"worktree":".."}"#,
         "403 Forbidden",
     );
-    let setup = server.json(
-        "POST",
-        "/api/setup",
-        CSRF,
-        &json!({"worktree":other["path"]}).to_string(),
-        "200 OK",
-    );
-    assert_eq!(setup["ok"], true);
-    assert!(setup["messages"].is_array());
+}
 
+fn rejects_replaced_worktree(server: &Server, sibling: &std::path::Path, query: &str) {
     fs::write(sibling.join("unsafe.ts"), "const risky = source as any;\n").unwrap();
     let dirty = server.json("GET", "/api/worktrees", "", "", "200 OK");
     let rows = dirty.as_array().unwrap();
@@ -554,7 +252,7 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
         .arg("init")
         .arg("-b")
         .arg("unrelated")
-        .arg(&sibling)
+        .arg(sibling)
         .output()
         .unwrap();
     assert!(init.status.success(), "{init:?}");
@@ -566,143 +264,6 @@ fn ui_inspects_linked_worktrees_and_forbids_other_directories() {
         "403 Forbidden",
     );
 }
-
-#[test]
-fn ui_setup_applies_only_project_hooks_and_reports_config_errors() {
-    let fixture = Fixture::new();
-    let project = fixture.0.join("project");
-    fs::create_dir_all(fixture.0.join("home/.claude")).unwrap();
-    fs::create_dir_all(fixture.0.join("home/.zcode/cli")).unwrap();
-    fs::create_dir_all(fixture.0.join("home/.kimi-code")).unwrap();
-    fs::write(
-        project.join(".hookah.toml"),
-        "[slop]\nmode = 'block'\nprofile = 'strict'\n",
-    )
-    .unwrap();
-    let server = fixture.serve();
-    let overview = || server.json("GET", "/api/overview", "", "", "200 OK");
-    let setup = || server.json("POST", "/api/setup", CSRF, "", "200 OK");
-    let data = overview();
-    assert_eq!(data["config"]["slop_mode"], "block");
-    assert_eq!(data["config"]["slop_profile"], "strict");
-    assert!(
-        data["config"]["slop_source"]
-            .as_str()
-            .unwrap()
-            .ends_with(".hookah.toml")
-    );
-    let agents = data["agents"].as_array().unwrap();
-    let agent = |name| {
-        agents
-            .iter()
-            .find(|row| row["harness"] == name)
-            .unwrap_or_else(|| panic!("Missing {name}: {agents:?}"))
-    };
-    assert_eq!(agent("claude")["status"], "missing");
-    assert_eq!(agent("zcode")["status"], "user");
-    assert_eq!(
-        agent("kimi")["user_command"],
-        "hookah setup kimi --scope user"
-    );
-
-    fs::create_dir(project.join(".claude")).unwrap();
-    let config = project.join(".claude/settings.json");
-    fs::write(&config, "{ invalid").unwrap();
-    assert_eq!(setup()["ok"], false);
-    assert_eq!(fs::read_to_string(&config).unwrap(), "{ invalid");
-    fs::remove_file(&config).unwrap();
-    let result = setup();
-    assert_eq!(result["ok"], true, "{result}");
-    assert!(
-        result["messages"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("claude: project hooks configured"))
-    );
-    assert!(
-        result["messages"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("zcode: run hookah setup zcode --scope user"))
-    );
-    let text = fs::read_to_string(&config).unwrap();
-    assert!(text.contains("hook claude"));
-    assert!(
-        overview()["agents"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"harness":"claude","status":"ok","user_command":null}))
-    );
-    assert!(!project.join("zcode.json").exists());
-    assert!(!fixture.0.join("home/.zcode/cli/config.json").exists());
-    assert_eq!(setup()["ok"], true);
-    assert_eq!(fs::read_to_string(&config).unwrap(), text);
-}
-
-#[cfg(unix)]
-#[test]
-fn ui_t3_install_refuses_config_symlink() {
-    use std::os::unix::fs::symlink;
-
-    let fixture = Fixture::new();
-    let project = fixture.0.join("project");
-    let external = fixture.0.join("outside.json");
-    fs::write(&external, "{}").unwrap();
-    symlink(&external, project.join("t3.json")).unwrap();
-
-    let refused = fixture.run(&["--install-t3"]);
-
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(
-        String::from_utf8(refused.stderr)
-            .unwrap()
-            .contains("t3.json must be a regular file")
-    );
-    assert_eq!(fs::read_to_string(&external).unwrap(), "{}");
-}
-
-#[cfg(unix)]
-macro_rules! project_setup_symlink_tests {
-    ($(($name:ident, $target:expr)),* $(,)?) => {$(
-        #[test]
-        fn $name() {
-            use std::os::unix::fs::symlink;
-
-            let fixture = Fixture::new();
-            let project = fixture.0.join("project");
-            let external = fixture.0.join("outside.json");
-            fs::write(&external, "{}").unwrap();
-            fs::create_dir_all(fixture.0.join("home/.claude")).unwrap();
-            fs::create_dir(project.join(".claude")).unwrap();
-            let link = project.join(".claude").join($target);
-            symlink(&external, &link).unwrap();
-            let server = fixture.serve();
-
-            let result = server.json("POST", "/api/setup", CSRF, "", "200 OK");
-
-            assert_eq!(result["ok"], false, "{result}");
-            assert!(
-                result["messages"]
-                    .to_string()
-                    .contains("inside the worktree")
-            );
-            assert_eq!(fs::read_to_string(&external).unwrap(), "{}");
-        }
-    )*};
-}
-
-#[cfg(unix)]
-project_setup_symlink_tests!(
-    (ui_project_setup_refuses_settings_symlink, "settings.json"),
-    (
-        ui_project_setup_refuses_tmp_symlink,
-        "settings.json.hookah.tmp"
-    ),
-    (
-        ui_project_setup_refuses_bak_symlink,
-        "settings.json.hookah.bak"
-    ),
-);
 
 fn setup_node_ui_fixture() -> Fixture {
     let fixture = Fixture::new();

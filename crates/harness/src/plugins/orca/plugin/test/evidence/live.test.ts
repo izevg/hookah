@@ -1,9 +1,10 @@
 // Real Rust producer -> Orca parseSlop + VS Code statusText boundary tests.
 // Registered only when a compiled hookah binary exists (HOOKAH_BIN or target/debug/hookah).
 import { assert, test } from 'orca/testing'
-import { exec, parseSlop } from '../../src/hookah'
+import { exec, hookahClient, parseSlop } from '../../src/hookah'
+import { onChangedLine, parseFinding } from '../../src/branch/report'
 import { formatEvidence, isCleanEvidence } from '../../src/slop/evidence'
-import { nativeEvidence } from '../fixtures/hookah'
+import { mountHookahWorker, nativeEvidence, workspaceCtx } from '../fixtures/hookah'
 
 type FsModule = {
   existsSync(path: string): boolean
@@ -44,8 +45,20 @@ const vscodeExt = mod.createRequire(import.meta.url)(
 
 async function runSlop(cwd: string, args: string[]): Promise<string> {
   const res = await exec(hookahBin!, ['slop', ...args], { cwd, timeoutMs: 30_000 })
-  assert.equal(res.code, 0, res.stderr || res.failed || 'hookah slop failed')
+  if (res.code !== 0) throw new Error(res.stderr || res.failed || `hookah slop exited with code ${res.code}`)
   return res.stdout
+}
+
+async function readLiveEvidence(dir: string) {
+  const stdout = await runSlop(dir, ['--json', '--root', dir])
+  const raw = JSON.parse(stdout) as { root: string; summary: unknown }
+  const report = nativeEvidence(parseSlop(stdout, raw.root))
+  return {
+    report,
+    clean: isCleanEvidence(report),
+    label: formatEvidence(report),
+    vscodeLabel: vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
+  }
 }
 
 function makeFixture(files: Record<string, string>): { dir: string; cleanup: () => void } {
@@ -56,6 +69,21 @@ function makeFixture(files: Record<string, string>): { dir: string; cleanup: () 
   return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
 
+async function runGit(dir: string, args: string[]): Promise<void> {
+  const result = await exec('git', args, { cwd: dir, timeoutMs: 10_000 })
+  if (result.code !== 0) throw new Error(result.stderr || result.failed || 'git failed')
+}
+
+async function commitFixture(dir: string): Promise<void> {
+  const commands = [
+    ['init', '-q', '-b', 'main'],
+    ['add', 'package.json'],
+    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=.git/no-hooks', 'commit', '-qm', 'initial tree']
+  ]
+  for (const args of commands) await runGit(dir, args)
+}
+
 const CC13_FN = [
   'export function calc(x: number): number {',
   ...Array.from({ length: 12 }, (_, i) => `  if (x === ${i}) return ${i};`),
@@ -64,6 +92,84 @@ const CC13_FN = [
 ].join('\n')
 
 if (hookahBin !== null) {
+  test('live producer: Orca reads the branch wire and locates a finding on an untracked file', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    const client = hookahClient(exec, hookahBin)
+    try {
+      await commitFixture(fixture.dir)
+      fs.writeFileSync(path.join(fixture.dir, 'added.ts'), 'export function f(v: any) { return v; }\n')
+
+      const report = await client.slopBranch(fixture.dir, 'HEAD', true)
+      const parsed = parseFinding(report.after.findings[0], new Set(report.after.selection.selectedPaths))
+      const findingOnChangedLine = parsed !== null && onChangedLine(parsed.location, report.changedLines)
+
+      assert.equal(report.before.filesCount, 0)
+      assert.equal(report.after.filesCount, 1)
+      assert.deepEqual(report.changedLines, { 'added.ts': [[1, 1]] })
+      assert.equal(findingOnChangedLine, true)
+    } finally {
+      fixture.cleanup()
+    }
+  })
+
+  const bin = hookahBin
+  test('live producer: a Git-rejected override leaves the mounted worker saved base intact', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    let deactivate: (() => Promise<void>) | null = null
+    try {
+      await commitFixture(fixture.dir)
+      await runGit(fixture.dir, ['branch', 'stack'])
+      const workspace = { id: 'live', kind: 'worktree', name: 'live', projectId: 'repo',
+        path: fixture.dir, branch: 'main', hostId: 'local', baseRef: 'main' }
+      const { worker } = await mountHookahWorker({
+        exec, listing: { workspaces: [workspace], truncated: false },
+        readContext: workspaceCtx(workspace.id), settings: { hookahPath: bin }
+      })
+      deactivate = () => worker.deactivate()
+      const request = { workspaceId: workspace.id, includeUncommitted: false }
+
+      const applied = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'stack' })
+      const rejected = await worker.request('hookah.slop.branch', { ...request, baseOverride: 'main..HEAD' })
+      const saved = await worker.request('hookah.slop.branch', request)
+
+      assert.deepEqual([applied.baseOverride, applied.error], ['stack', null])
+      assert.match(rejected.error ?? '', /Cannot resolve base ref main\.\.HEAD/)
+      assert.deepEqual([rejected.baseOverride, rejected.report], ['stack', null])
+      assert.deepEqual([saved.baseOverride, saved.report?.requestedBase, saved.error], ['stack', 'stack', null])
+    } finally {
+      await deactivate?.()
+      fixture.cleanup()
+    }
+  })
+
+  test('live producer: hookah.slop.refs lists real local, remote-tracking, punctuation, and Unicode refs', async () => {
+    const fixture = makeFixture({ 'package.json': '{}' })
+    let deactivate: (() => Promise<void>) | null = null
+    try {
+      await commitFixture(fixture.dir)
+      await runGit(fixture.dir, ['branch', 'release/a+b&c#d'])
+      await runGit(fixture.dir, ['branch', 'feature/caf\u00e9'])
+      await runGit(fixture.dir, ['update-ref', 'refs/remotes/origin/main', 'main'])
+      await runGit(fixture.dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'])
+      const workspace = { id: 'live-refs', kind: 'worktree', name: 'live-refs', projectId: 'repo',
+        path: fixture.dir, branch: 'main', hostId: 'local', baseRef: 'main' }
+      const { worker } = await mountHookahWorker({
+        exec, listing: { workspaces: [workspace], truncated: false },
+        readContext: workspaceCtx(workspace.id), settings: { hookahPath: bin }
+      })
+      deactivate = () => worker.deactivate()
+
+      const listed = await worker.request('hookah.slop.refs', { workspaceId: workspace.id })
+      const sorted = [...listed.refs].sort()
+
+      assert.equal(listed.error, null)
+      assert.deepEqual(sorted, ['feature/caf\u00e9', 'main', 'origin/main', 'release/a+b&c#d'])
+    } finally {
+      await deactivate?.()
+      fixture.cleanup()
+    }
+  })
+
   test('live producer: repo hookah slop --json parses cleanly through Orca parseSlop including null max_cc rows (B08)', async () => {
     const stdout = await runSlop(repoRoot, ['--json', '--root', repoRoot])
     const raw = JSON.parse(stdout) as { root: string; files: { path: string; max_cc: number | null }[]; summary: unknown }
@@ -108,14 +214,10 @@ if (hookahBin !== null) {
   test('live producer: test-only CC 13 file is never labeled clean in Orca or VS Code (M05, M06)', async () => {
     const fixture = makeFixture({ 'package.json': '{}', 'a.test.ts': CC13_FN })
     try {
-      const stdout = await runSlop(fixture.dir, ['--json', '--root', fixture.dir])
-      const raw = JSON.parse(stdout) as { root: string; summary: unknown }
+      const { report, clean, label, vscodeLabel } = await readLiveEvidence(fixture.dir)
 
-      const report = nativeEvidence(parseSlop(stdout, raw.root))
-      const vscodeLabel = vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
-
-      assert.equal(isCleanEvidence(report), false)
-      assert.equal(formatEvidence(report), 'test: 3 excess')
+      assert.equal(clean, false)
+      assert.equal(label, 'test: 3 excess')
       assert.equal(report.totalFindings, 1)
       assert.equal(report.summary.findingsCount, 0)
       assert.equal(report.summary.test.findingsCount, 1)
@@ -168,16 +270,12 @@ if (hookahBin !== null) {
       'heavy.test.ts': CC13_FN
     })
     try {
-      const stdout = await runSlop(fixture.dir, ['--json', '--root', fixture.dir])
-      const raw = JSON.parse(stdout) as { root: string; summary: unknown }
-
-      const report = nativeEvidence(parseSlop(stdout, raw.root))
-      const vscodeLabel = vscodeExt.statusText({ status: { overall: 'pass' }, slop: raw.summary })
+      const { report, clean, label, vscodeLabel } = await readLiveEvidence(fixture.dir)
 
       assert.equal(report.summary.measuredProductionFiles, 0)
       assert.equal(report.summary.measuredTestFiles, 0)
-      assert.equal(isCleanEvidence(report), false)
-      assert.equal(formatEvidence(report), 'disabled')
+      assert.equal(clean, false)
+      assert.equal(label, 'disabled')
       assert.equal(vscodeLabel, '$(pass) Hookah \u00b7 unmeasured')
     } finally {
       fixture.cleanup()
@@ -206,20 +304,15 @@ if (hookahBin !== null) {
       'Panel.tsx': 'export function Panel() { return <span className="h-screen">Hi</span>; }\n'
     })
     try {
-      const cleanOut = await runSlop(cleanFixture.dir, ['--json', '--root', cleanFixture.dir])
-      const dirtyOut = await runSlop(dirtyFixture.dir, ['--json', '--root', dirtyFixture.dir])
-      const cleanRaw = JSON.parse(cleanOut) as { root: string; summary: unknown }
-      const dirtyRaw = JSON.parse(dirtyOut) as { root: string; summary: unknown }
+      const cleanEvidence = await readLiveEvidence(cleanFixture.dir)
+      const dirtyEvidence = await readLiveEvidence(dirtyFixture.dir)
 
-      const cleanReport = nativeEvidence(parseSlop(cleanOut, cleanRaw.root))
-      const dirtyReport = nativeEvidence(parseSlop(dirtyOut, dirtyRaw.root))
-
-      assert.equal(cleanReport.summary.measuredProductionFiles, 1)
-      assert.equal(isCleanEvidence(cleanReport), true)
-      assert.equal(formatEvidence(cleanReport), 'clean')
-      assert.equal(dirtyReport.summary.measuredProductionFiles, 1)
-      assert.equal(isCleanEvidence(dirtyReport), false)
-      assert.equal(formatEvidence(dirtyReport), '1 finding')
+      assert.equal(cleanEvidence.report.summary.measuredProductionFiles, 1)
+      assert.equal(cleanEvidence.clean, true)
+      assert.equal(cleanEvidence.label, 'clean')
+      assert.equal(dirtyEvidence.report.summary.measuredProductionFiles, 1)
+      assert.equal(dirtyEvidence.clean, false)
+      assert.equal(dirtyEvidence.label, '1 finding')
     } finally {
       cleanFixture.cleanup()
       dirtyFixture.cleanup()

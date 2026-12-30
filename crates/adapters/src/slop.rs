@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use hookah_application::error::PortError;
+use hookah_application::ports::slop::branch::{SnapshotAnalyzer, SourceSnapshot};
 use hookah_application::ports::{BaselineClaim, ProcessOutput, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::slop::{FileSlop, NativeEvidence, ProjectSlop, SlopConfig};
@@ -19,6 +20,16 @@ pub struct ConfiguredSlopAnalyzer {
 impl ConfiguredSlopAnalyzer {
     pub fn new(host: Host) -> Self {
         Self { host }
+    }
+}
+
+impl SnapshotAnalyzer for ConfiguredSlopAnalyzer {
+    fn analyze_snapshot(
+        &self,
+        snapshot: &SourceSnapshot,
+        config: &SlopConfig,
+    ) -> Result<(ProjectSlop, NativeEvidence), PortError> {
+        Ok(hookah_slop::analyze_snapshot(snapshot, config))
     }
 }
 
@@ -294,5 +305,22 @@ mod tests {
         let score = polyscan_health_score(2, r#"{"summary":{"health_score":72}}"#);
 
         assert_eq!(score, None);
+    }
+
+    #[test]
+    fn configured_analyzer_delegates_analyze_snapshot() {
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: false,
+        });
+        let snapshot = std::collections::BTreeMap::from([(
+            std::path::PathBuf::from("src/lib.rs"),
+            Ok("pub fn ok(x: i32) -> i32 { x + 1 }\n".to_owned()),
+        )]);
+        let (report, _) = analyzer
+            .analyze_snapshot(&snapshot, &SlopConfig::default())
+            .unwrap();
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].path, Path::new("src/lib.rs"));
     }
 }

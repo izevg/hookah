@@ -8,12 +8,14 @@ import Overview, { standing, standingTone } from './tabs/overview'
 import Settings, { refreshSettings } from './tabs/settings'
 import Slop from './tabs/slop'
 import Worktrees from './tabs/worktrees'
+import {
+  activeTab, branchVisible, compareBranch, comparisonTarget, invalidateComparison, needsBranchLoad, resetComparison,
+  scope, syncBranch, type ComparisonTarget, type TabId
+} from './branch/state'
+import { invalidateRefs, resetRefs } from './branch/controls/picker'
 
 type Selection = { workspaceId: string; worktree: WorktreeRow | null; error: string | null }
 type ActionReport = { workspaceId: string; message: string }
-type TabId = 'overview' | 'slop' | 'worktrees' | 'settings'
-
-const activeTab = atom<TabId>('hookah.activeTab', 'overview', { persist: 'workspace' })
 const snapshot = atom<WorktreeList | null>(null)
 const requestError = atom<string | null>(null)
 const selected = atom<Selection | null>(null)
@@ -26,9 +28,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function clearSelection(): void {
+function resetSelection(): void {
   latestInspection++
   set(selected, null)
+}
+
+function clearSelection(): void {
+  resetSelection()
+  loadBranch()
 }
 
 function tabId(value: string): TabId {
@@ -39,11 +46,65 @@ function openTab(value: string): void {
   const tab = tabId(value)
   set(activeTab, tab)
   if (tab === 'settings') void refreshSettings()
+  if (tab === 'slop') loadBranch()
+}
+
+function focusedWorktree(data: WorktreeList | null): WorktreeRow | null {
+  const id = data?.focusedWorkspaceId ?? null
+  return id === null ? null : data?.worktrees.find((w) => w.workspaceId === id) ?? null
+}
+
+function activeTarget(): ComparisonTarget | null {
+  const pick = read(selected)
+  const row = pick === null ? focusedWorktree(read(snapshot)) : pick.worktree
+  if (row !== null) return comparisonTarget(row)
+  if (pick === null) return null
+  const fallback = read(snapshot)?.worktrees.find((w) => w.workspaceId === pick.workspaceId)
+  return fallback === undefined
+    ? comparisonTarget({ workspaceId: pick.workspaceId })
+    : comparisonTarget(fallback)
+}
+
+function visibleBranchTarget(): ComparisonTarget | null {
+  if (!branchVisible()) return null
+  const pick = read(selected)
+  const row = pick === null ? focusedWorktree(read(snapshot)) : pick.worktree
+  return row === null ? null : comparisonTarget(row)
+}
+
+function targetKeyForId(workspaceId: string | null): string | null {
+  if (workspaceId === null) return null
+  const pick = read(selected)
+  if (pick?.worktree?.workspaceId === workspaceId) return comparisonTarget(pick.worktree).key
+  const data = read(snapshot)
+  const row = data?.worktrees.find((w) => w.workspaceId === workspaceId)
+  if (row !== undefined) return comparisonTarget(row).key
+  const sample = data?.worktrees[0]
+  return comparisonTarget({ workspaceId, hostId: sample?.hostId, hostLabel: sample?.hostLabel }).key
+}
+
+function loadBranch(): void {
+  const target = visibleBranchTarget()
+  if (target !== null) void compareBranch(target)
+}
+
+function syncLoadedBranch(): void {
+  const target = visibleBranchTarget()
+  if (target !== null && needsBranchLoad(target)) void syncBranch(target)
+}
+
+function listFocusKey(list: WorktreeList | null): string | null {
+  const row = focusedWorktree(list)
+  return row !== null ? comparisonTarget(row).key : list?.focusedWorkspaceId ?? null
 }
 
 function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeList, pick: Selection): boolean {
-  if (previous?.focusedWorkspaceId !== answer.focusedWorkspaceId) return true
+  if (listFocusKey(previous) !== listFocusKey(answer)) return true
   if (previous?.projectId !== answer.projectId) return true
+  if (pick.worktree !== null) {
+    const key = comparisonTarget(pick.worktree).key
+    return !answer.worktrees.some((w) => comparisonTarget(w).key === key)
+  }
   return !answer.worktrees.some((w) => w.workspaceId === pick.workspaceId)
 }
 
@@ -52,7 +113,9 @@ async function inspect(workspaceId: string): Promise<void> {
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
   try {
     const answer = await plugin.request('hookah.inspect', { workspaceId })
-    if (id === latestInspection) set(selected, { workspaceId, ...answer })
+    if (id !== latestInspection) return
+    set(selected, { workspaceId, ...answer })
+    syncLoadedBranch()
   } catch (e) {
     if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
   }
@@ -66,10 +129,11 @@ async function refresh(force = false): Promise<void> {
       : await plugin.request('hookah.list')
     if (id !== latestRefresh) return
     const pick = read(selected)
-    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) clearSelection()
+    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
     set(snapshot, answer)
     set(requestError, null)
     if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
+    else syncLoadedBranch()
   } catch (e) {
     if (id === latestRefresh) set(requestError, errorMessage(e))
   }
@@ -92,12 +156,19 @@ async function check(workspaceId: string): Promise<void> {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('hookah.changed', ({ workspaceId, focusChanged }) => {
     if (focusChanged) {
-      clearSelection()
+      resetSelection()
       set(snapshot, null)
       set(requestError, null)
+      resetComparison()
+      resetRefs()
+      invalidateComparison(null)
+    } else {
+      const key = targetKeyForId(workspaceId)
+      invalidateComparison(key)
+      invalidateRefs(key)
     }
     if (workspaceId === null && read(activeTab) === 'settings') void refreshSettings()
-    void refresh()
+    void refresh(false)
   }))
   if (read(activeTab) === 'settings') void refreshSettings()
   void refresh()
@@ -150,6 +221,9 @@ function DashboardBar({ worktree, focusId, unavailable }: {
 function RefreshButton() {
   return <IconButton icon="refresh" label="Refresh" size="sm" onPress={() => {
     if (read(activeTab) === 'settings') void refreshSettings()
+    const key = activeTarget()?.key ?? null
+    invalidateComparison(key, true)
+    invalidateRefs(key)
     return refresh(true)
   }} />
 }
@@ -181,7 +255,9 @@ function OverviewTab({ current, pick, unavailable, checkError, unsupported }: {
   if (current !== null) {
     return (
       <Overview worktree={current} unavailable={unavailable !== null} checkError={checkError}
-        onDetails={() => openTab('slop')} onConfigure={() => openTab('settings')} />
+        onDetails={() => { set(scope, 'project'); openTab('slop') }}
+        onBranch={() => { set(scope, 'branch'); openTab('slop') }}
+        onConfigure={() => openTab('settings')} />
     )
   }
   if (pick !== null) return !pick.error && unavailable === null ? <Spinner label="Inspecting worktree" /> : null
@@ -193,7 +269,7 @@ function SlopTab({ current, unsupported }: {
   unsupported: UnsupportedWorkspace | null
 }) {
   if (current === null) return <UnfocusedState unsupported={unsupported} />
-  return <Slop slop={current.slop} />
+  return <Slop worktree={current} />
 }
 
 function WorktreesTab({ worktrees, focusId, selectedId, unavailable, unsupported, onSelect }: {
@@ -248,22 +324,22 @@ export default function Panel() {
       {unavailable !== null && <Callout tone="warning" title="Hookah status unavailable">{unavailable}</Callout>}
       {pick?.error && <Callout tone="warning" title="Could not inspect worktree">{pick.error}</Callout>}
       <Tabs label="Sections" value={tab} onChange={openTab}>
-        <Tab label="Overview" value="overview" icon="gauge">
+        <Tab label="Overview" value="overview">
           {tab === 'overview' && (
             <OverviewTab current={current} pick={pick} unavailable={unavailable}
               checkError={checkError} unsupported={unsupported} />
           )}
         </Tab>
-        <Tab label="Slop" value="slop" icon="bar-chart-3">
+        <Tab label="Slop" value="slop">
           {tab === 'slop' && <SlopTab current={current} unsupported={unsupported} />}
         </Tab>
-        <Tab label="Worktrees" value="worktrees" icon="branch">
+        <Tab label="Worktrees" value="worktrees">
           {tab === 'worktrees' && (
             <WorktreesTab worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
               unavailable={unavailable !== null} unsupported={unsupported} onSelect={selectWorktree} />
           )}
         </Tab>
-        <Tab label="Settings" value="settings" icon="settings">
+        <Tab label="Settings" value="settings">
           {tab === 'settings' && <Settings worktree={current} unavailable={unavailable !== null} refresh={refresh} />}
         </Tab>
       </Tabs>

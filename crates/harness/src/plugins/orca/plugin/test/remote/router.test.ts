@@ -31,14 +31,14 @@ const ENV_WORKTREES_JSON = JSON.stringify({
   result: {
     worktrees: [
       { id: 'repo-a::/srv/repo-a/main', repoId: 'repo-a', displayName: 'main', branch: 'refs/heads/main', path: '/srv/repo-a/main', hostId: 'local' },
-      { id: 'repo-a::/srv/repo-a/fix', repoId: 'repo-a', displayName: 'fix', branch: 'refs/heads/fix', path: '/srv/repo-a/fix', hostId: 'local' },
+      { id: 'repo-a::/srv/repo-a/fix', repoId: 'repo-a', displayName: 'fix', branch: 'refs/heads/fix', baseRef: 'main', path: '/srv/repo-a/fix', hostId: 'local' },
       { id: 'repo-remote::/other/main', repoId: 'repo-remote', displayName: 'other', branch: 'main', path: '/other/main', hostId: 'ssh:nested' }
     ]
   }
 })
 
-const MAIN_ENTRY = { id: 'repo-a::/srv/repo-a/main', projectId: 'repo-a', name: 'main', branch: 'main', path: '/srv/repo-a/main' }
-const FIX_ENTRY = { id: 'repo-a::/srv/repo-a/fix', projectId: 'repo-a', name: 'fix', branch: 'fix', path: '/srv/repo-a/fix' }
+const MAIN_ENTRY = { id: 'repo-a::/srv/repo-a/main', repoId: 'repo-a', projectId: null, name: 'main', branch: 'main', baseRef: null, path: '/srv/repo-a/main' }
+const FIX_ENTRY = { id: 'repo-a::/srv/repo-a/fix', repoId: 'repo-a', projectId: null, name: 'fix', branch: 'fix', baseRef: 'main', path: '/srv/repo-a/fix' }
 
 const MULTI_ENV_HOSTS_JSON = JSON.stringify({
   ok: true,

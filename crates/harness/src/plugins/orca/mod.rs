@@ -34,11 +34,24 @@ macro_rules! plugin_file {
 pub const PLUGIN_FILES: &[PluginFile] = &[
     plugin_file!("orca-plugin.json"),
     plugin_file!("src/hookah.ts"),
+    plugin_file!("src/branch/report.ts"),
+    plugin_file!("src/branch/worktree.ts"),
+    plugin_file!("src/branch/state.ts"),
+    plugin_file!("src/branch/view.tsx"),
+    plugin_file!("src/branch/controls/picker.tsx"),
+    plugin_file!("src/branch/evidence/rates.tsx"),
+    plugin_file!("src/branch/evidence/summary.tsx"),
     plugin_file!("src/panel.tsx"),
     plugin_file!("src/protocol.ts"),
+    plugin_file!("src/slop/cards.tsx"),
+    plugin_file!("src/slop/chart/ring.tsx"),
     plugin_file!("src/slop/evidence.ts"),
+    plugin_file!("src/slop/metrics.ts"),
     plugin_file!("src/slop/parse.ts"),
     plugin_file!("src/worker.ts"),
+    plugin_file!("src/worker/branch.ts"),
+    plugin_file!("src/worker/focus.ts"),
+    plugin_file!("src/worker/launch.ts"),
     plugin_file!("src/remote/cache.ts"),
     plugin_file!("src/remote/router.ts"),
     plugin_file!("src/remote/ssh.ts"),
@@ -129,7 +142,8 @@ mod tests {
                 "workspace:read",
                 "agent:read",
                 "notifications:show",
-                "settings:own"
+                "settings:own",
+                "storage:own"
             ]
         );
     }

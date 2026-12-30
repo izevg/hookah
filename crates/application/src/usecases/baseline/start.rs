@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use hookah_domain::project::{Project, locate_project};
+use hookah_domain::toolchain::{assess_harness, format_session_hint};
+use hookah_domain::verdict::Notice;
 
 use super::{ensure, probe};
 use crate::ports::Ports;
@@ -21,6 +23,7 @@ const MAX_PROJECTS: usize = 8;
 pub struct StartSession<'a> {
     ports: Ports<'a>,
     allow_dir: Option<&'a dyn Fn(&Path) -> bool>,
+    hints_dir: Option<&'a dyn Fn(&Path) -> bool>,
 }
 
 impl<'a> StartSession<'a> {
@@ -29,6 +32,7 @@ impl<'a> StartSession<'a> {
         Self {
             ports,
             allow_dir: None,
+            hints_dir: None,
         }
     }
 
@@ -39,6 +43,14 @@ impl<'a> StartSession<'a> {
         self
     }
 
+    /// Enables session-start harness hints for discovered project roots where `enabled` returns
+    /// `true`.
+    #[must_use]
+    pub fn with_hints_filter(mut self, enabled: &'a dyn Fn(&Path) -> bool) -> Self {
+        self.hints_dir = Some(enabled);
+        self
+    }
+
     fn allows(&self, dir: &Path) -> bool {
         self.allow_dir.is_none_or(|allow| allow(dir))
     }
@@ -46,26 +58,56 @@ impl<'a> StartSession<'a> {
     /// Read-only discovery of all candidate project roots `run` inspects for `cwd`, in discovery
     /// order and without truncating to `MAX_PROJECTS` before filtering.
     pub fn discover_roots(&self, cwd: &Path) -> Vec<PathBuf> {
-        self.collect_roots(cwd, false).0
+        self.collect_projects(cwd, false)
+            .0
+            .into_iter()
+            .map(|p| p.root)
+            .collect()
     }
 
     /// Never fails: problems become a degraded outcome.
     pub fn run(&self, request: &StartRequest) -> Outcome {
-        let (mut roots, mut problem) = self.collect_roots(&request.cwd, true);
-        roots.truncate(MAX_PROJECTS);
-        for root in &roots {
-            if let Err(reason) = ensure(&self.ports, root, &request.session, true) {
+        let (mut projects, mut problem) = self.collect_projects(&request.cwd, true);
+        projects.truncate(MAX_PROJECTS);
+        for project in &projects {
+            if let Err(reason) = ensure(&self.ports, &project.root, &request.session, true) {
                 problem = problem.or(Some(reason));
             }
         }
-        match problem {
+        let mut outcome = match problem {
             Some(reason) => Outcome::degraded(reason),
             None => Outcome::pass(),
+        };
+        if let Some(hint) = self.harness_hint(&projects) {
+            outcome.notices.push(Notice::Advisory(hint));
         }
+        outcome
     }
 
-    fn collect_roots(&self, cwd: &Path, apply_filter: bool) -> (Vec<PathBuf>, Option<String>) {
-        let mut roots: Vec<PathBuf> = Vec::new();
+    fn harness_hint(&self, projects: &[Project]) -> Option<String> {
+        let enabled = self.hints_dir?;
+        for project in projects {
+            if !enabled(&project.root) {
+                continue;
+            }
+            let Ok(toolchain) = self.ports.detector.detect(project) else {
+                continue;
+            };
+            let has_nested_child = projects
+                .iter()
+                .any(|other| other.root != project.root && other.root.starts_with(&project.root));
+            if has_nested_child && toolchain.is_empty() {
+                continue;
+            }
+            if let Some(gap) = assess_harness(&toolchain) {
+                return Some(format_session_hint(project.ecosystem, &gap));
+            }
+        }
+        None
+    }
+
+    fn collect_projects(&self, cwd: &Path, apply_filter: bool) -> (Vec<Project>, Option<String>) {
+        let mut projects: Vec<Project> = Vec::new();
         let mut problem = None;
         let mut dirs = vec![cwd.to_path_buf()];
         match self.ports.locator.nested_roots(cwd, NESTED_DEPTH) {
@@ -76,21 +118,31 @@ impl<'a> StartSession<'a> {
             Err(_) => {}
         }
         for dir in dirs {
-            match self.project_at(&dir) {
-                Ok(Some(project))
-                    if (!apply_filter || self.allows(&project.root))
-                        && !roots.contains(&project.root) =>
-                {
-                    roots.push(project.root);
-                }
-                Ok(_) => {}
-                Err(reason) if !apply_filter || self.allows(&dir) => {
-                    problem = problem.or(Some(reason));
-                }
-                Err(_) => {}
-            }
+            self.record_dir_project(&dir, apply_filter, &mut projects, &mut problem);
         }
-        (roots, problem)
+        (projects, problem)
+    }
+
+    fn record_dir_project(
+        &self,
+        dir: &Path,
+        apply_filter: bool,
+        projects: &mut Vec<Project>,
+        problem: &mut Option<String>,
+    ) {
+        match self.project_at(dir) {
+            Ok(Some(project)) => {
+                let allowed = !apply_filter || self.allows(&project.root);
+                if allowed && !projects.iter().any(|p| p.root == project.root) {
+                    projects.push(project);
+                }
+            }
+            Ok(None) => {}
+            Err(reason) if !apply_filter || self.allows(dir) => {
+                *problem = problem.take().or(Some(reason));
+            }
+            Err(_) => {}
+        }
     }
 
     fn project_at(&self, dir: &std::path::Path) -> Result<Option<Project>, String> {
@@ -435,5 +487,97 @@ mod tests {
         // Assert
         assert!(matches!(outcome.verdict, Verdict::Degraded(r) if r.contains("locating")));
         assert!(w.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn session_hint_emits_when_no_tools_or_required_check_missing() {
+        let allow_all = |_: &Path| true;
+
+        let empty = World::new("/r/package.json", vec![]);
+        let outcome = StartSession::new(empty.ports())
+            .with_hints_filter(&allow_all)
+            .run(&StartRequest::new("/r", "s1"));
+        assert!(matches!(
+            outcome.notices.as_slice(),
+            [Notice::Advisory(msg)] if msg.contains("node") && msg.contains("hookah recommend")
+        ));
+
+        let missing_test = World::new("/r/pyproject.toml", vec![tool("ruff", CheckKind::Lint)]);
+        let outcome = StartSession::new(missing_test.ports())
+            .with_hints_filter(&allow_all)
+            .run(&StartRequest::new("/r", "s1"));
+        assert!(matches!(
+            outcome.notices.as_slice(),
+            [Notice::Advisory(msg)] if msg.contains("python") && msg.contains("test")
+        ));
+
+        let complete = World::new(
+            "/r/pyproject.toml",
+            vec![
+                tool("ruff", CheckKind::Lint),
+                tool("pytest", CheckKind::Test),
+            ],
+        );
+        let outcome = StartSession::new(complete.ports())
+            .with_hints_filter(&allow_all)
+            .run(&StartRequest::new("/r", "s1"));
+        assert!(outcome.notices.is_empty());
+    }
+
+    #[test]
+    fn session_hint_respects_opt_out_and_skips_empty_workspace_container() {
+        let deny_all = |_: &Path| false;
+        let empty = World::new("/r/package.json", vec![]);
+        let outcome = StartSession::new(empty.ports())
+            .with_hints_filter(&deny_all)
+            .run(&StartRequest::new("/r", "s1"));
+        assert!(outcome.notices.is_empty());
+
+        struct WorkspaceDetector;
+        impl crate::ports::ToolchainDetector for WorkspaceDetector {
+            fn detect(
+                &self,
+                project: &Project,
+            ) -> Result<hookah_domain::toolchain::Toolchain, crate::PortError> {
+                if project.root == Path::new("/r") {
+                    Ok(hookah_domain::toolchain::Toolchain::default())
+                } else {
+                    Ok(hookah_domain::toolchain::Toolchain::new(vec![
+                        tool("clippy", CheckKind::Lint),
+                        tool("cargo-test", CheckKind::Test),
+                    ]))
+                }
+            }
+            fn select_tests(
+                &self,
+                _: &Project,
+                _: &[PathBuf],
+            ) -> Result<hookah_domain::toolchain::TestSelection, crate::PortError> {
+                Ok(hookah_domain::toolchain::TestSelection::None)
+            }
+            fn parse(
+                &self,
+                _: &Project,
+                _: &hookah_domain::toolchain::Tool,
+                _: &crate::ports::ProcessOutput,
+            ) -> Result<Vec<hookah_domain::finding::Finding>, crate::PortError> {
+                Ok(vec![])
+            }
+        }
+
+        let mut w = world();
+        w.manifests = vec![
+            Manifest::from_path(Path::new("/r/Cargo.toml")).unwrap(),
+            Manifest::from_path(Path::new("/r/crates/a/Cargo.toml")).unwrap(),
+        ];
+        w.nested = vec!["/r/crates/a".into()];
+        let detector = WorkspaceDetector;
+        let mut ports = w.ports();
+        ports.detector = &detector;
+        let allow_all = |_: &Path| true;
+        let outcome = StartSession::new(ports)
+            .with_hints_filter(&allow_all)
+            .run(&StartRequest::new("/r", "s1"));
+        assert!(outcome.notices.is_empty());
     }
 }

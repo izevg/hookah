@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::plugins::pi::payload::VERSION;
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, stop_warnings,
+    report_feedback, start_context, stop_warnings,
 };
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -58,7 +58,8 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
                 format!("{value}\n")
             });
         }
-        Invocation::Ignore | Invocation::Start(_) => {}
+        Invocation::Ignore => {}
+        Invocation::Start(_) => reply.model_text = start_context(outcome),
         Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {
             Some(report) => {
                 reply.block = true;

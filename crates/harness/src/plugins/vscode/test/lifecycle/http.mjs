@@ -240,6 +240,74 @@ test('fixture HTTP handler rejecting with AggregateError containing undefined re
   assert.equal(closeError.errors[0], undefined);
 });
 
+test('fixture HTTP handler rejecting with sparse AggregateError returns 500 and preserves the AggregateError at close', async t => {
+  const sparse = new AggregateError([null], 'sparse');
+  delete sparse.errors[0];
+  const { status, closeError, unhandled } = await runProbeRejection(
+    t,
+    'reject-aggregate-sparse',
+    () => Promise.reject(sparse),
+  );
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.equal(closeError, sparse);
+});
+
+test('fixture HTTP handler rejecting with AggregateError whose errors getter throws returns 500 and preserves the AggregateError at close', async t => {
+  const inaccessible = new AggregateError([null], 'inaccessible');
+  Object.defineProperty(inaccessible, 'errors', {
+    get() { throw new Error('unreadable members'); },
+  });
+  const { status, closeError, unhandled } = await runProbeRejection(
+    t,
+    'reject-aggregate-throwing-errors',
+    () => Promise.reject(inaccessible),
+  );
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.equal(closeError, inaccessible);
+});
+
+test('dashboard close normalizes raw null thrown by closeAllConnections and still stops the server', async t => {
+  const routes = overviewRoutes();
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  let server = null;
+  process.on('unhandledRejection', onUnhandled);
+
+  let result;
+  let listeningAfterClose;
+  let unhandledAfterClose;
+  try {
+    const app = await mountDashboard(t, {
+      routes,
+      onServer: created => { server = created; },
+    });
+    const drop = server.closeAllConnections.bind(server);
+    server.closeAllConnections = () => {
+      drop();
+      throw null;
+    };
+    result = await app.close().then(
+      () => ({ fulfilled: true }),
+      error => ({ fulfilled: false, error }),
+    );
+    listeningAfterClose = server.listening;
+    await new Promise(resolve => setImmediate(resolve));
+    unhandledAfterClose = [...unhandled];
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.equal(listeningAfterClose, false);
+  assert.equal(result.fulfilled, false);
+  assert.ok(result.error instanceof Error);
+  assert.equal(result.error.cause, null);
+  assert.deepEqual(unhandledAfterClose, []);
+});
+
 test('dashboard close rejects with handler timeout when an active HTTP handler stays pending past the real deadline', async t => {
   const routes = overviewRoutes();
   const unhandled = [];

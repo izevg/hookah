@@ -149,22 +149,39 @@ function normalizeFailure(value) {
   return new Error('Failure with non-Error value', { cause: value });
 }
 
+function readFlattenableMembers(error) {
+  if (!isInstanceOf(error, AggregateError)) return null;
+  try {
+    const members = error.errors;
+    if (!Array.isArray(members) || members.length === 0) return null;
+    const snapshot = [];
+    for (let i = 0; i < members.length; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(members, i)) return null;
+      const item = members[i];
+      if (!isErrorObject(item)) return null;
+      snapshot.push(item);
+    }
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
 function flattenErrors(errors) {
-  return errors.flatMap(error => (
-    isInstanceOf(error, AggregateError)
-    && Array.isArray(error.errors)
-    && error.errors.length > 0
-    && error.errors.every(isErrorObject)
-      ? flattenErrors(error.errors)
-      : [error]
-  ));
+  const flat = [];
+  for (let i = 0; i < errors.length; i += 1) {
+    const item = errors[i];
+    const members = readFlattenableMembers(item);
+    if (members !== null) flat.push(...flattenErrors(members));
+    else flat.push(item);
+  }
+  return flat;
 }
 
 export function combineErrors(errors, summary) {
+  if (errors.length === 0) return null;
   const flat = flattenErrors(errors).map(normalizeFailure);
-  if (flat.length === 0) return null;
-  if (flat.length === 1) return flat[0];
-  return new AggregateError(flat, summary);
+  return flat.length === 1 ? flat[0] : new AggregateError(flat, summary);
 }
 
 export async function collectRollbacks(rollbacks) {

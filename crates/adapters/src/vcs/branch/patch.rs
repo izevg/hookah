@@ -11,6 +11,23 @@ use super::super::hunk::parse_hunks;
 use super::contents::Blob;
 use super::scratch::Scratch;
 
+const DIFF_BASE_FLAGS: &[&str] = &[
+    "-c",
+    "core.bigFileThreshold=512m",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+];
+const PATCH_COMMON_FLAGS: &[&str] = &[
+    "--text",
+    "--no-color",
+    "--output-indicator-new=+",
+    "--output-indicator-old=-",
+    "--output-indicator-context= ",
+    "--inter-hunk-context=0",
+    "-U0",
+];
+
 pub(super) struct Side {
     pub path: PathBuf,
     pub blob: Blob,
@@ -150,41 +167,48 @@ impl Diff<'_> {
         link_target_bytes(&target).as_ref() == stored.as_slice()
     }
 
-    pub fn is_unchanged_working_entry(&self, old: &Side) -> bool {
-        match old.blob.mode.as_str() {
-            "120000" => self.is_unchanged_symlink(&old.path, &old.blob.oid),
-            "100644" | "100755" => self.is_unchanged_regular(&old.path, &old.blob),
-            _ => false,
+    pub fn unchanged_recreated_paths(&self, candidates: &[&Side]) -> BTreeSet<PathBuf> {
+        let mut unchanged = BTreeSet::new();
+        let mut regular = Vec::new();
+        for old in candidates {
+            match old.blob.mode.as_str() {
+                "120000" if self.is_unchanged_symlink(&old.path, &old.blob.oid) => {
+                    unchanged.insert(old.path.clone());
+                }
+                "100644" | "100755" => regular.push(*old),
+                _ => {}
+            }
         }
+        if regular.is_empty() {
+            return unchanged;
+        }
+        let filemode = self.filemode_enabled();
+        let to_hash: Vec<_> = regular
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, old)| {
+                let meta = std::fs::symlink_metadata(self.root.join(&old.path)).ok()?;
+                (meta.file_type().is_file()
+                    && effective_regular_mode(&meta, filemode) == old.blob.mode)
+                    .then_some((idx, old.path.as_path(), old.blob.oid.as_str()))
+            })
+            .collect();
+        unchanged.extend(
+            self.unchanged_regular_indices(&to_hash)
+                .into_iter()
+                .map(|idx| regular[idx].path.clone()),
+        );
+        unchanged
     }
 
-    fn is_unchanged_regular(&self, path: &Path, blob: &Blob) -> bool {
-        let Ok(meta) = std::fs::symlink_metadata(self.root.join(path)) else {
-            return false;
-        };
-        meta.file_type().is_file()
-            && self.mode_matches(&blob.mode, &meta)
-            && self.hash_working_files(&[path]).as_deref() == Some(std::slice::from_ref(&blob.oid))
-    }
-
-    #[cfg(unix)]
-    fn mode_matches(&self, expected: &str, meta: &std::fs::Metadata) -> bool {
-        use std::os::unix::fs::PermissionsExt;
-        let enabled = match self.git(&["config", "--bool", "--get", "core.filemode"]) {
+    fn filemode_enabled(&self) -> bool {
+        #[cfg(unix)]
+        match self.git(&["config", "--bool", "--get", "core.filemode"]) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == "true",
             Err(_) => true,
-        };
-        let working = if (meta.permissions().mode() & 0o111) != 0 {
-            "100755"
-        } else {
-            "100644"
-        };
-        !enabled || working == expected
-    }
-
-    #[cfg(not(unix))]
-    fn mode_matches(&self, _expected: &str, _meta: &std::fs::Metadata) -> bool {
-        true
+        }
+        #[cfg(not(unix))]
+        false
     }
 
     fn raw_diff(&self, renames: &str) -> Result<Vec<u8>, PortError> {
@@ -198,23 +222,15 @@ impl Diff<'_> {
         if paths.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let patch = self.diff(
-            &[
-                "--patch",
-                "--text",
-                "--find-renames",
-                "--no-color",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "--output-indicator-new=+",
-                "--output-indicator-old=-",
-                "--output-indicator-context= ",
-                "--inter-hunk-context=0",
-                "-U0",
-            ],
-            paths.iter().map(String::as_str),
-        )?;
+        let mut options = vec![
+            "--patch",
+            "--find-renames",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        options.extend(PATCH_COMMON_FLAGS);
+        let patch = self.diff(&options, paths.iter().map(String::as_str))?;
         Ok(changed_lines(&patch))
     }
 
@@ -223,15 +239,8 @@ impl Diff<'_> {
         options: &[&'a str],
         paths: impl IntoIterator<Item = &'a str>,
     ) -> Result<Vec<u8>, PortError> {
-        let mut args = vec![
-            "-c",
-            "core.bigFileThreshold=512m",
-            "diff",
-            "--relative",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-        ];
+        let mut args = Vec::from(DIFF_BASE_FLAGS);
+        args.extend(["--relative", "--ignore-submodules=none"]);
         args.extend(options);
         args.push(self.merge_base);
         args.extend(self.head);
@@ -255,22 +264,10 @@ pub(super) fn recreated_lines(
         std::fs::write(&old, before)?;
         std::fs::write(&new, after)?;
         git_command(root)
-            .args([
-                "-c",
-                "core.bigFileThreshold=512m",
-                "diff",
-                "--no-index",
-                "--text",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--output-indicator-new=+",
-                "--output-indicator-old=-",
-                "--output-indicator-context= ",
-                "--inter-hunk-context=0",
-                "-U0",
-                "--",
-            ])
+            .args(DIFF_BASE_FLAGS)
+            .arg("--no-index")
+            .args(PATCH_COMMON_FLAGS)
+            .arg("--")
             .args([old, new])
             .output()
     })();
@@ -305,6 +302,15 @@ fn stat_only_candidate(change: &Change) -> Option<(StatCandidateKind, &Path, &st
         _ => return None,
     };
     Some((kind, after.path.as_path(), before.blob.oid.as_str()))
+}
+
+fn effective_regular_mode(meta: &std::fs::Metadata, filemode: bool) -> &'static str {
+    #[cfg(unix)]
+    if filemode && (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100) != 0 {
+        return "100755";
+    }
+    let _ = (meta, filemode);
+    "100644"
 }
 
 #[cfg(unix)]

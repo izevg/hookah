@@ -207,6 +207,48 @@ fn record_change(
     }
 }
 
+fn partition_recreated<'a>(
+    changes: &'a [Change],
+    untracked: &mut BTreeSet<PathBuf>,
+) -> (BTreeSet<usize>, Vec<&'a Side>) {
+    let mut indices = BTreeSet::new();
+    let mut sides = Vec::new();
+    for (idx, change) in changes.iter().enumerate() {
+        if let Some(old) = change.before.as_ref().filter(|old| {
+            change.after.as_ref().is_none_or(|new| new.path != old.path)
+                && untracked.remove(&old.path)
+        }) {
+            indices.insert(idx);
+            sides.push(old);
+        }
+    }
+    (indices, sides)
+}
+
+fn record_recreated_change(
+    root: &Path,
+    snapshot: &mut BranchSnapshot,
+    blobs: &Blobs,
+    change: &Change,
+    unchanged: &BTreeSet<PathBuf>,
+) {
+    // A staged deletion or rename can leave an untracked file at the old path.
+    if let Some(old) = change
+        .before
+        .as_ref()
+        .filter(|old| !unchanged.contains(&old.path))
+    {
+        record_recreated(root, snapshot, blobs, old);
+    }
+    if let Some(new) = &change.after {
+        if new.blob.is_submodule() {
+            snapshot.touched_files.added += 1;
+        } else {
+            record_added(root, snapshot, new.path.clone());
+        }
+    }
+}
+
 fn record_working_tree(
     diff: &Diff<'_>,
     snapshot: &mut BranchSnapshot,
@@ -215,22 +257,11 @@ fn record_working_tree(
 ) -> Result<(), PortError> {
     let root = diff.root;
     let mut untracked = untracked_paths(diff)?;
-    for change in changes {
-        if change.before.as_ref().is_some_and(|old| {
-            change.after.as_ref().is_none_or(|new| new.path != old.path)
-                && untracked.remove(&old.path)
-        }) {
-            // A staged deletion or rename can leave an untracked file at the old path.
-            if let Some(old) = &change.before {
-                record_recreated(diff, snapshot, blobs, old);
-            }
-            if let Some(new) = &change.after {
-                if new.blob.is_submodule() {
-                    snapshot.touched_files.added += 1;
-                } else {
-                    record_added(root, snapshot, new.path.clone());
-                }
-            }
+    let (recreated, recreated_sides) = partition_recreated(changes, &mut untracked);
+    let unchanged = diff.unchanged_recreated_paths(&recreated_sides);
+    for (idx, change) in changes.iter().enumerate() {
+        if recreated.contains(&idx) {
+            record_recreated_change(root, snapshot, blobs, change, &unchanged);
         } else {
             record_change(snapshot, change, blobs, Some(root));
         }
@@ -258,19 +289,16 @@ fn untracked_paths(diff: &Diff<'_>) -> Result<BTreeSet<PathBuf>, PortError> {
         .collect())
 }
 
-fn record_recreated(diff: &Diff<'_>, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {
-    if diff.is_unchanged_working_entry(old) {
-        return;
-    }
+fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {
     let before = (!old.blob.is_submodule()).then(|| blobs.source(&old.path, &old.blob));
-    let after = working_source(diff.root, &old.path);
+    let after = working_source(root, &old.path);
     snapshot.touched_files.modified += 1;
     let pair = before
         .as_ref()
         .and_then(|source| source.as_ref().ok())
         .map(String::as_str)
         .zip(after.as_deref().ok());
-    record_recreated_lines(diff.root, snapshot, &old.path, pair);
+    record_recreated_lines(root, snapshot, &old.path, pair);
     if let Some(before) = before {
         snapshot.before.insert(old.path.clone(), before);
     }

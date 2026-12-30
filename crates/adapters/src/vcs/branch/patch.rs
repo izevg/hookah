@@ -100,21 +100,27 @@ impl Diff<'_> {
             .collect()
     }
 
+    fn hash_working_files(&self, paths: &[&Path]) -> Option<Vec<String>> {
+        let output = git_command(self.root)
+            .args(["--no-optional-locks", "hash-object", "--"])
+            .args(paths)
+            .output()
+            .ok()?;
+        output.status.success().then(|| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
     fn unchanged_regular_indices(&self, candidates: &[(usize, &Path, &str)]) -> BTreeSet<usize> {
         let mut unchanged = BTreeSet::new();
         for chunk in candidates.chunks(64) {
-            let Ok(output) = git_command(self.root)
-                .args(["--no-optional-locks", "hash-object", "--"])
-                .args(chunk.iter().map(|(_, path, _)| *path))
-                .output()
-            else {
+            let paths: Vec<&Path> = chunk.iter().map(|(_, path, _)| *path).collect();
+            let Some(hashes) = self.hash_working_files(&paths) else {
                 continue;
             };
-            if !output.status.success() {
-                continue;
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let hashes: Vec<&str> = stdout.lines().collect();
             if hashes.len() != chunk.len() {
                 continue;
             }
@@ -142,6 +148,43 @@ impl Diff<'_> {
             return false;
         };
         link_target_bytes(&target).as_ref() == stored.as_slice()
+    }
+
+    pub fn is_unchanged_working_entry(&self, old: &Side) -> bool {
+        match old.blob.mode.as_str() {
+            "120000" => self.is_unchanged_symlink(&old.path, &old.blob.oid),
+            "100644" | "100755" => self.is_unchanged_regular(&old.path, &old.blob),
+            _ => false,
+        }
+    }
+
+    fn is_unchanged_regular(&self, path: &Path, blob: &Blob) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(self.root.join(path)) else {
+            return false;
+        };
+        meta.file_type().is_file()
+            && self.mode_matches(&blob.mode, &meta)
+            && self.hash_working_files(&[path]).as_deref() == Some(std::slice::from_ref(&blob.oid))
+    }
+
+    #[cfg(unix)]
+    fn mode_matches(&self, expected: &str, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let enabled = match self.git(&["config", "--bool", "--get", "core.filemode"]) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == "true",
+            Err(_) => true,
+        };
+        let working = if (meta.permissions().mode() & 0o111) != 0 {
+            "100755"
+        } else {
+            "100644"
+        };
+        !enabled || working == expected
+    }
+
+    #[cfg(not(unix))]
+    fn mode_matches(&self, _expected: &str, _meta: &std::fs::Metadata) -> bool {
+        true
     }
 
     fn raw_diff(&self, renames: &str) -> Result<Vec<u8>, PortError> {

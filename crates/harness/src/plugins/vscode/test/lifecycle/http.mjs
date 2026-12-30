@@ -198,6 +198,48 @@ test('fixture HTTP handler rejecting with null-prototype object returns 500 with
   assert.match(closeError.message, /Fixture HTTP handler rejected with /);
 });
 
+test('fixture HTTP handler rejecting with a revoked proxy returns 500 without unhandled rejection and surfaces normalized Error at close', async t => {
+  const pair = Proxy.revocable({}, {});
+  pair.revoke();
+  const { status, closeError, unhandled } = await runProbeRejection(t, 'reject-revoked-proxy', () => Promise.reject(pair.proxy));
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof Error);
+  assert.equal(Object.is(closeError.cause, pair.proxy), true);
+  assert.match(closeError.message, /Fixture HTTP handler rejected with /);
+});
+
+test('fixture HTTP handler rejecting with AggregateError containing null returns 500 and preserves the AggregateError at close', async t => {
+  const { status, closeError, unhandled } = await runProbeRejection(
+    t,
+    'reject-aggregate-null',
+    () => Promise.reject(new AggregateError([null], 'original handler failure')),
+  );
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof AggregateError);
+  assert.equal(closeError.message, 'original handler failure');
+  assert.equal(closeError.errors.length, 1);
+  assert.equal(closeError.errors[0], null);
+});
+
+test('fixture HTTP handler rejecting with AggregateError containing undefined returns 500 and preserves the AggregateError at close', async t => {
+  const { status, closeError, unhandled } = await runProbeRejection(
+    t,
+    'reject-aggregate-undefined',
+    () => Promise.reject(new AggregateError([undefined], 'original handler failure')),
+  );
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof AggregateError);
+  assert.equal(closeError.message, 'original handler failure');
+  assert.equal(closeError.errors.length, 1);
+  assert.equal(closeError.errors[0], undefined);
+});
+
 test('dashboard close rejects with handler timeout when an active HTTP handler stays pending past the real deadline', async t => {
   const routes = overviewRoutes();
   const unhandled = [];

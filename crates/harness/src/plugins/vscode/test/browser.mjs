@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import {
   collectRollbacks, combineErrors, disconnectSharedBrowser, drainReclaimedBrowsers, getBrowser,
-  setProfileRemovalHook, withRollbacks,
+  isErrorObject, setProfileRemovalHook, withRollbacks,
 } from './cdp.mjs';
 
 export { disconnectSharedBrowser, drainReclaimedBrowsers, setProfileRemovalHook };
@@ -161,7 +161,7 @@ function describeRejectionReason(reason) {
 }
 
 function normalizeHandlerError(reason) {
-  if (reason instanceof Error) return reason;
+  if (isErrorObject(reason)) return reason;
   return new Error(`Fixture HTTP handler rejected with ${describeRejectionReason(reason)}`, { cause: reason });
 }
 

@@ -1,6 +1,7 @@
 use super::{NodeProject, Value, fs, json};
 
 mod cache;
+mod recreated;
 mod working;
 
 const CLEAN: &str =
@@ -331,9 +332,9 @@ fn missing_blob_keeps_file_identity_and_reports_incomplete_patch_coverage() {
             .contains("Git blob is missing")
     );
     assert!(
-        branch["after"]["reasons"]
-            .to_string()
-            .contains("Changed-line ranges may be incomplete")
+        branch["after"]["reasons"].to_string().contains(
+            "Changed-line ranges could not be computed completely and may be incomplete."
+        )
     );
     assert_eq!(branch["after"]["summary"]["measured_production_files"], 1);
 }

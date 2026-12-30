@@ -132,16 +132,36 @@ function registerExitHook() {
   });
 }
 
+function isInstanceOf(value, Ctor) {
+  try {
+    return value instanceof Ctor;
+  } catch {
+    return false;
+  }
+}
+
+export function isErrorObject(value) {
+  return isInstanceOf(value, Error);
+}
+
+function normalizeFailure(value) {
+  if (isErrorObject(value)) return value;
+  return new Error('Failure with non-Error value', { cause: value });
+}
+
 function flattenErrors(errors) {
   return errors.flatMap(error => (
-    error instanceof AggregateError && error.errors.length > 0
+    isInstanceOf(error, AggregateError)
+    && Array.isArray(error.errors)
+    && error.errors.length > 0
+    && error.errors.every(isErrorObject)
       ? flattenErrors(error.errors)
       : [error]
   ));
 }
 
 export function combineErrors(errors, summary) {
-  const flat = flattenErrors(errors);
+  const flat = flattenErrors(errors).map(normalizeFailure);
   if (flat.length === 0) return null;
   if (flat.length === 1) return flat[0];
   return new AggregateError(flat, summary);

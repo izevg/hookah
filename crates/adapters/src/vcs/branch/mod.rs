@@ -222,7 +222,7 @@ fn record_working_tree(
         }) {
             // A staged deletion or rename can leave an untracked file at the old path.
             if let Some(old) = &change.before {
-                record_recreated(root, snapshot, blobs, old);
+                record_recreated(diff, snapshot, blobs, old);
             }
             if let Some(new) = &change.after {
                 if new.blob.is_submodule() {
@@ -258,19 +258,19 @@ fn untracked_paths(diff: &Diff<'_>) -> Result<BTreeSet<PathBuf>, PortError> {
         .collect())
 }
 
-fn record_recreated(root: &Path, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {
-    let before = (!old.blob.is_submodule()).then(|| blobs.source(&old.path, &old.blob));
-    let after = working_source(root, &old.path);
-    if after.is_ok() && before.as_ref() == Some(&after) {
+fn record_recreated(diff: &Diff<'_>, snapshot: &mut BranchSnapshot, blobs: &Blobs, old: &Side) {
+    if diff.is_unchanged_working_entry(old) {
         return;
     }
+    let before = (!old.blob.is_submodule()).then(|| blobs.source(&old.path, &old.blob));
+    let after = working_source(diff.root, &old.path);
     snapshot.touched_files.modified += 1;
     let pair = before
         .as_ref()
         .and_then(|source| source.as_ref().ok())
         .map(String::as_str)
         .zip(after.as_deref().ok());
-    record_recreated_lines(root, snapshot, &old.path, pair);
+    record_recreated_lines(diff.root, snapshot, &old.path, pair);
     if let Some(before) = before {
         snapshot.before.insert(old.path.clone(), before);
     }

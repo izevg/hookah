@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 use super::working::trace2_scratch_paths;
 use super::{CLEAN, DIRTY, NodeProject, Value, fs, json};
 
-fn run_with_cache(project: &NodeProject, cache: &Path) -> Value {
+pub(super) fn run_with_cache(project: &NodeProject, cache: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_hookah"))
         .current_dir(&project.root)
         .args(["slop", "--base", "HEAD", "--include-uncommitted", "--json"])
@@ -21,7 +21,7 @@ fn run_with_cache(project: &NodeProject, cache: &Path) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn run_without_cache(project: &NodeProject, extra_env: &[(&str, &OsStr)]) -> Output {
+pub(super) fn run_without_cache(project: &NodeProject, extra_env: &[(&str, &OsStr)]) -> Output {
     let base = project.root.parent().unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_hookah"));
     command

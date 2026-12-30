@@ -60,7 +60,8 @@ impl<'a, A: SlopAnalyzer + SnapshotAnalyzer> AuditBranch<'a, A> {
         let mut after = self.side(root, &snapshot.after, &config)?;
         if snapshot.changed_lines_partial {
             after.evidence.record_source_issue(
-                "Git could not produce the patch. Changed-line ranges may be incomplete.".into(),
+                "Changed-line ranges could not be computed completely and may be incomplete."
+                    .into(),
             );
         }
         Ok(BranchAudit {

@@ -690,11 +690,38 @@ fn assert_finding_at_line_col(
     );
 }
 
+fn clang_format_major_version(fmt_bin: &std::path::Path) -> Option<u32> {
+    let output = std::process::Command::new(fmt_bin)
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let after = text.split("version ").nth(1)?;
+    let major = after.split('.').next()?;
+    major.trim().parse().ok()
+}
+
 fn assert_clang_format_ignore_single_file_parity(
     label: &str,
     target_rel: &str,
     ignore_text: &str,
     expect_formatted: bool,
+) {
+    assert_clang_format_ignore_single_file_parity_min_major(
+        label,
+        target_rel,
+        ignore_text,
+        expect_formatted,
+        0,
+    );
+}
+
+fn assert_clang_format_ignore_single_file_parity_min_major(
+    label: &str,
+    target_rel: &str,
+    ignore_text: &str,
+    expect_formatted: bool,
+    min_native_major: u32,
 ) {
     let fmt_bin = require_llvm_bin("clang-format");
     use std::process::Command;
@@ -731,13 +758,19 @@ fn assert_clang_format_ignore_single_file_parity(
     let hookah_formatted = !spec.commands.is_empty();
 
     assert_eq!(
-        native_formatted, expect_formatted,
-        "{label}: unexpected native clang-format behavior"
+        hookah_formatted, expect_formatted,
+        "{label}: unexpected Hookah .clang-format-ignore behavior"
     );
-    assert_eq!(
-        hookah_formatted, native_formatted,
-        "{label}: Hookah diverged from native clang-format"
-    );
+    if clang_format_major_version(&fmt_bin).is_none_or(|major| major >= min_native_major) {
+        assert_eq!(
+            native_formatted, expect_formatted,
+            "{label}: unexpected native clang-format behavior"
+        );
+        assert_eq!(
+            hookah_formatted, native_formatted,
+            "{label}: Hookah diverged from native clang-format"
+        );
+    }
 }
 
 fn assert_clang_format_ignore_abs_parity(
@@ -1563,8 +1596,10 @@ fn assert_clang_format_ignore_foo_bar_parity(label: &str, ignore_text: &str) {
     );
     let covered: Vec<String> = spec.commands.into_iter().flat_map(|c| c.covered).collect();
 
-    assert!(native_foo_changed, "{label}: native should format foo.cpp");
-    assert!(!native_bar_changed, "{label}: native should ignore bar.cpp");
+    if clang_format_major_version(&fmt_bin).is_none_or(|major| major >= 22) {
+        assert!(native_foo_changed, "{label}: native should format foo.cpp");
+        assert!(!native_bar_changed, "{label}: native should ignore bar.cpp");
+    }
     assert_eq!(covered, vec!["foo.cpp"]);
 }
 
@@ -2199,11 +2234,12 @@ fn real_clang_format_ignore_matches_native_leading_slash_bracket() {
 #[test]
 #[ignore = "requires live C/C++ host tools"]
 fn real_clang_format_ignore_matches_native_dotslash_negation() {
-    assert_clang_format_ignore_single_file_parity(
+    assert_clang_format_ignore_single_file_parity_min_major(
         "r4-n2-dotslash-neg",
         "foo.cpp",
         "*.cpp\n!./foo.cpp\n",
         true,
+        22,
     );
 }
 

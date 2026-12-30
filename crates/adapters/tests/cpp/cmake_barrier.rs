@@ -2209,7 +2209,15 @@ names = ["One"]
         set_mtime(&sub_src, base_sec + Duration::from_millis(800));
 
         let sub_stale = run_strict_test_session(&sub_tree, vec![sub_src.clone()], true);
-        set_mtime(&sub_src, base_sec + Duration::from_secs(2));
+        set_mtime(
+            &sub_tree
+                .0
+                .join("build/tests/CMakeFiles/unit.dir/__/a.cpp.o"),
+            base_sec,
+        );
+        set_mtime(&sub_tree.0.join("build/tests/unit"), base_sec);
+        fs::write(&sub_src, "int main() { return 1; }\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         let sub_rebuilt = run_strict_test_session(&sub_tree, vec![sub_src], true);
 
         assert_stale_or_ctest_one_failure("R6-B3/R7-M2 (subdir)", &sub_stale);
@@ -2263,7 +2271,13 @@ names = ["One"]
         set_mtime(&dot_src, base_sec + Duration::from_millis(800));
 
         let dot_stale = run_strict_test_session(&dot_tree, vec![dot_src.clone()], true);
-        set_mtime(&dot_src, base_sec + Duration::from_secs(2));
+        set_mtime(
+            &dot_tree.0.join("build/CMakeFiles/unit.dir/a.cpp.o"),
+            base_sec,
+        );
+        set_mtime(&dot_tree.0.join("build/.bin/unit"), base_sec);
+        fs::write(&dot_src, "int main() { return 1; }\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         let dot_rebuilt = run_strict_test_session(&dot_tree, vec![dot_src], true);
 
         assert_stale_or_ctest_one_failure("R6-B3/R7-M2 (dotbin)", &dot_stale);
@@ -2414,8 +2428,10 @@ names = ["One"]
         set_mtime(&b_src, base_sec + Duration::from_millis(1_010));
 
         let run = run_strict_test_session(&tree, vec![a_src.clone(), b_src.clone()], true);
-        set_mtime(&bin, base_sec + Duration::from_secs(1));
-        set_mtime(&a_src, base_sec + Duration::from_secs(2));
+        set_mtime(&a_obj, base_sec);
+        set_mtime(&bin, base_sec);
+        fs::write(&a_src, "int a_val() { return 1; }\n").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
         let rebuilt = run_strict_test_session(&tree, vec![a_src, b_src], true);
 
         assert_stale_or_ctest_one_failure(label, &run);

@@ -1506,7 +1506,7 @@ fn specialize_clang(
 fn load_cfg_and_db(root: &Path, host: &Host) -> Result<(CppConfig, CompilationDatabase), String> {
     let (cfg, _) = env::resolve_cpp(root, host);
     match resolve_valid_database(root, &cfg) {
-        ValidatedDb::Ready(_, db) => Ok((cfg, db)),
+        ValidatedDb::Ready(ready) => Ok((cfg, ready.1)),
         ValidatedDb::Unavailable(reason) => Err(reason),
     }
 }

@@ -14,7 +14,10 @@ use super::super::super::cmake_barrier::real_cmake::{
     write_unit_hookah_toml,
 };
 
-fn setup_scanner_switch_initial_project(label: &str) -> (Tree, std::path::PathBuf) {
+fn setup_scanner_switch_initial_project(
+    label: &str,
+    force_clang: bool,
+) -> (Tree, std::path::PathBuf) {
     ensure_cmake_prereqs(label, false);
     let tree = Tree::new(label);
     fs::create_dir_all(tree.0.join("live/sub")).unwrap();
@@ -37,7 +40,17 @@ fn setup_scanner_switch_initial_project(label: &str) -> (Tree, std::path::PathBu
             "add_test(NAME One COMMAND unit)\n",
         ),
     );
-    configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+    if force_clang {
+        let clangxx = super::super::super::compilation::require_llvm_bin("clang++");
+        let cxx_flag = format!("-DCMAKE_CXX_COMPILER={}", clangxx.display());
+        run_checked_cmake(
+            &tree.0,
+            &["-S", ".", "-B", "build", "-G", "Unix Makefiles", &cxx_flag],
+        );
+        run_checked_cmake(&tree.0, &["--build", "build", "--target", "unit"]);
+    } else {
+        configure_and_build(&tree.0, GeneratorSpec::UnixMakefiles, false);
+    }
     (tree, new_hdr)
 }
 
@@ -46,7 +59,10 @@ pub(in super::super) fn run_make_switch_to_scanner_with_leftover_dot_d_case(
     mapping: ExeMapping,
     extra_compile_opts: Option<&str>,
 ) {
-    let (tree, new_hdr) = setup_scanner_switch_initial_project(label);
+    let force_clang = extra_compile_opts.is_some_and(|opts| {
+        opts.contains("-MF") && !opts.contains("-MD") && !opts.contains("-MMD")
+    });
+    let (tree, new_hdr) = setup_scanner_switch_initial_project(label, force_clang);
     let ran_marker = tree.0.join("ctest-ran.marker");
     let opts_line = extra_compile_opts
         .map(|opts| format!("target_compile_options(unit PRIVATE {opts})\n"))

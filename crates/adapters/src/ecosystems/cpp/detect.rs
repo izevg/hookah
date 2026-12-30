@@ -112,14 +112,14 @@ fn detect_semantic(root: &Path, cfg: &CppConfig, path_dirs: &[PathBuf], state: &
 }
 
 pub(crate) enum ValidatedDb {
-    Ready(DatabaseLocation, CompilationDatabase),
+    Ready(Box<(DatabaseLocation, CompilationDatabase)>),
     Unavailable(String),
 }
 
 pub(crate) fn resolve_valid_database(root: &Path, cfg: &CppConfig) -> ValidatedDb {
     match locate_database(root, cfg) {
         DatabaseDiscovery::Found(loc) => match CompilationDatabase::load(&loc) {
-            Ok(db) => ValidatedDb::Ready(loc, db),
+            Ok(db) => ValidatedDb::Ready(Box::new((loc, db))),
             Err(err) => ValidatedDb::Unavailable(format!("compile_commands.json is invalid: {err}")),
         },
         DatabaseDiscovery::MissingExplicit(path) => {
@@ -143,7 +143,7 @@ pub(crate) fn resolve_valid_database(root: &Path, cfg: &CppConfig) -> ValidatedD
 }
 
 fn add_clang_tidy(root: &Path, db: &ValidatedDb, path_dirs: &[PathBuf], state: &mut DetectState) {
-    let ValidatedDb::Ready(loc, _) = db else {
+    let ValidatedDb::Ready(ready) = db else {
         if let ValidatedDb::Unavailable(reason) = db {
             state.notes.push(ToolNote::skipped_tool(
                 CheckKind::Lint,
@@ -153,6 +153,7 @@ fn add_clang_tidy(root: &Path, db: &ValidatedDb, path_dirs: &[PathBuf], state: &
         }
         return;
     };
+    let loc = &ready.0;
     match find_on_path(path_dirs, CLANG_TIDY) {
         Some(program) => state.tools.push(Tool {
             name: CLANG_TIDY.into(),
@@ -182,7 +183,7 @@ fn add_clang_typecheck(
     path_dirs: &[PathBuf],
     state: &mut DetectState,
 ) {
-    let ValidatedDb::Ready(_, compdb) = db else {
+    let ValidatedDb::Ready(ready) = db else {
         if let ValidatedDb::Unavailable(reason) = db {
             state.notes.push(ToolNote::skipped_tool(
                 CheckKind::Typecheck,
@@ -192,6 +193,7 @@ fn add_clang_typecheck(
         }
         return;
     };
+    let compdb = &ready.1;
     match detect_clang_driver_for_db(compdb, path_dirs) {
         ClangDriverProbe::Ready(program) => state.tools.push(Tool {
             name: CLANG.into(),

@@ -315,10 +315,15 @@ fn probe_one_ninja_object(
     if outcome.ambiguous_objects.contains(artifact_path) {
         return Ok(false);
     }
+    let edge = &snap.edges[ei];
+    let has_depfile = edge.has_depfile;
+    let is_compiler = edge.rule.contains("_COMPILER__");
+    let is_linker_or_archive = edge.rule.contains("_LINKER__") || edge.rule.contains("_ARCHIVE");
+    if is_linker_or_archive || (!has_depfile && !is_compiler) {
+        return Ok(false);
+    }
     let historical_deps = graph.edge_dep_keys.get(&ei);
     let direct_hit = historical_deps.is_some_and(|deps| deps.contains_key(input_key));
-    let has_depfile = snap.edges[ei].has_depfile;
-    let is_compiler = snap.edges[ei].rule.contains("_COMPILER__");
     if direct_hit {
         let needs_alias = has_depfile
             && historical_deps.is_some_and(|deps| {
@@ -327,9 +332,6 @@ fn probe_one_ninja_object(
         if !needs_alias {
             return Ok(false);
         }
-    }
-    if !has_depfile && !is_compiler {
-        return Ok(false);
     }
     let primary_out = snap.edges[ei].outputs[0].clone();
     let primary_key = ninja_node_key(&primary_out);

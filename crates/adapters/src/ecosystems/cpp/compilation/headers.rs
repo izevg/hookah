@@ -1957,14 +1957,14 @@ mod tests {
                     timed_out: false,
                     output_incomplete: false,
                 },
-                format!("probe: {}\n", tu.display()),
+                format!("probe: {}\n", tu.to_string_lossy().replace('\\', "/")),
             ),
         )
     }
 
     fn stub_dep_with_header(tu: &Path, dep: &Path) -> (PathBuf, (ProcessOutput, String)) {
-        let tu_str = tu.to_string_lossy();
-        let dep_str = dep.to_string_lossy();
+        let tu_str = tu.to_string_lossy().replace('\\', "/");
+        let dep_str = dep.to_string_lossy().replace('\\', "/");
         let di_stdout = format!(
             "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{tu_str}\"\n# 1 \"{dep_str}\" 1\n# 2 \"{tu_str}\" 2\n"
         );
@@ -1978,7 +1978,7 @@ mod tests {
                     timed_out: false,
                     output_incomplete: false,
                 },
-                format!("probe: {} {}\n", tu.display(), dep_str),
+                format!("probe: {tu_str} {dep_str}\n"),
             ),
         )
     }
@@ -2361,8 +2361,14 @@ mod tests {
             ],
         );
 
-        assert!(filter.contains(r"src/\.\./mid/\.\./include/a\.hpp"));
-        assert!(filter.contains(r"src/\.\./include/\./a\.hpp"));
-        assert!(filter.contains(r"src/\.\./include/alias\.hpp"));
+        #[cfg(windows)]
+        const SEP: &str = r"[/\\]";
+        #[cfg(not(windows))]
+        const SEP: &str = "/";
+        assert!(filter.contains(&format!(
+            r"src{SEP}\.\.{SEP}mid{SEP}\.\.{SEP}include{SEP}a\.hpp"
+        )));
+        assert!(filter.contains(&format!(r"src{SEP}\.\.{SEP}include{SEP}\.{SEP}a\.hpp")));
+        assert!(filter.contains(&format!(r"src{SEP}\.\.{SEP}include{SEP}alias\.hpp")));
     }
 }

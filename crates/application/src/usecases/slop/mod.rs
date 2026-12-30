@@ -615,13 +615,7 @@ mod tests {
 
         let audit = AuditSlop::new(world.ports()).run(&request).unwrap();
 
-        assert_eq!(
-            world.calls(),
-            [format!(
-                "polyscan {}",
-                Path::new("src").join("new.rs").display()
-            )]
-        );
+        assert_eq!(world.calls(), ["polyscan src/new.rs"]);
         assert_eq!(audit.external.len(), 1);
     }
 

@@ -8,6 +8,7 @@
 mod args;
 mod check;
 mod hooks;
+mod recommend;
 mod render;
 mod setup;
 mod slop;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use hookah_adapters::config::env::{Host, resolve as resolve_env};
+use hookah_adapters::config::env::{Host, hints_enabled, resolve as resolve_env};
 use hookah_application::{
     CheckEdit, CheckSession, ComputeBaseline, Outcome, ReadStatus, StartSession,
 };
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
         Command::Status { root, json } => exit(status(root.as_deref(), json)),
         Command::Config { path, model, hook } => exit(config(&path, model.as_deref(), hook)),
         Command::Detect { path } => exit(detect(&path)),
+        Command::Recommend(args) => exit(recommend::run(&args)),
         Command::Baseline {
             session,
             root,
@@ -615,8 +617,11 @@ fn run_invocation(
         }
         Invocation::Start(request) => {
             let allow = |dir: &Path| gate.allows(dir);
+            let host = Host::from_process();
+            let hints = |dir: &Path| hints_enabled(Some(dir), &host);
             let mut outcome = StartSession::new(ports)
                 .with_dir_filter(&allow)
+                .with_hints_filter(&hints)
                 .run(request);
             outcome.notices.extend(update::session_start_notice());
             outcome

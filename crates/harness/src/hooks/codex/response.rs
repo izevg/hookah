@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_response, stop_warnings,
+    report_feedback, start_context, start_response, stop_warnings,
 };
 
 /// Renders `outcome` for Codex CLI.
@@ -27,7 +27,7 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     match invocation {
         Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore => Response::silent(),
-        Invocation::Start(_) => start_response(outcome),
+        Invocation::Start(_) => start(outcome),
         Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {
             Some(report) => block(report_feedback(Phase::Edit, report, outcome)),
             None => allow(outcome, true),
@@ -47,6 +47,24 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
             None => allow(outcome, false),
         },
     }
+}
+
+fn start(outcome: &Outcome) -> Response {
+    let context = start_context(outcome);
+    let mut rest = outcome.clone();
+    rest.notices
+        .retain(|n| !matches!(n, hookah_domain::verdict::Notice::Advisory(_)));
+    let mut response = start_response(&rest);
+    if let Some(context) = context {
+        response.stdout = json_response(json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": context,
+            }
+        }))
+        .stdout;
+    }
+    response
 }
 
 fn block(reason: String) -> Response {
@@ -231,5 +249,29 @@ mod tests {
         assert_eq!(r.exit_code, 0);
         assert!(r.stdout.is_empty());
         assert!(r.stderr.contains("no store"));
+    }
+
+    #[test]
+    fn a_session_start_delivers_advisory_as_model_context() {
+        let start = Invocation::Start(hookah_application::StartRequest::new("/w", "s"));
+        let mut outcome = Outcome::pass();
+        outcome
+            .notices
+            .push(hookah_domain::verdict::Notice::Advisory(
+                "run `hookah recommend`".into(),
+            ));
+        let r = render(&start, &outcome);
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stderr.is_empty());
+        let json: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "run `hookah recommend`",
+                }
+            })
+        );
     }
 }

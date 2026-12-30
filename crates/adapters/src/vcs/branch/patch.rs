@@ -272,10 +272,16 @@ pub(super) fn recreated_lines(
             .output()
     })();
     match result {
-        Ok(output) if matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty() => {
-            Ok(parse_hunks(&String::from_utf8_lossy(&output.stdout)))
-        }
-        _ => Err(PortError::new("Cannot diff recreated source")),
+        Ok(output) => parse_recreated_output(&output),
+        Err(_) => Err(PortError::new("Cannot diff recreated source")),
+    }
+}
+
+fn parse_recreated_output(output: &std::process::Output) -> Result<Vec<LineRange>, PortError> {
+    if matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty() {
+        Ok(parse_hunks(&String::from_utf8_lossy(&output.stdout)))
+    } else {
+        Err(PortError::new("Cannot diff recreated source"))
     }
 }
 
@@ -313,15 +319,16 @@ fn effective_regular_mode(meta: &std::fs::Metadata, filemode: bool) -> &'static 
     "100644"
 }
 
-#[cfg(unix)]
 fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
-}
-
-#[cfg(not(unix))]
-fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
-    std::borrow::Cow::Owned(target.to_string_lossy().into_owned().into_bytes())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::borrow::Cow::Owned(target.to_string_lossy().into_owned().into_bytes())
+    }
 }
 
 fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {
@@ -456,5 +463,245 @@ mod tests {
                 vec![LineRange::new(2, 3).unwrap()],
             )])
         );
+    }
+
+    #[test]
+    fn stat_only_candidate_read_changes_and_link_target_cover_all_variants() {
+        let make = |bp: &str, bm: &str, bo: &str, ap: &str, am: &str, ao: &str| Change {
+            before: side(PathBuf::from(bp), bm, bo),
+            after: side(PathBuf::from(ap), am, ao),
+        };
+        let z = "0000000000000000000000000000000000000000";
+        let real = "1111111111111111111111111111111111111111";
+
+        assert!(matches!(
+            stat_only_candidate(&make("a.rs", "100644", real, "a.rs", "100644", z)),
+            Some((StatCandidateKind::Regular, p, oid)) if p == Path::new("a.rs") && oid == real
+        ));
+        assert!(matches!(
+            stat_only_candidate(&make("x.sh", "100755", real, "x.sh", "100755", z)),
+            Some((StatCandidateKind::Regular, _, _))
+        ));
+        assert!(matches!(
+            stat_only_candidate(&make("l", "120000", real, "l", "120000", z)),
+            Some((StatCandidateKind::Symlink, _, _))
+        ));
+        assert!(stat_only_candidate(&make("s", "160000", real, "s", "160000", z)).is_none());
+        assert!(stat_only_candidate(&make("a.rs", "100644", real, "b.rs", "100644", z)).is_none());
+        assert!(stat_only_candidate(&make("a.rs", "100644", real, "a.rs", "100755", z)).is_none());
+        assert!(
+            stat_only_candidate(&make("a.rs", "100644", real, "a.rs", "100644", real)).is_none()
+        );
+        assert!(stat_only_candidate(&make("a.rs", "100644", real, "a.rs", "100644", "")).is_none());
+
+        assert_eq!(
+            link_target_bytes(Path::new("dir/target.rs")).as_ref(),
+            b"dir/target.rs"
+        );
+
+        // read_changes handles M, R100, and C100 records.
+        let raw = b":100644 100644 aaaa bbbb M\0m.rs\0:100644 100644 aaaa bbbb R100\0old.rs\0new.rs\0:100644 100644 aaaa bbbb C100\0src.rs\0dst.rs\0";
+        let changes = read_changes(raw).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0].after.as_ref().unwrap().path, Path::new("m.rs"));
+        assert_eq!(
+            changes[1].before.as_ref().unwrap().path,
+            Path::new("old.rs")
+        );
+        assert_eq!(changes[1].after.as_ref().unwrap().path, Path::new("new.rs"));
+        assert_eq!(
+            changes[2].before.as_ref().unwrap().path,
+            Path::new("src.rs")
+        );
+        assert_eq!(changes[2].after.as_ref().unwrap().path, Path::new("dst.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_working_tree_helpers_drop_unchanged_and_honor_filemode_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let repo = dir.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("same.rs"), "fn same() {}\n").unwrap();
+        std::fs::write(repo.join("changed.rs"), "fn v1() {}\n").unwrap();
+        std::fs::write(repo.join("exec.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(repo.join("exec.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink("same.rs", repo.join("link_same")).unwrap();
+        std::os::unix::fs::symlink("same.rs", repo.join("link_diff")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // effective_regular_mode distinguishes owner exec bit (0o100) from group/other bits.
+        std::fs::write(repo.join("group_exec"), "x").unwrap();
+        std::fs::set_permissions(
+            repo.join("group_exec"),
+            std::fs::Permissions::from_mode(0o611),
+        )
+        .unwrap();
+        let exec_meta = std::fs::symlink_metadata(repo.join("exec.sh")).unwrap();
+        let reg_meta = std::fs::symlink_metadata(repo.join("same.rs")).unwrap();
+        let gexec_meta = std::fs::symlink_metadata(repo.join("group_exec")).unwrap();
+        assert_eq!(effective_regular_mode(&exec_meta, true), "100755");
+        assert_eq!(effective_regular_mode(&exec_meta, false), "100644");
+        assert_eq!(effective_regular_mode(&reg_meta, true), "100644");
+        assert_eq!(effective_regular_mode(&gexec_meta, true), "100644");
+
+        // Modify working tree: changed.rs and link_diff actually change; same.rs and link_same do not.
+        std::fs::write(repo.join("changed.rs"), "fn v2() {}\n").unwrap();
+        std::fs::remove_file(repo.join("link_diff")).unwrap();
+        std::os::unix::fs::symlink("changed.rs", repo.join("link_diff")).unwrap();
+
+        let head = git(&["rev-parse", "HEAD"]);
+        let same_oid = git(&["rev-parse", "HEAD:same.rs"]);
+        let changed_oid = git(&["rev-parse", "HEAD:changed.rs"]);
+        let exec_oid = git(&["rev-parse", "HEAD:exec.sh"]);
+        let link_same_oid = git(&["rev-parse", "HEAD:link_same"]);
+        let link_diff_oid = git(&["rev-parse", "HEAD:link_diff"]);
+        let diff = Diff {
+            root: &repo,
+            merge_base: &head,
+            head: None,
+            index: IndexAccess::ReadOnly,
+        };
+
+        // hash_working_files & unchanged_regular_indices.
+        let hashes = diff
+            .hash_working_files(&[Path::new("same.rs"), Path::new("changed.rs")])
+            .unwrap();
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(hashes[0], same_oid);
+        assert_ne!(hashes[1], changed_oid);
+
+        let unchanged_idx = diff.unchanged_regular_indices(&[
+            (0, Path::new("same.rs"), same_oid.as_str()),
+            (1, Path::new("changed.rs"), changed_oid.as_str()),
+        ]);
+        assert_eq!(unchanged_idx, BTreeSet::from([0]));
+
+        // is_unchanged_symlink.
+        assert!(diff.is_unchanged_symlink(Path::new("link_same"), &link_same_oid));
+        assert!(!diff.is_unchanged_symlink(Path::new("link_diff"), &link_diff_oid));
+        assert!(!diff.is_unchanged_symlink(Path::new("same.rs"), &same_oid));
+
+        // drop_unchanged_working_files keeps only actually modified files.
+        let z = "0000000000000000000000000000000000000000";
+        let changes = vec![
+            Change {
+                before: side(PathBuf::from("same.rs"), "100644", &same_oid),
+                after: side(PathBuf::from("same.rs"), "100644", z),
+            },
+            Change {
+                before: side(PathBuf::from("changed.rs"), "100644", &changed_oid),
+                after: side(PathBuf::from("changed.rs"), "100644", z),
+            },
+            Change {
+                before: side(PathBuf::from("link_same"), "120000", &link_same_oid),
+                after: side(PathBuf::from("link_same"), "120000", z),
+            },
+            Change {
+                before: side(PathBuf::from("link_diff"), "120000", &link_diff_oid),
+                after: side(PathBuf::from("link_diff"), "120000", z),
+            },
+        ];
+        let kept = diff.drop_unchanged_working_files(changes);
+        let kept_paths: Vec<_> = kept
+            .iter()
+            .map(|c| c.after.as_ref().unwrap().path.as_path())
+            .collect();
+        assert_eq!(
+            kept_paths,
+            vec![Path::new("changed.rs"), Path::new("link_diff")]
+        );
+
+        // filemode_enabled and unchanged_recreated_paths.
+        git(&["config", "core.filemode", "true"]);
+        assert!(diff.filemode_enabled());
+        // Strip exec bit on exec.sh -> with filemode=true it is NOT unchanged, with filemode=false it IS unchanged.
+        std::fs::set_permissions(repo.join("exec.sh"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let s_same = Side {
+            path: PathBuf::from("same.rs"),
+            blob: Blob {
+                mode: "100644".into(),
+                oid: same_oid.clone(),
+            },
+        };
+        let s_exec = Side {
+            path: PathBuf::from("exec.sh"),
+            blob: Blob {
+                mode: "100755".into(),
+                oid: exec_oid.clone(),
+            },
+        };
+        let s_link_same = Side {
+            path: PathBuf::from("link_same"),
+            blob: Blob {
+                mode: "120000".into(),
+                oid: link_same_oid.clone(),
+            },
+        };
+        let s_link_diff = Side {
+            path: PathBuf::from("link_diff"),
+            blob: Blob {
+                mode: "120000".into(),
+                oid: link_diff_oid.clone(),
+            },
+        };
+        let rec_true =
+            diff.unchanged_recreated_paths(&[&s_same, &s_exec, &s_link_same, &s_link_diff]);
+        assert!(rec_true.contains(Path::new("same.rs")));
+        assert!(rec_true.contains(Path::new("link_same")));
+        assert!(!rec_true.contains(Path::new("exec.sh")));
+        assert!(!rec_true.contains(Path::new("link_diff")));
+
+        git(&["config", "core.filemode", "false"]);
+        assert!(!diff.filemode_enabled());
+        let s_exec_as_reg = Side {
+            path: PathBuf::from("exec.sh"),
+            blob: Blob {
+                mode: "100644".into(),
+                oid: exec_oid,
+            },
+        };
+        let rec_false = diff.unchanged_recreated_paths(&[&s_exec_as_reg]);
+        assert!(rec_false.contains(Path::new("exec.sh")));
+
+        // recreated_lines succeeds on valid root and errors when root cannot run git.
+        let ranges = recreated_lines(&repo, "a\nb\n", "a\nB\n").unwrap();
+        assert_eq!(ranges, vec![LineRange::new(2, 2).unwrap()]);
+        assert!(recreated_lines(&dir.path("missing-repo"), "a\n", "b\n").is_err());
+
+        // parse_recreated_output requires BOTH exit code 0|1 AND empty stderr.
+        use std::os::unix::process::ExitStatusExt;
+        let mk_out = |code: i32, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(parse_recreated_output(&mk_out(1, b"@@ -1 +1 @@\n", b"")).is_ok());
+        assert!(parse_recreated_output(&mk_out(1, b"@@ -1 +1 @@\n", b"err")).is_err());
+        assert!(parse_recreated_output(&mk_out(2, b"", b"")).is_err());
     }
 }

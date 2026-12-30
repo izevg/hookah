@@ -4,10 +4,15 @@
 //! for this check kind" and never runs anything itself.
 
 pub mod check;
+pub mod recommend;
 pub mod selection;
 pub mod tool;
 
 pub use check::CheckKind;
+pub use recommend::{
+    DISCLAIMER, HarnessGap, REQUIRED_HARNESS_CHECKS, RecommendationEntry, StackId,
+    StackRecommendation, all_stacks, assess_harness, format_session_hint, recommendation_for,
+};
 pub use selection::{MutationSelection, TestSelection};
 pub use tool::{Arg, CommandSpec, MissingTool, Tool, ToolNote};
 

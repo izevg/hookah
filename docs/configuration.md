@@ -1,6 +1,6 @@
 # Configuration
 
-> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[slop]`, and `[update]` tables and `models` filtering
+> Partly implemented. The `[policy]`, `[env]`, `[shell_guard]`, `[hints]`, `[slop]`, and `[update]` tables and `models` filtering
 > work today. Tool commands, disabled checks, time budgets, report limits, and ignore globs
 > are planned for the same files.
 
@@ -100,6 +100,27 @@ disable the advisory and `on`, `1`, or `true` to enable it. After upgrading, run
 
 For supported extensions, detected command vectors, and examples, see
 [Shell guard](shell-guard/index.md).
+
+## Session-start hints (`[hints]`)
+
+At session start, if a detected project has no configured quality or testing tools, or is missing
+a required baseline check (`lint` or `test`; mutation testing is optional), Hookah emits a
+non-blocking advisory pointing to `hookah recommend`. Empty workspace container roots that hold
+nested packages are skipped.
+
+Hints are enabled by default. To disable them in `.hookah.toml`, `.hookah.local.toml`, or the
+user config (`~/.config/hookah/config.toml`), add:
+
+```toml
+[hints]
+enabled = false
+```
+
+Local config overrides project config, which overrides the user config. The `HOOKAH_NO_HINTS`
+environment variable takes priority over config files: any non-empty value other than `0`,
+`false`, `no`, or `off` disables hints (`HOOKAH_NO_HINTS=1`), and an explicit falsy value
+re-enables them. See [Starting fresh?](guides/starting-fresh/index.md) for the recommended
+harnesses.
 
 ## Where configuration lives
 

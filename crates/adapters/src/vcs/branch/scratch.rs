@@ -228,4 +228,99 @@ mod tests {
             "parent was not empty after drop"
         );
     }
+
+    #[test]
+    fn push_relative_prefix_and_canonicalize_existing_ancestor_handle_nested_paths() {
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let root = dir.path("repo");
+        let real_sub = root.join("real");
+        fs::create_dir_all(&real_sub).unwrap();
+        std::os::unix::fs::symlink(&real_sub, root.join("link")).unwrap();
+
+        let missing_leaf = root.join("link/missing/leaf");
+        let resolved = canonicalize_existing_ancestor(&missing_leaf).unwrap();
+        let canon_real = dunce::canonicalize(&real_sub).unwrap();
+        assert_eq!(resolved, canon_real.join("missing/leaf"));
+
+        let mut prefixes = Vec::new();
+        push_relative_prefix(&mut prefixes, &root, &root);
+        assert!(prefixes.is_empty());
+        push_relative_prefix(&mut prefixes, &root.join("a/b"), &root);
+        push_relative_prefix(&mut prefixes, &root.join("a/b"), &root);
+        push_relative_prefix(&mut prefixes, &root.join("c"), &root);
+        assert_eq!(prefixes, vec![PathBuf::from("a/b"), PathBuf::from("c")]);
+    }
+
+    #[test]
+    fn excluded_prefixes_and_copy_index_handle_present_missing_and_unreadable_index() {
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let repo = dir.path("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Test excluded_prefixes when HOOKAH_CACHE_DIR lives inside repo (via child env in-process? Use canonical path).
+        let scratch = Scratch(dir.path("tmp-scratch"));
+        fs::create_dir_all(scratch.path()).unwrap();
+
+        // Existing .git/index is copied to scratch/index.
+        let copied = scratch.copy_index(&repo).unwrap();
+        assert_eq!(copied, scratch.path().join("index"));
+        assert!(copied.is_file());
+
+        // Missing .git/index returns Ok(copy) without failing.
+        fs::remove_file(repo.join(".git/index")).unwrap();
+        let copied_missing = scratch.copy_index(&repo).unwrap();
+        assert_eq!(copied_missing, scratch.path().join("index"));
+
+        // Non-NotFound error (index is a directory) returns Err.
+        fs::create_dir(repo.join(".git/index")).unwrap();
+        assert!(scratch.copy_index(&repo).is_err());
+
+        // Verify Scratch::excluded_prefixes via subprocess with HOOKAH_CACHE_DIR inside repo.
+        let cache_in_repo = repo.join(".local-cache");
+        fs::create_dir_all(&cache_in_repo).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "vcs::branch::scratch::tests::excluded_prefixes_child_probe",
+                "--nocapture",
+            ])
+            .env("HOOKAH_CACHE_DIR", &cache_in_repo)
+            .env("HOOKAH_TEST_EXCLUDED_REPO", &repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn excluded_prefixes_child_probe() {
+        let Some(repo) = std::env::var_os("HOOKAH_TEST_EXCLUDED_REPO") else {
+            return;
+        };
+        let prefixes = Scratch::excluded_prefixes(Path::new(&repo));
+        assert!(
+            !prefixes.is_empty() && prefixes.iter().all(|p| p.starts_with(".local-cache")),
+            "unexpected prefixes: {prefixes:?}"
+        );
+    }
 }

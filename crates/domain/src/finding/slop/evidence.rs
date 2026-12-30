@@ -415,3 +415,17 @@ fn count(value: usize) -> u32 {
 fn narrow(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
+
+#[cfg(test)]
+mod source_issue_tests {
+    use super::*;
+
+    #[test]
+    fn record_source_issue_marks_evidence_partial_and_exposes_reason() {
+        let mut evidence = EvidenceVector::default();
+        assert!(!evidence.partial());
+        evidence.record_source_issue("src/bin.dat: Binary file".into());
+        assert!(evidence.partial());
+        assert_eq!(evidence.reasons(), vec!["src/bin.dat: Binary file"]);
+    }
+}

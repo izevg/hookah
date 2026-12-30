@@ -335,3 +335,250 @@ fn record_added(root: &Path, snapshot: &mut BranchSnapshot, path: PathBuf) {
     }
     snapshot.after.insert(path, source);
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::process::Command;
+
+    use super::contents::Blob;
+    use super::*;
+
+    #[test]
+    fn branch_snapshot_validates_base_tracks_counts_and_handles_recreated_files() {
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let repo = dir.path("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("mod2.rs"), "fn m2() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            repo.join("old.rs"),
+            "fn stable() -> i32 { 10 }\nfn helper() -> i32 { 20 }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("del.rs"), "fn d() {}\n").unwrap();
+        std::fs::write(repo.join("rec.rs"), "fn r() -> i32 { 1 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+
+        git(&["checkout", "-q", "-b", "feat"]);
+        std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join("mod2.rs"), "fn m2() -> i32 { 2 }\n").unwrap();
+        std::fs::rename(repo.join("old.rs"), repo.join("new.rs")).unwrap();
+        std::fs::remove_file(repo.join("del.rs")).unwrap();
+        std::fs::write(repo.join("add.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "feat"]);
+
+        // Make an uncommitted working-tree edit to verify committed mode reads HEAD, not disk.
+        std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 99 }\n").unwrap();
+
+        let changes = GitChanges;
+        assert_eq!(
+            changes
+                .branch_snapshot(&repo, "  ", false)
+                .unwrap_err()
+                .to_string(),
+            "Enter a base ref that does not start with '-'"
+        );
+        assert_eq!(
+            changes
+                .branch_snapshot(&repo, "-bad", false)
+                .unwrap_err()
+                .to_string(),
+            "Enter a base ref that does not start with '-'"
+        );
+
+        let committed = changes.branch_snapshot(&repo, "main", false).unwrap();
+        assert_eq!(committed.resolved_base, "main");
+        assert_eq!(
+            committed.touched_files,
+            TouchedFiles {
+                added: 1,
+                modified: 2,
+                deleted: 1,
+                renamed: 1,
+                shared: 3,
+                before: 4,
+                after: 4,
+            }
+        );
+        assert_eq!(
+            committed
+                .after
+                .get(Path::new("mod.rs"))
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+            "fn m() -> i32 { 2 }\n"
+        );
+
+        // Staged deletion of rec.rs + recreated untracked file with new content.
+        git(&["rm", "-q", "rec.rs"]);
+        std::fs::write(repo.join("rec.rs"), "fn r() -> i32 { 42 }\n").unwrap();
+        let working = changes.branch_snapshot(&repo, "main", true).unwrap();
+        assert!(!working.changed_lines_partial);
+        assert!(working.changed_lines.contains_key(Path::new("rec.rs")));
+        assert_eq!(
+            working
+                .after
+                .get(Path::new("mod.rs"))
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+            "fn m() -> i32 { 99 }\n"
+        );
+    }
+
+    #[test]
+    fn partition_recreated_and_recreated_helpers_handle_edges() {
+        let dir = crate::ecosystems::node::detect::package::scratch::Scratch::new();
+        let root = dir.path("r");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mk = |p: &str, mode: &str| Side {
+            path: PathBuf::from(p),
+            blob: Blob {
+                mode: mode.into(),
+                oid: "1111".into(),
+            },
+        };
+        let changes = vec![
+            Change {
+                before: Some(mk("same.rs", "100644")),
+                after: Some(mk("same.rs", "100644")),
+            },
+            Change {
+                before: Some(mk("renamed_old.rs", "100644")),
+                after: Some(mk("renamed_new.rs", "100644")),
+            },
+            Change {
+                before: Some(mk("deleted.rs", "100644")),
+                after: None,
+            },
+        ];
+        let mut untracked = BTreeSet::from([
+            PathBuf::from("same.rs"),
+            PathBuf::from("renamed_old.rs"),
+            PathBuf::from("deleted.rs"),
+        ]);
+        let (indices, sides) = partition_recreated(&changes, &mut untracked);
+        assert_eq!(indices, BTreeSet::from([1, 2]));
+        assert_eq!(sides.len(), 2);
+        assert!(untracked.contains(Path::new("same.rs")));
+
+        // record_recreated_change increments added when after is a submodule.
+        let mut snapshot = BranchSnapshot {
+            resolved_base: "main".into(),
+            merge_base: "0".into(),
+            before: BTreeMap::new(),
+            after: BTreeMap::new(),
+            changed_lines: BTreeMap::new(),
+            changed_lines_partial: false,
+            touched_files: TouchedFiles {
+                added: 1,
+                ..TouchedFiles::default()
+            },
+        };
+        let sub_change = Change {
+            before: None,
+            after: Some(mk("submod", "160000")),
+        };
+        let blobs = Blobs::read(&root, std::iter::empty()).unwrap();
+        record_recreated_change(&root, &mut snapshot, &blobs, &sub_change, &BTreeSet::new());
+        assert_eq!(snapshot.touched_files.added, 2);
+
+        // record_recreated_lines: equal content leaves changed_lines empty and not partial;
+        // missing pair marks changed_lines_partial.
+        record_recreated_lines(
+            &root,
+            &mut snapshot,
+            Path::new("eq.rs"),
+            Some(("a\n", "a\n")),
+        );
+        assert!(!snapshot.changed_lines.contains_key(Path::new("eq.rs")));
+        assert!(!snapshot.changed_lines_partial);
+
+        record_recreated_lines(&root, &mut snapshot, Path::new("miss.rs"), None);
+        assert!(snapshot.changed_lines_partial);
+
+        // patch_paths filters cached, unsupported, and unreadable entries, and flags unreadable before.
+        let mut snap = BranchSnapshot {
+            resolved_base: "main".into(),
+            merge_base: "0".into(),
+            before: BTreeMap::from([
+                (PathBuf::from("ok.rs"), Ok("fn a() {}\n".into())),
+                (PathBuf::from("bad_before.rs"), Err(PortError::new("bin"))),
+            ]),
+            after: BTreeMap::from([
+                (PathBuf::from("ok.rs"), Ok("fn a() { 1 }\n".into())),
+                (PathBuf::from("cached.rs"), Ok("fn c() {}\n".into())),
+                (PathBuf::from("notes.txt"), Ok("plain\n".into())),
+                (PathBuf::from("bad_after.rs"), Err(PortError::new("bin"))),
+                (PathBuf::from("bad_before.rs"), Ok("fn b() {}\n".into())),
+            ]),
+            changed_lines: BTreeMap::from([(
+                PathBuf::from("cached.rs"),
+                vec![LineRange::new(1, 1).unwrap()],
+            )]),
+            changed_lines_partial: false,
+            touched_files: TouchedFiles::default(),
+        };
+        let list = vec![
+            Change {
+                before: Some(mk("ok.rs", "100644")),
+                after: Some(mk("ok.rs", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("cached.rs", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("notes.txt", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("bad_after.rs", "100644")),
+            },
+            Change {
+                before: Some(mk("bad_before.rs", "100644")),
+                after: Some(mk("bad_before.rs", "100644")),
+            },
+        ];
+        let selected = patch_paths(&list, &mut snap);
+        assert_eq!(selected, BTreeSet::from(["ok.rs".to_owned()]));
+        assert!(snap.changed_lines_partial);
+
+        // When before is Ok, changed_lines_partial remains false.
+        let mut clean_snap = BranchSnapshot {
+            resolved_base: "main".into(),
+            merge_base: "0".into(),
+            before: BTreeMap::from([(PathBuf::from("ok.rs"), Ok("fn a() {}\n".into()))]),
+            after: BTreeMap::from([(PathBuf::from("ok.rs"), Ok("fn a() { 1 }\n".into()))]),
+            changed_lines: BTreeMap::new(),
+            changed_lines_partial: false,
+            touched_files: TouchedFiles::default(),
+        };
+        let ok_only = patch_paths(&list[..1], &mut clean_snap);
+        assert_eq!(ok_only, BTreeSet::from(["ok.rs".to_owned()]));
+        assert!(!clean_snap.changed_lines_partial);
+    }
+}

@@ -60,7 +60,7 @@ DESCRIPTIONS = {
     "benchmarks/index.md": "real-world wall-clock and token compaction benchmarks across four codebases (1.06M SLOC)",
     "benchmarks/demo.md": "reproducible mutation-testing demo showing a green unit test suite with surviving boundary mutants caught at stop",
     "benchmarks/experiment.md": "reproducible comparative experiment harness measuring agent outcomes with Hookah vs without Hookah",
-    "configuration.md": "[policy] modes, per-project tool environment, models filter, slop tuning, budgets, shell guard, and cache",
+    "configuration.md": "[policy] modes, per-project tool environment, models filter, [hints], [slop], [cpp], budgets, shell guard, and cache",
     "slop/index.md": "native Evidence Vector, source observations, standalone structural gating, and the hookah slop command",
     "slop/verification.md": "refuted hypotheses, Z3 and TLC checks, Lean proofs, and runtime verification boundaries",
     "shell-guard/index.md": "shell-bypass detection for source writes made through terminal commands ([shell_guard])",

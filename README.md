@@ -120,7 +120,7 @@ pointing to `hookah recommend`. Disable it with `HOOKAH_NO_HINTS=1` or `[hints] 
 | `edit` | after a file write or edit | format, lint, typecheck, and architecture checks for the edited file | about 1 to 3 s target |
 | `stop` | when the agent tries to finish | static and unused-code checks, related light tests, and eligible mutation tests | bounded by timeout and budgets |
 
-- [Native sloppiness analysis](docs/slop/index.md) runs in pure Rust with no compiler or runtime, scoring code from `0` to `100` (lower is better) across four weighted dimensions (`hookah slop`, `hookah ui --open`, or `hookah ui --install-t3` for [T3 Code](docs/setup/plugins/t3code.md)).
+- [Native sloppiness analysis](docs/slop/index.md) runs in pure Rust with no compiler or runtime across Rust, TypeScript/JavaScript, Python, Java, PHP, and C/C++. It reports **Evidence Vector v2** (structural hotspots, Type-2 clones, and review sites), supports **branch comparison** (`hookah slop --base <ref>` and Branch diff in `hookah ui`, [Orca](docs/setup/plugins/orca.md), [T3 Code](docs/setup/plugins/t3code.md), and [VS Code / Cursor](docs/setup/editors/vscode.md)), and renders optional external analyzers (`pyscn`, `polyscan`) alongside native metrics.
 - [Shell guard](docs/shell-guard/index.md) inspects completed shell commands in pure Rust (`< 20 µs`, zero I/O) to flag source-file writes that bypass edit hooks with a non-blocking `hookah check` advisory; on by default, disable with `[shell_guard] enabled = false` or `HOOKAH_SHELL_GUARD=off`.
 - [Model filtering](docs/configuration.md#filtering-by-model-models) limits hooks to matching models via `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` while keeping manual `hookah check` available.
 - Hookah fails open on crash or timeout, announces formatter rewrites so the agent re-reads before its next edit, and writes nothing outside the project and cache except the opt-out [self-update](docs/setup/update.md).
@@ -132,7 +132,7 @@ pointing to `hookah recommend`. Disable it with `HOOKAH_NO_HINTS=1` or `[hints] 
 | Harnesses | [Compatibility matrix](docs/harnesses/matrix.md) · [Hook normalization](docs/harnesses/hooks.md) |
 | Guides | [Starting fresh?](docs/guides/starting-fresh/index.md) · [Continuous verification](docs/guides/continuous-verification.md) · [Quality gates](docs/guides/quality-gates.md) · [Mutation testing](docs/guides/mutation-testing.md) · [Architecture enforcement](docs/guides/architecture-enforcement.md) · [Comparisons](docs/guides/comparisons/index.md) |
 | Ecosystems | [Detection, commands, and test selection](docs/ecosystems.md) |
-| Configuration | [`[policy]`, `[env]`, `[shell_guard]`, `[slop]`, `[update]`, `models`, budgets](docs/configuration.md) |
+| Configuration | [`[policy]`, `[env]`, `[shell_guard]`, `[hints]`, `[slop]`, `[cpp]`, `[update]`, `models`, budgets](docs/configuration.md) |
 | Slop & shell guard | [Sloppiness analysis](docs/slop/index.md) · [Shell guard](docs/shell-guard/index.md) |
 | Benchmarks & demo | [Benchmark results](docs/benchmarks/index.md) · [Mutation demo](docs/benchmarks/demo.md) · [Experiment harness](docs/benchmarks/experiment.md) |
 | Architecture | [Layers, baselines, and failure handling](docs/architecture.md) · [Self mutation testing](docs/mutation.md) |

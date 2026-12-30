@@ -1,4 +1,4 @@
-import { Box, Callout, Card, Code, Grid, Heading, Link, RelativeTime, Stack, Table, Text } from 'orca'
+import { Box, Callout, Card, Code, Grid, Heading, Link, RelativeTime, Row, Stack, Table, Text } from 'orca'
 import type { SlopSummary, ToolHealthRow, WorktreeRow } from '../protocol'
 import { formatEvidence, isCleanEvidence, isEmptyScope, isPartial } from '../slop/evidence'
 
@@ -90,7 +90,9 @@ function ActiveFindings({ worktree, checkError }: { worktree: WorktreeRow; check
   )
 }
 
-function SlopCard({ slop: { overall, changed }, onDetails }: { slop: WorktreeRow['slop']; onDetails: () => void }) {
+function SlopCard({ slop: { overall, changed }, onDetails, onBranch }: {
+  slop: WorktreeRow['slop']; onDetails: () => void; onBranch: () => void
+}) {
   return (
     <Box border={slopTone(overall ?? changed)} background="card" radius="md" padding="sm" gap="xs">
       <Text muted size="xs">Sloppiness</Text>
@@ -98,7 +100,10 @@ function SlopCard({ slop: { overall, changed }, onDetails }: { slop: WorktreeRow
         {overall === null ? 'Unavailable' : formatEvidence(overall)}
       </Text>
       {changed !== null && <Text muted size="xs">{`Changed: ${changedLabel(changed)}`}</Text>}
-      {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
+      <Row gap="sm" wrap>
+        {(overall !== null || changed !== null) && <Link onPress={onDetails}>Details</Link>}
+        <Link onPress={onBranch}>Branch diff</Link>
+      </Row>
     </Box>
   )
 }
@@ -124,11 +129,12 @@ function ToolsAndHooksCards({ worktree, onConfigure }: { worktree: WorktreeRow; 
   )
 }
 
-export default function Overview({ worktree, unavailable, checkError, onDetails, onConfigure }: {
+export default function Overview({ worktree, unavailable, checkError, onDetails, onBranch, onConfigure }: {
   worktree: WorktreeRow
   unavailable: boolean
   checkError: string | null
   onDetails: () => void
+  onBranch: () => void
   onConfigure: () => void
 }) {
   return (
@@ -139,7 +145,7 @@ export default function Overview({ worktree, unavailable, checkError, onDetails,
           <Text weight="semibold">{unavailable ? 'Unavailable' : standing(worktree)}</Text>
           {worktree.atMs !== null && worktree.atMs > 0 && <RelativeTime at={worktree.atMs} format="short" />}
         </Box>
-        <SlopCard slop={worktree.slop} onDetails={onDetails} />
+        <SlopCard slop={worktree.slop} onDetails={onDetails} onBranch={onBranch} />
         <ToolsAndHooksCards worktree={worktree} onConfigure={onConfigure} />
       </Grid>
       <ToolHealth worktree={worktree} />

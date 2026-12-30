@@ -4,55 +4,7 @@ import * as panel from '../src/panel'
 import { parseSlop } from '../src/hookah'
 import type { PluginSettings, WorktreeList, WorktreeRow } from '../src/protocol'
 import { slopFile, slopJson } from './fixtures/hookah'
-
-const projectEvidence = parseSlop(slopJson('/repo/feat', 42, {
-  files: [slopFile('src/hot.rs', 42, { duplicated_lines: 24, review_sites: 2, findings: 1, sloc: 200, max_cc: 13 })],
-  findings: ['src/hot.rs:10: repeated block'],
-  partial: true
-}))
-const changedEvidence = parseSlop(slopJson('/repo/feat', 12, { changedOnly: true }))
-
-const row = (over: Partial<WorktreeRow> = {}): WorktreeRow => ({
-  workspaceId: 'w1', name: 'feat', branch: 'feature/feat', path: '/repo/feat',
-  overall: 'fail', problems: 2, atMs: 1000, running: false, statusError: null, checkError: null,
-  projects: [{
-    root: '/repo/feat/src',
-    status: { phase: 'stop', standing: 'fail', problems: 2, detail: null, atMs: 1000, lines: ['a.rs:1: x'] },
-    toolchain: {
-      project: '/repo/feat/src', ecosystem: 'rust', cache: 'hit',
-      tools: [{ kind: 'lint', name: 'clippy' }],
-      missing: [{ kind: 'mutation', name: 'cargo-mutants', hint: 'cargo install cargo-mutants' }]
-    },
-    health: [
-      { kind: 'lint', name: 'clippy', state: 'fail', count: 2, hint: null },
-      { kind: 'mutation', name: 'cargo-mutants', state: 'missing', count: 0, hint: 'cargo install cargo-mutants' }
-    ]
-  }],
-  agentHooks: [{ harness: 'claude', scope: null }, { harness: 'codex', scope: 'project' }],
-  slop: { overall: projectEvidence, changed: changedEvidence },
-  ...over
-})
-
-const unchecked = (workspaceId: string, name: string): WorktreeRow => row({
-  workspaceId, name, branch: name, path: `/repo/${name}`,
-  overall: null, problems: 0, atMs: null, projects: [],
-  agentHooks: [], slop: { overall: null, changed: null }
-})
-
-function listing(worktrees: WorktreeRow[], focusedWorkspaceId = 'w1'): WorktreeList {
-  return { worktrees, focusedWorkspaceId, projectId: 'p', error: null, unsupportedWorkspace: null }
-}
-
-type View = Awaited<ReturnType<typeof mount>>
-
-async function verifyRender(view: View) {
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.warnings, [])
-  assert.deepEqual(view.refusals, [])
-  await view.unmount()
-}
-
-const tabs = { type: 'Tabs', label: 'Sections' }
+import { listing, row, tabs, unchecked, verifyRender } from './fixtures/panel'
 
 test('Overview shows four KPIs, tool health and bounded check findings', async () => {
   const view = await mount(panel, { host: mockHost({ requests: { 'hookah.list': () => listing([row()]) } }) })
@@ -208,89 +160,6 @@ test('Settings refreshes displayed values on hookah.changed', async () => {
   const selectedMode = view.valueOf({ label: 'Hooks for hosted agents' })
 
   assert.equal(selectedMode, 'off')
-  await verifyRender(view)
-})
-
-test('Slop switches between project and changed reports and expands findings', async () => {
-  const host = mockHost({ requests: { 'hookah.list': () => listing([row()]) } })
-  const view = await mount(panel, { host })
-  await view.press({ text: 'Details' })
-  assert.equal(view.valueOf(tabs), 'slop')
-  assert.ok(view.find({ type: 'Text', text: '42 excess, 24 dup, 2 review (partial)' }))
-  assert.ok(view.find({ type: 'Text', text: 'Scope: project, peers: project, 1 file' }))
-  assert.ok(view.find({ text: 'Structural' }))
-  assert.ok(view.find({ text: 'Duplication' }))
-  assert.ok(view.find({ text: 'Review' }))
-  assert.ok(view.find({ text: '24 duplicated lines' }))
-  assert.ok(view.find({ text: '2 review sites' }))
-  assert.ok(view.find({ text: 'Clone search budget exhausted' }))
-  assert.ok(view.find({ type: 'Badge', text: 'incomplete' }))
-  assert.equal(view.find({ type: 'Progress' }), null)
-  assert.equal(view.find({ text: /\/100/ }), null)
-  assert.equal(view.find({ text: /debt/ }), null)
-  const hotspots = { type: 'Table', label: 'Hotspot files' }
-  assert.deepEqual(view.rowsOf(hotspots), ['src/hot.rs'])
-  assert.deepEqual(view.columnsOf(hotspots, { width: 300 }), ['file', 'evidence', 'findings'])
-  const findings = { type: 'Collapsible', label: 'Findings (1)' }
-  assert.equal(view.find(findings)?.props.defaultOpen, false)
-  await view.toggle(findings)
-  assert.ok(view.find({ type: 'Code', text: 'src/hot.rs:10: repeated block' }))
-  await view.press({ text: 'Changed (12 excess)' })
-  assert.ok(view.find({ type: 'Text', text: '12 excess' }))
-  assert.equal(view.find({ text: 'Clone search budget exhausted' }), null)
-  assert.equal(view.find({ type: 'Progress' }), null)
-  await verifyRender(view)
-})
-
-test('Slop renders test-only findings, truncated test buckets, and N/A max CC without labeling clean', async () => {
-  const testOnly = parseSlop(slopJson('/repo/feat', 0, {
-    scope: 'path',
-    peerUniverse: 'local',
-    partial: true,
-    buckets: [{
-      role: 'test', language: 'node', status: 'truncated', clone_search_truncated: true,
-      truncation_reason: 'Clone token budget exhausted', peers: ['a.test.ts'], unavailable_peers: [],
-      eligible_tokens: 10, eligible_lines: 1, exact_tokens: 0, exact_lines: 0,
-      parameterized_tokens: 0, parameterized_lines: 0, union_tokens: 0, union_lines: 0
-    }],
-    files: [slopFile('a.test.ts', 3, { is_test: true, language: 'node', max_cc: null, findings: 1 })],
-    findings: ['a.test.ts:1: [slop] warning: high complexity']
-  }))
-  const worktree = row({ slop: { overall: testOnly, changed: null } })
-  const host = mockHost({ requests: { 'hookah.list': () => listing([worktree]) } })
-  const view = await mount(panel, { host, persisted: { workspace: { 'hookah.activeTab': 'slop' } } })
-
-  assert.ok(view.find({ type: 'Text', text: 'test: 3 excess (partial)' }))
-  assert.ok(view.find({ type: 'Text', text: 'Scope: path, peers: local, 1 file' }))
-  assert.ok(view.find({ type: 'Text', text: 'test (node): truncated - Clone token budget exhausted' }))
-  assert.ok(view.find({ type: 'Collapsible', label: 'Findings (1)' }))
-  assert.equal(view.find({ type: 'Collapsible', label: 'Findings (0)' }), null)
-  assert.equal(view.find({ type: 'Text', text: 'clean' }), null)
-  assert.match(view.find({ type: 'Table', label: 'Hotspot files' })?.text ?? '', /a\.test\.ts.*3 excess.*N\/A/)
-  await verifyRender(view)
-})
-
-test('a clean changed-files report remains visible when project evidence is unavailable', async () => {
-  const changed = parseSlop(slopJson('/repo/feat', 0, { changedOnly: true, files: [] }))
-  const worktree = row({ slop: { overall: null, changed } })
-  const host = mockHost({ requests: { 'hookah.list': () => listing([worktree]) } })
-  const view = await mount(panel, { host })
-  assert.ok(view.find({ type: 'Text', text: 'Changed: no changes' }))
-  await view.select(tabs, 'slop')
-  assert.ok(view.find({ type: 'Badge', text: 'Working tree clean' }))
-  assert.ok(view.find({ type: 'Text', text: 'No changed files' }))
-  assert.equal(view.find({ text: /\/100/ }), null)
-  assert.equal(view.find({ type: 'Progress' }), null)
-  await verifyRender(view)
-})
-
-test('restores the active tab from the workspace', async () => {
-  const host = mockHost({ requests: { 'hookah.list': () => listing([row()]) } })
-  const view = await mount(panel, {
-    host, persisted: { workspace: { 'hookah.activeTab': 'slop' } }
-  })
-  assert.equal(view.valueOf(tabs), 'slop')
-  assert.ok(view.find({ type: 'Text', text: '42 excess, 24 dup, 2 review (partial)' }))
   await verifyRender(view)
 })
 

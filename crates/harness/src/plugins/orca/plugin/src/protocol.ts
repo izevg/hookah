@@ -56,9 +56,9 @@ export type EvidenceSummary = {
 }
 
 export type SlopSelection = {
-  mode: 'project' | 'changed' | 'path'
+  mode: 'project' | 'changed' | 'path' | 'branch'
   selectedPaths: string[]
-  peerUniverse: 'project' | 'local'
+  peerUniverse: 'project' | 'local' | 'branch'
   totalFiles: number
   displayedFiles: number
 }
@@ -149,6 +149,15 @@ export type SlopFileRow = {
   isTest: boolean
 }
 
+export type ExternalAnalyzer = {
+  engine: string
+  status: 'pass' | 'ok' | 'fail' | 'skipped' | 'timeout' | 'error' | 'unavailable'
+  healthScore: number | null
+  findingsCount: number
+  findings: string[]
+  detail: string | null
+}
+
 export type SlopEvidence = {
   version: 2
   schemaVersion: '2.0.0-evidence'
@@ -164,6 +173,7 @@ export type SlopEvidence = {
   totalFindings: number
   findingsTruncated: boolean
   findings: string[]
+  external: ExternalAnalyzer[]
 }
 
 export type LegacySlop = {
@@ -175,6 +185,47 @@ export type LegacySlop = {
 }
 
 export type SlopSummary = SlopEvidence | LegacySlop
+
+export type FindingLocation = { path: string; line: number; column: number | null }
+export type LineInterval = [start: number, end: number]
+export type BranchReport = {
+  requestedBase: string
+  resolvedBase: string
+  mergeBase: string
+  target: 'head' | 'working_tree'
+  includeUncommitted: boolean
+  before: SlopEvidence
+  after: SlopEvidence
+  changedLines: Record<string, LineInterval[]>
+  touchedFiles: Record<'before' | 'after' | 'shared' | 'added' | 'modified' | 'renamed' | 'deleted', number>
+}
+
+export type BranchRequest = {
+  workspaceId: string
+  hostId?: string | null
+  includeUncommitted: boolean
+  baseOverride?: string | null
+  refresh?: boolean
+}
+
+export type RefsRequest = {
+  workspaceId: string
+  hostId?: string | null
+}
+
+export type OpenFileRequest = FindingLocation & {
+  workspaceId: string
+  hostId?: string | null
+}
+
+export type BranchResponse = {
+  detectedBase: string | null
+  baseOverride: string | null
+  canOpen: boolean
+  report: BranchReport | null
+  error: string | null
+}
+
 export type SlopDisplay = Pick<SlopEvidence, 'legacy' | 'summary' | 'partial' | 'filesCount'> | LegacySlop
 
 export type ProjectHealth = ProjectRow & { toolchain: ToolchainInfo | null; health: ToolHealthRow[] }
@@ -192,6 +243,7 @@ export type UnsupportedWorkspace = {
 /** One worktree as the panel shows it. A worktree can hold several projects (a monorepo). */
 export type WorktreeRow = {
   workspaceId: string
+  hostId?: string | null
   name: string
   branch: string | null
   path: string
@@ -231,6 +283,12 @@ declare module 'orca' {
     /** Worktrees in the focused project, with dashboard details on the focused row. */
     'hookah.list': { input: { refresh?: boolean } | undefined; output: WorktreeList }
     'hookah.inspect': { input: { workspaceId: string }; output: { worktree: WorktreeRow | null; error: string | null } }
+    'hookah.slop.branch': { input: BranchRequest; output: BranchResponse }
+    'hookah.slop.refs': { input: RefsRequest; output: { refs: string[]; error: string | null } }
+    'hookah.openFile': {
+      input: OpenFileRequest
+      output: { error: string | null }
+    }
     /** Starts `hookah check --changed` in a worktree. `started` is false when one is running. */
     'hookah.check': { input: { workspaceId: string }; output: { started: boolean; error: string | null } }
     'hookah.setup': { input: { workspaceId: string }; output: { ok: boolean; message: string } }

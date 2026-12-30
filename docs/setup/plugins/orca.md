@@ -20,7 +20,7 @@ protocol of its own for `hookah` to speak, so there are two layers, and they do 
 
 The plugin runs the `hookah` binary. It reads saved checks with `hookah status --json`,
 detects tools with `hookah detect` and hooks with `hookah setup --detect`, and reads sloppiness
-scores with `hookah slop --json`. **Check** runs `hookah check --changed` and **Setup project hooks**
+evidence with `hookah slop --json`. **Check** runs `hookah check --changed` and **Setup project hooks**
 runs `hookah setup` for the installed agents that need project hooks.
 
 ### What it shows
@@ -42,14 +42,39 @@ each workspace. **Check** and **Refresh** act on the worktree shown in the heade
 
 | Tab | What it shows |
 | --- | --- |
-| **Overview** | Latest check and age, sloppiness scores, tool counts, and agent hook readiness. Tool health is shown by project root. **Active findings** appears when a check recorded findings or a skip reason, or when reading status or starting a check failed. |
-| **Slop** | Switch between project and changed-file scores. Lower scores are better. Each report shows four dimensions, up to five hotspots, and expandable findings. Hotspots prefer production files and show test files when the report contains only tests. A partial score indicates incomplete analysis. |
+| **Overview** | Latest check and age, sloppiness evidence, tool counts, and agent hook readiness. Tool health is shown by project root. **Branch diff** opens the branch comparison. **Active findings** appears when a check recorded findings or a skip reason, or when reading status or starting a check failed. |
+| **Slop** | Switch between **Project**, **Branch**, and **Changed**. Project and Changed show structural limits, duplicated eligible lines, review categories, hotspots, and findings. Branch compares Evidence Vector v2 before and after the branch diff. |
 | **Worktrees** | Check status and diff metrics for each local worktree in the focused project. Select a sibling to open its **Overview** and use **Back to focused** to return. |
 | **Settings** | Installed agents and their hook status, project hook setup, user hook commands, missing tool install hints, and live plugin settings. |
 
 Tool health uses the latest recorded result and its visible findings. An edit-hook run covers
 the edited file. A stop run or **Check** covers changed files. A stop run on a clean tree
 records a pass, so a fixed problem disappears once the worktree is checked again.
+
+Structural shows the full measured population beside the subset over a limit. Duplication
+shows the share of eligible lines duplicated. Review shows counts and a rate per thousand source lines.
+Configured external analyzers appear below the native evidence with their own status,
+findings, and health score when reported.
+
+### Branch comparison
+
+Open **Branch diff** from Overview or select **Branch** in Slop. The plugin uses Orca's base
+ref when available. Use **Browse branches** and type part of a name, or enter and apply a
+base such as `origin/main` or `release/0.9.0` for a
+stacked branch or when Orca has no base. The override is saved per worktree. **Reset** returns
+to Orca's base. The comparison shows the resolved base ref and merge base SHA.
+
+The sidebar runs [`hookah slop --base REF`](../../slop/index.md#branch-comparison) on the
+worktree host, including on paired WSL and SSH hosts. It compares the merge base with HEAD.
+Enable **Include uncommitted changes** to add staged, unstaged, and untracked changes. Update
+Hookah on that host if its binary does not support `--base`.
+
+The comparison summarizes improvements and regressions, with signed counts and paired
+charts for structural limits and duplicated lines. Expand **Metric comparison** and
+**Measurement coverage** to inspect the underlying values. **On changed lines** limits target findings to added or modified
+lines. **All findings** also shows findings such as warnings on an unchanged function
+declaration. Local finding links open the reported line in Orca. Remote findings show
+copyable `path:line` locations.
 
 ### Palette commands
 
@@ -106,6 +131,7 @@ for:
 | `agent:read` | Learn when an agent finishes a turn, to refresh the status. |
 | `notifications:show` | Show the result of a check and the setup notices. |
 | `settings:own` | Read and save its five settings. |
+| `storage:own` | Save and reset the Git base ref override for each worktree. |
 
 It does **not** ask to type into terminals, launch agents, create or change workspaces, or read
 terminal output. It needs Orca `>= 1.4.248`.

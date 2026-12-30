@@ -232,6 +232,14 @@ pub struct SlopArgs {
     #[arg(long)]
     pub changed: bool,
 
+    /// Compare the merge base of this ref and HEAD against HEAD.
+    #[arg(long, value_name = "REF", conflicts_with_all = ["changed", "paths", "fail_on_regression", "session"])]
+    pub base: Option<String>,
+
+    /// Include staged, unstaged and untracked files in the branch comparison.
+    #[arg(long, requires = "base")]
+    pub include_uncommitted: bool,
+
     /// The directory to audit. Defaults to the current directory.
     #[arg(long, value_name = "DIR")]
     pub root: Option<PathBuf>,
@@ -248,7 +256,7 @@ pub struct SlopArgs {
     pub fail_on_regression: bool,
 
     /// Session whose baseline to use for regression comparison.
-    #[arg(long, requires = "fail_on_regression")]
+    #[arg(long, requires = "fail_on_regression", conflicts_with = "base")]
     pub session: Option<String>,
 
     /// Maximum number of file rows. Defaults to 10 in text and unlimited in JSON.

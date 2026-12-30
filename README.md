@@ -95,6 +95,17 @@ Hookah runs only the tools your project already configures (or `.hookah.toml` na
 | PHP (Composer, Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCBF | Mago, PHPCS | PHPStan, Psalm, Mago | Mago Guard, Deptrac | Pest, PHPUnit | Infection |
 | C / C++ | `clang-format` | `clang-tidy` | `clang -fsyntax-only` (opt-in) | n/a (tidy include-cleaner) | CMake + CTest (mapped build barrier) | n/a |
 
+### Starting fresh?
+
+If your project does not have linters or tests configured yet, run `hookah recommend` (or read
+[Starting fresh?](docs/guides/starting-fresh/index.md)) for curated stack-harness recommendations
+across formatting, linting, type checking, architecture, unused code, testing, mutation testing,
+and external slop analyzers. Nothing listed is sponsored or paid: the author of Hookah simply
+considers those tools the highest quality in their ecosystems and believes in them.
+
+When a project lacks a linter or test runner at session start, Hookah prints a one-line advisory
+pointing to `hookah recommend`. Disable it with `HOOKAH_NO_HINTS=1` or `[hints] enabled = false`.
+
 ## How it works
 
 <!-- hookah:include timeline -->
@@ -119,7 +130,7 @@ Hookah runs only the tools your project already configures (or `.hookah.toml` na
 | Area | Links |
 | --- | --- |
 | Harnesses | [Compatibility matrix](docs/harnesses/matrix.md) · [Hook normalization](docs/harnesses/hooks.md) |
-| Guides | [Continuous verification](docs/guides/continuous-verification.md) · [Quality gates](docs/guides/quality-gates.md) · [Mutation testing](docs/guides/mutation-testing.md) · [Architecture enforcement](docs/guides/architecture-enforcement.md) · [Comparisons](docs/guides/comparisons/index.md) |
+| Guides | [Starting fresh?](docs/guides/starting-fresh/index.md) · [Continuous verification](docs/guides/continuous-verification.md) · [Quality gates](docs/guides/quality-gates.md) · [Mutation testing](docs/guides/mutation-testing.md) · [Architecture enforcement](docs/guides/architecture-enforcement.md) · [Comparisons](docs/guides/comparisons/index.md) |
 | Ecosystems | [Detection, commands, and test selection](docs/ecosystems.md) |
 | Configuration | [`[policy]`, `[env]`, `[shell_guard]`, `[slop]`, `[update]`, `models`, budgets](docs/configuration.md) |
 | Slop & shell guard | [Sloppiness analysis](docs/slop/index.md) · [Shell guard](docs/shell-guard/index.md) |

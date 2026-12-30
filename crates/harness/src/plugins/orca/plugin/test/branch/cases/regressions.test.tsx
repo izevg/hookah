@@ -379,7 +379,7 @@ test('Branch summary surfaces test regressions in a mixed scope even when produc
   await view.press(branchLink)
   const badge = view.find({ type: 'Badge', text: 'Regressed' })
   const roleCaption = view.find({ type: 'Text', text: 'Production and test files' })
-  const testLine = view.find({ text: /Test files: Excess \+2 \(1 \u2192 3\)/ })
+  const testLine = view.find({ text: /Test files: Complexity excess \+2 \(1 \u2192 3\)/ })
 
   assert.ok(badge)
   assert.ok(roleCaption)

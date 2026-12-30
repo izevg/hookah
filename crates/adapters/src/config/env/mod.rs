@@ -48,6 +48,8 @@ pub const CONFIG_VAR: &str = "HOOKAH_CONFIG";
 pub const MODELS_VAR: &str = "HOOKAH_MODELS";
 /// Environment variable that overrides the configured sloppiness mode.
 pub const SLOP_MODE_VAR: &str = "HOOKAH_SLOP_MODE";
+/// Environment variable that disables session-start harness hints when truthy.
+pub const NO_HINTS_VAR: &str = "HOOKAH_NO_HINTS";
 
 /// An environment lookup.
 pub type VarFn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -229,6 +231,31 @@ pub fn shell_guard_enabled(dir: Option<&Path>, host: &Host) -> bool {
 pub fn resolve_cpp(dir: &Path, host: &Host) -> (crate::config::cpp::CppConfig, Vec<String>) {
     let resolved = resolve(dir, host);
     (resolved.cpp.config, resolved.cpp.warnings)
+}
+
+/// Resolves the session-start harness hint switch without preparing any tool environment.
+///
+/// `HOOKAH_NO_HINTS` wins over config files: values other than empty, `0`, `false`, `no`, or
+/// `off` disable hints; explicit `0`/`false`/`no`/`off` re-enables them. Otherwise `.hookah.local.toml`
+/// overrides `.hookah.toml`, which overrides the user config (`[hints] enabled = ...`), defaulting
+/// to `true`.
+pub fn hints_enabled(dir: Option<&Path>, host: &Host) -> bool {
+    if let Some(value) = (host.var)(NO_HINTS_VAR) {
+        let trimmed = value.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return matches!(trimmed.as_str(), "0" | "false" | "no" | "off");
+        }
+    }
+    let enabled = |path: &Path| {
+        let text = std::fs::read_to_string(path).ok()?;
+        file::parse(&text).ok()?.hints.enabled
+    };
+    let root = dir.map(|dir| roots(dir).0);
+    root.and_then(|root| {
+        enabled(&root.join(LOCAL_FILE)).or_else(|| enabled(&root.join(PROJECT_FILE)))
+    })
+    .or_else(|| host.user_config().as_deref().and_then(enabled))
+    .unwrap_or(true)
 }
 
 /// Resolves the environment for tools that run in `dir`.
@@ -3625,5 +3652,46 @@ duplication = true
             Some(crate::config::cpp::CppTypecheckTool::Clang)
         );
         assert_eq!(cfg.lint, Some(crate::config::cpp::CppLintTool::ClangTidy));
+    }
+
+    #[test]
+    fn hints_switch_follows_env_and_file_precedence() {
+        let d = Scratch::new();
+        let empty_host = host(&[], false);
+        assert!(hints_enabled(None, &empty_host));
+
+        // User config disables hints by default.
+        let user = d.write("user.toml", "[hints]\nenabled = false\n");
+        let user_str = user.to_string_lossy().into_owned();
+        let with_user = host(&[(CONFIG_VAR, &user_str)], false);
+        assert!(!hints_enabled(None, &with_user));
+        assert!(!hints_enabled(Some(&d.0), &with_user));
+
+        // Project config overrides user config; local config overrides project config.
+        let repo = d.0.join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        d.write("repo/.hookah.toml", "[hints]\nenabled = true\n");
+        assert!(hints_enabled(Some(&repo.join("sub")), &with_user));
+        d.write("repo/.hookah.local.toml", "[hints]\nenabled = false\n");
+        assert!(!hints_enabled(Some(&repo.join("sub")), &with_user));
+
+        // HOOKAH_NO_HINTS overrides config files.
+        for disable in ["1", "true", "yes", "on", " TRUE "] {
+            let env_off = host(&[(NO_HINTS_VAR, disable)], false);
+            assert!(
+                !hints_enabled(Some(&repo), &env_off),
+                "expected {disable:?} to disable hints"
+            );
+        }
+        for enable in ["0", "false", "no", "off", " FALSE "] {
+            let env_on = host(&[(CONFIG_VAR, &user_str), (NO_HINTS_VAR, enable)], false);
+            assert!(
+                hints_enabled(Some(&repo), &env_on),
+                "expected {enable:?} to re-enable hints"
+            );
+        }
+        // Empty HOOKAH_NO_HINTS falls through to file config.
+        let empty_env = host(&[(CONFIG_VAR, &user_str), (NO_HINTS_VAR, "  ")], false);
+        assert!(!hints_enabled(None, &empty_env));
     }
 }

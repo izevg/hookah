@@ -40,11 +40,20 @@ pub struct ConfigFile {
     /// type error inside `[cpp]` never discards unrelated policy, env, model, or slop settings.
     #[serde(skip)]
     pub cpp: crate::config::cpp::CppSection,
+    /// Session-start harness recommendation hints are enabled by default.
+    #[serde(default)]
+    pub hints: HintsSection,
 }
 
 /// Per-layer setting for the shell advisory.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ShellGuardSection {
+    pub enabled: Option<bool>,
+}
+
+/// Per-layer setting for session-start harness hints (`[hints]`).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct HintsSection {
     pub enabled: Option<bool>,
 }
 

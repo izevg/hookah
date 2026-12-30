@@ -16,6 +16,7 @@
 
 # Guides
 
+- [Starting fresh?](guides/starting-fresh/index.md)
 - [Continuous verification](guides/continuous-verification.md)
 - [Mutation testing](guides/mutation-testing.md)
 - [Quality gates](guides/quality-gates.md)

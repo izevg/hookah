@@ -353,7 +353,7 @@ test('Web branch metrics report Regressed and show test deltas in mixed scopes a
 
   assert.match(mixedText, /Regressed/);
   assert.match(mixedText, /Production and test files/);
-  assert.match(mixedText, /Test files: Structural excess \+2 \(1 → 3\)/);
+  assert.match(mixedText, /Test files: Complexity excess \+2 \(1 → 3\)/);
   assert.match(emptyText, /Unmeasured/);
   assert.doesNotMatch(emptyText, /No change/);
   assert.match(emptyText, /No measured files/);
@@ -414,7 +414,8 @@ test('Web external analyzers isolate malformed health scores, non-string status 
   const meters = await app.attrsAll('[role="progressbar"]', ['aria-label', 'aria-valuenow']);
   const viewText = await app.text('#view');
 
-  assert.match(viewText, /Structural/);
+  assert.match(viewText, /Complexity & size/);
+  assert.match(viewText, /Statistical details/);
   assert.match(viewText, /polyscan/);
   assert.doesNotMatch(viewText, /bad-str|bad-high|bad-list|bad-status-array|bad-status-obj/);
   assert.equal(meters.some(([, value]) => value === 'bad' || value === '120' || value === '90'), false);

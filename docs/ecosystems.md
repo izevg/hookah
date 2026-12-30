@@ -3,6 +3,9 @@
 For each ecosystem (Node, Python, Rust, Java, PHP, C/C++): how its manifests are recognized, which tools are detected and in what order
 of preference, how output is parsed, and how related tests are selected.
 
+Starting a new repository without checks yet? See [Starting fresh?](guides/starting-fresh/index.md)
+or run `hookah recommend` for curated stack-harness recommendations.
+
 ## Node (TypeScript / JavaScript)
 
 Implemented. The project root is the directory of the nearest `package.json`. Files with the

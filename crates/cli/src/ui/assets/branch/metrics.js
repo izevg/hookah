@@ -10,8 +10,8 @@ function metricRing(label, fraction, tone = 'info') {
 }
 
 const roleMetrics = [
-  ['Structural excess', 'structural_excess'], ['Over-limit entities', 'over_limit_entities'],
-  ['Duplicated lines', 'duplicated_lines'], ['Review sites', 'review_sites'], ['Findings', 'findings_count'],
+  ['Complexity excess', 'structural_excess'], ['Items over limit', 'over_limit_entities'],
+  ['Repeated lines', 'duplicated_lines'], ['Review items', 'review_sites'], ['Findings', 'findings_count'],
 ];
 const signed = value => (value > 0 ? '+' : '') + value;
 const changeTone = value => value > 0 ? 'bad' : value < 0 ? 'good' : '';
@@ -91,8 +91,8 @@ function branchRatios({ before, after }, target) {
   const prior = familyContexts(before.families);
   const next = familyContexts(after.families);
   return el('div', 'ratio-grid',
-    ratioPair('Entities over limit', 'over_limit_fraction', prior.structural, next.structural, target),
-    ratioPair('Duplicated eligible lines', 'duplicated_fraction', prior.duplication, next.duplication, target));
+    ratioPair('Items over limit', 'over_limit_fraction', prior.structural, next.structural, target),
+    ratioPair('Repeated code', 'duplicated_fraction', prior.duplication, next.duplication, target));
 }
 
 function comparisonRow(before, after, label, key) {
@@ -116,5 +116,5 @@ function branchComparisonTable(before, after, target) {
       : comparisonRows(before.production, after.production);
   const metrics = table(['Metric', 'Merge base', target, 'Delta'], rows);
   metrics.classList.add('branch-table');
-  return disclosure('branch-metrics', el('summary', '', 'Metric comparison'), metrics);
+  return disclosure('branch-metrics', el('summary', '', 'Detailed comparison'), metrics);
 }

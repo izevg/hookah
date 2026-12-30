@@ -8,6 +8,7 @@
 //! - `hookah hook <harness>`: read a harness hook payload from stdin and answer in that
 //!   harness's protocol.
 //! - `hookah detect <path>`: print the detected project and toolchain, for debugging.
+//! - `hookah recommend`: show recommended quality and testing harnesses per ecosystem.
 //! - `hookah plugin <harness>`: print the plugin source of a plugin-based harness, or with
 //!   `--out <dir>` write the plugin's files (Orca).
 //! - `hookah baseline --session <id> --root <dir>`: the background job that a session-start hook
@@ -162,6 +163,30 @@ pub enum Command {
         /// File or directory to inspect.
         path: PathBuf,
     },
+    /// Show recommended quality and testing harnesses per ecosystem.
+    Recommend(RecommendArgs),
+}
+
+/// Arguments of `hookah recommend`.
+#[derive(Debug, Args)]
+pub struct RecommendArgs {
+    /// Ecosystem to show (`node`, `python`, `rust`, `java`, `php`, `cpp`, or aliases like `ts`,
+    /// `py`, `rs`, `c++`). Defaults to the ecosystem detected at `--root`, or all ecosystems when
+    /// none is detected.
+    #[arg(short, long, value_name = "ECOSYSTEM", conflicts_with = "all")]
+    pub ecosystem: Option<String>,
+
+    /// Show recommendations for all supported ecosystems even inside a detected project.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Directory to inspect for auto-detection. Defaults to the current directory.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Print one JSON document instead of text.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments of `hookah ui`.

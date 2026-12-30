@@ -1,12 +1,19 @@
 'use strict';
 
-const familyTitles = { structural: 'Structural', duplication: 'Duplication', review: 'Review' };
-const axes = [['cc', 'CC'], ['nesting', 'Nesting'], ['arity', 'Arity'],
-  ['function_sloc', 'Fn SLOC'], ['file_sloc', 'File SLOC']];
+const familyTitles = { structural: 'Complexity & size', duplication: 'Repeated code', review: 'Code to review' };
+const axes = [
+  ['cc', 'Complex functions', 'CC', 'branch', 'branches'],
+  ['nesting', 'Deep nesting', 'Nesting', 'level', 'levels'],
+  ['arity', 'Too many parameters', 'Arity', 'param', 'params'],
+  ['function_sloc', 'Long functions', 'Fn SLOC', 'line', 'lines'],
+  ['file_sloc', 'Long files', 'File SLOC', 'line', 'lines'],
+];
 const rate = (value, unit) => value == null ? 'N/A' : value.toFixed(1) + unit;
 const percent = fraction => fraction == null ? null : fraction * 100;
 const measured = value => String(value ?? 'N/A');
+const riskTone = pct => pct == null ? '' : pct >= 5 ? 'bad' : pct > 0 ? 'warn' : 'good';
 const familyContexts = families => Object.fromEntries(families.map(row => [row.family, row.context]));
+const worstAmount = (value, unit, units) => value == null ? 'N/A' : value + ' ' + (value === 1 ? unit : units);
 
 function disclosure(key, summary, ...children) {
   const node = el('details', 'coverage', summary, ...children);
@@ -23,7 +30,7 @@ function preserveDisclosures(content) {
   }
 }
 
-function meter(label, value, tone = value === 0 ? 'good' : value < 10 ? 'warn' : 'bad') {
+function meter(label, value, tone = riskTone(value) || 'good') {
   if (value == null) return '';
   const node = el('div', 'meter ' + tone, el('span', 'meter-fill'));
   node.setAttribute('role', 'progressbar');
@@ -39,34 +46,50 @@ function familyStatus(row) {
   return row.status === 'complete' ? '' : badge(row.status, ['incomplete', 'unavailable'].includes(row.status) ? 'warn' : '');
 }
 
-function familyHeader(row, value) {
+function familyHeader(row, value, tone = '') {
   return el('div', 'section-head',
     el('div', 'controls', el('h3', '', familyTitles[row.family]), familyStatus(row)),
-    el('strong', 'family-rate mono', value));
+    el('strong', 'family-rate mono ' + tone, value));
 }
 
-function axisTable(metrics) {
-  const rows = axes.map(([key, name]) => {
-    const { over_limit, p90, max, excess } = metrics[key];
-    return el('tr', '', Object.assign(el('th', '', name), { scope: 'row' }),
-      ...[over_limit, p90, max, excess].map(value => el('td', 'number', measured(value))));
+function plainAxisTable(metrics) {
+  const rows = axes.map(([key, label, , unit, units]) => {
+    const { over_limit, max } = metrics[key];
+    return el('tr', '', Object.assign(el('th', '', label), { scope: 'row' }),
+      el('td', 'number', measured(over_limit)), el('td', 'number', worstAmount(max, unit, units)));
   });
-  const node = table(['Axis', 'Over', 'P90', 'Max', 'Excess'], rows);
+  const node = table(['Check', 'Over limit', 'Worst'], rows);
   node.classList.add('axis-table');
-  node.querySelector('table').setAttribute('aria-label', 'Structural axes');
+  node.querySelector('table').setAttribute('aria-label', 'Complexity and size checks');
   return node;
 }
 
-function structural(row) {
+function statsAxisTable(metrics) {
+  const rows = axes.map(([key, , statLabel]) => {
+    const { over_limit, p50, p90, max, excess } = metrics[key];
+    return el('tr', '', Object.assign(el('th', '', statLabel), { scope: 'row' }),
+      ...[over_limit, p50, p90, max, excess].map(value => el('td', 'number', measured(value))));
+  });
+  const node = table(['Axis', 'Over', 'P50', 'P90', 'Max', 'Excess'], rows);
+  node.classList.add('axis-table');
+  node.querySelector('table').setAttribute('aria-label', 'Structural statistical distribution');
+  return node;
+}
+
+function structural(row, summary) {
   const ctx = row.context;
   const value = percent(ctx.over_limit_fraction);
-  return [
-    familyHeader(row, rate(value, '% over limit')),
-    structuralGauges(ctx, row.extensive.over_limit_entities, value),
-    el('p', 'caption', ctx.functions + ' functions across ' + count(ctx.files, 'file')),
+  const label = value == null ? 'N/A' : value === 0 ? 'All within limits' : rate(value, '% over limit');
+  const excess = summary?.structural_excess ?? 0;
+  const stats = disclosure('structural-stats', el('summary', '', 'Statistical details'),
     el('p', 'caption', 'CC p50 ' + measured(ctx.cc_p50) + ' / p90 ' + measured(ctx.cc_p90) + ' / max ' + measured(ctx.cc_max)),
-    el('p', 'caption', rate(ctx.excess_per_ksloc, ' excess/kSLOC')),
-    axisTable(ctx.metrics),
+    el('p', 'caption', excess + ' excess points (' + rate(ctx.excess_per_ksloc, '/kSLOC') + ') · ' + count(ctx.functions, 'function') + ' · ' + count(ctx.files, 'file')),
+    statsAxisTable(ctx.metrics));
+  return [
+    familyHeader(row, label, riskTone(value)),
+    structuralGauges(ctx, row.extensive.over_limit_entities, value),
+    plainAxisTable(ctx.metrics),
+    stats,
   ];
 }
 
@@ -76,8 +99,8 @@ function structuralGauges(context, over, value) {
   const gauge = (label, amount, pct, tone) => el('div', 'structural-gauge',
     el('span', 'caption', label), el('strong', 'mono', measured(amount)), meter(label, pct, tone));
   return el('div', 'structural-gauges',
-    gauge('Measured entities', population, 100, 'info'),
-    gauge('Entities over limit', over, value));
+    gauge('Checked', population, 100, 'info'),
+    gauge('Over limit', over, value, riskTone(value) || 'good'));
 }
 
 function cloneMix(exact, parameterized) {
@@ -91,52 +114,63 @@ function cloneMix(exact, parameterized) {
 function duplication(row) {
   const { exact_lines: exact, parameterized_lines: parameterized, clone_groups: groups, duplicated_lines: lines } = row.extensive;
   const value = percent(row.context.duplicated_fraction);
+  const label = value == null ? 'N/A' : value === 0 ? 'Clean' : rate(value, '%');
+  const tone = riskTone(value) || 'good';
+  const summary = lines === 0
+    ? 'No repeated code found'
+    : count(lines, 'duplicated line') + ' in ' + count(groups, 'group');
   return [
-    familyHeader(row, rate(value, '%')),
-    el('div', 'dup-measure', metricRing('Duplicated eligible lines', row.context.duplicated_fraction, value >= 10 ? 'bad' : value > 0 ? 'warn' : 'good'),
-      el('div', 'dup-counts', el('p', 'caption', count(lines, 'duplicated line')), el('p', 'caption', count(groups, 'clone group')),
-        meter('Share of eligible lines duplicated', value))),
+    familyHeader(row, label, riskTone(value)),
+    el('div', 'dup-measure', metricRing('Repeated code share', row.context.duplicated_fraction, tone),
+      el('div', 'dup-counts', el('p', 'caption', summary), meter('Repeated code share', value, tone))),
     lines > 0 && exact + parameterized > 0 ? cloneMix(exact, parameterized) : '',
-    el('div', 'clone-legend',
-      el('span', 'caption exact-key', exact + ' exact'),
-      el('span', 'caption parameterized-key', parameterized + ' parameterized')),
-    el('p', 'caption', row.context.eligible_lines + ' eligible lines'),
+    lines > 0 ? el('div', 'clone-legend',
+      el('span', 'caption exact-key', exact + ' identical'),
+      el('span', 'caption parameterized-key', parameterized + ' similar')) : '',
+    el('p', 'caption', count(row.context.eligible_lines, 'line') + ' checked'),
   ];
 }
 
 function review(row) {
   const { handlers, placeholders, suppressions, comment_spans, suppression_affected_lines } = row.extensive;
+  const total = row.extensive.review_sites ?? (handlers + placeholders + suppressions + comment_spans);
   const categories = [
-    ['Handlers', handlers], ['Placeholders', placeholders], ['Suppressions', suppressions],
-    ['Comments', comment_spans], ['Advisory', row.context.advisory_comments],
+    [handlers, count(handlers, 'error handler')],
+    [placeholders, count(placeholders, 'placeholder')],
+    [suppressions, count(suppressions, 'lint suppression')],
+    [comment_spans, count(comment_spans, 'comment block')],
+    [row.context.advisory_comments, count(row.context.advisory_comments, 'advisory note')],
   ];
-  const counts = categories.filter(([, value]) => value > 0).map(([label, value]) => badge(label + ' ' + value));
+  const counts = categories.filter(([amount]) => amount > 0).map(([, text]) => badge(text));
+  const rateValue = row.context.sites_per_ksloc;
+  const headerValue = rateValue == null ? 'N/A' : total === 0 ? 'None' : count(total, 'item');
+  const headerTone = rateValue == null ? '' : total === 0 ? 'good' : 'warn';
   return [
-    familyHeader(row, rate(row.context.sites_per_ksloc, ' / kSLOC')),
-    counts.length ? el('div', 'controls', ...counts) : el('p', 'caption', 'No review sites'),
-    suppression_affected_lines > 0 ? el('p', 'caption', count(suppression_affected_lines, 'line') + ' affected by suppressions') : '',
-    el('p', 'caption', row.context.sloc + ' source lines'),
+    familyHeader(row, headerValue, headerTone),
+    counts.length ? el('div', 'controls', ...counts) : el('p', 'caption', 'Nothing flagged for review'),
+    suppression_affected_lines > 0 ? el('p', 'caption', count(suppression_affected_lines, 'line') + ' affected by lint suppressions') : '',
+    el('p', 'caption', count(row.context.sloc, 'source line') + (rateValue == null ? '' : ' · ' + rateValue.toFixed(1) + ' per 1k lines')),
   ];
 }
 
 const familyContent = { structural, duplication, review };
-function family(row) {
-  return el('article', 'dimension', ...familyContent[row.family](row), ...reasonRows(row.reasons));
+function family(row, summary) {
+  return el('article', 'dimension', ...familyContent[row.family](row, summary), ...reasonRows(row.reasons));
 }
 
 function reportDetails(report, findings, changedLines = null) {
   const shown = new Set(report.families.flatMap(row => row.reasons));
   return [
     ...reasonRows(report.reasons.filter(reason => !shown.has(reason))),
-    el('div', 'dimensions native-families', ...report.families.map(family)),
+    el('div', 'dimensions native-families', ...report.families.map(row => family(row, report.summary))),
     externalAnalyzers(report.external),
     el('div', 'slop-details view-grid', hotspots(report.files), explorer(findings, changedLines)),
   ];
 }
 
 const analyzerStatus = {
-  pass: ['ok', 'good'], ok: ['ok', 'good'], fail: ['fail', 'bad'], skipped: ['skipped', ''],
-  unavailable: ['unavailable', 'warn'], error: ['error', 'warn'], timeout: ['timeout', 'warn'],
+  pass: ['OK', 'good'], ok: ['OK', 'good'], fail: ['Failed', 'bad'], skipped: ['Skipped', ''],
+  unavailable: ['Unavailable', 'warn'], error: ['Error', 'warn'], timeout: ['Timeout', 'warn'],
 };
 
 function analyzerRules(findings) {
@@ -146,7 +180,7 @@ function analyzerRules(findings) {
     if (rule) counts.set(rule, (counts.get(rule) ?? 0) + 1);
   }
   if (counts.size === 0) return '';
-  return el('div', 'controls', el('span', 'caption', 'Listed rules'),
+  return el('div', 'controls', el('span', 'caption', 'Rules triggered'),
     ...Array.from(counts, ([rule, amount]) => badge(rule + ' (' + amount + ')')));
 }
 
@@ -189,6 +223,27 @@ function externalAnalyzers(entries) {
   return valid.length ? panel('External analyzers', el('div', 'dimensions', ...valid.map(analyzer))) : '';
 }
 
+function kpiDetail(amount, pct, zeroText, nonZeroText) {
+  if (pct == null) return 'N/A';
+  return amount === 0 ? zeroText : nonZeroText;
+}
+
+function evidenceKpis(summary, cx) {
+  const overPct = percent(cx.structural.over_limit_fraction);
+  const dupPct = percent(cx.duplication.duplicated_fraction);
+  const reviewRate = cx.review.sites_per_ksloc;
+  const checked = cx.structural.functions + cx.structural.files;
+  const overDetail = kpiDetail(summary.over_limit_entities, overPct, 'All within limits', rate(overPct, '% of ' + checked));
+  const dupDetail = kpiDetail(summary.duplicated_lines, dupPct, 'None', count(summary.duplicated_lines, 'line'));
+  const reviewDetail = kpiDetail(summary.review_sites, reviewRate, 'None', rate(reviewRate, ' per 1k lines'));
+  const reviewTone = reviewRate == null ? '' : summary.review_sites === 0 ? 'good' : 'warn';
+  return el('div', 'kpis',
+    stat('Over limit', measured(summary.over_limit_entities), overDetail, riskTone(overPct)),
+    stat('Repeated code', dupPct == null ? 'N/A' : rate(dupPct, '%'), dupDetail, riskTone(dupPct)),
+    stat('Needs review', measured(summary.review_sites), reviewDetail, reviewTone),
+    stat('Findings', measured(summary.total_findings), summary.production.findings_count + ' production · ' + summary.test.findings_count + ' test', summary.total_findings === 0 ? 'good' : 'warn'));
+}
+
 function evidencePanel({ error, summary, reasons, families }) {
   const branch = button('Branch diff', () => {
     state.scope = 'branch';
@@ -199,12 +254,8 @@ function evidencePanel({ error, summary, reasons, families }) {
   });
   if (error) return el('section', 'panel', heading('Slop evidence', branch),
     empty(error + ' Use Refresh to retry the analysis.'));
-  const cx = familyContexts(families);
-  return el('section', 'panel', heading('Slop evidence', branch), partialBadge(summary), ...reasonRows(reasons), el('div', 'kpis',
-    stat('Structural excess', measured(summary.structural_excess), rate(percent(cx.structural.over_limit_fraction), '% over limit')),
-    stat('Duplicated lines', measured(summary.duplicated_lines), rate(percent(cx.duplication.duplicated_fraction), '% of eligible lines')),
-    stat('Review sites', measured(summary.review_sites), rate(cx.review.sites_per_ksloc, ' sites/kSLOC')),
-    stat('Findings', measured(summary.total_findings), summary.production.findings_count + ' production · ' + summary.test.findings_count + ' test')));
+  return el('section', 'panel', heading('Slop evidence', branch), partialBadge(summary),
+    ...reasonRows(reasons), evidenceKpis(summary, familyContexts(families)));
 }
 
 function slopScope(data) {
@@ -229,8 +280,8 @@ function sortBy(key) {
   render();
 }
 
-const hotspotColumns = [['Excess', 'structural_excess'], ['Dup', 'duplicated_lines'],
-  ['Review', 'review_sites'], ['SLOC', 'sloc'], ['CC', 'max_cc'], ['Issues', 'findings']];
+const hotspotColumns = [['Issues', 'findings'], ['Max branches', 'max_cc'], ['Repeated', 'duplicated_lines'],
+  ['Review', 'review_sites'], ['Lines', 'sloc'], ['Excess', 'structural_excess']];
 
 function hotspotRow(file) {
   const select = button(file.path, () => {

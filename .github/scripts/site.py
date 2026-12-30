@@ -51,6 +51,7 @@ DESCRIPTIONS = {
     "setup/uninstall.md": "hookah uninstall, the manual removal per harness, and how to verify that nothing is left",
     "harnesses/matrix.md": "events, feedback channels, blocking semantics, loop guards, and limitations for all 11 agent harnesses and dashboards",
     "harnesses/hooks.md": "how Hookah normalizes command hooks and bundled plugins behind the Harness trait",
+    "guides/starting-fresh/index.md": "curated quality and testing stack harnesses per ecosystem, hookah recommend, and session-start hints",
     "guides/continuous-verification.md": "edit vs stop phases, session baselines, Assist vs Strict policies, and machine-readable check evidence",
     "guides/mutation-testing.md": "test-gated, change-scoped mutation testing across Rust, TypeScript, Python, Java, and PHP",
     "guides/quality-gates.md": "configuring [policy] modes, waivers, explicit check statuses, and CI merge gates",

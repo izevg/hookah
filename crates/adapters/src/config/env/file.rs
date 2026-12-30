@@ -36,11 +36,20 @@ pub struct ConfigFile {
     /// Source writes through the shell are reported by default.
     #[serde(default)]
     pub shell_guard: ShellGuardSection,
+    /// Session-start harness recommendation hints are enabled by default.
+    #[serde(default)]
+    pub hints: HintsSection,
 }
 
 /// Per-layer setting for the shell advisory.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct ShellGuardSection {
+    pub enabled: Option<bool>,
+}
+
+/// Per-layer setting for session-start harness hints (`[hints]`).
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct HintsSection {
     pub enabled: Option<bool>,
 }
 

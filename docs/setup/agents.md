@@ -79,8 +79,10 @@ hookah detect <any source file in the project>
 ```
 
 The first must now list the harness as `configured` for the scope you used. The second prints the
-format, lint, and test tools hookah found for that file. If it finds none, hookah stays silent for
-that project, which is correct: it only runs tools the project already configures.
+format, lint, and test tools hookah found for that file. If it finds none, hookah runs no checks
+for that project, which is correct: it only runs tools the project already configures. When a
+project lacks a linter or test runner, run `hookah recommend` (or see
+[Starting fresh?](../guides/starting-fresh/index.md)) for recommended harnesses.
 
 ## 6. Tell the user what to do next
 

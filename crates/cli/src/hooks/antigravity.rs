@@ -187,7 +187,14 @@ fn handle_start(ctx: &HookContext<'_>, limit: usize) -> TraceOutcome {
     let mut response = antigravity::acknowledge();
     for root in ctx.roots {
         let invocation = Invocation::Start(StartRequest::new(root.clone(), ctx.session));
-        antigravity::warn(&mut response, &run_invocation(&invocation, limit, ctx.gate));
+        let outcome = run_invocation(&invocation, limit, ctx.gate);
+        antigravity::warn(&mut response, &outcome);
+        if let Some(message) = hookah_harness::protocol::start_context(&outcome)
+            && let Err(error) = HookFeedback::antigravity(ctx.root, ctx.session)
+                .and_then(|store| store.push_scoped(message, root.clone()))
+        {
+            response.stderr.push_str(&feedback_warning(error));
+        }
     }
     TraceOutcome::ok(response, "acknowledge")
 }

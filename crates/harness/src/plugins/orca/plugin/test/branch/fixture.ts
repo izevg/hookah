@@ -139,6 +139,10 @@ export async function within<T>(promise: Promise<T>, label: string, ms = 500): P
 
 export const localDraftCmd = ['hookah', ...branchFlags(REMOTE_MAIN, 'local-draft')].join(' ')
 export const sshBranchRequest = { workspaceId: SSH_MAIN_WS.id, hostId: SSH_MAIN_WS.hostId, includeUncommitted: false }
+export const sshRefsCmd = sshKey(
+  'strana-immers', REMOTE_MAIN, 'git', 'for-each-ref', '--sort=-committerdate',
+  '--format=%(refname:short)%09%(symref)', 'refs/heads', 'refs/remotes'
+)
 
 export function branchHookKey(input: Pick<BranchRequest, 'hostId' | 'baseOverride' | 'refresh'>): string {
   return JSON.stringify([input.hostId ?? null, input.baseOverride ?? null, input.refresh === true])
@@ -172,6 +176,7 @@ export async function mountCrossHostCollision(
   const workspaces: unknown[] = [localRow]
   let currentContext = workspaceCtx(contextWorkspaceId, 'main', localDisplayName)
   const calls: string[] = []
+  const refRequests: RefsRequest[] = []
   const localCmd = (base: string) => ['hookah', ...branchFlags(REMOTE_MAIN, base)].join(' ')
   const sshCmd = (base: string) => sshKey('strana-immers', REMOTE_MAIN, 'hookah', ...branchFlags(REMOTE_MAIN, base))
   const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }], [
@@ -180,7 +185,8 @@ export async function mountCrossHostCollision(
     [localDraftCmd, localDraftReply],
     [sshCmd('main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'main')))],
     [sshCmd('remote-main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'remote-main')))],
-    [sshCmd('local-draft'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft')))]
+    [sshCmd('local-draft'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft')))],
+    [sshRefsCmd, okResult('remote-only\t\n')]
   ])
   const passThrough: HostHook = (call, method, ...args) =>
     (call as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args)
@@ -200,7 +206,10 @@ export async function mountCrossHostCollision(
       branchHooks.get(branchHookKey(input))?.(reply)
       return reply
     },
-    'hookah.slop.refs': (input) => worker.request('hookah.slop.refs', input),
+    'hookah.slop.refs': (input: RefsRequest) => {
+      refRequests.push(input)
+      return worker.request('hookah.slop.refs', input)
+    },
     'hookah.openFile': (input) => worker.request('hookah.openFile', input),
     'hookah.settings.get': () => worker.request('hookah.settings.get')
   } }) })
@@ -238,7 +247,7 @@ export async function mountCrossHostCollision(
     return worker.posts.slice(postsBefore).filter(({ event }) => event === 'hookah.changed')
   }
   return {
-    view, worker, calls, sshLocalDraftCmd: sshCmd('local-draft'),
+    view, worker, calls, refRequests, sshLocalDraftCmd: sshCmd('local-draft'),
     seedSsh, switchListingToSsh, switchToSsh, emitTerminalOnly
   }
 }

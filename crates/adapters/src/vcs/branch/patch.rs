@@ -106,8 +106,8 @@ pub(super) fn recreated_lines(
     before: &str,
     after: &str,
 ) -> Result<Vec<LineRange>, PortError> {
+    let scratch = Scratch::new(root)?;
     let result = (|| {
-        let scratch = Scratch::new()?;
         let old = scratch.path().join("before");
         let new = scratch.path().join("after");
         std::fs::write(&old, before)?;

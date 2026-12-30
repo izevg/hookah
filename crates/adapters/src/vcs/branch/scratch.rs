@@ -11,21 +11,20 @@ use super::super::git::{git_ok, path_from_git};
 pub(super) struct Scratch(PathBuf);
 
 impl Scratch {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(root: &Path) -> Result<Self, PortError> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let parent = crate::store::cache_dir::project_cache_dir(root)?.join("branch-scratch");
+        create_private_dir(&parent, true)?;
+        let path = parent.join(format!(
             "hookah-branch-{}-{stamp}-{sequence}",
             std::process::id()
         ));
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path)?;
+        create_private_dir(&path, false)?;
         Ok(Self(path))
     }
 
@@ -52,4 +51,16 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn create_private_dir(path: &Path, recursive: bool) -> Result<(), PortError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(|error| {
+        PortError::new(format!(
+            "Cannot create Git snapshot scratch directory: {error}"
+        ))
+    })
 }

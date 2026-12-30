@@ -3,11 +3,11 @@ import type { ExecResult } from '../../../src/hookah'
 import * as panel from '../../../src/panel'
 import type { BranchRequest, BranchResponse } from '../../../src/protocol'
 import { OUTSIDE_PROJECT } from '../../../src/worker/branch'
-import { keyedExec, mountHookahWorker, okResult, tick, workspaceCtx } from '../../fixtures/hookah'
+import { keyedExec, localHookahEntries, mountHookahWorker, okResult, tick, workspaceCtx } from '../../fixtures/hookah'
 import { REMOTE_MAIN, remoteTable, SSH_MAIN_WS } from '../../fixtures/remote'
 import {
   branchDocument, branchFlags, branchHookKey, branchLink, deferred, listing, localDraftCmd, mountCrossHostCollision,
-  request, root, sibling, sshBranchRequest, tabs, verifyRender, within, workspaceId, type HostHook
+  request, root, sibling, sshBranchRequest, sshRefsCmd, tabs, verifyRender, within, workspaceId, type HostHook
 } from '../fixture'
 
 const field = { type: 'Input', label: 'Base ref override' }
@@ -354,6 +354,56 @@ test('out-of-order workspace.changed lookup completing late does not overwrite n
     .map(({ payload }) => payload)
 
   assert.deepEqual(changedPosts, [{ workspaceId: null, focusChanged: true }])
+  await verifyRender(view)
+  await worker.deactivate()
+})
+
+async function focusPostsAfterFieldChange(patch: Partial<typeof SSH_MAIN_WS>) {
+  const row = { ...SSH_MAIN_WS, hostId: 'local' }
+  const workspaces = [row]
+  const ctx = workspaceCtx(row.id, row.branch, row.name)
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(new Map(localHookahEntries(row.path)), []),
+    listing: { truncated: false, workspaces },
+    readContext: ctx
+  })
+  await worker.emit('workspace.changed', { context: ctx })
+  const postsBefore = worker.posts.length
+  workspaces.splice(0, workspaces.length, { ...row, ...patch })
+  await worker.emit('workspace.changed', { context: ctx })
+  const changedPosts = worker.posts
+    .slice(postsBefore)
+    .filter(({ event }) => event === 'hookah.changed')
+    .map(({ payload }) => payload)
+  await worker.deactivate()
+  return changedPosts
+}
+
+test('workspace.changed emits focusChanged when only projectId changes under unchanged host, id, branch, and displayName', async () => {
+  const changedPosts = await focusPostsAfterFieldChange({ projectId: 'repo-b' })
+
+  assert.deepEqual(changedPosts, [{ workspaceId: null, focusChanged: true }])
+})
+
+test('workspace.changed emits focusChanged when only path changes under unchanged host, id, branch, and displayName', async () => {
+  const changedPosts = await focusPostsAfterFieldChange({ path: '/srv/repo-b/main' })
+
+  assert.deepEqual(changedPosts, [{ workspaceId: null, focusChanged: true }])
+})
+
+test('Browse branches after switching to SSH requests remote refs with SSH hostId and renders remote-only option', async () => {
+  const { view, worker, calls, refRequests, switchToSsh } = await mountCrossHostCollision(
+    okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft')))
+  )
+  await view.press(branchLink)
+  await switchToSsh()
+
+  await view.press({ type: 'Button', text: 'Browse branches' })
+  const remoteOption = view.find({ type: 'ListItem', label: 'remote-only' })
+
+  assert.deepEqual(refRequests, [{ workspaceId: SSH_MAIN_WS.id, hostId: SSH_MAIN_WS.hostId }])
+  assert.equal(calls.filter((entry) => entry === sshRefsCmd).length, 1)
+  assert.ok(remoteOption)
   await verifyRender(view)
   await worker.deactivate()
 })

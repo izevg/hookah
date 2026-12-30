@@ -8,6 +8,7 @@ import {
 } from '../browser.mjs';
 import { collectRollbacks, combineErrors } from '../cdp.mjs';
 import { makeOverview } from '../dashboard.mjs';
+import './http.mjs';
 
 export function captureRejection(promise) {
   return Promise.resolve(promise).then(() => null, error => error);
@@ -21,17 +22,17 @@ export function withTimeout(promise, ms, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function deferred() {
+export function deferred() {
   let resolve;
   const promise = new Promise(finish => { resolve = finish; });
   return { promise, resolve };
 }
 
-function overviewRoutes() {
+export function overviewRoutes() {
   return new Map([['GET /api/overview', { ok: true, status: 200, body: makeOverview() }]]);
 }
 
-async function awaitMountSignal(mountPromise, signalPromise, timeoutMs) {
+export async function awaitMountSignal(mountPromise, signalPromise, timeoutMs) {
   const settled = mountPromise.then(
     app => ({ kind: 'mounted', app, error: null }),
     error => ({ kind: 'rejected', app: null, error }),
@@ -322,7 +323,7 @@ test('fixture HTTP handler errors respond 500 without unhandledRejection and sur
   const routes = overviewRoutes();
   const unhandled = [];
   const onUnhandled = reason => unhandled.push(reason);
-  const appJsByProbe = new Map([['explode', () => { throw new Error('probe-handler-exploded'); }]]);
+  const appJsByProbe = new Map([['explode', async () => { await Promise.resolve(); throw new Error('probe-handler-exploded'); }]]);
   const defaultAppJs = (_req, _res, sendDefault) => sendDefault();
   let server = null;
   process.on('unhandledRejection', onUnhandled);
@@ -335,7 +336,7 @@ test('fixture HTTP handler errors respond 500 without unhandledRejection and sur
       routes, onServer: created => { server = created; },
       onAppJs: (req, res, sendDefault) => (appJsByProbe.get(req.headers['x-probe']) ?? defaultAppJs)(req, res, sendDefault),
     });
-    const response = await fetch(`http://127.0.0.1:${server.address().port}/app.js`, { headers: { 'x-probe': 'explode' } });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/app.js`, { headers: { 'x-probe': 'explode' }, signal: AbortSignal.timeout(1500) });
     responseStatus = response.status;
     closeError = await captureRejection(app.close());
     unhandledAfterClose = [...unhandled];

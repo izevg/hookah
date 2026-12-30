@@ -41,13 +41,8 @@ impl BranchSource for GitChanges {
         let resolved_base = resolved_name(root, base).unwrap_or(base_commit);
         // Git can refresh cached stat data while diffing against the working tree.
         let scratch = include_uncommitted
-            .then(Scratch::new)
-            .transpose()
-            .map_err(|error| {
-                PortError::new(format!(
-                    "Cannot create Git snapshot scratch directory: {error}"
-                ))
-            })?;
+            .then(|| Scratch::new(root))
+            .transpose()?;
         let index = scratch
             .as_ref()
             .map(|temp| temp.copy_index(root))

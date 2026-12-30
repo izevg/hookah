@@ -133,7 +133,11 @@ function registerExitHook() {
 }
 
 function flattenErrors(errors) {
-  return errors.flatMap(error => (error instanceof AggregateError ? flattenErrors(error.errors) : [error]));
+  return errors.flatMap(error => (
+    error instanceof AggregateError && error.errors.length > 0
+      ? flattenErrors(error.errors)
+      : [error]
+  ));
 }
 
 export function combineErrors(errors, summary) {

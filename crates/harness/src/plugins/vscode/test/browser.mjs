@@ -141,6 +141,22 @@ function createLoadWaiter(browser, timeoutMs) {
   return { markLoaded, wait };
 }
 
+async function waitForHandlers(activeHandlers, timeoutMs = 2000) {
+  if (activeHandlers.size === 0) return;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('Timed out waiting for active fixture HTTP handlers to settle.')),
+      timeoutMs,
+    );
+  });
+  try {
+    await Promise.race([Promise.allSettled([...activeHandlers]), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus, onAppJs, onServerError }) {
   const sendAppJs = (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200);
   const serveDefaultAppJs = (req, res, sendDefault) => sendDefault(req, res);
@@ -170,20 +186,30 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
     const reply = await lookupRoute(routes, requests, req.method, req.url ?? '/');
     sendStatic(res, 'application/json', JSON.stringify(reply.body), reply.status);
   };
-  const server = createServer(async (req, res) => {
+  const activeHandlers = new Set();
+  const server = createServer((req, res) => {
     const handler = handlers.get(`${req.method} ${req.url ?? '/'}`) ?? apiHandler;
-    try {
-      await handler(req, res);
-    } catch (error) {
-      onServerError(error);
-      if (!res.writableEnded) sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
-    }
+    const run = async () => {
+      try {
+        await handler(req, res);
+      } catch (error) {
+        onServerError(error);
+        if (!res.headersSent && !res.destroyed) {
+          sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
+        } else if (!res.writableEnded && !res.destroyed) {
+          res.destroy();
+        }
+      }
+    };
+    const task = run();
+    activeHandlers.add(task);
+    void task.finally(() => { activeHandlers.delete(task); });
   });
   trackServerSockets(server);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address();
-  return { server, port };
+  return { server, port, waitActiveHandlers: timeoutMs => waitForHandlers(activeHandlers, timeoutMs) };
 }
 
 function formatConsoleArgs(args) {
@@ -294,7 +320,7 @@ export async function mountDashboard(t, {
     const browser = await getBrowser();
     const send = wrapSend ? wrapSend(browser.send.bind(browser)) : browser.send.bind(browser);
     rollbacks.push(() => browser.waitReclaimed());
-    const { server, port } = await startFixtureServer({
+    const { server, port, waitActiveHandlers } = await startFixtureServer({
       routes, storage, requests, bodyClass, onAppJs,
       onServerError: error => serverErrors.push(error),
       onEditorStatus: (method, path, status) => {
@@ -303,11 +329,15 @@ export async function mountDashboard(t, {
         }
       },
     });
-    rollbacks.push(() => {
-      const failure = combineErrors(serverErrors.splice(0), 'Fixture server handler failed');
+    rollbacks.push(async () => {
+      const closeError = await closeServer(server).then(() => null, error => error);
+      const handlerTimeoutError = await waitActiveHandlers().then(() => null, error => error);
+      const failure = combineErrors(
+        [closeError, handlerTimeoutError, ...serverErrors.splice(0)].filter(Boolean),
+        'Fixture server teardown failed',
+      );
       if (failure !== null) throw failure;
     });
-    rollbacks.push(() => closeServer(server));
     onServer?.(server);
 
     const { browserContextId } = await send('Target.createBrowserContext', { disposeOnDetach: true });

@@ -367,6 +367,7 @@ mod tests {
         };
         git(&["init", "-q", "-b", "main"]);
         std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("mod2.rs"), "fn m2() -> i32 { 1 }\n").unwrap();
         std::fs::write(
             repo.join("old.rs"),
             "fn stable() -> i32 { 10 }\nfn helper() -> i32 { 20 }\n",
@@ -379,6 +380,7 @@ mod tests {
 
         git(&["checkout", "-q", "-b", "feat"]);
         std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 2 }\n").unwrap();
+        std::fs::write(repo.join("mod2.rs"), "fn m2() -> i32 { 2 }\n").unwrap();
         std::fs::rename(repo.join("old.rs"), repo.join("new.rs")).unwrap();
         std::fs::remove_file(repo.join("del.rs")).unwrap();
         std::fs::write(repo.join("add.rs"), "fn a() {}\n").unwrap();
@@ -389,20 +391,33 @@ mod tests {
         std::fs::write(repo.join("mod.rs"), "fn m() -> i32 { 99 }\n").unwrap();
 
         let changes = GitChanges;
-        assert!(changes.branch_snapshot(&repo, "  ", false).is_err());
-        assert!(changes.branch_snapshot(&repo, "-bad", false).is_err());
+        assert_eq!(
+            changes
+                .branch_snapshot(&repo, "  ", false)
+                .unwrap_err()
+                .to_string(),
+            "Enter a base ref that does not start with '-'"
+        );
+        assert_eq!(
+            changes
+                .branch_snapshot(&repo, "-bad", false)
+                .unwrap_err()
+                .to_string(),
+            "Enter a base ref that does not start with '-'"
+        );
 
         let committed = changes.branch_snapshot(&repo, "main", false).unwrap();
+        assert_eq!(committed.resolved_base, "main");
         assert_eq!(
             committed.touched_files,
             TouchedFiles {
                 added: 1,
-                modified: 1,
+                modified: 2,
                 deleted: 1,
                 renamed: 1,
-                shared: 2,
-                before: 3,
-                after: 3,
+                shared: 3,
+                before: 4,
+                after: 4,
             }
         );
         assert_eq!(
@@ -503,5 +518,67 @@ mod tests {
 
         record_recreated_lines(&root, &mut snapshot, Path::new("miss.rs"), None);
         assert!(snapshot.changed_lines_partial);
+
+        // patch_paths filters cached, unsupported, and unreadable entries, and flags unreadable before.
+        let mut snap = BranchSnapshot {
+            resolved_base: "main".into(),
+            merge_base: "0".into(),
+            before: BTreeMap::from([
+                (PathBuf::from("ok.rs"), Ok("fn a() {}\n".into())),
+                (PathBuf::from("bad_before.rs"), Err(PortError::new("bin"))),
+            ]),
+            after: BTreeMap::from([
+                (PathBuf::from("ok.rs"), Ok("fn a() { 1 }\n".into())),
+                (PathBuf::from("cached.rs"), Ok("fn c() {}\n".into())),
+                (PathBuf::from("notes.txt"), Ok("plain\n".into())),
+                (PathBuf::from("bad_after.rs"), Err(PortError::new("bin"))),
+                (PathBuf::from("bad_before.rs"), Ok("fn b() {}\n".into())),
+            ]),
+            changed_lines: BTreeMap::from([(
+                PathBuf::from("cached.rs"),
+                vec![LineRange::new(1, 1).unwrap()],
+            )]),
+            changed_lines_partial: false,
+            touched_files: TouchedFiles::default(),
+        };
+        let list = vec![
+            Change {
+                before: Some(mk("ok.rs", "100644")),
+                after: Some(mk("ok.rs", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("cached.rs", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("notes.txt", "100644")),
+            },
+            Change {
+                before: None,
+                after: Some(mk("bad_after.rs", "100644")),
+            },
+            Change {
+                before: Some(mk("bad_before.rs", "100644")),
+                after: Some(mk("bad_before.rs", "100644")),
+            },
+        ];
+        let selected = patch_paths(&list, &mut snap);
+        assert_eq!(selected, BTreeSet::from(["ok.rs".to_owned()]));
+        assert!(snap.changed_lines_partial);
+
+        // When before is Ok, changed_lines_partial remains false.
+        let mut clean_snap = BranchSnapshot {
+            resolved_base: "main".into(),
+            merge_base: "0".into(),
+            before: BTreeMap::from([(PathBuf::from("ok.rs"), Ok("fn a() {}\n".into()))]),
+            after: BTreeMap::from([(PathBuf::from("ok.rs"), Ok("fn a() { 1 }\n".into()))]),
+            changed_lines: BTreeMap::new(),
+            changed_lines_partial: false,
+            touched_files: TouchedFiles::default(),
+        };
+        let ok_only = patch_paths(&list[..1], &mut clean_snap);
+        assert_eq!(ok_only, BTreeSet::from(["ok.rs".to_owned()]));
+        assert!(!clean_snap.changed_lines_partial);
     }
 }

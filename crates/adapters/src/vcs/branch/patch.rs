@@ -272,10 +272,16 @@ pub(super) fn recreated_lines(
             .output()
     })();
     match result {
-        Ok(output) if matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty() => {
-            Ok(parse_hunks(&String::from_utf8_lossy(&output.stdout)))
-        }
-        _ => Err(PortError::new("Cannot diff recreated source")),
+        Ok(output) => parse_recreated_output(&output),
+        Err(_) => Err(PortError::new("Cannot diff recreated source")),
+    }
+}
+
+fn parse_recreated_output(output: &std::process::Output) -> Result<Vec<LineRange>, PortError> {
+    if matches!(output.status.code(), Some(0 | 1)) && output.stderr.is_empty() {
+        Ok(parse_hunks(&String::from_utf8_lossy(&output.stdout)))
+    } else {
+        Err(PortError::new("Cannot diff recreated source"))
     }
 }
 
@@ -313,15 +319,16 @@ fn effective_regular_mode(meta: &std::fs::Metadata, filemode: bool) -> &'static 
     "100644"
 }
 
-#[cfg(unix)]
 fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
-}
-
-#[cfg(not(unix))]
-fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
-    std::borrow::Cow::Owned(target.to_string_lossy().into_owned().into_bytes())
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        std::borrow::Cow::Owned(target.to_string_lossy().into_owned().into_bytes())
+    }
 }
 
 fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {
@@ -685,5 +692,16 @@ mod tests {
         let ranges = recreated_lines(&repo, "a\nb\n", "a\nB\n").unwrap();
         assert_eq!(ranges, vec![LineRange::new(2, 2).unwrap()]);
         assert!(recreated_lines(&dir.path("missing-repo"), "a\n", "b\n").is_err());
+
+        // parse_recreated_output requires BOTH exit code 0|1 AND empty stderr.
+        use std::os::unix::process::ExitStatusExt;
+        let mk_out = |code: i32, stdout: &[u8], stderr: &[u8]| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(parse_recreated_output(&mk_out(1, b"@@ -1 +1 @@\n", b"")).is_ok());
+        assert!(parse_recreated_output(&mk_out(1, b"@@ -1 +1 @@\n", b"err")).is_err());
+        assert!(parse_recreated_output(&mk_out(2, b"", b"")).is_err());
     }
 }

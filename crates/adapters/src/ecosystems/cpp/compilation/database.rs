@@ -710,11 +710,9 @@ mod tests {
         };
 
         let db = CompilationDatabase::parse(&json, loc).unwrap();
+        let lookup = db.lookup(&abs("/ws/proj/src/foo.cpp"));
 
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/foo.cpp")),
-            LookupResult::Ambiguous
-        );
+        assert_eq!(lookup, LookupResult::Ambiguous);
     }
 
     #[test]
@@ -728,11 +726,9 @@ mod tests {
         };
 
         let db = CompilationDatabase::parse(&json, loc).unwrap();
+        let lookup = db.lookup(&abs("/ws/proj/src/foo.cpp"));
 
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/foo.cpp")),
-            LookupResult::NotFound
-        );
+        assert_eq!(lookup, LookupResult::NotFound);
     }
 
     #[test]
@@ -758,8 +754,7 @@ mod tests {
         assert!(over_limit.is_empty());
     }
 
-    #[test]
-    fn parse_handles_identical_duplicates_command_fallback_empty_fields_and_generated_paths() {
+    fn parse_mixed_command_fixture() -> CompilationDatabase {
         let json = rooted(
             r#"[
               {"directory":"","file":"/ws/proj/src/skip.cpp","arguments":["clang++","a.cpp"]},
@@ -780,33 +775,61 @@ mod tests {
             db_path: abs("/ws/proj/compile_commands.json"),
             build_dir: abs("/ws/proj"),
         };
+        CompilationDatabase::parse(&json, loc).unwrap()
+    }
 
-        let db = CompilationDatabase::parse(&json, loc).unwrap();
+    #[test]
+    fn parse_deduplicates_identical_command_and_arguments_rows() {
+        let db = parse_mixed_command_fixture();
 
-        assert!(matches!(
-            db.lookup(&abs("/ws/proj/src/cmd.cpp")),
-            LookupResult::Unique(_)
-        ));
-        assert!(matches!(
-            db.lookup(&abs("/ws/proj/src/cmd_only.cpp")),
-            LookupResult::Unique(_)
-        ));
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/blank_cmd.cpp")),
-            LookupResult::NotFound
-        );
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/sub.cpp")),
-            LookupResult::NotFound
-        );
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/bt.cpp")),
-            LookupResult::NotFound
-        );
-        assert_eq!(
-            db.project_tus(&abs("/ws/proj"), 32),
-            vec!["src/cmd.cpp", "src/cmd_only.cpp"]
-        );
+        let found = db.lookup(&abs("/ws/proj/src/cmd.cpp"));
+
+        assert!(matches!(found, LookupResult::Unique(_)));
+    }
+
+    #[test]
+    fn parse_falls_back_to_command_when_arguments_empty() {
+        let db = parse_mixed_command_fixture();
+
+        let found = db.lookup(&abs("/ws/proj/src/cmd_only.cpp"));
+
+        assert!(matches!(found, LookupResult::Unique(_)));
+    }
+
+    #[test]
+    fn parse_ignores_blank_command_row() {
+        let db = parse_mixed_command_fixture();
+
+        let found = db.lookup(&abs("/ws/proj/src/blank_cmd.cpp"));
+
+        assert_eq!(found, LookupResult::NotFound);
+    }
+
+    #[test]
+    fn parse_ignores_dollar_command_substitution_row() {
+        let db = parse_mixed_command_fixture();
+
+        let found = db.lookup(&abs("/ws/proj/src/sub.cpp"));
+
+        assert_eq!(found, LookupResult::NotFound);
+    }
+
+    #[test]
+    fn parse_ignores_backtick_command_substitution_row() {
+        let db = parse_mixed_command_fixture();
+
+        let found = db.lookup(&abs("/ws/proj/src/bt.cpp"));
+
+        assert_eq!(found, LookupResult::NotFound);
+    }
+
+    #[test]
+    fn parse_project_tus_excludes_generated_and_invalid_rows() {
+        let db = parse_mixed_command_fixture();
+
+        let tus = db.project_tus(&abs("/ws/proj"), 32);
+
+        assert_eq!(tus, vec!["src/cmd.cpp", "src/cmd_only.cpp"]);
     }
 
     #[test]
@@ -823,12 +846,10 @@ mod tests {
         };
 
         let db = CompilationDatabase::parse(&json, loc.clone()).unwrap();
+        let lookup = db.lookup(&abs("/ws/proj/src/a.cpp"));
         let bad = CompilationDatabase::parse("not json", loc);
 
-        assert_eq!(
-            db.lookup(&abs("/ws/proj/src/a.cpp")),
-            LookupResult::Ambiguous
-        );
+        assert_eq!(lookup, LookupResult::Ambiguous);
         assert!(bad.is_err());
     }
 
@@ -892,13 +913,30 @@ mod tests {
     }
 
     #[test]
-    fn generated_rel_path_matches_lowercased_cmakefiles_for_windows_keys() {
-        assert!(is_generated_rel_path(Path::new("cmakefiles/x.cpp"), true));
-        assert!(is_generated_rel_path(Path::new("CMakeFiles/x.cpp"), false));
-        assert!(is_generated_rel_path(
-            Path::new("CMAKE-BUILD-DEBUG/z.cpp"),
-            true
-        ));
-        assert!(!is_generated_rel_path(Path::new("src/Main.cpp"), true));
+    fn generated_rel_path_matches_lowercased_cmakefiles_when_case_insensitive() {
+        let generated = is_generated_rel_path(Path::new("cmakefiles/x.cpp"), true);
+
+        assert!(generated);
+    }
+
+    #[test]
+    fn generated_rel_path_matches_exact_cmakefiles_when_case_sensitive() {
+        let generated = is_generated_rel_path(Path::new("CMakeFiles/x.cpp"), false);
+
+        assert!(generated);
+    }
+
+    #[test]
+    fn generated_rel_path_matches_uppercased_cmake_build_prefix_when_case_insensitive() {
+        let generated = is_generated_rel_path(Path::new("CMAKE-BUILD-DEBUG/z.cpp"), true);
+
+        assert!(generated);
+    }
+
+    #[test]
+    fn generated_rel_path_excludes_normal_source_path() {
+        let generated = is_generated_rel_path(Path::new("src/Main.cpp"), true);
+
+        assert!(!generated);
     }
 }

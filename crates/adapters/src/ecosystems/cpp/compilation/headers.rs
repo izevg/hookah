@@ -1930,73 +1930,73 @@ mod tests {
         }
     }
 
+    type StubDepOutputs = BTreeMap<PathBuf, (ProcessOutput, String)>;
+
     struct StubDepRunner {
-        outputs: BTreeMap<PathBuf, (ProcessOutput, String)>,
+        outputs: StubDepOutputs,
         calls: AtomicUsize,
     }
 
     impl StubDepRunner {
-        fn from_pairs(pairs: Vec<(PathBuf, Vec<PathBuf>)>) -> Self {
-            let mut outputs = BTreeMap::new();
-            for (tu, deps) in pairs {
-                let mut trace = String::new();
-                let mut di_stdout = String::new();
-                let mut dep_line = format!("probe: {}", tu.display());
-                for dep in &deps {
-                    let dep_str = dep.to_string_lossy();
-                    trace.push_str(". ");
-                    trace.push_str(&dep_str);
-                    trace.push('\n');
-                    di_stdout.push_str(&format!(
-                        "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{}\"\n# 1 \"{dep_str}\" 1\n# 2 \"{}\" 2\n",
-                        tu.to_string_lossy(),
-                        tu.to_string_lossy()
-                    ));
-                    dep_line.push(' ');
-                    dep_line.push_str(&dep_str);
-                }
-                dep_line.push('\n');
-                outputs.insert(
-                    canonical_key(&tu),
-                    (
-                        ProcessOutput {
-                            exit_code: Some(0),
-                            stdout: di_stdout,
-                            stderr: trace,
-                            timed_out: false,
-                            output_incomplete: false,
-                        },
-                        dep_line,
-                    ),
-                );
-            }
+        fn new(outputs: StubDepOutputs) -> Self {
             Self {
                 outputs,
                 calls: AtomicUsize::new(0),
             }
         }
+    }
 
-        fn with_timeout(tu: PathBuf) -> Self {
-            let mut outputs = BTreeMap::new();
-            let dep_line = format!("probe: {}\n", tu.display());
-            outputs.insert(
-                canonical_key(&tu),
-                (
-                    ProcessOutput {
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: true,
-                        output_incomplete: false,
-                    },
-                    dep_line,
-                ),
-            );
-            Self {
-                outputs,
-                calls: AtomicUsize::new(0),
-            }
-        }
+    fn stub_dep_empty(tu: &Path) -> (PathBuf, (ProcessOutput, String)) {
+        (
+            canonical_key(tu),
+            (
+                ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    output_incomplete: false,
+                },
+                format!("probe: {}\n", tu.display()),
+            ),
+        )
+    }
+
+    fn stub_dep_with_header(tu: &Path, dep: &Path) -> (PathBuf, (ProcessOutput, String)) {
+        let tu_str = tu.to_string_lossy();
+        let dep_str = dep.to_string_lossy();
+        let di_stdout = format!(
+            "#include \"{dep_str}\" /* clang -E -dI */\n# 1 \"{tu_str}\"\n# 1 \"{dep_str}\" 1\n# 2 \"{tu_str}\" 2\n"
+        );
+        (
+            canonical_key(tu),
+            (
+                ProcessOutput {
+                    exit_code: Some(0),
+                    stdout: di_stdout,
+                    stderr: format!(". {dep_str}\n"),
+                    timed_out: false,
+                    output_incomplete: false,
+                },
+                format!("probe: {} {}\n", tu.display(), dep_str),
+            ),
+        )
+    }
+
+    fn stub_dep_timeout(tu: &Path) -> (PathBuf, (ProcessOutput, String)) {
+        (
+            canonical_key(tu),
+            (
+                ProcessOutput {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    timed_out: true,
+                    output_incomplete: false,
+                },
+                format!("probe: {}\n", tu.display()),
+            ),
+        )
     }
 
     impl CheckRunner for StubDepRunner {
@@ -2051,7 +2051,7 @@ mod tests {
             "file": foo.to_string_lossy(),
             "arguments": ["clang++", foo.to_string_lossy()]
         }]));
-        let runner = StubDepRunner::from_pairs(vec![]);
+        let runner = StubDepRunner::new(BTreeMap::new());
 
         let resolved = resolve_with_stub(&dir, "src/foo.cpp", &CppConfig::default(), &db, &runner);
 
@@ -2091,7 +2091,10 @@ mod tests {
             }],
             ..CppConfig::default()
         };
-        let runner = StubDepRunner::from_pairs(vec![(x, vec![]), (a.clone(), vec![hdr])]);
+        let runner = StubDepRunner::new(BTreeMap::from([
+            stub_dep_empty(&x),
+            stub_dep_with_header(&a, &hdr),
+        ]));
 
         let TargetResolution::Resolved(resolved) =
             resolve_with_stub(&dir, "include/a.hpp", &cfg, &db, &runner)
@@ -2121,7 +2124,7 @@ mod tests {
             "file": math.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), math.to_string_lossy()]
         }]));
-        let runner = StubDepRunner::from_pairs(vec![(math, vec![])]);
+        let runner = StubDepRunner::new(BTreeMap::from([stub_dep_empty(&math)]));
 
         let resolved = resolve_with_stub(
             &dir,
@@ -2159,7 +2162,7 @@ mod tests {
                 tu.to_string_lossy()
             ]
         }]));
-        let runner = StubDepRunner::from_pairs(vec![(tu, vec![hdr])]);
+        let runner = StubDepRunner::new(BTreeMap::from([stub_dep_with_header(&tu, &hdr)]));
 
         let resolved =
             resolve_with_stub(&dir, "include/a.hpp", &CppConfig::default(), &db, &runner);
@@ -2195,7 +2198,7 @@ mod tests {
             }],
             ..CppConfig::default()
         };
-        let runner = StubDepRunner::from_pairs(vec![(test.clone(), vec![hdr])]);
+        let runner = StubDepRunner::new(BTreeMap::from([stub_dep_with_header(&test, &hdr)]));
 
         let TargetResolution::Resolved(resolved) =
             resolve_with_stub(&dir, "include/algo.hpp", &cfg, &db, &runner)
@@ -2220,7 +2223,7 @@ mod tests {
             "file": math.to_string_lossy(),
             "arguments": ["clang++", "-I", inc.to_string_lossy(), math.to_string_lossy()]
         }]));
-        let runner = StubDepRunner::from_pairs(vec![(math.clone(), vec![hdr])]);
+        let runner = StubDepRunner::new(BTreeMap::from([stub_dep_with_header(&math, &hdr)]));
 
         let TargetResolution::Resolved(resolved) = resolve_with_stub(
             &dir,
@@ -2256,7 +2259,7 @@ mod tests {
             {"directory": dir.0.join("build").to_string_lossy(), "file": a.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), a.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-DBAD=0", "-I", inc.to_string_lossy(), b.to_string_lossy()]}
         ]));
-        let conflict_runner = StubDepRunner::from_pairs(vec![(b, vec![hdr])]);
+        let conflict_runner = StubDepRunner::new(BTreeMap::from([stub_dep_with_header(&b, &hdr)]));
 
         let conflict_res = resolve_with_stub(
             &dir,
@@ -2278,7 +2281,7 @@ mod tests {
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": c.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), c.to_string_lossy()]}
         ]));
-        let timeout_runner = StubDepRunner::with_timeout(a);
+        let timeout_runner = StubDepRunner::new(BTreeMap::from([stub_dep_timeout(&a)]));
 
         let timeout_res = resolve_with_stub(
             &dir,
@@ -2300,11 +2303,11 @@ mod tests {
             {"directory": dir.0.join("build").to_string_lossy(), "file": b.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), b.to_string_lossy()]},
             {"directory": dir.0.join("build").to_string_lossy(), "file": c.to_string_lossy(), "arguments": ["clang++", "-I", inc.to_string_lossy(), c.to_string_lossy()]}
         ]));
-        let ambig_runner = StubDepRunner::from_pairs(vec![
-            (a, vec![hdr.clone()]),
-            (b, vec![hdr.clone()]),
-            (c, vec![hdr]),
-        ]);
+        let ambig_runner = StubDepRunner::new(BTreeMap::from([
+            stub_dep_with_header(&a, &hdr),
+            stub_dep_with_header(&b, &hdr),
+            stub_dep_with_header(&c, &hdr),
+        ]));
 
         let ambig_res = resolve_with_stub(
             &dir,

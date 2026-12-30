@@ -782,8 +782,9 @@ mod tests {
     }
 
     #[test]
-    fn fractional_numeric_literals_and_cpp_keywords_preserve_token_identity() {
+    fn fractional_numeric_literals_lex_as_single_literals() {
         let nums = lex("double a = 1.; double b = 1.e+2; double c = 0x1.fp3;");
+
         let literals: Vec<&str> = nums
             .tokens
             .iter()
@@ -791,21 +792,32 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(literals, ["1.", "1.e+2", "0x1.fp3"]);
+    }
 
+    #[test]
+    fn cpp_alternative_operator_keywords_have_distinct_non_ident_clone_codes() {
         let ops = lex("bool r = (not a) and (b or c); auto x = static_cast<int>(a);");
-        let find_code = |text: &str| {
-            let Some(tok) = ops.tokens.iter().find(|t| t.text == text) else {
-                panic!("missing token {text}");
-            };
-            assert!(!tok.ident(), "{text} must be a keyword, not an identifier");
-            tok.clone_code()
-        };
-        assert_ne!(find_code("and"), find_code("or"));
-        assert_ne!(find_code("not"), find_code("and"));
-        let _ = find_code("static_cast");
 
-        // Differing literal spellings normalize to the same clone code, while differing
-        // logical operators retain distinct clone codes.
+        let find = |text: &str| {
+            ops.tokens
+                .iter()
+                .find(|t| t.text == text)
+                .map(|t| (!t.ident(), t.clone_code()))
+        };
+        let (and_kw, and_code) = find("and").unwrap_or((false, 0));
+        let (or_kw, or_code) = find("or").unwrap_or((false, 0));
+        let (not_kw, not_code) = find("not").unwrap_or((false, 0));
+        let (cast_kw, _) = find("static_cast").unwrap_or((false, 0));
+        assert!(and_kw);
+        assert!(or_kw);
+        assert!(not_kw);
+        assert!(cast_kw);
+        assert_ne!(and_code, or_code);
+        assert_ne!(not_code, and_code);
+    }
+
+    #[test]
+    fn differing_numeric_literals_share_clone_code_while_logical_ops_differ() {
         let lit_a: Vec<u32> = lex("double v = 1.;")
             .tokens
             .iter()
@@ -826,52 +838,72 @@ mod tests {
             .iter()
             .map(|t| t.clone_code())
             .collect();
+
         assert_eq!(lit_a, lit_b);
         assert_ne!(op_and, op_or);
     }
 
     #[test]
-    fn utf8_multibyte_characters_in_comments_and_angle_headers_never_panic() {
-        let line_cafe = lex("// café\nint x = 1;\n");
-        assert!(!line_cafe.incomplete);
-        assert_eq!(line_cafe.comments.len(), 1);
-        assert_eq!(line_cafe.comments[0].text, "// café");
+    fn utf8_multibyte_line_comment_never_panics() {
+        let out = lex("// café\nint x = 1;\n");
 
-        let block_cafe = lex("/* café */\nint x = 1;\n");
-        assert!(!block_cafe.incomplete);
-        assert_eq!(block_cafe.comments.len(), 1);
-        assert_eq!(block_cafe.comments[0].text, "/* café */");
+        assert!(!out.incomplete);
+        assert_eq!(out.comments.len(), 1);
+        assert_eq!(out.comments[0].text, "// café");
+    }
 
-        let immediate_line = lex("//é\nint x = 1;\n");
-        assert!(!immediate_line.incomplete);
-        assert_eq!(immediate_line.comments[0].text, "//é");
-        assert!(!immediate_line.comments[0].doc);
+    #[test]
+    fn utf8_multibyte_block_comment_never_panics() {
+        let out = lex("/* café */\nint x = 1;\n");
 
-        let immediate_block = lex("/*é*/\nint x = 1;\n");
-        assert!(!immediate_block.incomplete);
-        assert_eq!(immediate_block.comments[0].text, "/*é*/");
-        assert!(!immediate_block.comments[0].doc);
+        assert!(!out.incomplete);
+        assert_eq!(out.comments.len(), 1);
+        assert_eq!(out.comments[0].text, "/* café */");
+    }
 
-        let doc_multibyte = lex("///é\n/**é*/\nint x = 1;\n");
-        assert!(!doc_multibyte.incomplete);
-        assert_eq!(doc_multibyte.comments.len(), 2);
-        assert!(doc_multibyte.comments[0].doc);
-        assert!(doc_multibyte.comments[1].doc);
+    #[test]
+    fn utf8_immediate_multibyte_line_comment_is_not_doc() {
+        let out = lex("//é\nint x = 1;\n");
 
-        let angle_header = lex("#include <é.h>\nint x = 1;\n");
-        assert!(!angle_header.incomplete);
-        assert!(
-            angle_header
-                .tokens
-                .iter()
-                .any(|t| t.literal() && t.text == "<é.h>")
-        );
+        assert!(!out.incomplete);
+        assert_eq!(out.comments[0].text, "//é");
+        assert!(!out.comments[0].doc);
+    }
 
-        let quoted_multibyte = lex("auto s = \"café\\é\";\nauto r = R\"(café)\";\n");
-        assert!(!quoted_multibyte.incomplete);
+    #[test]
+    fn utf8_immediate_multibyte_block_comment_is_not_doc() {
+        let out = lex("/*é*/\nint x = 1;\n");
+
+        assert!(!out.incomplete);
+        assert_eq!(out.comments[0].text, "/*é*/");
+        assert!(!out.comments[0].doc);
+    }
+
+    #[test]
+    fn utf8_multibyte_doc_comments_preserve_doc_flag() {
+        let out = lex("///é\n/**é*/\nint x = 1;\n");
+
+        assert!(!out.incomplete);
+        assert_eq!(out.comments.len(), 2);
+        assert!(out.comments[0].doc);
+        assert!(out.comments[1].doc);
+    }
+
+    #[test]
+    fn utf8_multibyte_angle_header_lexes_as_literal() {
+        let out = lex("#include <é.h>\nint x = 1;\n");
+
+        assert!(!out.incomplete);
+        assert!(out.tokens.iter().any(|t| t.literal() && t.text == "<é.h>"));
+    }
+
+    #[test]
+    fn utf8_multibyte_quoted_and_raw_strings_lex_complete() {
+        let out = lex("auto s = \"café\\é\";\nauto r = R\"(café)\";\n");
+
+        assert!(!out.incomplete);
         assert_eq!(
-            quoted_multibyte
-                .tokens
+            out.tokens
                 .iter()
                 .filter(|t| t.literal())
                 .map(|t| t.text)
@@ -881,8 +913,9 @@ mod tests {
     }
 
     #[test]
-    fn spliced_literal_prefixes_and_escapes_stay_complete_for_lf_and_crlf() {
+    fn spliced_lf_raw_string_prefix_stays_complete() {
         let lf_raw = lex("const char* s = R\\\n\"tag(line1\\\nline2)tag\";\nint ok = 1;\n");
+
         assert!(!lf_raw.incomplete);
         assert_eq!(lf_raw.code_lines, [1, 2, 3, 4]);
         assert!(
@@ -891,9 +924,13 @@ mod tests {
                 .iter()
                 .any(|t| t.literal() && t.text == "R\\\n\"tag(line1\\\nline2)tag\"")
         );
+    }
 
+    #[test]
+    fn spliced_crlf_raw_string_prefix_stays_complete() {
         let crlf_raw =
             lex("const char* s = u\\\r\n8R\\\r\n\"(line1\\\r\nline2)\";\r\nint ok = 1;\r\n");
+
         assert!(!crlf_raw.incomplete);
         assert!(
             crlf_raw
@@ -901,10 +938,12 @@ mod tests {
                 .iter()
                 .any(|t| t.literal() && t.text == "u\\\r\n8R\\\r\n\"(line1\\\r\nline2)\"")
         );
+    }
 
-        // Two backslashes followed by LF + `n` splice the second backslash with LF,
-        // leaving a logical `\n` escape inside the string literal.
+    #[test]
+    fn spliced_lf_double_backslash_escape_stays_complete() {
         let lf_escape = lex("const char* s = \"\\\\\nn\";\nint ok = 1;\n");
+
         assert!(!lf_escape.incomplete);
         assert_eq!(
             token_pairs(&lf_escape),
@@ -923,8 +962,12 @@ mod tests {
                 (";", false),
             ]
         );
+    }
 
+    #[test]
+    fn spliced_crlf_double_backslash_escape_stays_complete() {
         let crlf_escape = lex("const char* s = \"\\\\\r\nn\";\r\nint ok = 1;\r\n");
+
         assert!(!crlf_escape.incomplete);
         assert!(
             crlf_escape
@@ -932,9 +975,12 @@ mod tests {
                 .iter()
                 .any(|t| t.literal() && t.text == "\"\\\\\r\nn\"")
         );
+    }
 
-        // Three backslashes + LF + quote -> `\\` escape followed by spliced closing quote.
+    #[test]
+    fn spliced_triple_backslash_before_quote_stays_complete() {
         let triple_bs = lex("const char* s = \"\\\\\\\n\";\nint ok = 1;\n");
+
         assert!(!triple_bs.incomplete);
         assert!(
             triple_bs
@@ -942,9 +988,12 @@ mod tests {
                 .iter()
                 .any(|t| t.literal() && t.text == "\"\\\\\\\n\"")
         );
+    }
 
-        // Prefixed ordinary string with splice between prefix and quote.
+    #[test]
+    fn spliced_prefixed_string_and_char_literals_stay_complete() {
         let prefixed_spliced = lex("auto s = u8\\\n\"hi\"; auto c = L\\\r\n'x';\n");
+
         assert!(!prefixed_spliced.incomplete);
         assert_eq!(
             prefixed_spliced

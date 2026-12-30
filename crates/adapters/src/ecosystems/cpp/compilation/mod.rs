@@ -31,12 +31,21 @@ pub(crate) fn has_windows_drive(raw: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+fn is_shell_ascii_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n')
+}
+
 fn looks_like_windows_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim_start();
+    let trimmed = cmd.trim_start_matches(is_shell_ascii_whitespace);
     let first = trimmed
         .strip_prefix('"')
         .and_then(|rest| rest.split('"').next())
-        .unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or_default());
+        .unwrap_or_else(|| {
+            trimmed
+                .split(is_shell_ascii_whitespace)
+                .next()
+                .unwrap_or_default()
+        });
     let lower = first.to_ascii_lowercase();
     if has_windows_drive(first)
         || first.starts_with(r"\\")
@@ -101,7 +110,7 @@ impl PosixState {
                 self.in_token = true;
             }
             '\\' => self.step_unquoted_escape(chars),
-            c if c.is_whitespace() => self.flush(),
+            c if is_shell_ascii_whitespace(c) => self.flush(),
             other => {
                 self.in_token = true;
                 self.current.push(other);
@@ -187,7 +196,7 @@ impl WinState {
         match ch {
             '\\' => self.step_backslash(chars),
             '"' => self.step_quote(chars),
-            c if c.is_whitespace() && !self.in_quotes => self.flush(),
+            c if is_shell_ascii_whitespace(c) && !self.in_quotes => self.flush(),
             other => {
                 self.in_token = true;
                 self.current.push(other);

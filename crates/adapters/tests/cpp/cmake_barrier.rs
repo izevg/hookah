@@ -3593,12 +3593,12 @@ names = ["One"]
         let mf2_path = tree.0.join("build/CMakeFiles/Makefile2");
         let original_mf2 = fs::read_to_string(&mf2_path).unwrap();
         let tampered = tamper(&tree.0, &original_mf2);
-        assert_ne!(tampered, original_mf2);
         fs::write(&mf2_path, &tampered).unwrap();
         write_unit_hookah_toml(&tree.0, GeneratorSpec::UnixMakefiles, mapping, &["a.cpp"]);
 
         let run = run_strict_test_session(&tree, vec![a_src], true);
 
+        assert_ne!(tampered, original_mf2);
         assert!(
             matches!(run.outcome.verdict, Verdict::Fail(_)),
             "{label}: tampered Makefile2 must fail closed: {run:?}"
@@ -4084,15 +4084,16 @@ names = ["One"]
         std::thread::sleep(std::time::Duration::from_millis(60));
         fs::write(&src, "int main() { return 0; } // touched\n").unwrap();
         let run = run_strict_test_session(&tree, vec![src], true);
+        let deps_calls = fs::read_to_string(&deps_log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+
         assert_eq!(
             run.outcome.verdict,
             Verdict::Pass,
             "R9-N1: 25-name Ninja stop must pass: {run:?}"
         );
-        let deps_calls = fs::read_to_string(&deps_log)
-            .unwrap_or_default()
-            .lines()
-            .count();
         assert_eq!(
             deps_calls, 1,
             "R9-N1: 25 CTest names on one target must run ninja -t deps exactly once, got {deps_calls}"

@@ -22,9 +22,10 @@ enum ProbeMutation {
     Clean,
     DirSwapWithSibling,
     LeafReplace,
+    InPlaceEdit,
 }
 
-fn swap_live_with_sibling(tree: &Tree) {
+pub(super) fn swap_live_with_sibling(tree: &Tree) {
     fs::rename(tree.0.join("live"), tree.0.join("old")).unwrap();
     fs::rename(tree.0.join("new"), tree.0.join("live")).unwrap();
     tree.write("live/sibling.txt", "mask\n");
@@ -33,6 +34,7 @@ fn swap_live_with_sibling(tree: &Tree) {
 fn setup_collapsed_symlink_probe(
     label: &str,
     generator: GeneratorSpec,
+    mapping: ExeMapping,
     scanner_only: bool,
     mutation: ProbeMutation,
 ) -> (Tree, PathBuf) {
@@ -66,8 +68,11 @@ fn setup_collapsed_symlink_probe(
         ProbeMutation::LeafReplace => {
             fs::rename(tree.0.join("new/a.hpp"), tree.0.join("live/a.hpp")).unwrap();
         }
+        ProbeMutation::InPlaceEdit => {
+            fs::write(tree.0.join("live/a.hpp"), "const int answer = 1;\n").unwrap();
+        }
     }
-    write_unit_hookah_toml(&tree.0, generator, ExeMapping::Omitted, &["live/a.hpp"]);
+    write_unit_hookah_toml(&tree.0, generator, mapping, &["live/a.hpp"]);
     let selected = tree.0.join("live/a.hpp");
     (tree, selected)
 }
@@ -76,6 +81,7 @@ fn run_probe_swap(label: &str, generator: GeneratorSpec, scanner_only: bool) {
     let (tree, selected) = setup_collapsed_symlink_probe(
         label,
         generator,
+        ExeMapping::Omitted,
         scanner_only,
         ProbeMutation::DirSwapWithSibling,
     );
@@ -83,10 +89,21 @@ fn run_probe_swap(label: &str, generator: GeneratorSpec, scanner_only: bool) {
     assert_ctest_one_failure(&run, label);
 }
 
-fn run_probe_leaf(label: &str, generator: GeneratorSpec, scanner_only: bool) {
-    let (tree, selected) =
-        setup_collapsed_symlink_probe(label, generator, scanner_only, ProbeMutation::LeafReplace);
-    run_stale_case(label, tree, selected);
+fn run_probe_leaf_rebuild(
+    label: &str,
+    generator: GeneratorSpec,
+    mapping: ExeMapping,
+    scanner_only: bool,
+) {
+    let (tree, selected) = setup_collapsed_symlink_probe(
+        label,
+        generator,
+        mapping,
+        scanner_only,
+        ProbeMutation::LeafReplace,
+    );
+    let run = run_strict_test_session(&tree, vec![selected], true);
+    assert_ctest_one_failure(&run, label);
 }
 
 #[test]
@@ -95,11 +112,25 @@ fn real_r16_b1_probe_collapsed_symlink_clean_control_passes() {
     let (tree, selected) = setup_collapsed_symlink_probe(
         "r16-b1-clean",
         GeneratorSpec::Ninja,
+        ExeMapping::Omitted,
         false,
         ProbeMutation::Clean,
     );
     let run = run_strict_test_session(&tree, vec![selected], true);
     assert_eq!(run.outcome.verdict, Verdict::Pass, "{run:?}");
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r16_b1_probe_in_place_edit_unrepairable_control_rejects_stale() {
+    let (tree, selected) = setup_collapsed_symlink_probe(
+        "r16-b1-inplace-ctrl",
+        GeneratorSpec::Ninja,
+        ExeMapping::Omitted,
+        false,
+        ProbeMutation::InPlaceEdit,
+    );
+    run_stale_case("r16-b1-inplace-ctrl", tree, selected);
 }
 
 #[test]
@@ -126,24 +157,68 @@ fn real_r16_b1_probe_dir_swap_scanner_make_rebuilds_and_fails_ctest() {
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r16_b1_probe_leaf_replace_ninja_rejects_stale() {
-    run_probe_leaf("r16-b1-leaf-ninja", GeneratorSpec::Ninja, false);
-}
-
-#[test]
-#[ignore = "requires live C/C++ host tools"]
-fn real_r16_b1_probe_leaf_replace_multiconfig_rejects_stale() {
-    run_probe_leaf(
-        "r16-b1-leaf-mc",
-        GeneratorSpec::NinjaMultiConfigDebug,
+fn real_r16_b1_probe_leaf_replace_ninja_omitted_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-ninja-om",
+        GeneratorSpec::Ninja,
+        ExeMapping::Omitted,
         false,
     );
 }
 
 #[test]
 #[ignore = "requires live C/C++ host tools"]
-fn real_r16_b1_probe_leaf_replace_scanner_make_rejects_stale() {
-    run_probe_leaf("r16-b1-leaf-scan", GeneratorSpec::UnixMakefiles, true);
+fn real_r16_b1_probe_leaf_replace_ninja_explicit_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-ninja-exp",
+        GeneratorSpec::Ninja,
+        ExeMapping::Explicit,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r16_b1_probe_leaf_replace_multiconfig_omitted_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-mc-om",
+        GeneratorSpec::NinjaMultiConfigDebug,
+        ExeMapping::Omitted,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r16_b1_probe_leaf_replace_multiconfig_explicit_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-mc-exp",
+        GeneratorSpec::NinjaMultiConfigDebug,
+        ExeMapping::Explicit,
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r16_b1_probe_leaf_replace_scanner_make_omitted_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-scan-om",
+        GeneratorSpec::UnixMakefiles,
+        ExeMapping::Omitted,
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires live C/C++ host tools"]
+fn real_r16_b1_probe_leaf_replace_scanner_make_explicit_rebuilds_and_fails_ctest() {
+    run_probe_leaf_rebuild(
+        "r16-b1-leaf-scan-exp",
+        GeneratorSpec::UnixMakefiles,
+        ExeMapping::Explicit,
+        true,
+    );
 }
 
 fn run_env_cpath_dir_swap_case(label: &str, generator: GeneratorSpec, mapping: ExeMapping) {
@@ -287,7 +362,7 @@ fn real_r16_b3_post_build_test_include_drift_rejected_make_omitted() {
     );
 }
 
-fn build_targets_for_gen(root: &Path, generator: GeneratorSpec, targets: &[&str]) {
+pub(super) fn build_targets_for_gen(root: &Path, generator: GeneratorSpec, targets: &[&str]) {
     run_checked_cmake(
         root,
         &["-S", ".", "-B", "build", "-G", generator.cmake_name()],

@@ -924,51 +924,101 @@ mod tests {
     }
 
     #[test]
-    fn validate_sole_input_rejects_missing_multiple_mismatched_and_after_double_dash() {
+    fn validate_sole_input_accepts_direct_c_flag_tu() {
         let dir = abs("/ws/proj");
         let tu = abs("/ws/proj/src/a.cpp");
 
-        assert!(validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "-c", "src/a.cpp"]),
-            &tu
-        ));
-        assert!(validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "--", "src/a.cpp"]),
-            &tu
-        ));
-        assert!(validate_sole_input(
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "-c", "src/a.cpp"]), &tu);
+
+        assert!(valid);
+    }
+
+    #[test]
+    fn validate_sole_input_accepts_tu_after_double_dash() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "--", "src/a.cpp"]), &tu);
+
+        assert!(valid);
+    }
+
+    #[test]
+    fn validate_sole_input_accepts_gpp_with_include_flag() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(
             &dir,
             &vec_s(&["g++", "-I", "include", "-c", "src/a.cpp"]),
-            &tu
-        ));
-        assert!(!validate_sole_input(&dir, &vec_s(&["clang++"]), &tu));
-        assert!(!validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "-c", "src/bogus.cpp"]),
-            &tu
-        ));
-        assert!(!validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "--", "src/bogus.cpp"]),
-            &tu
-        ));
-        assert!(!validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]),
-            &tu
-        ));
-        assert!(!validate_sole_input(
+            &tu,
+        );
+
+        assert!(valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_missing_input() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++"]), &tu);
+
+        assert!(!valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_mismatched_source() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "-c", "src/bogus.cpp"]), &tu);
+
+        assert!(!valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_mismatched_source_after_double_dash() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "--", "src/bogus.cpp"]), &tu);
+
+        assert!(!valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_multiple_sources() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "src/a.cpp", "src/b.cpp"]), &tu);
+
+        assert!(!valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_duplicate_source_across_double_dash() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(
             &dir,
             &vec_s(&["clang++", "src/a.cpp", "--", "src/a.cpp"]),
-            &tu
-        ));
-        assert!(!validate_sole_input(
-            &dir,
-            &vec_s(&["clang++", "--", "@flags.rsp"]),
-            &tu
-        ));
+            &tu,
+        );
+
+        assert!(!valid);
+    }
+
+    #[test]
+    fn validate_sole_input_rejects_response_file_after_double_dash() {
+        let dir = abs("/ws/proj");
+        let tu = abs("/ws/proj/src/a.cpp");
+
+        let valid = validate_sole_input(&dir, &vec_s(&["clang++", "--", "@flags.rsp"]), &tu);
+
+        assert!(!valid);
     }
 
     #[cfg(windows)]

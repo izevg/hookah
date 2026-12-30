@@ -14,7 +14,7 @@ use hookah_application::error::PortError;
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
 
-use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeMatch};
+use super::probe::{ObjectDepProbeCache, ObjectProbeRequest, ProbeMatch, stale_probe_err};
 use super::{
     FreshnessCheck, FreshnessOutcome, effective_recorded_dep_time, input_modified_time,
     is_safe_removable_object, resolve_existing_executable,
@@ -71,6 +71,7 @@ struct MakeFreshnessCtx<'a> {
     resolved_exe: Option<&'a Path>,
     exe_mtime: Option<SystemTime>,
     name: &'a str,
+    allow_repair: bool,
 }
 
 pub(super) fn verify_unix_makefiles_freshness(
@@ -111,6 +112,7 @@ pub(super) fn verify_unix_makefiles_freshness(
         resolved_exe,
         exe_mtime,
         name: req.name,
+        allow_repair: req.allow_repair,
     };
 
     let mut outcome = FreshnessOutcome::default();
@@ -394,58 +396,108 @@ fn verify_unmatched_make_objects(
     let mut matched_alias = false;
     for graph in ctx.graphs {
         for obj in &graph.objects {
-            if obj.deps.contains_key(input_key) {
-                continue;
+            if probe_one_make_object(
+                ctx,
+                graph,
+                obj,
+                (input, input_key, input_mtime),
+                (probe_cache, outcome),
+            )? {
+                matched_alias = true;
             }
-            let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
-            let probe_req = ObjectProbeRequest {
-                project_root: ctx.project_root,
-                obj_path: &obj.path,
-                obj_mtime,
-                input,
-                input_key,
-                input_mtime,
-                historical_deps: Some(&obj.deps),
-                test_name: ctx.name,
-            };
-            let probe_match = probe_cache.verify_object_excludes_input(&probe_req, || {
-                let raw = obj.compile_command.as_deref().ok_or_else(|| {
-                    PortError::new(format!(
-                        "cannot locate compile command in build.make for {}",
-                        obj.path.display()
-                    ))
-                })?;
-                parse_make_probe_command(ctx.abs_build, raw)
-            })?;
-            match probe_match {
-                ProbeMatch::NoMatch => continue,
-                ProbeMatch::AmbiguousAlias => {
-                    if !is_safe_removable_object(ctx.abs_build, &obj.path) {
-                        return Err(PortError::new(format!(
-                            "built object {} for ctest {:?} has ambiguous ancestor change for {} and cannot be safely refreshed",
-                            obj.path.display(),
-                            ctx.name,
-                            input.display()
-                        )));
-                    }
-                    outcome.ambiguous_objects.insert(obj.path.clone());
-                    collect_make_consumer_artifacts(
-                        ctx,
-                        graph,
-                        &obj.path,
-                        &mut outcome.ambiguous_make_consumers,
-                    );
-                }
-                ProbeMatch::FreshAlias => {}
-            }
-            matched_alias = true;
-            let mut refreshed = VecDeque::new();
-            refreshed.push_back((canonical_key(&obj.path), obj_mtime));
-            verify_graph_outputs_after_object(graph, obj_mtime, input, ctx.name, &mut refreshed)?;
-            verify_make_consumer_link_freshness(ctx, refreshed, input)?;
         }
     }
     Ok(matched_alias)
+}
+
+fn probe_one_make_object(
+    ctx: &MakeFreshnessCtx<'_>,
+    graph: &MakeTargetGraph,
+    obj: &graph::MakeObjectNode,
+    changed: (&Path, &Path, SystemTime),
+    state: (&mut ObjectDepProbeCache, &mut FreshnessOutcome),
+) -> Result<bool, PortError> {
+    let (input, input_key, input_mtime) = changed;
+    let (probe_cache, outcome) = state;
+    if outcome.ambiguous_objects.contains(&obj.path) {
+        return Ok(false);
+    }
+    let direct_hit = obj.deps.contains_key(input_key);
+    if direct_hit && !obj.has_scanner_deps {
+        return Ok(false);
+    }
+    let obj_mtime = read_object_mtime(&obj.path, input, ctx.name)?;
+    let probe_req = ObjectProbeRequest {
+        project_root: ctx.project_root,
+        obj_path: &obj.path,
+        obj_mtime,
+        input,
+        input_key,
+        input_mtime,
+        historical_deps: Some(&obj.deps),
+        test_name: ctx.name,
+    };
+    let probe_match = probe_cache.verify_object_excludes_input(&probe_req, || {
+        let raw = obj.compile_command.as_deref().ok_or_else(|| {
+            PortError::new(format!(
+                "cannot locate compile command in build.make for {}",
+                obj.path.display()
+            ))
+        })?;
+        parse_make_probe_command(ctx.abs_build, raw)
+    })?;
+    if !apply_make_probe_match(ctx, graph, &probe_req, probe_match, outcome)? {
+        return Ok(false);
+    }
+    if !direct_hit {
+        let mut refreshed = VecDeque::new();
+        refreshed.push_back((canonical_key(&obj.path), obj_mtime));
+        verify_graph_outputs_after_object(graph, obj_mtime, input, ctx.name, &mut refreshed)?;
+        verify_make_consumer_link_freshness(ctx, refreshed, input)?;
+    }
+    Ok(true)
+}
+
+fn apply_make_probe_match(
+    ctx: &MakeFreshnessCtx<'_>,
+    graph: &MakeTargetGraph,
+    probe_req: &ObjectProbeRequest<'_>,
+    probe_match: ProbeMatch,
+    outcome: &mut FreshnessOutcome,
+) -> Result<bool, PortError> {
+    match probe_match {
+        ProbeMatch::NoMatch => Ok(false),
+        ProbeMatch::FreshAlias => Ok(true),
+        ProbeMatch::AmbiguousAlias => {
+            if !is_safe_removable_object(ctx.abs_build, probe_req.obj_path) {
+                return Err(PortError::new(format!(
+                    "built object {} for ctest {:?} has ambiguous ancestor change for {} and cannot be safely refreshed",
+                    probe_req.obj_path.display(),
+                    ctx.name,
+                    probe_req.input.display()
+                )));
+            }
+            record_make_repair_object(ctx, graph, probe_req.obj_path, outcome);
+            Ok(true)
+        }
+        ProbeMatch::RepairableLeaf => {
+            if !ctx.allow_repair || !is_safe_removable_object(ctx.abs_build, probe_req.obj_path) {
+                return Err(stale_probe_err(probe_req));
+            }
+            record_make_repair_object(ctx, graph, probe_req.obj_path, outcome);
+            Ok(true)
+        }
+    }
+}
+
+fn record_make_repair_object(
+    ctx: &MakeFreshnessCtx<'_>,
+    graph: &MakeTargetGraph,
+    obj_path: &Path,
+    outcome: &mut FreshnessOutcome,
+) {
+    outcome.ambiguous_objects.insert(obj_path.to_path_buf());
+    collect_make_consumer_artifacts(ctx, graph, obj_path, &mut outcome.ambiguous_make_consumers);
 }
 
 fn verify_unmatched_make_artifacts(

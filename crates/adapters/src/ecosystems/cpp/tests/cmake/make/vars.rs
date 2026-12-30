@@ -55,6 +55,78 @@ pub(super) enum AssignmentDisposition {
     NotAssignment,
 }
 
+/// Splits a non-recipe Make logical line into `(header, inline_recipe)` while stripping any
+/// unescaped `#...` comment outside an inline recipe. When an unescaped rule colon (`:` or `::`,
+/// not `:=`, `::=`, or a Windows drive letter) precedes any unescaped `=` and is followed by an
+/// unescaped `;` before any `=`, everything from `;` onward is returned as `inline_recipe` and
+/// excluded from `header` so inline recipe `=` tokens cannot be misclassified as assignments.
+pub(super) fn split_make_header_and_recipe(line: &str) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut stack = Vec::new();
+    while i < bytes.len() {
+        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
+            i = next;
+            continue;
+        }
+        if stack.is_empty()
+            && let Some(split) = split_pre_colon_marker(line, bytes, i)
+        {
+            return split;
+        }
+        i += 1;
+    }
+    (line, None)
+}
+
+fn split_pre_colon_marker<'a>(
+    line: &'a str,
+    bytes: &[u8],
+    i: usize,
+) -> Option<(&'a str, Option<&'a str>)> {
+    match bytes[i] {
+        b'#' => Some((&line[..i], None)),
+        b'=' => Some((strip_make_comment(line), None)),
+        b':' if !is_win_drive_colon(bytes, i) => Some(match rule_colon_rhs_start(bytes, i) {
+            Some(rhs_start) => split_rule_rhs_inline_recipe(line, rhs_start),
+            None => (strip_make_comment(line), None),
+        }),
+        _ => None,
+    }
+}
+
+fn rule_colon_rhs_start(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i + 1) == Some(&b'=') {
+        return None;
+    }
+    if bytes.get(i + 1) == Some(&b':') {
+        return (bytes.get(i + 2) != Some(&b'=')).then_some(i + 2);
+    }
+    Some(i + 1)
+}
+
+fn split_rule_rhs_inline_recipe(line: &str, start: usize) -> (&str, Option<&str>) {
+    let bytes = line.as_bytes();
+    let mut i = start;
+    let mut stack = Vec::new();
+    while i < bytes.len() {
+        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
+            i = next;
+            continue;
+        }
+        if stack.is_empty() {
+            match bytes[i] {
+                b'#' => return (&line[..i], None),
+                b'=' => return (strip_make_comment(line), None),
+                b';' => return (&line[..i], Some(&line[i + 1..])),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (line, None)
+}
+
 /// Strips an unescaped trailing `#...` comment from a non-recipe Make logical line while
 /// preserving escaped `\#` (and `\\#` as a literal backslash followed by a comment).
 pub(super) fn strip_make_comment(line: &str) -> &str {

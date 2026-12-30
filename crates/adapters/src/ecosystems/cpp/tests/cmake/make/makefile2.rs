@@ -16,8 +16,8 @@ use super::vars::{
     AssignmentDisposition, DISALLOWED_MAKE_SPECIAL_TARGETS, MAKE_SPECIAL_TARGETS,
     contains_make_expansion, has_make_function_call, inspect_makefile2_assignment,
     is_make_conditional_directive, make_target_lookup_key, recipe_is_recursive_make,
-    recipe_mentions_make_anywhere, split_make_rule_header_raw, split_make_words,
-    split_recipe_tokens, strip_leading_dot_slashes, strip_make_comment,
+    recipe_mentions_make_anywhere, split_make_header_and_recipe, split_make_rule_header_raw,
+    split_make_words, split_recipe_tokens, strip_leading_dot_slashes,
 };
 
 pub(in crate::ecosystems::cpp::tests::cmake) struct Makefile2 {
@@ -48,7 +48,8 @@ impl Makefile2Builder {
             self.record_recipe_line(line);
             return;
         }
-        let trimmed = strip_make_comment(line).trim_matches(is_make_ascii_whitespace);
+        let (header_raw, inline_recipe) = split_make_header_and_recipe(line);
+        let trimmed = header_raw.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() {
             return;
         }
@@ -56,7 +57,7 @@ impl Makefile2Builder {
             self.current_targets.clear();
             return;
         }
-        self.process_directive_or_rule(trimmed);
+        self.process_directive_or_rule(trimmed, inline_recipe);
     }
 
     fn record_recipe_line(&mut self, line: &str) {
@@ -68,7 +69,7 @@ impl Makefile2Builder {
         }
     }
 
-    fn process_directive_or_rule(&mut self, trimmed: &str) {
+    fn process_directive_or_rule(&mut self, trimmed: &str, inline_recipe: Option<&str>) {
         if is_make_conditional_directive(trimmed) {
             self.mark_unsafe();
             return;
@@ -76,11 +77,13 @@ impl Makefile2Builder {
         match inspect_makefile2_assignment(trimmed) {
             AssignmentDisposition::UnsafeSensitive => self.mark_unsafe(),
             AssignmentDisposition::SafeOrOther => self.current_targets.clear(),
-            AssignmentDisposition::NotAssignment => self.process_rule_or_other(trimmed),
+            AssignmentDisposition::NotAssignment => {
+                self.process_rule_or_other(trimmed, inline_recipe);
+            }
         }
     }
 
-    fn process_rule_or_other(&mut self, trimmed: &str) {
+    fn process_rule_or_other(&mut self, trimmed: &str, inline_recipe: Option<&str>) {
         let Some((lhs, rhs)) = split_make_rule_header_raw(trimmed) else {
             if trimmed.contains('$') {
                 self.makesilent_safe = false;
@@ -98,9 +101,26 @@ impl Makefile2Builder {
             return;
         }
         if lhs_words.iter().any(|tok| is_allowed_special_target(tok)) {
-            self.current_targets.clear();
+            self.finish_allowed_special_target(inline_recipe);
             return;
         }
+        self.record_rule_targets(lhs_words, rhs, inline_recipe);
+    }
+
+    fn finish_allowed_special_target(&mut self, inline_recipe: Option<&str>) {
+        if inline_recipe.is_some_and(has_make_function_call) {
+            self.mark_unsafe();
+        } else {
+            self.current_targets.clear();
+        }
+    }
+
+    fn record_rule_targets(
+        &mut self,
+        lhs_words: Vec<String>,
+        rhs: &str,
+        inline_recipe: Option<&str>,
+    ) {
         let lhs_keys: Vec<String> = lhs_words
             .into_iter()
             .map(|tok| make_target_lookup_key(&tok))
@@ -113,6 +133,13 @@ impl Makefile2Builder {
                 .extend(rhs_words.iter().cloned());
         }
         self.current_targets = lhs_keys;
+        if let Some(recipe) = inline_recipe {
+            if has_make_function_call(recipe) {
+                self.mark_unsafe();
+            } else {
+                self.record_recipe_line(recipe);
+            }
+        }
     }
 
     fn mark_unsafe(&mut self) {

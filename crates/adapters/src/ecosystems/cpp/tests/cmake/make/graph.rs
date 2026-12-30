@@ -25,6 +25,7 @@ pub(super) struct MakeObjectNode {
     pub(super) path: PathBuf,
     pub(super) deps: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(super) compile_command: Option<String>,
+    pub(super) has_scanner_deps: bool,
 }
 
 pub(super) struct MakeTargetGraph {
@@ -200,21 +201,20 @@ pub(super) fn parse_make_target_graph(
         .map(|out| resolve_build_artifact(abs_build, out))
         .collect();
 
-    let mut extra_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
-    for dep_file in [
-        target_dir.join("compiler_depend.make"),
-        target_dir.join("depend.make"),
-    ] {
-        if let Ok(text) = fs::read_to_string(&dep_file) {
-            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut extra_obj_deps)?;
-        }
+    let mut compiler_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
+    if let Ok(text) = fs::read_to_string(target_dir.join("compiler_depend.make")) {
+        collect_make_depfile_edges(abs_build, subdir_base, &text, &mut compiler_obj_deps)?;
+    }
+    let mut scanner_obj_deps: BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>> = BTreeMap::new();
+    if let Ok(text) = fs::read_to_string(target_dir.join("depend.make")) {
+        collect_make_depfile_edges(abs_build, subdir_base, &text, &mut scanner_obj_deps)?;
     }
 
     let objects = build_make_object_nodes(
         abs_build,
         subdir_base,
         &parsed,
-        &extra_obj_deps,
+        (&compiler_obj_deps, &scanner_obj_deps),
         &flags_table,
     )?;
     let link_deps = collect_make_link_deps(
@@ -312,13 +312,16 @@ fn process_build_make_line(
     *current_rule_targets = lhs_words;
 }
 
+type DepTable = BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>;
+
 fn build_make_object_nodes(
     abs_build: &Path,
     subdir_base: &Path,
     parsed: &ParsedBuildMake,
-    extra_obj_deps: &BTreeMap<PathBuf, BTreeMap<PathBuf, Vec<PathBuf>>>,
+    extra_deps: (&DepTable, &DepTable),
     flags_table: &MakeFlagsTable,
 ) -> Result<Vec<MakeObjectNode>, PortError> {
+    let (compiler_obj_deps, scanner_obj_deps) = extra_deps;
     let mut objects = Vec::new();
     for (rule_target, prereqs) in &parsed.rule_deps {
         if !is_object_target(rule_target) || !parsed.recipe_targets.contains(rule_target) {
@@ -331,17 +334,10 @@ fn build_make_object_nodes(
             let (key, raw) = resolve_make_dep_entry(abs_build, subdir_base, prereq)?;
             deps.entry(key).or_default().push(raw);
         }
-        if let Some(from_depend_make) = extra_obj_deps.get(&obj_key) {
-            merge_dep_map(&mut deps, from_depend_make);
-        }
-        let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
-        if let Ok(text) = fs::read_to_string(&dot_d) {
-            let mut per_obj = BTreeMap::new();
-            collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
-            for dep_map in per_obj.values() {
-                merge_dep_map(&mut deps, dep_map);
-            }
-        }
+        let mut has_compiler_deps =
+            merge_optional_dep_table(&mut deps, compiler_obj_deps, &obj_key);
+        let has_scanner_only = merge_optional_dep_table(&mut deps, scanner_obj_deps, &obj_key);
+        has_compiler_deps |= merge_dot_d_deps(abs_build, subdir_base, &obj_path, &mut deps)?;
         let recipes = parsed
             .rule_recipes
             .get(rule_target)
@@ -352,9 +348,46 @@ fn build_make_object_nodes(
             path: obj_path,
             deps,
             compile_command,
+            has_scanner_deps: has_scanner_only && !has_compiler_deps,
         });
     }
     Ok(objects)
+}
+
+fn merge_optional_dep_table(
+    dst: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    table: &DepTable,
+    obj_key: &Path,
+) -> bool {
+    if let Some(src) = table.get(obj_key)
+        && !src.is_empty()
+    {
+        merge_dep_map(dst, src);
+        return true;
+    }
+    false
+}
+
+fn merge_dot_d_deps(
+    abs_build: &Path,
+    subdir_base: &Path,
+    obj_path: &Path,
+    deps: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> Result<bool, PortError> {
+    let dot_d = PathBuf::from(format!("{}.d", obj_path.to_string_lossy()));
+    let Ok(text) = fs::read_to_string(&dot_d) else {
+        return Ok(false);
+    };
+    let mut per_obj = BTreeMap::new();
+    collect_make_depfile_edges(abs_build, subdir_base, &text, &mut per_obj)?;
+    let mut merged = false;
+    for dep_map in per_obj.values() {
+        if !dep_map.is_empty() {
+            merge_dep_map(deps, dep_map);
+            merged = true;
+        }
+    }
+    Ok(merged)
 }
 
 fn merge_dep_map(dst: &mut BTreeMap<PathBuf, Vec<PathBuf>>, src: &BTreeMap<PathBuf, Vec<PathBuf>>) {

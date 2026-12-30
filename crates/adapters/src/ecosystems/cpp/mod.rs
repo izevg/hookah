@@ -4,14 +4,13 @@
 //! validated `compile_commands.json`, and CMake/CTest execution behind an ordered build and
 //! post-build registration barrier.
 
+mod baseline;
 pub(crate) mod compilation;
 mod detect;
 pub(crate) mod output;
 mod specialize;
 pub(crate) mod tests;
 
-use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,24 +21,16 @@ use hookah_application::ports::{
 use hookah_domain::finding::Finding;
 use hookah_domain::project::Project;
 use hookah_domain::session::{ChangedLines, FileRole};
-use hookah_domain::slop::ExternalSlopEngine;
 use hookah_domain::toolchain::{
     MutationSelection, Specialization, TestPreparation, TestSelection, Tool, Toolchain,
 };
 
-use crate::config::cpp::CppConfig;
-use crate::config::env::{self, Host};
+use crate::config::env::Host;
 
-use compilation::database::{
-    BaselineTuSelection, CompilationDatabase, DatabaseDiscovery, canonical_key, locate_database,
-};
-use compilation::headers::{
-    HeaderProbeCache, HeaderProbeContext, RequestProbeBudget, RequestProbeCache, TargetResolution,
-    TidyProbeConfig, is_header, resolve_target,
-};
-use detect::{CLANG, CLANG_TIDY, path_dirs_from_host};
-
-const BASELINE_TU_LIMIT: usize = 32;
+pub(crate) use baseline::{excluded_build_key, is_nested_project_dir, is_polyscan_cpp_file};
+use compilation::headers::{HeaderProbeCache, RequestProbeBudget, RequestProbeCache};
+#[cfg(test)]
+use detect::CLANG_TIDY;
 
 /// C and C++ toolchain detector and output parser.
 pub struct CppEcosystem {
@@ -109,7 +100,7 @@ impl CppEcosystem {
         project: &Project,
         tool: &Tool,
     ) -> BaselineTargets {
-        Self::baseline_targets_inner(
+        baseline::baseline_targets_inner(
             project,
             tool,
             &self.host,
@@ -133,178 +124,9 @@ impl CppEcosystem {
         tool: &Tool,
         host: &Host,
     ) -> Vec<String> {
-        Self::baseline_targets_inner(project, tool, host, specialize::CppCaches::default()).targets
+        baseline::baseline_targets_inner(project, tool, host, specialize::CppCaches::default())
+            .targets
     }
-
-    fn baseline_targets_inner(
-        project: &Project,
-        tool: &Tool,
-        host: &Host,
-        caches: specialize::CppCaches<'_>,
-    ) -> BaselineTargets {
-        let empty = BaselineTargets {
-            targets: Vec::new(),
-            incomplete: false,
-        };
-        if tool.name == ExternalSlopEngine::Polyscan.name() {
-            let (cfg, _) = env::resolve_cpp(&project.root, host);
-            return BaselineTargets {
-                targets: discover_polyscan_cpp_files(&project.root, &cfg),
-                incomplete: false,
-            };
-        }
-        if !matches!(tool.name.as_str(), CLANG_TIDY | CLANG) {
-            return empty;
-        }
-        let (cfg, _) = env::resolve_cpp(&project.root, host);
-        let DatabaseDiscovery::Found(loc) = locate_database(&project.root, &cfg) else {
-            return empty;
-        };
-        let Ok(db) = CompilationDatabase::load(&loc) else {
-            return empty;
-        };
-        let BaselineTuSelection::Complete(mut tus) =
-            db.select_project_tus(&project.root, BASELINE_TU_LIMIT)
-        else {
-            return empty;
-        };
-        let mut incomplete = false;
-        if tool.name == CLANG_TIDY && !tus.is_empty() {
-            let path_dirs = path_dirs_from_host(host);
-            let local_tidy_failures = specialize::RequestTidyFailureCache::default();
-            let request_tidy_failures =
-                caches.request_tidy_failures.unwrap_or(&local_tidy_failures);
-            let probe = HeaderProbeContext::for_baseline(
-                &project.root,
-                host,
-                &path_dirs,
-                &tool.command.env,
-                tool.command.timeout,
-                caches.probe_cache,
-            )
-            .with_request_cache(caches.request_probes)
-            .with_tidy_config(TidyProbeConfig {
-                tool,
-                cache: caches.tidy_configs,
-                request_failures: Some(request_tidy_failures),
-            });
-            incomplete =
-                append_resolvable_project_headers(&project.root, &cfg, &db, &probe, &mut tus);
-        }
-        BaselineTargets {
-            targets: tus,
-            incomplete,
-        }
-    }
-}
-
-fn append_resolvable_project_headers(
-    root: &Path,
-    cfg: &CppConfig,
-    db: &CompilationDatabase,
-    probe: &HeaderProbeContext<'_>,
-    targets: &mut Vec<String>,
-) -> bool {
-    let tu_keys: BTreeSet<PathBuf> = targets
-        .iter()
-        .map(|rel| canonical_key(&root.join(rel)))
-        .collect();
-    let excluded = excluded_build_key(root, cfg);
-    for rel in discover_project_files(root, excluded.as_deref(), false) {
-        if !is_header(Path::new(&rel)) || targets.contains(&rel) {
-            continue;
-        }
-        if probe.is_budget_exhausted() {
-            return true;
-        }
-        match resolve_target(root, &rel, cfg, db, probe) {
-            TargetResolution::Inconclusive(_) => return true,
-            TargetResolution::Resolved(resolved) if resolved.uncertified_probe => return true,
-            TargetResolution::Resolved(resolved) => {
-                if tu_keys.contains(&canonical_key(&resolved.tu_path)) {
-                    targets.push(rel);
-                }
-            }
-            TargetResolution::Uncovered(_) => {}
-        }
-    }
-    false
-}
-
-/// Returns `true` when `path` belongs to the C/C++ ecosystem AND is supported by Polyscan.
-pub(crate) fn is_polyscan_cpp_file(path: &Path) -> bool {
-    hookah_domain::project::Ecosystem::Cpp.can_check(path)
-        && ExternalSlopEngine::Polyscan.supports_file(path)
-}
-
-fn discover_polyscan_cpp_files(root: &Path, cfg: &CppConfig) -> Vec<String> {
-    let excluded = excluded_build_key(root, cfg);
-    discover_project_files(root, excluded.as_deref(), true)
-        .into_iter()
-        .filter(|rel| is_polyscan_cpp_file(Path::new(rel)))
-        .collect()
-}
-
-pub(crate) fn excluded_build_key(root: &Path, cfg: &CppConfig) -> Option<PathBuf> {
-    let build = cfg.build_dir.as_deref()?;
-    let root_key = canonical_key(root);
-    let build_key = canonical_key(&root.join(build));
-    (build_key != root_key && build_key.starts_with(&root_key)).then_some(build_key)
-}
-
-/// Returns `true` when `dir` directly contains any validated project manifest recognized by
-/// [`crate::fs::FsLocator`] (including `CMakeLists.txt` / `meson.build` with `project(...)` and
-/// standalone `.hookah.toml` with a `[cpp]` section).
-pub(crate) fn is_nested_project_dir(dir: &Path) -> bool {
-    !crate::fs::manifest::manifests_in(dir).is_empty()
-}
-
-fn discover_project_files(
-    root: &Path,
-    excluded_build: Option<&Path>,
-    respect_nested_projects: bool,
-) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut stack = vec![PathBuf::new()];
-    while let Some(rel_dir) = stack.pop() {
-        let abs_dir = root.join(&rel_dir);
-        let Ok(entries) = fs::read_dir(&abs_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            let child_rel = rel_dir.join(&name);
-            if ft.is_dir() {
-                if is_skipped_dir(&name_str) {
-                    continue;
-                }
-                if excluded_build.is_some_and(|ex| canonical_key(&entry.path()) == ex) {
-                    continue;
-                }
-                if respect_nested_projects && is_nested_project_dir(&entry.path()) {
-                    continue;
-                }
-                stack.push(child_rel);
-            } else if ft.is_file() {
-                files.push(child_rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
-fn is_skipped_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || name.starts_with("cmake-build-")
-        || matches!(
-            name,
-            "build" | "CMakeFiles" | "_deps" | "node_modules" | "target" | "vendor" | "dist"
-        )
 }
 
 impl ToolchainDetector for CppEcosystem {

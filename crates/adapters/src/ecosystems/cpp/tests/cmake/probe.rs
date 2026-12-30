@@ -37,6 +37,10 @@ pub(super) enum ProbeMatch {
     /// Object depends on the changed input via a collapsed symlink alias and predates an
     /// ambiguous ancestor directory mutation requiring targeted rebuild.
     AmbiguousAlias,
+    /// Object depends on the changed input via a collapsed symlink alias whose leaf file was
+    /// replaced inside its directory (`ctime`/`mtime` newer alongside parent directory `ctime`,
+    /// with no symlink retargeting), repairable once during pre-inspection planning.
+    RepairableLeaf,
 }
 
 /// Command specification supplied to [`ObjectDepProbeCache`] for running a real `-M` probe.
@@ -275,16 +279,22 @@ fn evaluate_probe_match(
     let raw_paths: Vec<PathBuf> = entries.iter().map(|entry| entry.raw_path.clone()).collect();
     let dep_time =
         effective_recorded_dep_time(req.project_root, req.input, req.input_mtime, &raw_paths)?;
+    let ancestor_changed = dep_time.ancestor_ctime.is_some_and(|ct| ct > req.obj_mtime);
+    let symlink_changed = dep_time.symlink_time.is_some_and(|st| st > req.obj_mtime);
     if dep_time.definite_time > req.obj_mtime {
-        return Err(stale_probe_err(req));
+        return if !symlink_changed && ancestor_changed {
+            Ok(ProbeMatch::RepairableLeaf)
+        } else {
+            Err(stale_probe_err(req))
+        };
     }
-    if dep_time.ancestor_ctime.is_some_and(|ct| ct > req.obj_mtime) {
+    if ancestor_changed {
         return Ok(ProbeMatch::AmbiguousAlias);
     }
     Ok(ProbeMatch::FreshAlias)
 }
 
-fn stale_probe_err(req: &ObjectProbeRequest<'_>) -> PortError {
+pub(super) fn stale_probe_err(req: &ObjectProbeRequest<'_>) -> PortError {
     PortError::new(format!(
         "built artifact {} for ctest {:?} predates changed input {}; compiler dependency verification proved the older object depends on it",
         req.obj_path.display(),

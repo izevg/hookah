@@ -1,21 +1,23 @@
-//! CMake build directory ownership checks, generator target validation, command builders, regex
-//! escaping, and filtered CTest registration verification for the ordered barrier.
+//! CMake build directory ownership checks, command builders, regex escaping, post-build repair
+//! coordination, and filtered CTest registration verification for the ordered barrier.
 
+mod cache;
+mod freshness;
 mod make;
 mod ninja;
 mod probe;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hookah_application::error::PortError;
 use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec, Tool};
 
-use crate::config::cpp::{CppConfig, is_safe_build_target, is_safe_relative_path};
-use crate::ecosystems::cpp::compilation::database::{canonical_key, canonical_key_from_canonical};
+use crate::config::cpp::{CppConfig, is_safe_relative_path};
+use crate::ecosystems::cpp::compilation::database::canonical_key;
 use crate::ecosystems::cpp::compilation::headers::escape_regex;
 use crate::ecosystems::cpp::output::ctest::{JUNIT_FLAG, RegisteredTest};
 use crate::ecosystems::output::normalize;
@@ -23,16 +25,23 @@ use crate::store::cache_dir::project_cache_dir;
 
 use super::mapping::mapping_for_test_name;
 
-use make::{
-    Makefile2, expand_make_consumers_across_targets, parse_makefile2,
-    verify_unix_makefiles_freshness, verify_unix_makefiles_target,
-    verify_unix_makefiles_target_with_mf2,
+pub(crate) use cache::{
+    PostBuildVerificationCache, is_make_ascii_whitespace, verify_configured_build_target,
 };
-use ninja::{
-    NinjaSnapshot, ninja_multi_config_manifest_path, target_consumes_any_object,
-    verify_ninja_freshness, verify_ninja_target, verify_ninja_target_in_edges,
+pub(crate) use freshness::split_make_dep_words;
+
+use cache::{
+    ActiveGenerator, has_drive_prefix, join_make_continuations,
+    verify_configured_build_target_abs_cached, verify_post_build_freshness_cached,
 };
-use probe::ObjectDepProbeCache;
+use freshness::{
+    FreshnessCheck, FreshnessOutcome, RecordedDepTime, ambiguous_unresolved_err,
+    artifact_matches_abs, effective_recorded_dep_time, input_modified_time,
+    invalidate_ambiguous_artifacts, is_safe_removable_object, parse_cmake_cache_value,
+    paths_match_executable, resolve_build_artifact, resolve_existing_executable, same_target_token,
+};
+use make::expand_make_consumers_across_targets;
+use ninja::{NinjaTargetQuery, target_consumes_any_object};
 
 const BUILD_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const INSPECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,164 +82,6 @@ pub(crate) fn validated_build_dir(
     Ok(rel)
 }
 
-/// Verifies `target` has affirmative evidence of being a concrete CMake project target (never a
-/// housekeeping rule or intermediate object target) capable of producing `expected_executable`
-/// when configured in the build tree at `abs_build`.
-pub(crate) fn verify_configured_build_target(
-    project_root: &Path,
-    abs_build: &Path,
-    target: &str,
-    expected_executable: Option<&Path>,
-    configuration: Option<&str>,
-) -> Result<(), PortError> {
-    let expected_abs = expected_executable.map(|rel| normalize(&project_root.join(rel)));
-    verify_configured_build_target_abs(abs_build, target, expected_abs.as_deref(), configuration)
-}
-
-/// Active CMake generator parsed from `<abs_build>/CMakeCache.txt`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveGenerator {
-    UnixMakefiles,
-    Ninja,
-    NinjaMultiConfig,
-}
-
-fn read_active_generator(abs_build: &Path) -> Result<ActiveGenerator, PortError> {
-    let cache_path = abs_build.join("CMakeCache.txt");
-    let text = fs::read_to_string(&cache_path).map_err(|err| {
-        PortError::new(format!(
-            "cannot read {} to verify active CMake generator: {err}",
-            cache_path.display()
-        ))
-    })?;
-    let generator = parse_cmake_cache_value(&text, "CMAKE_GENERATOR").ok_or_else(|| {
-        PortError::new(format!(
-            "{} does not specify CMAKE_GENERATOR; cannot verify build graph",
-            cache_path.display()
-        ))
-    })?;
-    match generator.as_str() {
-        "Unix Makefiles" => Ok(ActiveGenerator::UnixMakefiles),
-        "Ninja" => Ok(ActiveGenerator::Ninja),
-        "Ninja Multi-Config" => Ok(ActiveGenerator::NinjaMultiConfig),
-        other => Err(PortError::new(format!(
-            "unsupported CMake generator {other:?}; cannot verify build graph for target"
-        ))),
-    }
-}
-
-/// Verifies `target` in `abs_build` is a concrete CMake project target and, when `expected_abs`
-/// is supplied, proves a non-phony build rule produces that exact artifact under the active
-/// `CMAKE_GENERATOR` recorded in `CMakeCache.txt`.
-pub(crate) fn verify_configured_build_target_abs(
-    abs_build: &Path,
-    target: &str,
-    expected_abs: Option<&Path>,
-    configuration: Option<&str>,
-) -> Result<(), PortError> {
-    if !is_safe_build_target(target) {
-        return Err(PortError::new(format!(
-            "CMake target {target:?} is a housekeeping rule or intermediate artifact, not a buildable project target"
-        )));
-    }
-    match read_active_generator(abs_build)? {
-        ActiveGenerator::UnixMakefiles => {
-            verify_unix_makefiles_target(abs_build, target, expected_abs)
-        }
-        ActiveGenerator::Ninja => {
-            let ninja_path = abs_build.join("build.ninja");
-            if !ninja_path.is_file() {
-                return Err(PortError::new(format!(
-                    "active Ninja generator is missing {}; cannot verify target {target:?}",
-                    ninja_path.display()
-                )));
-            }
-            verify_ninja_target(abs_build, &ninja_path, target, expected_abs, None)
-        }
-        ActiveGenerator::NinjaMultiConfig => {
-            let ninja_path = ninja_multi_config_manifest_path(abs_build, configuration)?;
-            verify_ninja_target(abs_build, &ninja_path, target, expected_abs, configuration)
-        }
-    }
-}
-
-pub(super) fn same_target_token(actual: &str, expected: &str) -> bool {
-    if cfg!(windows) {
-        actual.eq_ignore_ascii_case(expected)
-            || actual.eq_ignore_ascii_case(&format!("{expected}.exe"))
-    } else {
-        actual == expected
-    }
-}
-
-pub(super) fn resolve_build_artifact(abs_build: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        normalize(path)
-    } else {
-        normalize(&abs_build.join(path))
-    }
-}
-
-pub(super) fn join_make_continuations(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for raw in text.lines() {
-        let trimmed_cr = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(prefix) = trimmed_cr.strip_suffix('\\') {
-            current.push_str(prefix);
-            current.push(' ');
-        } else {
-            current.push_str(trimmed_cr);
-            lines.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-pub(crate) fn is_make_ascii_whitespace(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\r' | '\n')
-}
-
-pub(super) fn has_drive_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-pub(super) fn artifact_matches_abs(
-    abs_build: &Path,
-    raw_output: &str,
-    expected_abs: &Path,
-) -> bool {
-    let out_path = Path::new(raw_output);
-    let actual_abs = if out_path.is_absolute() {
-        normalize(out_path)
-    } else {
-        normalize(&abs_build.join(out_path))
-    };
-    if paths_match_executable(&actual_abs, expected_abs) {
-        return true;
-    }
-    let actual_key = canonical_key(&actual_abs);
-    let expected_key = canonical_key(expected_abs);
-    paths_match_executable(&actual_key, &expected_key)
-}
-
-pub(super) fn paths_match_executable(actual: &Path, expected: &Path) -> bool {
-    let a = actual.to_string_lossy().replace('\\', "/");
-    let e = expected.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) {
-        a.eq_ignore_ascii_case(&e)
-            || a.eq_ignore_ascii_case(&format!("{e}.exe"))
-            || format!("{a}.exe").eq_ignore_ascii_case(&e)
-    } else {
-        a == e
-    }
-}
-
 fn verify_cmake_cache_owner(abs_build: &Path, root_key: &Path) -> Result<(), PortError> {
     let cache_path = abs_build.join("CMakeCache.txt");
     if !cache_path.is_file() {
@@ -248,19 +99,6 @@ fn verify_cmake_cache_owner(abs_build: &Path, root_key: &Path) -> Result<(), Por
         )));
     }
     Ok(())
-}
-
-pub(super) fn parse_cmake_cache_value(cache_text: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}:");
-    for line in cache_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&prefix)
-            && let Some((_, value)) = rest.split_once('=')
-        {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
 }
 
 /// Builds a `cmake --build <build_dir> [--config <cfg>] --target <target>` command.
@@ -403,115 +241,6 @@ pub(crate) fn deduplicate_targets(targets: &[String]) -> Result<Vec<String>, Por
     Ok(out)
 }
 
-#[derive(Default)]
-pub(crate) struct PostBuildVerificationCache {
-    generator: Option<ActiveGenerator>,
-    makefile2: Option<Makefile2>,
-    ninja_snapshots: HashMap<(PathBuf, Option<String>), NinjaSnapshot>,
-    probe_cache: ObjectDepProbeCache,
-}
-
-impl PostBuildVerificationCache {
-    fn with_env(project_env: Vec<(String, String)>) -> Self {
-        Self {
-            probe_cache: ObjectDepProbeCache::with_env(project_env),
-            ..Self::default()
-        }
-    }
-
-    fn generator(&mut self, abs_build: &Path) -> Result<ActiveGenerator, PortError> {
-        if let Some(active) = self.generator {
-            return Ok(active);
-        }
-        let active = read_active_generator(abs_build)?;
-        self.generator = Some(active);
-        Ok(active)
-    }
-
-    fn ensure_makefile2(&mut self, abs_build: &Path) -> Result<(), PortError> {
-        if self.makefile2.is_none() {
-            self.makefile2 = Some(parse_makefile2(abs_build)?);
-        }
-        Ok(())
-    }
-
-    fn ensure_ninja_snapshot(
-        &mut self,
-        abs_build: &Path,
-        configuration: Option<&str>,
-    ) -> Result<(PathBuf, Option<String>), PortError> {
-        let key = (canonical_key(abs_build), configuration.map(str::to_owned));
-        if !self.ninja_snapshots.contains_key(&key) {
-            let ninja_path = match self.generator(abs_build)? {
-                ActiveGenerator::Ninja => {
-                    let path = abs_build.join("build.ninja");
-                    if !path.is_file() {
-                        return Err(PortError::new(format!(
-                            "active Ninja generator is missing {}; cannot verify build graph",
-                            path.display()
-                        )));
-                    }
-                    path
-                }
-                ActiveGenerator::NinjaMultiConfig => {
-                    ninja_multi_config_manifest_path(abs_build, configuration)?
-                }
-                ActiveGenerator::UnixMakefiles => {
-                    return Err(PortError::new(
-                        "unexpected Ninja snapshot request for Unix Makefiles build",
-                    ));
-                }
-            };
-            let snap = NinjaSnapshot::load(abs_build, ninja_path)?;
-            self.ninja_snapshots.insert(key.clone(), snap);
-        }
-        Ok(key)
-    }
-}
-
-fn verify_configured_build_target_abs_cached(
-    abs_build: &Path,
-    target: &str,
-    expected_abs: Option<&Path>,
-    configuration: Option<&str>,
-    cache: &mut PostBuildVerificationCache,
-) -> Result<(), PortError> {
-    if !is_safe_build_target(target) {
-        return Err(PortError::new(format!(
-            "CMake target {target:?} is a housekeeping rule or intermediate artifact, not a buildable project target"
-        )));
-    }
-    match cache.generator(abs_build)? {
-        ActiveGenerator::UnixMakefiles => {
-            cache.ensure_makefile2(abs_build)?;
-            let mf2 = cache
-                .makefile2
-                .as_ref()
-                .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))?;
-            verify_unix_makefiles_target_with_mf2(abs_build, mf2, target, expected_abs)
-        }
-        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => {
-            let active_cfg = match cache.generator(abs_build)? {
-                ActiveGenerator::NinjaMultiConfig => configuration,
-                _ => None,
-            };
-            let key = cache.ensure_ninja_snapshot(abs_build, active_cfg)?;
-            let snap = cache
-                .ninja_snapshots
-                .get(&key)
-                .ok_or_else(|| PortError::new("failed to cache Ninja build snapshot"))?;
-            verify_ninja_target_in_edges(
-                abs_build,
-                &snap.ninja_path,
-                &snap.edges,
-                target,
-                expected_abs,
-                active_cfg,
-            )
-        }
-    }
-}
-
 pub(crate) struct RepairScan<'a> {
     pub(crate) project_root: &'a Path,
     pub(crate) abs_build: &'a Path,
@@ -542,67 +271,51 @@ struct RepairGroup {
     matched_inputs: Vec<PathBuf>,
 }
 
-/// Scans all selected targets together after the initial build pass to find ambiguous ancestor
-/// directory mutations, traces affected data-flow link consumers across the entire selection,
-/// invalidates only those safe artifacts strictly inside `abs_build`, and returns a single
-/// coordinated `cmake --build` command to execute through the application runner BEFORE
-/// `ctest --show-only=json-v1` runs. When no repair build is scheduled, also returns the
-/// populated verification cache so `finalize_tests` avoids repeating unchanged graph/deps queries.
+#[derive(Default)]
+struct RepairCollection {
+    ambiguous_objects: BTreeSet<PathBuf>,
+    make_consumers: BTreeSet<PathBuf>,
+    affected_targets: BTreeSet<String>,
+    sample_name: String,
+}
+
+/// Scans all selected targets together after the initial build pass to find repairable objects
+/// (ambiguous ancestor directory mutations or verified symlink-collapsed leaf replacements),
+/// traces affected data-flow link consumers across the entire selection, invalidates only those
+/// safe artifacts strictly inside `abs_build`, and returns a single coordinated `cmake --build`
+/// command to execute through the application runner BEFORE `ctest --show-only=json-v1` runs.
+/// When no repair build is scheduled, also returns the fingerprinted verification cache so
+/// `finalize_tests` avoids repeating unchanged graph/deps queries.
 pub(crate) fn plan_post_build_repairs(
     req: &RepairScan<'_>,
 ) -> Result<(Vec<Tool>, Option<PostBuildVerificationCache>), PortError> {
     let unique = deduplicate_targets(req.targets)?;
     let groups = collect_repair_groups(req, &unique)?;
-    let mut cache = PostBuildVerificationCache::with_env(req.project_env.to_vec());
-    let mut ambiguous_objects = BTreeSet::new();
-    let mut make_consumers = BTreeSet::new();
-    let mut affected_targets = BTreeSet::new();
-    let mut sample_name = String::new();
-    for group in &groups {
-        if group.matched_inputs.is_empty() {
-            continue;
-        }
-        let fresh_req = FreshnessCheck {
-            project_root: req.project_root,
-            abs_build: req.abs_build,
-            target: &group.target,
-            configuration: req.configuration,
-            name: &group.rep_name,
-            exe_path: group.explicit_exe.as_deref(),
-            matched_inputs: &group.matched_inputs,
-        };
-        let Ok(outcome) = verify_post_build_freshness_cached(&fresh_req, &mut cache) else {
-            return Ok((Vec::new(), Some(cache)));
-        };
-        if !outcome.ambiguous_objects.is_empty() {
-            if sample_name.is_empty() {
-                sample_name = group.rep_name.clone();
-            }
-            affected_targets.insert(group.target.clone());
-            ambiguous_objects.extend(outcome.ambiguous_objects);
-            make_consumers.extend(outcome.ambiguous_make_consumers);
-        }
-    }
-    if ambiguous_objects.is_empty() {
+    let mut cache =
+        PostBuildVerificationCache::with_env(req.configuration, req.project_env.to_vec());
+    let Some(mut collected) = scan_repair_groups(req, &groups, &mut cache) else {
+        return Ok((Vec::new(), Some(cache)));
+    };
+    if collected.ambiguous_objects.is_empty() {
         return Ok((Vec::new(), Some(cache)));
     }
     expand_cross_target_consumers(
         req,
         &groups,
-        &ambiguous_objects,
-        &mut affected_targets,
-        &mut make_consumers,
+        &collected.ambiguous_objects,
+        &mut collected.affected_targets,
+        &mut collected.make_consumers,
         &mut cache,
     )?;
     invalidate_ambiguous_artifacts(
         req.abs_build,
-        &ambiguous_objects,
-        &make_consumers,
-        &sample_name,
+        &collected.ambiguous_objects,
+        &collected.make_consumers,
+        &collected.sample_name,
     )?;
     let ordered_targets: Vec<String> = groups
         .iter()
-        .filter(|g| affected_targets.contains(&g.target))
+        .filter(|g| collected.affected_targets.contains(&g.target))
         .map(|g| g.target.clone())
         .collect();
     if ordered_targets.is_empty() {
@@ -618,6 +331,54 @@ pub(crate) fn plan_post_build_repairs(
         )],
         None,
     ))
+}
+
+fn scan_repair_groups(
+    req: &RepairScan<'_>,
+    groups: &[RepairGroup],
+    cache: &mut PostBuildVerificationCache,
+) -> Option<RepairCollection> {
+    let mut collected = RepairCollection::default();
+    for group in groups {
+        if group.matched_inputs.is_empty() {
+            continue;
+        }
+        let fresh_req = FreshnessCheck {
+            project_root: req.project_root,
+            abs_build: req.abs_build,
+            target: &group.target,
+            configuration: req.configuration,
+            name: &group.rep_name,
+            exe_path: group.explicit_exe.as_deref(),
+            matched_inputs: &group.matched_inputs,
+            allow_repair: true,
+        };
+        let Ok(outcome) = verify_post_build_freshness_cached(&fresh_req, cache) else {
+            return None;
+        };
+        record_group_repair(&mut collected, group, outcome);
+    }
+    Some(collected)
+}
+
+fn record_group_repair(
+    collected: &mut RepairCollection,
+    group: &RepairGroup,
+    outcome: FreshnessOutcome,
+) {
+    if outcome.ambiguous_objects.is_empty() {
+        return;
+    }
+    if collected.sample_name.is_empty() {
+        collected.sample_name = group.rep_name.clone();
+    }
+    collected.affected_targets.insert(group.target.clone());
+    collected
+        .ambiguous_objects
+        .extend(outcome.ambiguous_objects);
+    collected
+        .make_consumers
+        .extend(outcome.ambiguous_make_consumers);
 }
 
 fn collect_repair_groups(
@@ -671,10 +432,7 @@ fn expand_cross_target_consumers(
     match cache.generator(req.abs_build)? {
         ActiveGenerator::UnixMakefiles => {
             cache.ensure_makefile2(req.abs_build)?;
-            let mf2 = cache
-                .makefile2
-                .as_ref()
-                .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))?;
+            let mf2 = cache.makefile2_ref()?;
             let target_pairs: Vec<(&str, Option<&Path>)> = groups
                 .iter()
                 .map(|g| (g.target.as_str(), g.explicit_exe.as_deref()))
@@ -702,15 +460,14 @@ fn expand_cross_target_consumers(
                 if affected_targets.contains(&group.target) {
                     continue;
                 }
-                if target_consumes_any_object(
-                    req.abs_build,
-                    snap,
-                    &group.target,
-                    active_cfg,
-                    group.explicit_exe.as_deref(),
-                    ambiguous_objects,
-                    &group.rep_name,
-                )? {
+                let query = NinjaTargetQuery {
+                    abs_build: req.abs_build,
+                    target: &group.target,
+                    configuration: active_cfg,
+                    explicit_exe: group.explicit_exe.as_deref(),
+                    name: &group.rep_name,
+                };
+                if target_consumes_any_object(&query, snap, ambiguous_objects)? {
                     affected_targets.insert(group.target.clone());
                 }
             }
@@ -738,17 +495,48 @@ pub(crate) fn verify_registrations_checked_with_cache(
 ) -> Result<Vec<String>, PortError> {
     let unique = deduplicate_targets(req.targets)?;
     reject_unmapped_planned_tests(&unique, req.planned)?;
+    let validated_cache = cached
+        .map(|c| c.validate_for_reuse(req.abs_build, req.configuration, req.project_env))
+        .unwrap_or_else(|| {
+            PostBuildVerificationCache::with_env(req.configuration, req.project_env.to_vec())
+        });
     let mut verifier = RegistrationVerifier {
         project_root: req.project_root,
         abs_build: req.abs_build,
         configuration: req.configuration,
         verified_omitted_targets: BTreeSet::new(),
-        cache: cached
-            .unwrap_or_else(|| PostBuildVerificationCache::with_env(req.project_env.to_vec())),
+        cache: validated_cache,
     };
-    let mut freshness_groups: BTreeMap<(String, PathBuf), (PathBuf, String, BTreeSet<PathBuf>)> =
-        BTreeMap::new();
-    for name in &unique {
+    let freshness_groups = collect_verified_freshness_groups(req, &unique, &mut verifier)?;
+    for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
+        let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
+        let fresh_req = FreshnessCheck {
+            project_root: req.project_root,
+            abs_build: req.abs_build,
+            target: &target,
+            configuration: req.configuration,
+            name: &rep_name,
+            exe_path: Some(&verified_exe),
+            matched_inputs: &inputs,
+            allow_repair: false,
+        };
+        let outcome = verify_post_build_freshness_cached(&fresh_req, &mut verifier.cache)?;
+        if !outcome.ambiguous_objects.is_empty() {
+            return Err(ambiguous_unresolved_err(&outcome, &rep_name));
+        }
+    }
+    Ok(unique)
+}
+
+type FreshnessGroups = BTreeMap<(String, PathBuf), (PathBuf, String, BTreeSet<PathBuf>)>;
+
+fn collect_verified_freshness_groups(
+    req: &RegistrationCheck<'_>,
+    unique: &[String],
+    verifier: &mut RegistrationVerifier<'_>,
+) -> Result<FreshnessGroups, PortError> {
+    let mut freshness_groups: FreshnessGroups = BTreeMap::new();
+    for name in unique {
         let reg = find_unique_registration(req.planned, name)?;
         let exe = reg
             .command
@@ -771,67 +559,7 @@ pub(crate) fn verify_registrations_checked_with_cache(
             entry.2.extend(inputs.iter().cloned());
         }
     }
-    for ((target, _), (verified_exe, rep_name, inputs_set)) in freshness_groups {
-        let inputs: Vec<PathBuf> = inputs_set.into_iter().collect();
-        let fresh_req = FreshnessCheck {
-            project_root: req.project_root,
-            abs_build: req.abs_build,
-            target: &target,
-            configuration: req.configuration,
-            name: &rep_name,
-            exe_path: Some(&verified_exe),
-            matched_inputs: &inputs,
-        };
-        let outcome = verify_post_build_freshness_cached(&fresh_req, &mut verifier.cache)?;
-        if !outcome.ambiguous_objects.is_empty() {
-            return Err(ambiguous_unresolved_err(&outcome, &rep_name));
-        }
-    }
-    Ok(unique)
-}
-
-fn ambiguous_unresolved_err(outcome: &FreshnessOutcome, name: &str) -> PortError {
-    let sample = outcome
-        .ambiguous_objects
-        .iter()
-        .next()
-        .map_or_else(|| "<object>".to_owned(), |p| p.display().to_string());
-    PortError::new(format!(
-        "built object {sample} for ctest {name:?} predates an ancestor directory mutation and could not be refreshed"
-    ))
-}
-
-fn invalidate_ambiguous_artifacts(
-    abs_build: &Path,
-    ambiguous_objects: &BTreeSet<PathBuf>,
-    make_consumers: &BTreeSet<PathBuf>,
-    name: &str,
-) -> Result<(), PortError> {
-    for obj in ambiguous_objects {
-        if !is_safe_removable_object(abs_build, obj) {
-            return Err(PortError::new(format!(
-                "refusing to invalidate unsafe object path {} for ctest {name:?}",
-                obj.display()
-            )));
-        }
-        fs::remove_file(obj).map_err(|err| {
-            PortError::new(format!(
-                "cannot invalidate ambiguous object {} for ctest {name:?}: {err}",
-                obj.display()
-            ))
-        })?;
-    }
-    for artifact in make_consumers {
-        if is_safe_removable_build_artifact(abs_build, artifact) {
-            fs::remove_file(artifact).map_err(|err| {
-                PortError::new(format!(
-                    "cannot invalidate Make consumer artifact {} for ctest {name:?}: {err}",
-                    artifact.display()
-                ))
-            })?;
-        }
-    }
-    Ok(())
+    Ok(freshness_groups)
 }
 
 fn reject_unmapped_planned_tests(
@@ -898,373 +626,6 @@ impl RegistrationVerifier<'_> {
         }
         Ok(candidate_abs)
     }
-}
-
-pub(super) struct FreshnessCheck<'a> {
-    pub(super) project_root: &'a Path,
-    pub(super) abs_build: &'a Path,
-    pub(super) target: &'a str,
-    pub(super) configuration: Option<&'a str>,
-    pub(super) name: &'a str,
-    pub(super) exe_path: Option<&'a Path>,
-    pub(super) matched_inputs: &'a [PathBuf],
-}
-
-/// Returns `input`'s own modification time (taking the symlink's own mtime when `input` itself is
-/// a symlink, never walking ancestor directories).
-pub(super) fn input_modified_time(input: &Path) -> Option<SystemTime> {
-    let mut latest = fs::metadata(input).ok()?.modified().ok()?;
-    if let Ok(lmeta) = fs::symlink_metadata(input)
-        && let Ok(lt) = lmeta.modified()
-    {
-        latest = latest.max(lt);
-    }
-    Some(latest)
-}
-
-#[cfg(unix)]
-pub(super) fn metadata_ctime(meta: &fs::Metadata) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    let secs = u64::try_from(meta.ctime()).ok()?;
-    let nsecs = u64::try_from(meta.ctime_nsec()).ok()?;
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(secs))
-        .and_then(|t| t.checked_add(Duration::from_nanos(nsecs)))
-}
-
-#[cfg(not(unix))]
-pub(super) fn metadata_ctime(_meta: &fs::Metadata) -> Option<SystemTime> {
-    None
-}
-
-#[derive(Debug, Default)]
-pub(super) struct FreshnessOutcome {
-    pub(super) ambiguous_objects: BTreeSet<PathBuf>,
-    pub(super) ambiguous_make_consumers: BTreeSet<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SymlinkCheck {
-    Fresh,
-    Changed(SystemTime),
-    DepthLimitExceeded,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RecordedDepTime {
-    pub(super) definite_time: SystemTime,
-    pub(super) ancestor_ctime: Option<SystemTime>,
-}
-
-pub(super) fn is_safe_removable_build_artifact(abs_build: &Path, path: &Path) -> bool {
-    let Ok(lmeta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !lmeta.file_type().is_file() {
-        return false;
-    }
-    let Ok(canon_obj) = dunce::canonicalize(path) else {
-        return false;
-    };
-    let build_key = canonical_key(abs_build);
-    let obj_key = canonical_key_from_canonical(canon_obj);
-    obj_key.starts_with(&build_key) && obj_key != build_key
-}
-
-pub(super) fn is_safe_removable_object(abs_build: &Path, obj_path: &Path) -> bool {
-    let is_obj_ext = obj_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("o") || e.eq_ignore_ascii_case("obj"));
-    is_obj_ext && is_safe_removable_build_artifact(abs_build, obj_path)
-}
-
-fn merge_symlink_check(a: SymlinkCheck, b: SymlinkCheck) -> SymlinkCheck {
-    match (a, b) {
-        (SymlinkCheck::DepthLimitExceeded, _) | (_, SymlinkCheck::DepthLimitExceeded) => {
-            SymlinkCheck::DepthLimitExceeded
-        }
-        (SymlinkCheck::Changed(t1), SymlinkCheck::Changed(t2)) => SymlinkCheck::Changed(t1.max(t2)),
-        (SymlinkCheck::Changed(t), SymlinkCheck::Fresh)
-        | (SymlinkCheck::Fresh, SymlinkCheck::Changed(t)) => SymlinkCheck::Changed(t),
-        (SymlinkCheck::Fresh, SymlinkCheck::Fresh) => SymlinkCheck::Fresh,
-    }
-}
-
-/// Walks every prefix component of `path` with `symlink_metadata` (`lstat`) and returns the newest
-/// `mtime` or Unix `ctime` among any traversed symlink (recursively following chained targets up
-/// to `MAX_SYMLINK_CHAIN` hops). Exceeding the hop bound fails closed as
-/// [`SymlinkCheck::DepthLimitExceeded`].
-pub(super) fn latest_symlink_change_along(path: &Path) -> SymlinkCheck {
-    latest_symlink_change_bounded(path, 0)
-}
-
-fn latest_symlink_change_bounded(path: &Path, depth: u8) -> SymlinkCheck {
-    const MAX_SYMLINK_CHAIN: u8 = 40;
-    if depth >= MAX_SYMLINK_CHAIN {
-        return SymlinkCheck::DepthLimitExceeded;
-    }
-    let mut cur = PathBuf::new();
-    let mut state = SymlinkCheck::Fresh;
-    for comp in path.components() {
-        cur.push(comp);
-        if !matches!(comp, Component::Normal(_)) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&cur) else {
-            continue;
-        };
-        if !meta.file_type().is_symlink() {
-            continue;
-        }
-        state = merge_symlink_meta(state, &meta);
-        if let Ok(target) = fs::read_link(&cur) {
-            let resolved_target = if target.is_absolute() {
-                target
-            } else {
-                cur.parent().map_or(target.clone(), |p| p.join(&target))
-            };
-            state = merge_symlink_check(
-                state,
-                latest_symlink_change_bounded(&resolved_target, depth + 1),
-            );
-            if state == SymlinkCheck::DepthLimitExceeded {
-                return state;
-            }
-        }
-    }
-    state
-}
-
-fn merge_symlink_meta(mut state: SymlinkCheck, meta: &fs::Metadata) -> SymlinkCheck {
-    if let Ok(mt) = meta.modified() {
-        state = merge_symlink_check(state, SymlinkCheck::Changed(mt));
-    }
-    if let Some(ct) = metadata_ctime(meta) {
-        state = merge_symlink_check(state, SymlinkCheck::Changed(ct));
-    }
-    state
-}
-
-/// Walks every ancestor directory of `path` strictly inside `project_root` (with no depth cap) and
-/// returns the newest Unix `ctime` among those directories. Any ancestor `ctime > obj_mtime`
-/// (whether `ctime > mtime` or `ctime == mtime`) is treated as an ambiguous directory mutation
-/// resolved via targeted single-object invalidation and rebuild inside the validated build barrier.
-fn ancestor_change_time(path: &Path, canon_root: &Path, norm_root: &Path) -> Option<SystemTime> {
-    let mut latest: Option<SystemTime> = None;
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if dir == canon_root
-            || dir == norm_root
-            || (!dir.starts_with(canon_root) && !dir.starts_with(norm_root))
-        {
-            break;
-        }
-        if let Ok(meta) = fs::metadata(dir)
-            && let Some(ct) = metadata_ctime(&meta)
-        {
-            latest = Some(latest.map_or(ct, |prev| prev.max(ct)));
-        }
-        cur = dir.parent();
-    }
-    latest
-}
-
-/// Computes definite and ambiguous-ancestor change times for a direct recorded dependency hit.
-/// Fails closed if any traversed symlink chain exceeds the hop bound.
-pub(super) fn effective_recorded_dep_time(
-    project_root: &Path,
-    input: &Path,
-    input_mtime: SystemTime,
-    raw_paths: &[PathBuf],
-) -> Result<RecordedDepTime, PortError> {
-    let mut definite_time = input_mtime;
-    if let Some(ct) = fs::metadata(input).ok().and_then(|m| metadata_ctime(&m)) {
-        definite_time = definite_time.max(ct);
-    }
-    if let Some(ct) = fs::symlink_metadata(input)
-        .ok()
-        .and_then(|m| metadata_ctime(&m))
-    {
-        definite_time = definite_time.max(ct);
-    }
-    apply_symlink_check(
-        input,
-        latest_symlink_change_along(input),
-        &mut definite_time,
-    )?;
-    let norm_root = normalize(project_root);
-    let canon_root = dunce::canonicalize(project_root).unwrap_or_else(|_| norm_root.clone());
-    let mut ancestor_ctime: Option<SystemTime> = None;
-    if let Ok(canon_input) = dunce::canonicalize(input)
-        && let Some(rt) = ancestor_change_time(&canon_input, &canon_root, &norm_root)
-    {
-        ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
-    }
-    for raw in raw_paths {
-        apply_symlink_check(raw, latest_symlink_change_along(raw), &mut definite_time)?;
-        let norm_raw = normalize(raw);
-        if let Some(rt) = ancestor_change_time(&norm_raw, &canon_root, &norm_root) {
-            ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
-        }
-        let prefix = raw_prefix_before_parent(raw);
-        if let Some(rt) = ancestor_change_time(&prefix, &canon_root, &norm_root) {
-            ancestor_ctime = Some(ancestor_ctime.map_or(rt, |prev| prev.max(rt)));
-        }
-    }
-    Ok(RecordedDepTime {
-        definite_time,
-        ancestor_ctime,
-    })
-}
-
-fn raw_prefix_before_parent(raw: &Path) -> PathBuf {
-    let mut prefix = PathBuf::new();
-    for comp in raw.components() {
-        if matches!(comp, Component::ParentDir) {
-            break;
-        }
-        prefix.push(comp);
-    }
-    prefix
-}
-
-fn apply_symlink_check(
-    path: &Path,
-    check: SymlinkCheck,
-    definite_time: &mut SystemTime,
-) -> Result<(), PortError> {
-    match check {
-        SymlinkCheck::Fresh => Ok(()),
-        SymlinkCheck::Changed(st) => {
-            *definite_time = (*definite_time).max(st);
-            Ok(())
-        }
-        SymlinkCheck::DepthLimitExceeded => Err(PortError::new(format!(
-            "symlink chain depth limit exceeded for {}; cannot prove freshness",
-            path.display()
-        ))),
-    }
-}
-
-fn verify_post_build_freshness_cached(
-    req: &FreshnessCheck<'_>,
-    cache: &mut PostBuildVerificationCache,
-) -> Result<FreshnessOutcome, PortError> {
-    if req.matched_inputs.is_empty() {
-        return Ok(FreshnessOutcome::default());
-    }
-    let resolved_exe = match req.exe_path {
-        Some(exe) => Some(resolve_existing_executable(exe).ok_or_else(|| {
-            PortError::new(format!(
-                "built executable {} for ctest {:?} does not exist after build",
-                exe.display(),
-                req.name
-            ))
-        })?),
-        None => None,
-    };
-    match cache.generator(req.abs_build)? {
-        ActiveGenerator::UnixMakefiles => {
-            cache.ensure_makefile2(req.abs_build)?;
-            let mf2 = cache
-                .makefile2
-                .as_ref()
-                .ok_or_else(|| PortError::new("failed to cache CMakeFiles/Makefile2"))?;
-            verify_unix_makefiles_freshness(
-                req,
-                mf2,
-                resolved_exe.as_deref(),
-                &mut cache.probe_cache,
-            )
-        }
-        ActiveGenerator::Ninja | ActiveGenerator::NinjaMultiConfig => {
-            let active_cfg = match cache.generator(req.abs_build)? {
-                ActiveGenerator::NinjaMultiConfig => req.configuration,
-                _ => None,
-            };
-            let key = cache.ensure_ninja_snapshot(req.abs_build, active_cfg)?;
-            let snap = cache
-                .ninja_snapshots
-                .get_mut(&key)
-                .ok_or_else(|| PortError::new("failed to cache Ninja build snapshot"))?;
-            verify_ninja_freshness(
-                req,
-                active_cfg,
-                resolved_exe.as_deref(),
-                snap,
-                &mut cache.probe_cache,
-            )
-        }
-    }
-}
-
-/// Splits Make dependency-file tokens strictly on ASCII whitespace (`' '`, `'\t'`, `'\r'`,
-/// `'\n'`), unescaping `$$` -> `$`, `\ ` -> ` `, `\#` -> `#`, and doubled backslashes preceding
-/// ASCII whitespace or `#` per GNU Make / Clang `DependencyFile` rules while preserving Unicode
-/// whitespace characters such as U+00A0 and U+2003 verbatim.
-pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '$' && chars.get(i + 1) == Some(&'$') {
-            cur.push('$');
-            i += 2;
-            continue;
-        }
-        if ch == '\\' {
-            let start = i;
-            while i < chars.len() && chars[i] == '\\' {
-                i += 1;
-            }
-            let count = i - start;
-            if let Some(&next) = chars.get(i)
-                && (is_make_ascii_whitespace(next) || next == '#')
-            {
-                for _ in 0..(count / 2) {
-                    cur.push('\\');
-                }
-                if count % 2 == 1 {
-                    cur.push(next);
-                    i += 1;
-                }
-            } else {
-                for _ in 0..count {
-                    cur.push('\\');
-                }
-            }
-            continue;
-        }
-        if is_make_ascii_whitespace(ch) {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-            continue;
-        }
-        cur.push(ch);
-        i += 1;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-pub(super) fn resolve_existing_executable(exe_path: &Path) -> Option<PathBuf> {
-    if exe_path.is_file() {
-        return Some(exe_path.to_path_buf());
-    }
-    if cfg!(windows) && exe_path.extension().is_none() {
-        let with_exe = exe_path.with_extension("exe");
-        if with_exe.is_file() {
-            return Some(with_exe);
-        }
-    }
-    None
 }
 
 fn find_unique_registration<'a>(

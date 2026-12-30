@@ -479,25 +479,40 @@ mod tests {
     }
 
     #[test]
-    fn unique_build_targets_rejects_empty_and_unsafe_targets() {
+    fn unique_build_targets_rejects_empty_slice() {
+        let res = unique_build_targets(&[]);
+
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn unique_build_targets_rejects_unsafe_housekeeping_target() {
         let unsafe_mapping = CppTestMapping {
             target: "help".into(),
             names: vec!["X".into()],
             ..CppTestMapping::default()
         };
 
-        assert!(unique_build_targets(&[]).is_err());
-        assert!(unique_build_targets(&[&unsafe_mapping]).is_err());
+        let res = unique_build_targets(&[&unsafe_mapping]);
+
+        assert!(res.is_err());
     }
 
     #[test]
-    fn expected_executable_returns_declared_path_or_none() {
+    fn expected_executable_returns_declared_path() {
         let cfg = sample_cfg();
 
-        assert_eq!(
-            expected_executable(&cfg, "Math.Adds"),
-            Some(Path::new("build/math_unit"))
-        );
-        assert_eq!(expected_executable(&cfg, "Extra.Runs"), None);
+        let exe = expected_executable(&cfg, "Math.Adds");
+
+        assert_eq!(exe, Some(Path::new("build/math_unit")));
+    }
+
+    #[test]
+    fn expected_executable_returns_none_when_omitted() {
+        let cfg = sample_cfg();
+
+        let exe = expected_executable(&cfg, "Extra.Runs");
+
+        assert_eq!(exe, None);
     }
 }

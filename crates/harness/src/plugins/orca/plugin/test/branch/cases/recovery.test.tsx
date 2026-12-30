@@ -328,7 +328,7 @@ test('manual Refresh on sibling Slop does not reload the focused worktree branch
   await view.press(refreshButton)
 
   assert.deepEqual(requests, [request, siblingRequest, siblingRefresh])
-  assert.deepEqual(refRequests, [{ workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -341,7 +341,7 @@ test('manual Refresh on sibling Overview does not reload the focused worktree br
 
   await view.press(refreshButton)
 
-  assert.deepEqual(refRequests, [{ workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 

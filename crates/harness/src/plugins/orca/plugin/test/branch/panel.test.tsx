@@ -34,7 +34,7 @@ test('applying an override displays its comparison and coverage', async () => {
 })
 
 test('branch picker filters a substring and fills the chosen ref', async () => {
-  const { view, requests } = await mountBranch([[request, empty]])
+  const { view, requests, refRequests } = await mountBranch([[request, empty]])
   const input = { type: 'Input', label: 'Base ref override' }
   await view.press(branchLink)
   await view.press({ type: 'Button', text: 'Browse branches' })
@@ -49,6 +49,7 @@ test('branch picker filters a substring and fills the chosen ref', async () => {
   assert.equal(afterFilter, null)
   assert.equal(chosen, 'origin/release/0.9.0')
   assert.deepEqual(requests, [request])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -84,7 +85,7 @@ test('the finding link opens its exact workspace, path, line, and column', async
 
   await view.press({ type: 'Link', text: 'src/app.rs:5:7' })
 
-  assert.deepEqual(opened, [{ workspaceId, location: { path: 'src/app.rs', line: 5, column: 7 } }])
+  assert.deepEqual(opened, [{ workspaceId, hostId: 'local', path: 'src/app.rs', line: 5, column: 7 }])
   await verifyRender(view)
 })
 

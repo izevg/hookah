@@ -1,6 +1,7 @@
 import { assert, test } from 'orca/testing'
+import { OUTSIDE_PROJECT, REMOTE_NAVIGATION } from '../../../src/worker/branch'
 import { keyedExec, mountHookahWorker, okResult, sshKey, workspaceCtx } from '../../fixtures/hookah'
-import { mountRemoteWorker, REMOTE_FIX, remoteTable, SSH_MAIN_WS } from '../../fixtures/remote'
+import { mountRemoteWorker, REMOTE_FIX, REMOTE_MAIN, remoteTable, SSH_MAIN_WS } from '../../fixtures/remote'
 import { branchDocument, branchFlags } from '../fixture'
 
 const desktop = {
@@ -8,7 +9,9 @@ const desktop = {
   path: '/worktree/one', hostId: 'local'
 }
 
-test('the local openFile handler passes the complete Orca worktree ID and exact location', async () => {
+async function withTempLocalWorkspace<T>(
+  run: (entry: { workspace: typeof desktop; file: string; command: string }) => Promise<T>
+): Promise<T> {
   const fsSpec = 'node:fs/promises'
   const osSpec = 'node:os'
   const pathSpec = 'node:path'
@@ -27,20 +30,74 @@ test('the local openFile handler passes the complete Orca worktree ID and exact 
     await writeFile(file, 'fn run() {}')
     const workspace = { ...desktop, path: root, id: `repo-id::${root}::workspace:abc`, projectId: 'github:izevg/hookah' }
     const command = `orca file open --path ${file} --worktree id:${workspace.id} --line 7 --column 3 --environment local --focus --json`
+    return await run({ workspace, file, command })
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+}
+
+test('the local openFile handler passes the complete Orca worktree ID and exact location', async () => {
+  await withTempLocalWorkspace(async ({ workspace, command }) => {
     const calls: string[] = []
     const { worker } = await mountHookahWorker({
       exec: keyedExec(new Map([[command, okResult('')]]), calls),
       listing: { truncated: false, workspaces: [workspace] }, readContext: workspaceCtx(workspace.id)
     })
 
-    const result = await worker.request('hookah.openFile', { workspaceId: workspace.id, path: 'source.rs', line: 7, column: 3 })
+    const result = await worker.request('hookah.openFile', {
+      workspaceId: workspace.id, hostId: 'local', path: 'source.rs', line: 7, column: 3
+    })
 
     assert.deepEqual(result, { error: null })
     assert.deepEqual(calls.filter((call) => call.startsWith('orca file')), [command])
     await worker.deactivate()
-  } finally {
-    await rm(temp, { recursive: true, force: true })
-  }
+  })
+})
+
+test('the local openFile handler rejects a stale SSH hostId before running orca file open', async () => {
+  await withTempLocalWorkspace(async ({ workspace, command }) => {
+    const calls: string[] = []
+    let currentContext: ReturnType<typeof workspaceCtx> | null = null
+    const { worker } = await mountHookahWorker({
+      exec: keyedExec(new Map([[command, okResult('')]]), calls),
+      listing: { truncated: false, workspaces: [workspace] },
+      readContext: () => currentContext
+    })
+    currentContext = workspaceCtx(workspace.id)
+
+    const result = await worker.request('hookah.openFile', {
+      workspaceId: workspace.id, hostId: 'ssh:prior', path: 'source.rs', line: 7, column: 3
+    })
+
+    assert.deepEqual(result, { error: OUTSIDE_PROJECT })
+    assert.deepEqual(calls, [])
+    await worker.deactivate()
+  })
+})
+
+test('openFile distinguishes a stale SSH host mismatch from a matching SSH workspace without starting commands', async () => {
+  const calls: string[] = []
+  const workspaces: unknown[] = []
+  let currentContext: ReturnType<typeof workspaceCtx> | null = null
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(remoteTable('strana-immers', [{ path: REMOTE_MAIN }]), calls),
+    listing: { truncated: false, workspaces },
+    readContext: () => currentContext
+  })
+  workspaces.push(SSH_MAIN_WS)
+  currentContext = workspaceCtx(SSH_MAIN_WS.id, 'main', 'main')
+
+  const mismatched = await worker.request('hookah.openFile', {
+    workspaceId: SSH_MAIN_WS.id, hostId: 'ssh:previous', path: 'src/app.rs', line: 5, column: 7
+  })
+  const matching = await worker.request('hookah.openFile', {
+    workspaceId: SSH_MAIN_WS.id, hostId: SSH_MAIN_WS.hostId, path: 'src/app.rs', line: 5, column: 7
+  })
+
+  assert.deepEqual(mismatched, { error: OUTSIDE_PROJECT })
+  assert.deepEqual(matching, { error: REMOTE_NAVIGATION })
+  assert.deepEqual(calls, [])
+  await worker.deactivate()
 })
 
 test('the openFile handler refuses a worktree from another project before navigation', async () => {

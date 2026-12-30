@@ -1,39 +1,17 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
-import type { OrcaWorkerApi } from 'orca/worker'
 import type { ExecResult } from '../../../src/hookah'
 import * as panel from '../../../src/panel'
 import type { BranchRequest, BranchResponse } from '../../../src/protocol'
 import { OUTSIDE_PROJECT } from '../../../src/worker/branch'
-import {
-  keyedExec, localHookahEntries, mountHookahWorker, okResult, sshKey, tick, workspaceCtx
-} from '../../fixtures/hookah'
+import { keyedExec, mountHookahWorker, okResult, tick, workspaceCtx } from '../../fixtures/hookah'
 import { REMOTE_MAIN, remoteTable, SSH_MAIN_WS } from '../../fixtures/remote'
 import {
-  branchDocument, branchFlags, branchLink, deferred, listing, request, root, sibling, tabs, verifyRender, workspaceId
+  branchDocument, branchFlags, branchHookKey, branchLink, deferred, listing, localDraftCmd, mountCrossHostCollision,
+  request, root, sibling, sshBranchRequest, tabs, verifyRender, within, workspaceId, type HostHook
 } from '../fixture'
 
 const field = { type: 'Input', label: 'Base ref override' }
 const refreshButton = { type: 'IconButton', label: 'Refresh' }
-const localDraftCmd = ['hookah', ...branchFlags(REMOTE_MAIN, 'local-draft')].join(' ')
-const sshBranchRequest = { workspaceId: SSH_MAIN_WS.id, hostId: SSH_MAIN_WS.hostId, includeUncommitted: false }
-
-async function within<T>(promise: Promise<T>, label: string, ms = 500): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms)
-      })
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-function branchHookKey(input: Pick<BranchRequest, 'hostId' | 'baseOverride' | 'refresh'>): string {
-  return JSON.stringify([input.hostId ?? null, input.baseOverride ?? null, input.refresh === true])
-}
 
 async function mountPanelWithWorker(
   pendingSlow: ReturnType<typeof deferred<ExecResult>>,
@@ -130,137 +108,61 @@ test('late Apply from before a sibling round trip cannot overwrite a newer saved
   await worker.deactivate()
 })
 
-type HostCall = OrcaWorkerApi['host']['call']
-type HostHook = (call: HostCall, method: string, ...args: unknown[]) => Promise<unknown>
-
-type CrossHostOptions = {
-  localDisplayName?: string
-  emitInitialFocus?: boolean
-  execHooks?: Map<string, () => void>
-  branchHooks?: Map<string, (reply: BranchResponse) => void>
-  hostHooks?: Map<string, HostHook[]>
-}
-
-async function mountCrossHostCollision(
-  localDraftReply: ExecResult | Promise<ExecResult>,
-  {
-    localDisplayName = 'main',
-    emitInitialFocus = true,
-    execHooks = new Map(),
-    branchHooks = new Map(),
-    hostHooks = new Map()
-  }: CrossHostOptions = {}
-) {
-  const localRow = { ...SSH_MAIN_WS, name: localDisplayName, hostId: 'local', baseRef: 'main' }
-  const sshRow = { ...SSH_MAIN_WS, baseRef: 'main' }
-  const workspaces: unknown[] = [localRow]
-  let currentContext = workspaceCtx(SSH_MAIN_WS.id, 'main', localDisplayName)
-  const calls: string[] = []
-  const localCmd = (base: string) => ['hookah', ...branchFlags(REMOTE_MAIN, base)].join(' ')
-  const sshCmd = (base: string) => sshKey('strana-immers', REMOTE_MAIN, 'hookah', ...branchFlags(REMOTE_MAIN, base))
-  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }], [
-    ...localHookahEntries(REMOTE_MAIN),
-    [localCmd('main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'main')))],
-    [localDraftCmd, localDraftReply],
-    [sshCmd('main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'main')))],
-    [sshCmd('remote-main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'remote-main')))],
-    [sshCmd('local-draft'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft')))]
-  ])
-  const passThrough: HostHook = (call, method, ...args) =>
-    (call as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args)
-  const { worker } = await mountHookahWorker({
-    exec: keyedExec(table, calls, (key) => {
-      execHooks.get(key)?.()
-      return key
-    }),
-    listing: { truncated: false, workspaces },
-    readContext: () => currentContext,
-    wrapHostCall: (call) => ((method: string, ...args: unknown[]) =>
-      (hostHooks.get(method)?.shift() ?? passThrough)(call, method, ...args)) as HostCall
-  })
-  if (emitInitialFocus) await worker.emit('workspace.changed', { context: currentContext })
-  const view = await mount(panel, { host: mockHost({ requests: {
-    'hookah.list': (input) => worker.request('hookah.list', input),
-    'hookah.inspect': (input) => worker.request('hookah.inspect', input),
-    'hookah.slop.branch': async (input: BranchRequest) => {
-      const reply = await worker.request('hookah.slop.branch', input)
-      branchHooks.get(branchHookKey(input))?.(reply)
-      return reply
-    },
-    'hookah.slop.refs': (input) => worker.request('hookah.slop.refs', input),
-    'hookah.openFile': (input) => worker.request('hookah.openFile', input),
-    'hookah.settings.get': () => worker.request('hookah.settings.get')
-  } }) })
-  const seedSsh = async (base: string) => {
-    const previousRows = [...workspaces]
-    const previousContext = currentContext
-    workspaces.splice(0, workspaces.length, sshRow)
-    currentContext = workspaceCtx(SSH_MAIN_WS.id, 'main', 'main')
-    const seeded = await worker.request('hookah.slop.branch', { ...sshBranchRequest, baseOverride: base })
-    workspaces.splice(0, workspaces.length, ...previousRows)
-    currentContext = previousContext
-    return seeded
-  }
-  const switchListingToSsh = () => {
-    workspaces.splice(0, workspaces.length, sshRow)
-    currentContext = workspaceCtx(SSH_MAIN_WS.id, 'main', 'main')
-  }
-  const switchToSsh = async (awaitPost = true, seed = true) => {
-    switchListingToSsh()
-    if (seed) await worker.request('hookah.slop.branch', { ...sshBranchRequest, baseOverride: 'remote-main' })
-    const postsBefore = worker.posts.length
-    await worker.emit('workspace.changed', { context: currentContext })
-    const post = worker.posts.slice(postsBefore).find(({ event }) => event === 'hookah.changed')
-    const posted = post === undefined
-      ? Promise.resolve()
-      : view.post('hookah.changed', post.payload as { workspaceId: string | null; focusChanged?: boolean })
-    if (awaitPost) await posted
-    return { payload: post?.payload ?? null, posted }
-  }
-  const emitTerminalOnly = async () => {
-    const postsBefore = worker.posts.length
-    await worker.emit('workspace.changed', {
-      context: { ...currentContext, terminals: [{ id: 't1', title: 'shell' }] }
-    })
-    return worker.posts.slice(postsBefore).filter(({ event }) => event === 'hookah.changed')
-  }
-  return {
-    view, worker, calls, sshLocalDraftCmd: sshCmd('local-draft'),
-    seedSsh, switchListingToSsh, switchToSsh, emitTerminalOnly
-  }
-}
-
-test('focus switch from local to SSH with identical id, branch, and displayName clears failed Apply and loads SSH saved base', async () => {
-  const { view, worker, calls, sshLocalDraftCmd, switchToSsh } = await mountCrossHostCollision({
-    code: 1, stdout: '', stderr: 'local comparison rejected', failed: null
-  })
+async function applyLocalDraft(view: Awaited<ReturnType<typeof mount>>) {
   await view.press(branchLink)
   await view.type(field, 'local-draft', { replace: true })
   await view.press({ type: 'Button', text: 'Apply' })
-  const localErrorBeforeSwitch = view.find({ text: /local comparison rejected/ })
-  const localRetryBeforeSwitch = view.find({ type: 'Button', text: 'Retry' })
+  return {
+    localError: view.find({ text: /local comparison rejected/ }),
+    localRetry: view.find({ type: 'Button', text: 'Retry' })
+  }
+}
 
-  const { payload: forwardedPayload } = await switchToSsh()
-  const sshHeadingAfterSwitch = view.find({ text: 'Resolved base remote-main (abcdef123456)' })
-  const draftAfterSwitch = view.valueOf(field)
-  const errorAfterSwitch = view.find({ text: /local comparison rejected/ })
-  const retryAfterSwitch = view.find({ type: 'Button', text: 'Retry' })
+async function readSshState(
+  view: Awaited<ReturnType<typeof mount>>,
+  worker: Awaited<ReturnType<typeof mountHookahWorker>>['worker'],
+  calls: string[],
+  sshLocalDraftCmd: string
+) {
   const sshSaved = await worker.request('hookah.slop.branch', sshBranchRequest)
-  const sshRanLocalDraft = calls.includes(sshLocalDraftCmd)
+  return {
+    sshHeading: view.find({ text: 'Resolved base remote-main (abcdef123456)' }),
+    draft: view.valueOf(field),
+    leakedError: view.find({ text: /local comparison rejected/ }),
+    leakedRetry: view.find({ type: 'Button', text: 'Retry' }),
+    sshSaved,
+    sshRanLocalDraft: calls.includes(sshLocalDraftCmd)
+  }
+}
 
-  assert.ok(localErrorBeforeSwitch)
-  assert.ok(localRetryBeforeSwitch)
-  assert.deepEqual(forwardedPayload, { workspaceId: null, focusChanged: true })
-  assert.ok(sshHeadingAfterSwitch)
-  assert.equal(draftAfterSwitch, 'remote-main')
-  assert.equal(errorAfterSwitch, null)
-  assert.equal(retryAfterSwitch, null)
-  assert.equal(sshSaved.baseOverride, 'remote-main')
-  assert.equal(sshSaved.report?.requestedBase, 'remote-main')
-  assert.equal(sshRanLocalDraft, false)
-  await verifyRender(view)
-  await worker.deactivate()
-})
+for (const [label, contextWorkspaceId] of [
+  ['plain workspaceId', SSH_MAIN_WS.id],
+  ['composite projectId::path workspaceId', `repo-a::${REMOTE_MAIN}`]
+] as const) {
+  test(`focus switch from local to SSH with ${label} clears failed Apply and loads SSH saved base`, async () => {
+    const { view, worker, calls, sshLocalDraftCmd, switchToSsh } = await mountCrossHostCollision(
+      { code: 1, stdout: '', stderr: 'local comparison rejected', failed: null },
+      { contextWorkspaceId }
+    )
+    const before = await applyLocalDraft(view)
+
+    const { payload: forwardedPayload } = await switchToSsh()
+    const after = await readSshState(view, worker, calls, sshLocalDraftCmd)
+
+    assert.ok(before.localError)
+    assert.ok(before.localRetry)
+    assert.deepEqual(forwardedPayload, { workspaceId: null, focusChanged: true })
+    assert.ok(after.sshHeading)
+    assert.equal(after.draft, 'remote-main')
+    assert.equal(after.leakedError, null)
+    assert.equal(after.leakedRetry, null)
+    assert.equal(after.sshSaved.baseOverride, 'remote-main')
+    assert.equal(after.sshSaved.report?.requestedBase, 'remote-main')
+    assert.equal(after.sshRanLocalDraft, false)
+    await verifyRender(view)
+    await worker.deactivate()
+  })
+}
 
 test('terminal-only workspace.changed on unchanged host, id, branch, and displayName is suppressed', async () => {
   const { view, worker, switchToSsh, emitTerminalOnly } = await mountCrossHostCollision(
@@ -377,31 +279,81 @@ test('passive invalidation after same-ID local to SSH transition reloads SSH bas
   const { view, worker, calls, sshLocalDraftCmd, seedSsh, switchListingToSsh } = await mountCrossHostCollision({
     code: 1, stdout: '', stderr: 'local comparison rejected', failed: null
   })
-  await view.press(branchLink)
-  await view.type(field, 'local-draft', { replace: true })
-  await view.press({ type: 'Button', text: 'Apply' })
-  const localErrorBeforePassive = view.find({ text: /local comparison rejected/ })
-  const localRetryBeforePassive = view.find({ type: 'Button', text: 'Retry' })
+  const before = await applyLocalDraft(view)
 
   await seedSsh('remote-main')
   switchListingToSsh()
   await view.post('hookah.changed', { workspaceId: SSH_MAIN_WS.id })
-  const sshHeadingAfterPassive = view.find({ text: 'Resolved base remote-main (abcdef123456)' })
-  const draftAfterPassive = view.valueOf(field)
-  const errorAfterPassive = view.find({ text: /local comparison rejected/ })
-  const retryAfterPassive = view.find({ type: 'Button', text: 'Retry' })
-  const sshSaved = await worker.request('hookah.slop.branch', sshBranchRequest)
-  const sshRanLocalDraft = calls.includes(sshLocalDraftCmd)
+  const after = await readSshState(view, worker, calls, sshLocalDraftCmd)
 
-  assert.ok(localErrorBeforePassive)
-  assert.ok(localRetryBeforePassive)
-  assert.ok(sshHeadingAfterPassive)
-  assert.equal(draftAfterPassive, 'remote-main')
-  assert.equal(errorAfterPassive, null)
-  assert.equal(retryAfterPassive, null)
-  assert.equal(sshSaved.baseOverride, 'remote-main')
-  assert.equal(sshSaved.report?.requestedBase, 'remote-main')
-  assert.equal(sshRanLocalDraft, false)
+  assert.ok(before.localError)
+  assert.ok(before.localRetry)
+  assert.ok(after.sshHeading)
+  assert.equal(after.draft, 'remote-main')
+  assert.equal(after.leakedError, null)
+  assert.equal(after.leakedRetry, null)
+  assert.equal(after.sshSaved.baseOverride, 'remote-main')
+  assert.equal(after.sshSaved.report?.requestedBase, 'remote-main')
+  assert.equal(after.sshRanLocalDraft, false)
+  await verifyRender(view)
+  await worker.deactivate()
+})
+
+test('cold-cache stale local branch and refs requests on an SSH worktree reject without remote discovery', async () => {
+  const calls: string[] = []
+  const workspaces: unknown[] = []
+  let currentContext: ReturnType<typeof workspaceCtx> | null = null
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(remoteTable('strana-immers', [{ path: REMOTE_MAIN }]), calls),
+    listing: { truncated: false, workspaces },
+    readContext: () => currentContext
+  })
+  workspaces.push({ ...SSH_MAIN_WS, baseRef: 'main' })
+  currentContext = workspaceCtx(SSH_MAIN_WS.id, 'main', 'main')
+
+  const staleBranch = await worker.request('hookah.slop.branch', {
+    workspaceId: SSH_MAIN_WS.id, hostId: 'local', includeUncommitted: false, baseOverride: 'local-draft'
+  })
+  const staleRefs = await worker.request('hookah.slop.refs', {
+    workspaceId: SSH_MAIN_WS.id, hostId: 'local'
+  })
+
+  assert.equal(staleBranch.error, OUTSIDE_PROJECT)
+  assert.equal(staleRefs.error, OUTSIDE_PROJECT)
+  assert.deepEqual(calls, [])
+  await worker.deactivate()
+})
+
+test('out-of-order workspace.changed lookup completing late does not overwrite newer SSH focus', async () => {
+  const listEntered = deferred<void>()
+  const releaseOldList = deferred<void>()
+  const listHooks: HostHook[] = []
+  const { view, worker, switchListingToSsh, emitTerminalOnly } = await mountCrossHostCollision(
+    okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft'))),
+    { hostHooks: new Map([['workspace.list', listHooks]]) }
+  )
+  listHooks.push(async (call) => {
+    const snapshot = await call('workspace.list') as { truncated: boolean; workspaces: unknown[] }
+    const frozen = { ...snapshot, workspaces: [...snapshot.workspaces] }
+    listEntered.resolve()
+    await releaseOldList.promise
+    return frozen
+  })
+  const postsBefore = worker.posts.length
+
+  const olderEvent = worker.emit('workspace.changed', { context: workspaceCtx(SSH_MAIN_WS.id, 'main', 'main') })
+  await within(listEntered.promise, 'older workspace.list lookup')
+  switchListingToSsh()
+  await worker.emit('workspace.changed', { context: workspaceCtx(SSH_MAIN_WS.id, 'main', 'main') })
+  releaseOldList.resolve()
+  await within(olderEvent, 'older workspace.changed completion')
+  await emitTerminalOnly()
+  const changedPosts = worker.posts
+    .slice(postsBefore)
+    .filter(({ event }) => event === 'hookah.changed')
+    .map(({ payload }) => payload)
+
+  assert.deepEqual(changedPosts, [{ workspaceId: null, focusChanged: true }])
   await verifyRender(view)
   await worker.deactivate()
 })

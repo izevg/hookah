@@ -24,7 +24,12 @@ export function isLocalHost(hostId: string | null | undefined): boolean {
   return hostId === null || hostId === undefined || hostId === 'local'
 }
 
-function matchesHost(w: BranchWorktree, expected: string | null | undefined): boolean {
+export type ProjectWorktreeOptions = {
+  localOnly?: boolean
+  expectedHostId?: string | null
+}
+
+export function matchesHost(w: { hostId: string | null }, expected: string | null | undefined): boolean {
   return expected === undefined || (w.hostId ?? null) === expected
 }
 
@@ -130,7 +135,7 @@ function createOverrideMutations(storage: OrcaWorkerApi['storage'], log: (messag
 }
 
 export function registerBranchRequests<W extends BranchWorktree>(
-  orca: OrcaWorkerApi, exec: Exec, projectWorktree: (id: string, localOnly?: boolean) => Promise<W | undefined>,
+  orca: OrcaWorkerApi, exec: Exec, projectWorktree: (id: string, options?: ProjectWorktreeOptions) => Promise<W | undefined>,
   hookahFor: (worktree: W) => Promise<Hookah>
 ): void {
   const lookup = createBaseLookup(exec, (message) => orca.log(message))
@@ -140,7 +145,7 @@ export function registerBranchRequests<W extends BranchWorktree>(
     input: BranchRequest, response: BranchResponse, ticket: PendingResolution | null
   ): Promise<BranchResponse> {
     try {
-      const w = await projectWorktree(input.workspaceId)
+      const w = await projectWorktree(input.workspaceId, { expectedHostId: input.hostId })
       if (w === undefined || !matchesHost(w, input.hostId)) throw new Error(OUTSIDE_PROJECT)
       response.canOpen = canOpen(w)
       const key = await baseStorageKey(w)
@@ -172,7 +177,7 @@ export function registerBranchRequests<W extends BranchWorktree>(
   })
 
   async function readRefs(input: RefsRequest): Promise<{ refs: string[]; error: string | null }> {
-    const worktree = await projectWorktree(input.workspaceId)
+    const worktree = await projectWorktree(input.workspaceId, { expectedHostId: input.hostId })
     if (worktree === undefined || !matchesHost(worktree, input.hostId)) throw new Error(OUTSIDE_PROJECT)
     const client = await hookahFor(worktree)
     return { refs: await client.branchRefs(worktree.path), error: null }
@@ -181,13 +186,11 @@ export function registerBranchRequests<W extends BranchWorktree>(
   orca.panels.handle('hookah.slop.refs', (input) =>
     readRefs(input).catch((error: unknown) => ({ refs: [], error: errorMessage(error) })))
 
-  orca.panels.handle('hookah.openFile', ({ workspaceId, hostId, ...location }) => projectWorktree(workspaceId, true).then(async (w) => {
-    if (w === undefined || !matchesHost(w, hostId)) return { error: OUTSIDE_PROJECT }
-    if (!canOpen(w)) return { error: REMOTE_NAVIGATION }
-    await openLocalFinding(exec, w, location)
-    return { error: null }
-  }).catch((error: unknown) => {
-    const message = errorMessage(error)
-    return { error: message === REMOTE_NAVIGATION && hostId !== undefined && isLocalHost(hostId) ? OUTSIDE_PROJECT : message }
-  }))
+  orca.panels.handle('hookah.openFile', ({ workspaceId, hostId, ...location }) =>
+    projectWorktree(workspaceId, { localOnly: true, expectedHostId: hostId }).then(async (w) => {
+      if (w === undefined || !matchesHost(w, hostId)) return { error: OUTSIDE_PROJECT }
+      if (!canOpen(w)) return { error: REMOTE_NAVIGATION }
+      await openLocalFinding(exec, w, location)
+      return { error: null }
+    }).catch((error: unknown) => ({ error: errorMessage(error) })))
 }

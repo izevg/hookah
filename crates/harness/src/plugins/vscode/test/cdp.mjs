@@ -132,10 +132,15 @@ function registerExitHook() {
   });
 }
 
+function flattenErrors(errors) {
+  return errors.flatMap(error => (error instanceof AggregateError ? flattenErrors(error.errors) : [error]));
+}
+
 export function combineErrors(errors, summary) {
-  if (errors.length === 0) return null;
-  if (errors.length === 1) return errors[0];
-  return new AggregateError(errors, summary);
+  const flat = flattenErrors(errors);
+  if (flat.length === 0) return null;
+  if (flat.length === 1) return flat[0];
+  return new AggregateError(flat, summary);
 }
 
 export async function collectRollbacks(rollbacks) {

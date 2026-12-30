@@ -49,7 +49,10 @@ async function awaitMountSignal(mountPromise, signalPromise, timeoutMs) {
     const settledOutcome = await withTimeout(settled, 5000, 'mountDashboard hung during timeout cleanup')
       .catch(error => ({ kind: 'rejected', app: null, error }));
     const closeError = settledOutcome.app ? await captureRejection(settledOutcome.app.close()) : null;
-    throw combineErrors([raced.error, cleanupError, closeError].filter(Boolean), 'Pre-load signal wait failed');
+    throw combineErrors(
+      [raced.error, cleanupError, settledOutcome.error, closeError].filter(Boolean),
+      'Pre-load signal wait failed',
+    );
   }
   if (raced.outcome.kind === 'mounted') {
     await raced.outcome.app.close();
@@ -95,9 +98,49 @@ test('pre-load DevTools disconnect rejects mount, closes the fixture server, and
   const recoveredCloseError = await captureRejection(recovered.close());
 
   assert.ok(mountError instanceof AggregateError);
+  assert.equal(mountError.errors.length, 3);
   assert.match(mountError.errors[0].message, /Chrome DevTools WebSocket (?:closed|errored)\./);
+  assert.match(mountError.errors[1].message, /CDP WebSocket closed before Target\.closeTarget/);
+  assert.match(mountError.errors[2].message, /CDP WebSocket closed before Target\.disposeBrowserContext/);
   assert.equal(listeningAfterDisconnect, false);
   assert.ok(staleFetchError instanceof Error);
+  assert.equal(recoveredName, 'repo');
+  assert.equal(recoveredCloseError, null);
+});
+
+test('awaitMountSignal timeout preserves disconnect, CDP cleanup, and profile removal failures in order', async t => {
+  const routes = overviewRoutes();
+  const appJsReached = deferred();
+  const neverArrives = deferred();
+  let server = null;
+  const restoreHook = setProfileRemovalHook(() => {
+    throw new Error('lost-profile-error');
+  });
+
+  let waitError;
+  let listeningAfterTimeout;
+  try {
+    const mounting = mountDashboard(t, {
+      routes, onServer: created => { server = created; }, onAppJs: () => { appJsReached.resolve(); },
+    });
+    await withTimeout(Promise.race([appJsReached.promise.then(() => 'ready'), mounting]), 5000, 'pre-load /app.js did not arrive');
+    waitError = await captureRejection(awaitMountSignal(mounting, neverArrives.promise, 50));
+    listeningAfterTimeout = server.listening;
+  } finally {
+    restoreHook();
+  }
+  const recovered = await mountDashboard(t, { routes });
+  const recoveredName = await recovered.text('#name');
+  const recoveredCloseError = await captureRejection(recovered.close());
+
+  assert.ok(waitError instanceof AggregateError);
+  assert.equal(waitError.errors.length, 5);
+  assert.match(waitError.errors[0].message, /Timed out waiting for pre-load signal/);
+  assert.match(waitError.errors[1].message, /Chrome DevTools WebSocket (?:closed|errored)\./);
+  assert.match(waitError.errors[2].message, /CDP WebSocket closed before Target\.closeTarget/);
+  assert.match(waitError.errors[3].message, /CDP WebSocket closed before Target\.disposeBrowserContext/);
+  assert.match(waitError.errors[4].message, /lost-profile-error/);
+  assert.equal(listeningAfterTimeout, false);
   assert.equal(recoveredName, 'repo');
   assert.equal(recoveredCloseError, null);
 });
@@ -131,8 +174,11 @@ test('disconnect between Page.navigate response and load listener registration r
   const recoveredCloseError = await captureRejection(recovered.close());
 
   assert.ok(mountError instanceof AggregateError);
+  assert.equal(mountError.errors.length, 3);
   assert.equal(mountError.errors[0] instanceof ReferenceError, false);
   assert.match(mountError.errors[0].message, /Chrome DevTools WebSocket (?:closed|errored)\./);
+  assert.match(mountError.errors[1].message, /CDP WebSocket closed before Target\.closeTarget/);
+  assert.match(mountError.errors[2].message, /CDP WebSocket closed before Target\.disposeBrowserContext/);
   assert.equal(listeningAfterDisconnect, false);
   assert.equal(recoveredName, 'repo');
   assert.equal(recoveredCloseError, null);
@@ -239,19 +285,21 @@ test('closeServer still closes the HTTP server when closeAllConnections throws a
 test('dashboard close destroys held client sockets when closeAllConnections throws and preserves ordered close errors', async t => {
   const routes = overviewRoutes();
   const clientHeld = deferred();
-  const appJsHandlers = [
-    (_req, _res, sendDefault) => sendDefault(),
-    () => { clientHeld.resolve(); },
-  ];
+  const appJsByProbe = new Map([
+    ['held', () => { clientHeld.resolve(); }],
+  ]);
+  const defaultAppJs = (_req, _res, sendDefault) => sendDefault();
   let server = null;
   const app = await mountDashboard(t, {
     routes,
     onServer: created => { server = created; },
-    onAppJs: (req, res, sendDefault) => appJsHandlers.shift()(req, res, sendDefault),
+    onAppJs: (req, res, sendDefault) => (appJsByProbe.get(req.headers['x-probe']) ?? defaultAppJs)(req, res, sendDefault),
   });
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const clientFailure = captureRejection(fetch(origin + '/app.js'));
-  await withTimeout(clientHeld.promise, 5000, 'second client /app.js request did not arrive');
+  const unrelatedResponse = await fetch(origin + '/app.js', { headers: { 'x-probe': 'unrelated' } });
+  const unrelatedBody = await unrelatedResponse.text();
+  const clientFailure = captureRejection(fetch(origin + '/app.js', { headers: { 'x-probe': 'held' } }));
+  await withTimeout(clientHeld.promise, 5000, 'held client /app.js request did not arrive');
   const realClose = server.close.bind(server);
   server.close = callback => realClose(() => callback(new Error('callback failed')));
   server.closeAllConnections = () => { throw new Error('drop failed'); };
@@ -260,12 +308,45 @@ test('dashboard close destroys held client sockets when closeAllConnections thro
   const clientError = await withTimeout(clientFailure, 5000, 'held client socket did not close');
   const listeningAfterClose = server.listening;
 
+  assert.equal(unrelatedResponse.status, 200);
+  assert.ok(unrelatedBody.length > 0);
   assert.ok(closeError instanceof AggregateError);
   assert.equal(closeError.errors.length, 2);
   assert.match(closeError.errors[0].message, /callback failed/);
   assert.match(closeError.errors[1].message, /drop failed/);
   assert.ok(clientError instanceof Error);
   assert.equal(listeningAfterClose, false);
+});
+
+test('fixture HTTP handler errors respond 500 without unhandledRejection and surface at close', async t => {
+  const routes = overviewRoutes();
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  const appJsByProbe = new Map([['explode', () => { throw new Error('probe-handler-exploded'); }]]);
+  const defaultAppJs = (_req, _res, sendDefault) => sendDefault();
+  let server = null;
+  process.on('unhandledRejection', onUnhandled);
+
+  let responseStatus;
+  let closeError;
+  let unhandledAfterClose;
+  try {
+    const app = await mountDashboard(t, {
+      routes, onServer: created => { server = created; },
+      onAppJs: (req, res, sendDefault) => (appJsByProbe.get(req.headers['x-probe']) ?? defaultAppJs)(req, res, sendDefault),
+    });
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/app.js`, { headers: { 'x-probe': 'explode' } });
+    responseStatus = response.status;
+    closeError = await captureRejection(app.close());
+    unhandledAfterClose = [...unhandled];
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.equal(responseStatus, 500);
+  assert.deepEqual(unhandledAfterClose, []);
+  assert.ok(closeError instanceof Error);
+  assert.match(closeError.message, /probe-handler-exploded/);
 });
 
 test('delayed close after disconnect observes profile removal errors with zero unhandledRejection and single reporting', async t => {

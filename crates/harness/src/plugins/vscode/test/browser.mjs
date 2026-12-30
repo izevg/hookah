@@ -141,13 +141,15 @@ function createLoadWaiter(browser, timeoutMs) {
   return { markLoaded, wait };
 }
 
-async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus, onAppJs }) {
+async function startFixtureServer({ routes, storage, requests, bodyClass, onEditorStatus, onAppJs, onServerError }) {
   const sendAppJs = (_req, res) => sendStatic(res, 'application/javascript; charset=utf-8', appJs, 200);
+  const serveDefaultAppJs = (req, res, sendDefault) => sendDefault(req, res);
+  const appJsRoute = onAppJs ?? serveDefaultAppJs;
   const handlers = new Map([
     ['GET /', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', indexHtml, 200)],
     ['GET /editor', (_req, res) => sendStatic(res, 'text/html; charset=utf-8', editorPage(storage, bodyClass), 200)],
     ['GET /style.css', (_req, res) => sendStatic(res, 'text/css; charset=utf-8', styleCss, 200)],
-    ['GET /app.js', (req, res) => (onAppJs ? onAppJs(req, res, () => sendAppJs(req, res)) : sendAppJs(req, res))],
+    ['GET /app.js', (req, res) => appJsRoute(req, res, () => sendAppJs(req, res))],
     ['GET /favicon.ico', (_req, res) => sendStatic(res, 'image/x-icon', '', 204)],
     ['POST /__bridge', async (req, res) => {
       const msg = JSON.parse(await text(req));
@@ -170,7 +172,12 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
   };
   const server = createServer(async (req, res) => {
     const handler = handlers.get(`${req.method} ${req.url ?? '/'}`) ?? apiHandler;
-    await handler(req, res);
+    try {
+      await handler(req, res);
+    } catch (error) {
+      onServerError(error);
+      if (!res.writableEnded) sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
+    }
   });
   trackServerSockets(server);
   server.listen(0, '127.0.0.1');
@@ -266,6 +273,7 @@ export async function mountDashboard(t, {
 } = {}) {
   const requests = [];
   const errors = [];
+  const serverErrors = [];
   const allowedStatuses = new Set(allowedHttpStatuses);
   const rollbacks = [];
   let closed = false;
@@ -288,11 +296,16 @@ export async function mountDashboard(t, {
     rollbacks.push(() => browser.waitReclaimed());
     const { server, port } = await startFixtureServer({
       routes, storage, requests, bodyClass, onAppJs,
+      onServerError: error => serverErrors.push(error),
       onEditorStatus: (method, path, status) => {
         if (status >= 500 && !allowedStatuses.has(status)) {
           errors.push(`editor HTTP ${status}: ${method} ${path}`);
         }
       },
+    });
+    rollbacks.push(() => {
+      const failure = combineErrors(serverErrors.splice(0), 'Fixture server handler failed');
+      if (failure !== null) throw failure;
     });
     rollbacks.push(() => closeServer(server));
     onServer?.(server);

@@ -127,7 +127,7 @@ test('reopening the branch picker reloads newly created Git refs', async () => {
   const match = view.find({ type: 'ListItem', label: 'newly-created' })
 
   assert.ok(match)
-  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }, { workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -152,7 +152,7 @@ test('refreshing while the branch picker is open reloads refs and preserves the 
   assert.equal(missingBeforeRefresh, null)
   assert.ok(matchAfterRefresh)
   assert.equal(otherRefFilteredOut, null)
-  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }, { workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -179,7 +179,7 @@ test('a delayed first branch refs reply does not replace fresher refs in the sam
   assert.ok(freshBeforeStale)
   assert.ok(view.find({ type: 'ListItem', label: 'fresh-ref' }))
   assert.equal(view.find({ type: 'ListItem', label: 'stale-ref' }), null)
-  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }, { workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -198,7 +198,7 @@ test('branch picker surfaces the error reason and recovers when retried', async 
 
   assert.ok(errorMessage)
   assert.ok(recoveredRef)
-  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId }])
+  assert.deepEqual(refRequests, [{ workspaceId, hostId: 'local' }, { workspaceId, hostId: 'local' }])
   await verifyRender(view)
 })
 
@@ -227,7 +227,10 @@ test('focused and sibling branch pickers request their own workspaceId and rende
   assert.equal(siblingInFocused, null)
   assert.ok(siblingItem)
   assert.equal(focusedInSibling, null)
-  assert.deepEqual(refRequests, [{ workspaceId }, { workspaceId: sibling.workspaceId }])
+  assert.deepEqual(refRequests, [
+    { workspaceId, hostId: 'local' },
+    { workspaceId: sibling.workspaceId, hostId: 'local' }
+  ])
   await verifyRender(view)
 })
 

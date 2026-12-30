@@ -1,8 +1,12 @@
 import { assert, mockHost, mount } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
 import * as panel from '../../src/panel'
-import { parseSlopBranch } from '../../src/hookah'
-import type { BranchRequest, BranchResponse, FindingLocation, WorktreeList, WorktreeRow } from '../../src/protocol'
-import { slopDocument } from '../fixtures/hookah'
+import { parseSlopBranch, type ExecResult } from '../../src/hookah'
+import type {
+  BranchRequest, BranchResponse, OpenFileRequest, RefsRequest, WorktreeList, WorktreeRow
+} from '../../src/protocol'
+import { keyedExec, localHookahEntries, mountHookahWorker, okResult, slopDocument, sshKey, workspaceCtx } from '../fixtures/hookah'
+import { REMOTE_MAIN, remoteTable, SSH_MAIN_WS } from '../fixtures/remote'
 
 export const workspaceId = 'branch-workspace'
 export const root = '/branch-workspace'
@@ -77,8 +81,8 @@ export async function mountBranch(
   const inspections = new Map([[sibling.workspaceId, inspection]])
   const refs = new Map(refsByWorkspace)
   const requests: BranchRequest[] = []
-  const refRequests: { workspaceId: string }[] = []
-  const opened: { workspaceId: string; location: FindingLocation }[] = []
+  const refRequests: RefsRequest[] = []
+  const opened: OpenFileRequest[] = []
   let listReply: WorktreeList | Promise<WorktreeList> = listing
   const view = await mount(panel, { host: mockHost({ requests: {
     'hookah.list': () => listReply,
@@ -87,12 +91,12 @@ export async function mountBranch(
       requests.push(input)
       return required(table, requestKey(input))
     },
-    'hookah.slop.refs': ({ workspaceId: id }) => {
-      refRequests.push({ workspaceId: id })
-      return required(refs, id)
+    'hookah.slop.refs': (input) => {
+      refRequests.push(input)
+      return required(refs, input.workspaceId)
     },
-    'hookah.openFile': ({ workspaceId: id, hostId: _hostId, ...location }) => {
-      opened.push({ workspaceId: id, location })
+    'hookah.openFile': (input) => {
+      opened.push(input)
       return { error: null }
     },
     'hookah.settings.get': () => ({
@@ -117,4 +121,124 @@ export async function verifyRender(view: View): Promise<void> {
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   await view.unmount()
+}
+
+export async function within<T>(promise: Promise<T>, label: string, ms = 500): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms)
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export const localDraftCmd = ['hookah', ...branchFlags(REMOTE_MAIN, 'local-draft')].join(' ')
+export const sshBranchRequest = { workspaceId: SSH_MAIN_WS.id, hostId: SSH_MAIN_WS.hostId, includeUncommitted: false }
+
+export function branchHookKey(input: Pick<BranchRequest, 'hostId' | 'baseOverride' | 'refresh'>): string {
+  return JSON.stringify([input.hostId ?? null, input.baseOverride ?? null, input.refresh === true])
+}
+
+export type HostCall = OrcaWorkerApi['host']['call']
+export type HostHook = (call: HostCall, method: string, ...args: unknown[]) => Promise<unknown>
+
+export type CrossHostOptions = {
+  contextWorkspaceId?: string
+  localDisplayName?: string
+  emitInitialFocus?: boolean
+  execHooks?: Map<string, () => void>
+  branchHooks?: Map<string, (reply: BranchResponse) => void>
+  hostHooks?: Map<string, HostHook[]>
+}
+
+export async function mountCrossHostCollision(
+  localDraftReply: ExecResult | Promise<ExecResult>,
+  {
+    contextWorkspaceId = SSH_MAIN_WS.id,
+    localDisplayName = 'main',
+    emitInitialFocus = true,
+    execHooks = new Map(),
+    branchHooks = new Map(),
+    hostHooks = new Map()
+  }: CrossHostOptions = {}
+) {
+  const localRow = { ...SSH_MAIN_WS, name: localDisplayName, hostId: 'local', baseRef: 'main' }
+  const sshRow = { ...SSH_MAIN_WS, baseRef: 'main' }
+  const workspaces: unknown[] = [localRow]
+  let currentContext = workspaceCtx(contextWorkspaceId, 'main', localDisplayName)
+  const calls: string[] = []
+  const localCmd = (base: string) => ['hookah', ...branchFlags(REMOTE_MAIN, base)].join(' ')
+  const sshCmd = (base: string) => sshKey('strana-immers', REMOTE_MAIN, 'hookah', ...branchFlags(REMOTE_MAIN, base))
+  const table = remoteTable('strana-immers', [{ path: REMOTE_MAIN }], [
+    ...localHookahEntries(REMOTE_MAIN),
+    [localCmd('main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'main')))],
+    [localDraftCmd, localDraftReply],
+    [sshCmd('main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'main')))],
+    [sshCmd('remote-main'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'remote-main')))],
+    [sshCmd('local-draft'), okResult(JSON.stringify(branchDocument(REMOTE_MAIN, 'local-draft')))]
+  ])
+  const passThrough: HostHook = (call, method, ...args) =>
+    (call as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args)
+  const { worker } = await mountHookahWorker({
+    exec: keyedExec(table, calls, (key) => { execHooks.get(key)?.(); return key }),
+    listing: { truncated: false, workspaces },
+    readContext: () => currentContext,
+    wrapHostCall: (call) => ((method: string, ...args: unknown[]) =>
+      (hostHooks.get(method)?.shift() ?? passThrough)(call, method, ...args)) as HostCall
+  })
+  if (emitInitialFocus) await worker.emit('workspace.changed', { context: currentContext })
+  const view = await mount(panel, { host: mockHost({ requests: {
+    'hookah.list': (input) => worker.request('hookah.list', input),
+    'hookah.inspect': (input) => worker.request('hookah.inspect', input),
+    'hookah.slop.branch': async (input: BranchRequest) => {
+      const reply = await worker.request('hookah.slop.branch', input)
+      branchHooks.get(branchHookKey(input))?.(reply)
+      return reply
+    },
+    'hookah.slop.refs': (input) => worker.request('hookah.slop.refs', input),
+    'hookah.openFile': (input) => worker.request('hookah.openFile', input),
+    'hookah.settings.get': () => worker.request('hookah.settings.get')
+  } }) })
+  const seedSsh = async (base: string) => {
+    const previousRows = [...workspaces]
+    const previousContext = currentContext
+    workspaces.splice(0, workspaces.length, sshRow)
+    currentContext = workspaceCtx(contextWorkspaceId, 'main', 'main')
+    const seeded = await worker.request('hookah.slop.branch', { ...sshBranchRequest, baseOverride: base })
+    workspaces.splice(0, workspaces.length, ...previousRows)
+    currentContext = previousContext
+    return seeded
+  }
+  const switchListingToSsh = () => {
+    workspaces.splice(0, workspaces.length, sshRow)
+    currentContext = workspaceCtx(contextWorkspaceId, 'main', 'main')
+  }
+  const switchToSsh = async (awaitPost = true, seed = true) => {
+    switchListingToSsh()
+    if (seed) await worker.request('hookah.slop.branch', { ...sshBranchRequest, baseOverride: 'remote-main' })
+    const postsBefore = worker.posts.length
+    await worker.emit('workspace.changed', { context: currentContext })
+    const post = worker.posts.slice(postsBefore).find(({ event }) => event === 'hookah.changed')
+    const posted = post === undefined
+      ? Promise.resolve()
+      : view.post('hookah.changed', post.payload as { workspaceId: string | null; focusChanged?: boolean })
+    if (awaitPost) await posted
+    return { payload: post?.payload ?? null, posted }
+  }
+  const emitTerminalOnly = async () => {
+    const postsBefore = worker.posts.length
+    await worker.emit('workspace.changed', {
+      context: { ...currentContext, terminals: [{ id: 't1', title: 'shell' }] }
+    })
+    return worker.posts.slice(postsBefore).filter(({ event }) => event === 'hookah.changed')
+  }
+  return {
+    view, worker, calls, sshLocalDraftCmd: sshCmd('local-draft'),
+    seedSsh, switchListingToSsh, switchToSsh, emitTerminalOnly
+  }
 }

@@ -21,8 +21,13 @@ import {
 } from './hookah'
 import type { PluginSettings, ProjectRow, UnsupportedWorkspace, WorktreeList, WorktreeRow } from './protocol'
 import { baseRef } from './branch/worktree'
-import { errorMessage, isLocalHost, OUTSIDE_PROJECT, REMOTE_NAVIGATION, registerBranchRequests } from './worker/branch'
-import { createFocusTracker } from './worker/focus'
+import {
+  errorMessage, isLocalHost, matchesHost, OUTSIDE_PROJECT, REMOTE_NAVIGATION, registerBranchRequests,
+  type ProjectWorktreeOptions
+} from './worker/branch'
+import {
+  createFocusTracker, decideListedFocus, findWorktreeById
+} from './worker/focus'
 import { createLaunchSetup, userSetupCommand } from './worker/launch'
 import {
   listWslWorktrees,
@@ -88,19 +93,6 @@ function isSetup(value: unknown): value is PluginSettings['setup'] {
 
 function onlyLocal(list: Worktree[]): Worktree[] {
   return list.filter((w) => isLocalHost(w.hostId))
-}
-
-function findById(list: Worktree[], id: string): Worktree | null {
-  return list.find((w) => w.id === id)
-    ?? list.find((w) => w.projectId !== null && `${w.projectId}::${w.path}` === id)
-    ?? null
-}
-
-function findByNameOrBranch(list: Worktree[], branch?: string, name?: string): Worktree | null {
-  const byBranch = branch ? list.filter((w) => w.branch === branch) : []
-  if (byBranch.length === 1) return byBranch[0]
-  const byName = name ? list.filter((w) => w.name === name) : []
-  return byName.length === 1 ? byName[0] : null
 }
 
 function siblingsOf(list: Worktree[], focus: Worktree): Worktree[] {
@@ -294,7 +286,7 @@ async function resolveNonLocalFocus(
   cache: HostCache
 ): Promise<FocusResult> {
   const remoteWorktrees = worktrees.filter((w) => !isLocalHost(w.hostId))
-  const remoteRow = findById(remoteWorktrees, ctx.workspaceId)
+  const remoteRow = findWorktreeById(remoteWorktrees, ctx.workspaceId)
   const info = remoteWorkspaceInfo(remoteRow, ctx)
   const remoteMapping = parseRemoteHostMapping(cfg.remoteHosts)
   const wsl = pickWslDistro(parseWslMapping(cfg.wslDistro), info.hostId)
@@ -440,33 +432,28 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function focused(
     known?: { workspaces: { id: string; kind: string; hostId: string | null }[]; worktrees: Worktree[] },
-    localOnly = false
+    options: ProjectWorktreeOptions = {}
   ): Promise<FocusResult> {
     const ctx = await orca.host.call('workspace.readContext')
     if (ctx === null) return { kind: 'none' }
     const { workspaces, worktrees } = known ?? await listAllWorkspaces()
-    const local = onlyLocal(worktrees)
-    // When Orca provides an ID, never substitute a local worktree with the same branch or name.
-    const localMatch = ctx.workspaceId ? findById(local, ctx.workspaceId) : findByNameOrBranch(local, ctx.branch, ctx.displayName)
-    if (localMatch !== null) {
-      localMatch.baseRef ??= baseRef(ctx)
-      return { kind: 'local', focus: localMatch, list: siblingsOf(local, localMatch) }
+    const decision = decideListedFocus(workspaces, worktrees, ctx, options.expectedHostId)
+    if (decision.kind === 'none') return { kind: 'none' }
+    if (decision.kind === 'local') {
+      decision.match.baseRef ??= baseRef(ctx)
+      return { kind: 'local', focus: decision.match, list: siblingsOf(onlyLocal(worktrees), decision.match) }
     }
-    if (!ctx.workspaceId) return { kind: 'none' }
-    if (workspaces.some((w) => w.id === ctx.workspaceId && w.kind !== 'worktree' && isLocalHost(w.hostId))) {
-      return { kind: 'none' }
-    }
-    if (localOnly) throw new Error(REMOTE_NAVIGATION)
-    const resolved = await resolveNonLocalFocus(worktrees, { ...ctx, workspaceId: ctx.workspaceId }, await settings(), hostCache)
-    if (resolved.kind === 'wsl' || resolved.kind === 'remote') resolved.focus.baseRef ??= baseRef(ctx)
+    if (options.localOnly) throw new Error(REMOTE_NAVIGATION)
+    const resolved = await resolveNonLocalFocus(worktrees, { ...ctx, workspaceId: decision.workspaceId }, await settings(), hostCache)
+    if ('focus' in resolved) resolved.focus.baseRef ??= baseRef(ctx)
     return resolved
   }
 
-  async function projectWorktree(id: string, localOnly = false): Promise<Worktree | undefined> {
-    const resolved = await focused(undefined, localOnly)
-    return resolved.kind === 'local' || resolved.kind === 'wsl' || resolved.kind === 'remote'
-      ? resolved.list.find((w) => w.id === id)
-      : undefined
+  async function projectWorktree(id: string, options?: ProjectWorktreeOptions): Promise<Worktree | undefined> {
+    const resolved = await focused(undefined, options)
+    if (resolved.kind !== 'local' && resolved.kind !== 'wsl' && resolved.kind !== 'remote') return undefined
+    const hit = resolved.list.find((w) => w.id === id)
+    return hit !== undefined && matchesHost(hit, options?.expectedHostId) ? hit : undefined
   }
 
   function row(w: Worktree, rows: ProjectRow[], statusError: string | null = null): WorktreeRow {
@@ -677,7 +664,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (harness === null || event.workspaceKind !== 'worktree' || event.workspaceId === null) return
     const mode = (await settings()).setup
     if (mode === 'off') return
-    const w = findById(onlyLocal((await listAllWorkspaces()).worktrees), event.workspaceId)
+    const w = findWorktreeById(onlyLocal((await listAllWorkspaces()).worktrees), event.workspaceId)
     if (w === null) return
     await applyLaunchHook(await localHookah(), w, harness, mode)
   }

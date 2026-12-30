@@ -1,0 +1,209 @@
+//! Stack-harness recommendations and session-start completeness checks.
+//!
+//! Pure domain data and rules: no I/O, no package installs, no external dependencies.
+//! A project's harness is considered incomplete when no quality/testing tools are detected
+//! or when at least one required check kind ([`CheckKind::Lint`] or [`CheckKind::Test`]) is
+//! absent.
+
+mod catalog;
+mod stacks_compiled;
+mod stacks_script;
+
+use std::fmt;
+
+use crate::project::Ecosystem;
+use crate::toolchain::{CheckKind, Toolchain};
+
+pub use catalog::{
+    DISCLAIMER, RecommendationEntry, StackId, StackRecommendation, all_stacks, recommendation_for,
+};
+
+/// Check kinds required for a baseline quality and testing harness.
+///
+/// Mutation testing is intentionally optional for this check: projects should start with
+/// automated linting and tests before layering mutation testing on top.
+pub const REQUIRED_HARNESS_CHECKS: &[CheckKind] = &[CheckKind::Lint, CheckKind::Test];
+
+/// How a detected project's toolchain falls short of the baseline quality/testing harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessGap {
+    /// No quality or testing tools were detected for the project.
+    Empty,
+    /// Some tools exist, but one or more required checks (`lint`, `test`) are absent.
+    MissingRequired(Vec<CheckKind>),
+}
+
+/// Evaluates whether a detected project toolchain is missing its baseline quality/testing harness.
+///
+/// Fails open when detection itself reported an error so a missing runtime (for example `cargo`
+/// absent from `PATH`) never produces a false recommendation hint.
+pub fn assess_harness(toolchain: &Toolchain) -> Option<HarnessGap> {
+    if toolchain.detection_error().is_some() {
+        return None;
+    }
+    if toolchain.tools().is_empty() {
+        return Some(HarnessGap::Empty);
+    }
+    let missing: Vec<CheckKind> = REQUIRED_HARNESS_CHECKS
+        .iter()
+        .copied()
+        .filter(|&kind| toolchain.of_kind(kind).next().is_none())
+        .collect();
+    if missing.is_empty() {
+        None
+    } else {
+        Some(HarnessGap::MissingRequired(missing))
+    }
+}
+
+/// Formats a compact, non-blocking `SessionStart` advisory pointing the agent to `hookah recommend`.
+pub fn format_session_hint(ecosystem: Ecosystem, gap: &HarnessGap) -> String {
+    match gap {
+        HarnessGap::Empty => format!(
+            "hookah: this {} project has no detected quality or testing harness. Run `hookah recommend` for recommended tools (disable with HOOKAH_NO_HINTS=1 or [hints] enabled = false).",
+            ecosystem.name()
+        ),
+        HarnessGap::MissingRequired(missing) => {
+            let names = join_kind_names(missing);
+            format!(
+                "hookah: this {} project is missing required check(s): {names}. Run `hookah recommend` for recommended tools (disable with HOOKAH_NO_HINTS=1 or [hints] enabled = false).",
+                ecosystem.name()
+            )
+        }
+    }
+}
+
+fn join_kind_names(kinds: &[CheckKind]) -> String {
+    kinds
+        .iter()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl fmt::Display for StackId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::toolchain::{CommandSpec, Tool};
+
+    use super::*;
+
+    fn tool(name: &str, kind: CheckKind) -> Tool {
+        Tool {
+            name: name.into(),
+            kind,
+            command: CommandSpec::new(name, vec![], "/r", Duration::from_secs(1)),
+        }
+    }
+
+    #[test]
+    fn empty_toolchain_reports_empty_gap() {
+        assert_eq!(
+            assess_harness(&Toolchain::default()),
+            Some(HarnessGap::Empty)
+        );
+    }
+
+    #[test]
+    fn detection_error_fails_open_with_no_gap() {
+        let tc = Toolchain::default().with_detection_error("cargo not found");
+        assert_eq!(assess_harness(&tc), None);
+    }
+
+    #[test]
+    fn missing_test_or_lint_reports_missing_required() {
+        let only_lint = Toolchain::new(vec![tool("ruff", CheckKind::Lint)]);
+        assert_eq!(
+            assess_harness(&only_lint),
+            Some(HarnessGap::MissingRequired(vec![CheckKind::Test]))
+        );
+
+        let only_test = Toolchain::new(vec![tool("pytest", CheckKind::Test)]);
+        assert_eq!(
+            assess_harness(&only_test),
+            Some(HarnessGap::MissingRequired(vec![CheckKind::Lint]))
+        );
+
+        let only_format = Toolchain::new(vec![tool("prettier", CheckKind::Format)]);
+        assert_eq!(
+            assess_harness(&only_format),
+            Some(HarnessGap::MissingRequired(vec![
+                CheckKind::Lint,
+                CheckKind::Test
+            ]))
+        );
+    }
+
+    #[test]
+    fn lint_and_test_satisfy_baseline_without_mutation() {
+        let tc = Toolchain::new(vec![
+            tool("eslint", CheckKind::Lint),
+            tool("vitest", CheckKind::Test),
+        ]);
+        assert_eq!(assess_harness(&tc), None);
+    }
+
+    #[test]
+    fn session_hint_mentions_recommend_and_opt_out() {
+        let empty = format_session_hint(Ecosystem::Node, &HarnessGap::Empty);
+        assert!(empty.contains("node"));
+        assert!(empty.contains("hookah recommend"));
+        assert!(empty.contains("HOOKAH_NO_HINTS=1"));
+        assert!(empty.contains("[hints] enabled = false"));
+
+        let partial = format_session_hint(
+            Ecosystem::Python,
+            &HarnessGap::MissingRequired(vec![CheckKind::Test]),
+        );
+        assert!(partial.contains("python"));
+        assert!(partial.contains("test"));
+        assert!(partial.contains("hookah recommend"));
+    }
+
+    #[test]
+    fn catalog_covers_all_stacks_and_required_kinds() {
+        assert_eq!(all_stacks().len(), 6);
+        assert!(DISCLAIMER.contains("sponsored"));
+        for stack in all_stacks() {
+            let has_lint = stack
+                .entries
+                .iter()
+                .any(|e| e.kind == CheckKind::Lint && e.required);
+            let has_test = stack
+                .entries
+                .iter()
+                .any(|e| e.kind == CheckKind::Test && e.required);
+            assert!(has_lint, "{} must mark lint required", stack.id);
+            assert!(has_test, "{} must mark test required", stack.id);
+            let has_mut_required = stack
+                .entries
+                .iter()
+                .any(|e| e.kind == CheckKind::Mutation && e.required);
+            assert!(
+                !has_mut_required,
+                "{} must keep mutation optional",
+                stack.id
+            );
+        }
+    }
+
+    #[test]
+    fn stack_id_parses_aliases() {
+        assert_eq!(StackId::from_name("ts"), Some(StackId::Node));
+        assert_eq!(StackId::from_name("TypeScript"), Some(StackId::Node));
+        assert_eq!(StackId::from_name("py"), Some(StackId::Python));
+        assert_eq!(StackId::from_name("rs"), Some(StackId::Rust));
+        assert_eq!(StackId::from_name("java"), Some(StackId::Java));
+        assert_eq!(StackId::from_name("php"), Some(StackId::Php));
+        assert_eq!(StackId::from_name("c++"), Some(StackId::Cpp));
+        assert_eq!(StackId::from_name("cpp"), Some(StackId::Cpp));
+        assert_eq!(StackId::from_name("unknown"), None);
+    }
+}

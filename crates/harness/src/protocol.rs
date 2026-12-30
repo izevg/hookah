@@ -259,10 +259,11 @@ pub fn start_invocation(cwd: Option<PathBuf>, session: Option<String>) -> Invoca
     }
 }
 
-/// The answer to a session start, the same for every harness: nothing on stdout, and a warning on
-/// stderr when the baseline could not be started. Never blocks.
+/// The answer to a session start, the same for every harness: nothing on stdout, and any warning
+/// or advisory on stderr. Never blocks.
 pub fn start_response(outcome: &Outcome) -> Response {
-    let warnings = degraded_warnings(outcome);
+    let mut warnings = degraded_warnings(outcome);
+    warnings.extend(advisory_warnings(outcome));
     Response {
         exit_code: 0,
         stdout: String::new(),
@@ -341,6 +342,12 @@ pub fn advisory_warnings(outcome: &Outcome) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Model context for a non-blocking session start: advisories only.
+pub fn start_context(outcome: &Outcome) -> Option<String> {
+    let lines = advisory_warnings(outcome);
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Model context for a non-blocking edit: rewrite notices followed by advisories.

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_response, stop_warnings,
+    report_feedback, start_context, start_response, stop_warnings,
 };
 
 /// Renders `outcome` for Claude Code.
@@ -54,7 +54,8 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     }
 }
 
-/// Session start: the shared answer, except that update notices go out as a `systemMessage`.
+/// Session start: update notices go out as `systemMessage`, and advisories go to the model via
+/// `hookSpecificOutput.additionalContext`.
 fn start(outcome: &Outcome) -> Response {
     let updates: Vec<String> = outcome
         .notices
@@ -62,11 +63,23 @@ fn start(outcome: &Outcome) -> Response {
         .filter(|n| matches!(n, Notice::Update(_)))
         .map(ToString::to_string)
         .collect();
+    let context = start_context(outcome);
     let mut rest = outcome.clone();
-    rest.notices.retain(|n| !matches!(n, Notice::Update(_)));
+    rest.notices
+        .retain(|n| !matches!(n, Notice::Update(_) | Notice::Advisory(_)));
     let mut response = start_response(&rest);
+    let mut out = serde_json::Map::new();
+    if let Some(context) = context {
+        out.insert(
+            "hookSpecificOutput".into(),
+            json!({"hookEventName": "SessionStart", "additionalContext": context}),
+        );
+    }
     if !updates.is_empty() {
-        response.stdout = json_response(json!({ "systemMessage": updates.join("\n") })).stdout;
+        out.insert("systemMessage".into(), Value::String(updates.join("\n")));
+    }
+    if !out.is_empty() {
+        response.stdout = json_response(Value::Object(out)).stdout;
     }
     response
 }
@@ -303,6 +316,28 @@ mod tests {
         assert!(
             json.get("hookSpecificOutput").is_none(),
             "never model context"
+        );
+    }
+
+    #[test]
+    fn a_session_start_delivers_advisory_as_model_context() {
+        let start = Invocation::Start(hookah_application::StartRequest::new("/w", "s"));
+        let mut outcome = Outcome::pass();
+        outcome
+            .notices
+            .push(Notice::Advisory("run `hookah recommend`".into()));
+        let r = render(&start, &outcome);
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stderr.is_empty());
+        let json: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(
+            json,
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": "run `hookah recommend`",
+                }
+            })
         );
     }
 }

@@ -538,3 +538,86 @@ fn antigravity_hook_trace_env_rejects_dev_fd_one_without_corrupting_stdout() {
 
     assert_clean_ack(out);
 }
+
+#[test]
+fn recommend_cli_prints_json_and_rejects_unknown_ecosystem() {
+    let out = run(&["recommend", "--ecosystem", "python", "--json"], "");
+    assert_eq!(out.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert!(
+        doc["disclaimer"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sponsored")
+    );
+    assert_eq!(doc["stacks"][0]["id"], "python");
+    let entries = doc["stacks"][0]["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "unused" && e["recommended"] == "Unref")
+    );
+
+    let bad = run(&["recommend", "--ecosystem", "cobol"], "");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown ecosystem"));
+}
+
+#[test]
+fn session_start_emits_harness_hint_and_respects_opt_out() {
+    let dir = std::env::temp_dir().join(format!("hookah-session-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"empty-app"}"#).unwrap();
+
+    let payload = serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "s-hint",
+        "cwd": dir,
+    })
+    .to_string();
+
+    // Default: emits model context hint for missing quality/testing harness.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    cmd.args(["hook", "claude"])
+        .env("HOOKAH_NO_UPDATE", "1")
+        .env_remove("HOOKAH_NO_HINTS");
+    let out = run_process(&mut cmd, &payload);
+    assert_eq!(out.status.code(), Some(0));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ctx = json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(ctx.contains("hookah recommend"), "got: {json}");
+    assert!(ctx.contains("node"), "got: {json}");
+
+    // Opt-out via HOOKAH_NO_HINTS=1 suppresses the hint.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    cmd.args(["hook", "claude"])
+        .env("HOOKAH_NO_UPDATE", "1")
+        .env("HOOKAH_NO_HINTS", "1");
+    let out = run_process(&mut cmd, &payload);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Opt-out via [hints] enabled = false in .hookah.toml suppresses the hint.
+    std::fs::write(dir.join(".hookah.toml"), "[hints]\nenabled = false\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hookah"));
+    cmd.args(["hook", "claude"])
+        .env("HOOKAH_NO_UPDATE", "1")
+        .env_remove("HOOKAH_NO_HINTS");
+    let out = run_process(&mut cmd, &payload);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

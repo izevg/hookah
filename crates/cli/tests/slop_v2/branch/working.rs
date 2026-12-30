@@ -136,7 +136,7 @@ fn non_source_text_has_no_changed_ranges_with_or_without_staging() {
     assert_eq!(untracked["branch"], staged["branch"]);
 }
 
-fn trace2_scratch_paths(
+pub(super) fn trace2_scratch_paths(
     trace_path: &std::path::Path,
 ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let events: Vec<Value> = fs::read_to_string(trace_path)

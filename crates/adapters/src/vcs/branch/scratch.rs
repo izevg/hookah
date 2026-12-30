@@ -117,33 +117,50 @@ fn create_private_dir(path: &Path, recursive: bool) -> Result<(), PortError> {
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use super::*;
 
-    #[test]
-    fn scratch_parent_and_run_dir_use_0700_under_umask_022_and_clean_up_on_drop() {
-        const CHILD_ROOT: &str = "HOOKAH_TEST_SCRATCH_PERM_ROOT";
+    struct ScratchObservation {
+        parent_mode: u32,
+        run_dir_mode: u32,
+        run_dir_existed_before_drop: bool,
+        run_dir_exists_after_drop: bool,
+        parent_empty_after_drop: bool,
+    }
+
+    fn parse_observation(line: &str) -> ScratchObservation {
+        let parts: Vec<&str> = line.split(':').collect();
+        assert_eq!(parts.len(), 5, "unexpected observation line: {line}");
+        ScratchObservation {
+            parent_mode: parts[0].parse().unwrap(),
+            run_dir_mode: parts[1].parse().unwrap(),
+            run_dir_existed_before_drop: parts[2].parse().unwrap(),
+            run_dir_exists_after_drop: parts[3].parse().unwrap(),
+            parent_empty_after_drop: parts[4].parse().unwrap(),
+        }
+    }
+
+    fn observe_scratch_under_umask_022(test_name: &str) -> ScratchObservation {
+        const CHILD_ROOT: &str = "HOOKAH_TEST_SCRATCH_CHILD";
+        const MARKER: &str = "SCRATCH_OBS:";
         if let Some(repo_root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
             let scratch = Scratch::try_new(&repo_root).unwrap().unwrap();
             let run_dir = scratch.path().to_path_buf();
             let parent = run_dir.parent().unwrap().to_path_buf();
             let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
-            let run_mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
-
-            assert_eq!(parent_mode, 0o700, "parent mode was {parent_mode:04o}");
-            assert_eq!(run_mode, 0o700, "run_dir mode was {run_mode:04o}");
-
+            let run_dir_mode = fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+            let run_dir_existed_before_drop = run_dir.exists();
             drop(scratch);
-
-            assert!(!run_dir.exists(), "run_dir still exists after drop");
-            let remaining: Vec<_> = fs::read_dir(&parent).unwrap().collect();
-            assert!(
-                remaining.is_empty(),
-                "parent was not empty after drop: {remaining:?}"
+            let run_dir_exists_after_drop = run_dir.exists();
+            let parent_empty_after_drop = fs::read_dir(&parent).unwrap().next().is_none();
+            println!(
+                "{MARKER}{parent_mode}:{run_dir_mode}:{run_dir_existed_before_drop}:{run_dir_exists_after_drop}:{parent_empty_after_drop}"
             );
-            return;
+            let _ = io::stdout().flush();
+            std::process::exit(0);
         }
 
         let base = std::env::temp_dir().join(format!("hookah-scratch-perm-{}", std::process::id()));
@@ -152,10 +169,13 @@ mod tests {
         let cache = base.join("cache");
         fs::create_dir_all(&repo_root).unwrap();
         let exe = std::env::current_exe().unwrap();
-        let test_name = "vcs::branch::scratch::tests::scratch_parent_and_run_dir_use_0700_under_umask_022_and_clean_up_on_drop";
 
         let output = Command::new("sh")
-            .args(["-c", "umask 022 && exec \"$1\" --exact \"$2\"", "_"])
+            .args([
+                "-c",
+                "umask 022 && exec \"$1\" --exact \"$2\" --nocapture",
+                "_",
+            ])
             .arg(&exe)
             .arg(test_name)
             .env(CHILD_ROOT, &repo_root)
@@ -170,9 +190,42 @@ mod tests {
             output.status.success(),
             "child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+        let line = stdout
+            .lines()
+            .find_map(|entry| entry.strip_prefix(MARKER))
+            .unwrap_or_else(|| {
+                panic!("missing scratch observation\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        parse_observation(line)
+    }
+
+    #[test]
+    fn scratch_parent_and_run_dir_use_0700_under_umask_022_and_clean_up_on_drop() {
+        let obs = observe_scratch_under_umask_022(
+            "vcs::branch::scratch::tests::scratch_parent_and_run_dir_use_0700_under_umask_022_and_clean_up_on_drop",
+        );
+
+        assert_eq!(
+            obs.parent_mode, 0o700,
+            "parent mode was {:04o}",
+            obs.parent_mode
+        );
+        assert_eq!(
+            obs.run_dir_mode, 0o700,
+            "run_dir mode was {:04o}",
+            obs.run_dir_mode
+        );
         assert!(
-            stdout.contains("1 passed"),
-            "child did not execute test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            obs.run_dir_existed_before_drop,
+            "run_dir did not exist before drop"
+        );
+        assert!(
+            !obs.run_dir_exists_after_drop,
+            "run_dir still exists after drop"
+        );
+        assert!(
+            obs.parent_empty_after_drop,
+            "parent was not empty after drop"
         );
     }
 }

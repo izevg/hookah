@@ -1,3 +1,5 @@
+mod myers;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -72,18 +74,24 @@ impl Diff<'_> {
     }
 
     fn drop_unchanged_working_files(&self, changes: Vec<Change>) -> Vec<Change> {
-        let candidates: Vec<(usize, &Path, &str)> = changes
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, change)| {
-                let (path, oid) = stat_only_candidate(change)?;
-                Some((idx, path, oid))
-            })
-            .collect();
-        if candidates.is_empty() {
+        let mut regular = Vec::new();
+        let mut symlinks = Vec::new();
+        for (idx, change) in changes.iter().enumerate() {
+            match stat_only_candidate(change) {
+                Some((StatCandidateKind::Regular, path, oid)) => regular.push((idx, path, oid)),
+                Some((StatCandidateKind::Symlink, path, oid)) => symlinks.push((idx, path, oid)),
+                None => {}
+            }
+        }
+        let mut unchanged = self.unchanged_regular_indices(&regular);
+        for (idx, path, before_oid) in symlinks {
+            if self.is_unchanged_symlink(path, before_oid) {
+                unchanged.insert(idx);
+            }
+        }
+        if unchanged.is_empty() {
             return changes;
         }
-        let unchanged = self.unchanged_candidate_indices(&candidates);
         changes
             .into_iter()
             .enumerate()
@@ -92,7 +100,7 @@ impl Diff<'_> {
             .collect()
     }
 
-    fn unchanged_candidate_indices(&self, candidates: &[(usize, &Path, &str)]) -> BTreeSet<usize> {
+    fn unchanged_regular_indices(&self, candidates: &[(usize, &Path, &str)]) -> BTreeSet<usize> {
         let mut unchanged = BTreeSet::new();
         for chunk in candidates.chunks(64) {
             let Ok(output) = git_command(self.root)
@@ -117,6 +125,23 @@ impl Diff<'_> {
             }
         }
         unchanged
+    }
+
+    fn is_unchanged_symlink(&self, path: &Path, before_oid: &str) -> bool {
+        let full = self.root.join(path);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            return false;
+        };
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(target) = std::fs::read_link(&full) else {
+            return false;
+        };
+        let Ok(stored) = self.git(&["cat-file", "blob", before_oid]) else {
+            return false;
+        };
+        link_target_bytes(&target).as_ref() == stored.as_slice()
     }
 
     fn raw_diff(&self, renames: &str) -> Result<Vec<u8>, PortError> {
@@ -173,15 +198,13 @@ impl Diff<'_> {
     }
 }
 
-const MAX_LCS_CELLS: usize = 2_000_000;
-
 pub(super) fn recreated_lines(
     root: &Path,
     before: &str,
     after: &str,
 ) -> Result<Vec<LineRange>, PortError> {
     let Some(scratch) = Scratch::try_new(root)? else {
-        return Ok(diff_lines_in_memory(before, after));
+        return myers::diff_lines_in_memory(before, after);
     };
     let result = (|| {
         let old = scratch.path().join("before");
@@ -216,98 +239,40 @@ pub(super) fn recreated_lines(
     }
 }
 
-fn diff_lines_in_memory(before: &str, after: &str) -> Vec<LineRange> {
-    let before: Vec<&str> = before.split_inclusive('\n').collect();
-    let after: Vec<&str> = after.split_inclusive('\n').collect();
-    let prefix = before
-        .iter()
-        .zip(&after)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let before_tail = &before[prefix..];
-    let after_tail = &after[prefix..];
-    let suffix = before_tail
-        .iter()
-        .rev()
-        .zip(after_tail.iter().rev())
-        .take_while(|(left, right)| left == right)
-        .count();
-    let before_mid = &before_tail[..before_tail.len() - suffix];
-    let after_mid = &after_tail[..after_tail.len() - suffix];
-    if after_mid.is_empty() {
-        return Vec::new();
-    }
-    if before_mid.is_empty() || before_mid.len().saturating_mul(after_mid.len()) > MAX_LCS_CELLS {
-        return range_for_slice(prefix, 0, after_mid.len())
-            .into_iter()
-            .collect();
-    }
-    lcs_changed_ranges(prefix, before_mid, after_mid)
+#[derive(Clone, Copy)]
+enum StatCandidateKind {
+    Regular,
+    Symlink,
 }
 
-fn lcs_table(before: &[&str], after: &[&str]) -> Vec<u32> {
-    let rows = before.len();
-    let cols = after.len();
-    let stride = cols + 1;
-    let mut dp = vec![0u32; (rows + 1) * stride];
-    for i in (0..rows).rev() {
-        for j in (0..cols).rev() {
-            dp[i * stride + j] = if before[i] == after[j] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
-        }
-    }
-    dp
-}
-
-fn lcs_changed_ranges(prefix: usize, before: &[&str], after: &[&str]) -> Vec<LineRange> {
-    let rows = before.len();
-    let cols = after.len();
-    let stride = cols + 1;
-    let dp = lcs_table(before, after);
-    let mut ranges = Vec::new();
-    let mut run_start = None;
-    let (mut i, mut j) = (0, 0);
-    while i < rows && j < cols {
-        if before[i] == after[j] {
-            if let Some(start) = run_start.take() {
-                ranges.extend(range_for_slice(prefix, start, j));
-            }
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            i += 1;
-        } else {
-            run_start.get_or_insert(j);
-            j += 1;
-        }
-    }
-    if let Some(start) = run_start.or_else(|| (j < cols).then_some(j)) {
-        ranges.extend(range_for_slice(prefix, start, cols));
-    }
-    ranges
-}
-
-fn range_for_slice(prefix: usize, start: usize, end_exclusive: usize) -> Option<LineRange> {
-    if start >= end_exclusive {
-        return None;
-    }
-    let first = u32::try_from(prefix.checked_add(start)?.checked_add(1)?).ok()?;
-    let last = u32::try_from(prefix.checked_add(end_exclusive)?).ok()?;
-    LineRange::new(first, last)
-}
-
-fn stat_only_candidate(change: &Change) -> Option<(&Path, &str)> {
+fn stat_only_candidate(change: &Change) -> Option<(StatCandidateKind, &Path, &str)> {
     let before = change.before.as_ref()?;
     let after = change.after.as_ref()?;
-    let is_regular = before.blob.mode == "100644" || before.blob.mode == "100755";
-    let same_regular =
-        is_regular && before.path == after.path && before.blob.mode == after.blob.mode;
+    if before.path != after.path || before.blob.mode != after.blob.mode {
+        return None;
+    }
     let unhashed_worktree =
         !after.blob.oid.is_empty() && after.blob.oid.bytes().all(|byte| byte == b'0');
-    (same_regular && unhashed_worktree).then_some((after.path.as_path(), before.blob.oid.as_str()))
+    if !unhashed_worktree {
+        return None;
+    }
+    let kind = match before.blob.mode.as_str() {
+        "100644" | "100755" => StatCandidateKind::Regular,
+        "120000" => StatCandidateKind::Symlink,
+        _ => return None,
+    };
+    Some((kind, after.path.as_path(), before.blob.oid.as_str()))
+}
+
+#[cfg(unix)]
+fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    std::borrow::Cow::Borrowed(target.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn link_target_bytes(target: &Path) -> std::borrow::Cow<'_, [u8]> {
+    std::borrow::Cow::Owned(target.to_string_lossy().into_owned().into_bytes())
 }
 
 fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {
@@ -441,54 +406,6 @@ mod tests {
                 PathBuf::from("quote\"backslash\\tab\tcaf\u{e9}.rs"),
                 vec![LineRange::new(2, 3).unwrap()],
             )])
-        );
-    }
-
-    #[test]
-    fn in_memory_diff_returns_empty_for_identical_text() {
-        let text = "line 1\nline 2\nline 3\n";
-
-        assert_eq!(diff_lines_in_memory(text, text), Vec::new());
-    }
-
-    #[test]
-    fn in_memory_diff_returns_empty_for_pure_deletion() {
-        let before = "alpha\nbeta\ngamma\ndelta\n";
-        let after = "alpha\ndelta\n";
-
-        assert_eq!(diff_lines_in_memory(before, after), Vec::new());
-    }
-
-    #[test]
-    fn in_memory_diff_reports_exact_range_for_insertion() {
-        let before = "alpha\ndelta\n";
-        let after = "alpha\nbeta\ngamma\ndelta\n";
-
-        assert_eq!(
-            diff_lines_in_memory(before, after),
-            vec![LineRange::new(2, 3).unwrap()]
-        );
-    }
-
-    #[test]
-    fn in_memory_diff_reports_exact_range_for_replacement() {
-        let before = "fn run() {\n    let a = 1;\n    println!(\"{a}\");\n}\n";
-        let after = "fn run() {\n    let a = 1;\n    if a == 0 { todo!(); }\n}\n";
-
-        assert_eq!(
-            diff_lines_in_memory(before, after),
-            vec![LineRange::new(3, 3).unwrap()]
-        );
-    }
-
-    #[test]
-    fn in_memory_diff_coalesces_multiple_changed_hunks() {
-        let before = "a\nb\nc\nd\ne\n";
-        let after = "a\nB\nc\nD1\nD2\ne\n";
-
-        assert_eq!(
-            diff_lines_in_memory(before, after),
-            vec![LineRange::new(2, 2).unwrap(), LineRange::new(4, 5).unwrap(),]
         );
     }
 }

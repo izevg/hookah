@@ -187,6 +187,17 @@ test('fixture HTTP handler throwing empty string returns 500 without unhandled r
   assert.match(closeError.message, /Fixture HTTP handler rejected with /);
 });
 
+test('fixture HTTP handler rejecting with null-prototype object returns 500 without unhandled rejection and surfaces normalized Error at close', async t => {
+  const reason = Object.create(null);
+  const { status, closeError, unhandled } = await runProbeRejection(t, 'reject-null-proto', () => Promise.reject(reason));
+
+  assert.equal(status, 500);
+  assert.deepEqual(unhandled, []);
+  assert.ok(closeError instanceof Error);
+  assert.equal(closeError.cause, reason);
+  assert.match(closeError.message, /Fixture HTTP handler rejected with /);
+});
+
 test('dashboard close rejects with handler timeout when an active HTTP handler stays pending past the real deadline', async t => {
   const routes = overviewRoutes();
   const unhandled = [];
@@ -204,6 +215,7 @@ test('dashboard close rejects with handler timeout when an active HTTP handler s
 
   let clientError;
   let closeError;
+  let closeElapsedMs;
   let unhandledAfterClose;
   try {
     const app = await mountDashboard(t, {
@@ -214,11 +226,13 @@ test('dashboard close rejects with handler timeout when an active HTTP handler s
     const origin = `http://127.0.0.1:${server.address().port}`;
     const clientFailure = captureRejection(fetch(origin + '/app.js', { headers: { 'x-probe': 'stuck' } }));
     await withTimeout(handlerEntered.promise, 5000, 'stuck handler did not enter');
+    const closeStartedAt = performance.now();
     const closing = captureRejection(
       withTimeout(app.close(), 5000, 'app.close exceeded independent outer deadline'),
     );
     clientError = await withTimeout(clientFailure, 5000, 'stuck client did not disconnect');
     closeError = await closing;
+    closeElapsedMs = performance.now() - closeStartedAt;
     unhandledAfterClose = [...unhandled];
   } finally {
     releaseHandler.resolve();
@@ -229,4 +243,8 @@ test('dashboard close rejects with handler timeout when an active HTTP handler s
   assert.deepEqual(unhandledAfterClose, []);
   assert.ok(closeError instanceof Error);
   assert.match(closeError.message, /Timed out waiting for active fixture HTTP handlers to settle\./);
+  assert.ok(
+    closeElapsedMs >= 1800,
+    `expected close deadline to wait near 2000ms, got ${closeElapsedMs.toFixed(1)}ms`,
+  );
 });

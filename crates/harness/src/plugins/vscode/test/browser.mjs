@@ -141,9 +141,42 @@ function createLoadWaiter(browser, timeoutMs) {
   return { markLoaded, wait };
 }
 
+function describeObjectTag(reason) {
+  try {
+    return Object.prototype.toString.call(reason);
+  } catch {
+    return '[unprintable object]';
+  }
+}
+
+function describeRejectionReason(reason) {
+  if (reason === null) return 'null';
+  if (reason === undefined) return 'undefined';
+  if (typeof reason !== 'object' && typeof reason !== 'function') return String(reason);
+  try {
+    return String(reason);
+  } catch {
+    return describeObjectTag(reason);
+  }
+}
+
 function normalizeHandlerError(reason) {
   if (reason instanceof Error) return reason;
-  return new Error(`Fixture HTTP handler rejected with ${String(reason)}`, { cause: reason });
+  return new Error(`Fixture HTTP handler rejected with ${describeRejectionReason(reason)}`, { cause: reason });
+}
+
+function handleFixtureError(onServerError, res, error) {
+  try {
+    onServerError(normalizeHandlerError(error));
+    if (!res.headersSent && !res.destroyed) {
+      sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
+    } else if (!res.writableEnded && !res.destroyed) {
+      res.destroy();
+    }
+  } catch (handlingError) {
+    onServerError(normalizeHandlerError(handlingError));
+    if (!res.destroyed) res.destroy();
+  }
 }
 
 async function settleOperation(run) {
@@ -216,12 +249,7 @@ async function startFixtureServer({ routes, storage, requests, bodyClass, onEdit
       try {
         await handler(req, res);
       } catch (error) {
-        onServerError(normalizeHandlerError(error));
-        if (!res.headersSent && !res.destroyed) {
-          sendStatic(res, 'text/plain; charset=utf-8', 'Fixture handler failed', 500);
-        } else if (!res.writableEnded && !res.destroyed) {
-          res.destroy();
-        }
+        handleFixtureError(onServerError, res, error);
       }
     };
     const task = run();

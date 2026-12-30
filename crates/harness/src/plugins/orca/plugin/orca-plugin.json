@@ -16,7 +16,8 @@
     { "kind": "workspace:read" },
     { "kind": "agent:read" },
     { "kind": "notifications:show" },
-    { "kind": "settings:own" }
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
   ],
   "contributes": {
     "panels": [

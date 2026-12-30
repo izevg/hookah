@@ -10,14 +10,17 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::api::Dashboard;
+mod route;
+use route::Route;
 
 const MAX_REQUEST: u64 = 8192;
 const MAX_CONNECTIONS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Error {
     BadRequest,
+    InvalidComparison(String),
     Forbidden,
     NotFound,
     MethodNotAllowed(&'static str),
@@ -29,7 +32,7 @@ pub(super) enum Error {
 impl Error {
     fn response(self) -> Response {
         let status = match self {
-            Self::BadRequest => "400 Bad Request",
+            Self::BadRequest | Self::InvalidComparison(_) => "400 Bad Request",
             Self::Forbidden => "403 Forbidden",
             Self::NotFound => "404 Not Found",
             Self::MethodNotAllowed(_) => "405 Method Not Allowed",
@@ -37,7 +40,11 @@ impl Error {
             Self::Internal => "500 Internal Server Error",
             Self::Busy => "503 Service Unavailable",
         };
-        let mut response = Response::json(status, json!({"error": status}));
+        let message = match &self {
+            Self::InvalidComparison(message) => message,
+            _ => status,
+        };
+        let mut response = Response::json(status, json!({"error": message}));
         if let Self::MethodNotAllowed(method) = self {
             response.allow = method;
         }
@@ -174,45 +181,6 @@ fn token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
-fn query_worktree(query: &str) -> Result<Option<String>, Error> {
-    query
-        .split('&')
-        .filter_map(|entry| entry.split_once('='))
-        .find(|(key, _)| *key == "worktree")
-        .map(|(_, value)| decode(value))
-        .transpose()
-}
-
-fn decode(value: &str) -> Result<String, Error> {
-    let mut bytes = value.bytes();
-    let mut result = Vec::new();
-    while let Some(byte) = bytes.next() {
-        result.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let digit = |byte: u8| char::from(byte).to_digit(16).map(|n| n as u8);
-                let high = bytes.next().and_then(digit).ok_or(Error::BadRequest)?;
-                let low = bytes.next().and_then(digit).ok_or(Error::BadRequest)?;
-                (high << 4) + low
-            }
-            other => other,
-        });
-    }
-    String::from_utf8(result).map_err(|_| Error::BadRequest)
-}
-
-fn body_worktree(body: &[u8]) -> Result<Option<String>, Error> {
-    if body.is_empty() {
-        return Ok(None);
-    }
-    let value: serde_json::Map<String, Value> =
-        serde_json::from_slice(body).map_err(|_| Error::BadRequest)?;
-    value
-        .get("worktree")
-        .map(|path| path.as_str().map(str::to_owned).ok_or(Error::BadRequest))
-        .transpose()
-}
-
 struct Response {
     status: &'static str,
     content_type: &'static str,
@@ -258,46 +226,6 @@ impl Response {
     }
 }
 
-enum Route {
-    Asset(&'static str, &'static str),
-    Overview,
-    Snapshot,
-    Worktrees,
-    Check,
-    Setup,
-}
-
-impl Route {
-    fn parse(path: &str) -> Result<Self, Error> {
-        Ok(match path {
-            "/" => Self::Asset(
-                "text/html; charset=utf-8",
-                include_str!("assets/index.html"),
-            ),
-            "/style.css" => {
-                Self::Asset("text/css; charset=utf-8", include_str!("assets/style.css"))
-            }
-            "/app.js" => Self::Asset(
-                "application/javascript; charset=utf-8",
-                include_str!("assets/app.js"),
-            ),
-            "/api/overview" => Self::Overview,
-            "/api/snapshot" => Self::Snapshot,
-            "/api/worktrees" => Self::Worktrees,
-            "/api/check" => Self::Check,
-            "/api/setup" => Self::Setup,
-            _ => return Err(Error::NotFound),
-        })
-    }
-
-    fn method(&self) -> &'static str {
-        match self {
-            Self::Check | Self::Setup => "POST",
-            _ => "GET",
-        }
-    }
-}
-
 fn dispatch(request: Request, dashboard: &Arc<Dashboard>) -> Result<Response, Error> {
     let (path, query) = request
         .target
@@ -313,29 +241,7 @@ fn dispatch(request: Request, dashboard: &Arc<Dashboard>) -> Result<Response, Er
     if request.method != route.method() {
         return Err(Error::MethodNotAllowed(route.method()));
     }
-    Ok(match route {
-        Route::Asset(kind, bytes) => Response::asset(kind, bytes),
-        Route::Overview => Response::json(
-            "200 OK",
-            dashboard.overview(query_worktree(query)?.as_deref())?,
-        ),
-        Route::Snapshot => Response::json(
-            "200 OK",
-            dashboard.snapshot(query_worktree(query)?.as_deref())?,
-        ),
-        Route::Worktrees => Response::json("200 OK", dashboard.worktrees()),
-        Route::Check => {
-            let started = dashboard.check(body_worktree(&request.body)?.as_deref())?;
-            Response::json(
-                if started { "202 Accepted" } else { "200 OK" },
-                json!({"started": started}),
-            )
-        }
-        Route::Setup => Response::json(
-            "200 OK",
-            dashboard.setup(body_worktree(&request.body)?.as_deref())?,
-        ),
-    })
+    route.respond(query, &request.body, dashboard)
 }
 
 struct Deadline<'a> {
@@ -403,6 +309,7 @@ pub(super) fn serve(listener: &TcpListener, dashboard: Dashboard) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::route::{body_worktree, query_worktree};
     use super::*;
 
     #[test]

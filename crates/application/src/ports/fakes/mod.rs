@@ -1,5 +1,6 @@
 //! One in-memory world implementing every port, configured field by field.
 
+pub(crate) mod branch;
 mod slop;
 
 use std::cell::{Cell, RefCell};
@@ -82,6 +83,7 @@ pub struct World {
     pub slop_configs_used: RefCell<Vec<SlopConfig>>,
     pub slop_files: HashMap<PathBuf, FileSlop>,
     pub slop_project: ProjectSlop,
+    pub snapshot_responses: branch::SnapshotResponses,
     pub slop_native: NativeEvidence,
     pub slop_analyzed_projects: RefCell<Vec<Project>>,
     pub slop_fails: bool,
@@ -139,6 +141,7 @@ impl World {
             slop_configs_used: RefCell::new(vec![]),
             slop_files: HashMap::new(),
             slop_project: ProjectSlop::default(),
+            snapshot_responses: Vec::new(),
             slop_native: NativeEvidence::new(),
             slop_analyzed_projects: RefCell::new(vec![]),
             slop_fails: false,

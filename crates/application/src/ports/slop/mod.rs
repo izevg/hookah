@@ -1,5 +1,7 @@
 //! Native source analysis independent of each project's configured tools.
 
+pub mod branch;
+
 use std::path::{Path, PathBuf};
 
 use hookah_domain::project::Project;

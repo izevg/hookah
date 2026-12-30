@@ -1,7 +1,7 @@
 import { assert, test } from 'orca/testing'
 import { parseSlop } from '../../src/hookah'
 import { compareFiles, formatChangedEvidence, formatEvidence, isCleanEvidence } from '../../src/slop/evidence'
-import { nativeEvidence, slopDocument, slopFile, type BucketStub } from '../fixtures/hookah'
+import { captureThrow, nativeEvidence, slopDocument, slopFile, type BucketStub } from '../fixtures/hookah'
 
 const TEST_TRUNCATED_BUCKET: BucketStub = {
   role: 'test',
@@ -19,6 +19,42 @@ const TEST_TRUNCATED_BUCKET: BucketStub = {
   parameterized_lines: 0,
   union_tokens: 0,
   union_lines: 0
+}
+
+const externalBase = slopDocument('/w', 0)
+const validExternal = {
+  engine: 'polyscan', status: 'timeout', health_score: 85, findings_count: 1,
+  findings: ['a.rs:1: [slop] check [polyscan/check]'], detail: 'Timed out'
+}
+
+test('accepts absent and valid optional external reports', () => {
+  const withoutExternal = nativeEvidence(parseSlop(JSON.stringify(externalBase), '/w'))
+  const withExternal = nativeEvidence(parseSlop(JSON.stringify({ ...externalBase, external: [validExternal] }), '/w'))
+
+  assert.deepEqual(withoutExternal.external, [])
+  assert.deepEqual(withExternal.external, [{
+    engine: validExternal.engine, status: validExternal.status, healthScore: 85,
+    findingsCount: 1, findings: validExternal.findings, detail: validExternal.detail
+  }])
+})
+
+const invalidExternalCases: readonly [string, unknown][] = [
+  ['health_score above 100', [{ ...validExternal, health_score: 101 }]],
+  ['string health_score', [{ ...validExternal, health_score: '85' }]],
+  ['negative findings_count', [{ ...validExternal, findings_count: -1 }]],
+  ['non-string finding entry', [{ ...validExternal, findings: [4] }]],
+  ['unknown analyzer status', [{ ...validExternal, status: 'unknown' }]],
+  ['non-string detail', [{ ...validExternal, detail: 1 }]],
+  ['null external list', null]
+]
+
+for (const [name, external] of invalidExternalCases) {
+  test(`rejects external report with ${name}`, () => {
+    const error = captureThrow(() => parseSlop(JSON.stringify({ ...externalBase, external }), '/w'))
+
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /unexpected/)
+  })
 }
 
 test('accepts nullable max_cc and nullable language on file rows (B08)', () => {

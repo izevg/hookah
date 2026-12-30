@@ -17,6 +17,7 @@ use hookah_adapters::update::settings;
 use hookah_adapters::update::store::FileUpdateStore;
 use hookah_adapters::vcs::GitChanges;
 use hookah_application::ports::UpdatePorts;
+use hookah_application::usecases::slop::branch::AuditBranch;
 use hookah_application::{Ports, UpdateEnv};
 use hookah_domain::light::Budgets;
 use hookah_domain::update::{Target, Version};
@@ -35,6 +36,10 @@ pub struct Adapters {
 }
 
 impl Adapters {
+    pub fn branch_audit(&self) -> AuditBranch<'_, ConfiguredSlopAnalyzer> {
+        AuditBranch::new(&self.changes, &self.slop)
+    }
+
     /// The ecosystem registry itself, for `hookah detect` to ask where a result came from.
     pub fn detector(&self) -> &Ecosystems {
         &self.detector

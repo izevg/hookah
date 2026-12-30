@@ -1,5 +1,6 @@
 //! On-demand native and external sloppiness analysis.
 
+pub mod branch;
 mod external;
 
 use std::cell::RefCell;

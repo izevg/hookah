@@ -144,12 +144,74 @@ jobs:
         if: matrix.os != 'windows-latest'
         run: mise exec -- node --test crates/harness/src/plugins/opencode/tests/plugin.test.mjs
 
-  # Only on pull requests: mutate what the branch changed. Any missed mutant fails the job.
-  mutation:
-    name: mutation (changed code)
+  # Only on pull requests: count changed-code mutants and choose a shard matrix so large PRs
+  # finish in parallel well below the runner timeout, while docs-only PRs skip mutation shards.
+  mutation-plan:
+    name: mutation plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 15
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
+      has_mutants: ${{ steps.plan.outputs.has_mutants }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      # jdx/mise-action v5.2.9
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
+        with:
+          install_args: rust cargo:cargo-mutants
+      - name: Count mutants and build shard matrix
+        id: plan
+        run: |
+          git diff "origin/${{ github.base_ref }}...HEAD" > "$RUNNER_TEMP/pr.diff"
+          if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
+            count=0
+          else
+            count=$(cargo mutants --workspace --list --in-diff "$RUNNER_TEMP/pr.diff" | awk 'NF { n++ } END { print n + 0 }')
+          fi
+          if [ "$count" -eq 0 ]; then
+            shards=0
+            has_mutants=false
+            matrix='{"include":[{"index":0,"shard":"0/1","shard_key":"0-of-1"}]}'
+          else
+            has_mutants=true
+            if [ "$count" -le 150 ]; then
+              shards=1
+            elif [ "$count" -le 450 ]; then
+              shards=2
+            elif [ "$count" -le 1200 ]; then
+              shards=4
+            elif [ "$count" -le 2500 ]; then
+              shards=6
+            else
+              shards=8
+            fi
+            matrix=$(jq -cn --argjson n "$shards" '{include: [range(0; $n) | {index: ., shard: "\(.)/\($n)", shard_key: "\(.)-\($n)"}]}')
+          fi
+          {
+            echo "count=$count"
+            echo "shards=$shards"
+            echo "has_mutants=$has_mutants"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          echo "Planned $count mutants across $shards shard(s)."
+
+  # Only on pull requests with changed Rust code: run each shard in parallel with round-robin
+  # balancing. Any missed or timed-out mutant fails its shard.
+  mutation-shard:
+    name: mutation shard (${{ matrix.shard }})
+    if: github.event_name == 'pull_request' && needs.mutation-plan.outputs.has_mutants == 'true'
+    needs: mutation-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.mutation-plan.outputs.matrix) }}
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -161,25 +223,75 @@ jobs:
           install_args: rust cargo:cargo-mutants
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      # `--iterate` skips mutants an earlier run already settled. The cache is per branch, with
-      # the latest entry of the base branch as the fallback.
+        with:
+          shared-key: mutants
+          save-if: ${{ matrix.index == 0 }}
+      # `--iterate` skips mutants an earlier run already settled. Each shard keeps its own cache
+      # stream and saves progress even when a shard fails, so follow-up commits only retest
+      # remaining mutants.
       # actions/cache v6.1.0
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/hookah-mutants
-          key: mutants-${{ github.head_ref }}-${{ github.sha }}
+          key: mutants-${{ matrix.shard_key }}-${{ github.head_ref }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            mutants-${{ github.head_ref }}-
-            mutants-${{ github.base_ref }}-
+            mutants-${{ matrix.shard_key }}-${{ github.head_ref }}-
+            mutants-${{ matrix.shard_key }}-${{ github.base_ref }}-
       - name: Diff against the base branch
         run: git diff "origin/${{ github.base_ref }}...HEAD" > "$RUNNER_TEMP/pr.diff"
-      - name: Mutate the changed code
+      - name: Mutate shard ${{ matrix.shard }}
         # A standard runner has 4 cores. Settings come from .cargo/mutants.toml.
         # cargo-mutants does not create the parent of its output directory (`output` in
         # .cargo/mutants.toml), and a fresh runner has no `target/` when the cache is empty.
         run: |
           mkdir -p target
-          cargo mutants --workspace -j 3 --iterate --in-diff "$RUNNER_TEMP/pr.diff"
+          cargo mutants --workspace -j 3 --iterate --shard "${{ matrix.shard }}" --sharding round-robin --in-diff "$RUNNER_TEMP/pr.diff"
+      - name: Summarize surviving mutants
+        if: always()
+        run: |
+          if [ -s target/hookah-mutants/missed.txt ]; then
+            {
+              echo "### Missed mutants (${{ matrix.shard }})"
+              echo '```'
+              cat target/hookah-mutants/missed.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -s target/hookah-mutants/timeout.txt ]; then
+            {
+              echo "### Timed-out mutants (${{ matrix.shard }})"
+              echo '```'
+              cat target/hookah-mutants/timeout.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # actions/cache v6.1.0
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: always() && !cancelled() && hashFiles('target/hookah-mutants/outcomes.json') != ''
+        continue-on-error: true
+        with:
+          path: target/hookah-mutants
+          key: mutants-${{ matrix.shard_key }}-${{ github.head_ref }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Aggregator job that preserves the required branch-protection check name across dynamic shards.
+  mutation:
+    name: mutation (changed code)
+    if: always() && github.event_name == 'pull_request' && needs.mutation-plan.result != 'cancelled' && needs.mutation-shard.result != 'cancelled'
+    needs: [mutation-plan, mutation-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all mutation shards to pass
+        run: |
+          if [ "${{ needs.mutation-plan.result }}" != "success" ]; then
+            echo "mutation-plan ended with: ${{ needs.mutation-plan.result }}" >&2
+            exit 1
+          fi
+          if [ "${{ needs.mutation-plan.outputs.has_mutants }}" = "true" ] && [ "${{ needs.mutation-shard.result }}" != "success" ]; then
+            echo "mutation-shard ended with: ${{ needs.mutation-shard.result }}" >&2
+            exit 1
+          fi
+          echo "All mutation shards passed (mutants=${{ needs.mutation-plan.outputs.count }}, shards=${{ needs.mutation-plan.outputs.shards }})."
 
   # Builds the docs site and checks every internal link, so a PR that moves or renames docs cannot
   # break the published site. git-cliff generates the changelog page and needs the full history.

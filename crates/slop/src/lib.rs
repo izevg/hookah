@@ -14,6 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::{collections::BTreeMap, fs};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::slop::branch::SourceSnapshot;
 use hookah_application::ports::{BaselineClaim, SlopAnalyzer, SlopTarget};
 use hookah_domain::project::Project;
 use hookah_domain::session::FileRole;
@@ -70,6 +71,47 @@ pub fn analyze_sources(
             .copied()
             .ok_or_else(|| PortError::new("Source input unavailable"))
     }))
+}
+
+/// Measure a snapshot with the same path classification and unreadable-peer handling as a project.
+pub fn analyze_snapshot(
+    snapshot: &SourceSnapshot,
+    config: &SlopConfig,
+) -> (ProjectSlop, NativeEvidence) {
+    let entries = snapshot.keys().filter_map(|path| {
+        let language = snapshot_language(path)?;
+        if language == Language::Ui && !config.rules.ui_a11y {
+            return None;
+        }
+        Some(SourceFile {
+            path: path.clone(),
+            language,
+            is_test: is_test(path, language),
+        })
+    });
+    let (report, evidence) = analyze::scan(entries.collect(), config, |path| {
+        snapshot
+            .get(path)
+            .ok_or_else(|| PortError::new("Snapshot source unavailable"))?
+            .as_deref()
+            .map_err(|error| {
+                PortError::new(format!("{}: {error}", hookah_domain::path::slashed(path)))
+            })
+    });
+    let native = evidence.project(&report.files);
+    (report, native)
+}
+
+/// Classifies a branch path before the analyzer applies configured rules.
+pub fn snapshot_language(path: &Path) -> Option<Language> {
+    if !path
+        .parent()?
+        .components()
+        .all(|part| matches!(part, Component::Normal(name) if name.to_str().is_some_and(walkable)))
+    {
+        return None;
+    }
+    language_for_path(path)
 }
 
 fn canonical_relative(path: &Path) -> Result<PathBuf, PortError> {
@@ -411,6 +453,11 @@ fn walkable(name: &str) -> bool {
 }
 
 fn source_language(path: &Path, config: &SlopConfig) -> Option<Language> {
+    let language = language_for_path(path)?;
+    (language != Language::Ui || config.rules.ui_a11y).then_some(language)
+}
+
+fn language_for_path(path: &Path) -> Option<Language> {
     let name = path.file_name()?.to_str()?;
     if name.starts_with('.')
         || name.contains(".generated.")
@@ -421,8 +468,7 @@ fn source_language(path: &Path, config: &SlopConfig) -> Option<Language> {
     {
         return None;
     }
-    let language = Language::from_extension(path.extension()?.to_str()?)?;
-    (language != Language::Ui || config.rules.ui_a11y).then_some(language)
+    Language::from_extension(path.extension()?.to_str()?)
 }
 
 fn is_test(path: &Path, language: Language) -> bool {
@@ -929,5 +975,53 @@ mod tests {
         assert_eq!(vector.review.counts.suppressions, 2);
         assert_eq!(vector.review.counts.comment_spans, 1);
         assert_eq!(vector.review.counts.sites(), 4);
+    }
+
+    #[test]
+    fn snapshot_language_and_analyze_snapshot_filter_walkable_and_ui_rules() {
+        assert_eq!(
+            snapshot_language(Path::new("src/lib.rs")),
+            Some(Language::Rust)
+        );
+        assert_eq!(snapshot_language(Path::new("node_modules/a.ts")), None);
+        assert_eq!(snapshot_language(Path::new(".git/a.rs")), None);
+
+        let snapshot = std::collections::BTreeMap::from([
+            (
+                PathBuf::from("src/lib.rs"),
+                Ok("pub fn ok(x: i32) -> i32 { x + 1 }\n".to_owned()),
+            ),
+            (
+                PathBuf::from("web/index.html"),
+                Ok("<img src=\"a.png\">\n".to_owned()),
+            ),
+            (
+                PathBuf::from("node_modules/skip.ts"),
+                Ok("export const x = 1;\n".to_owned()),
+            ),
+        ]);
+
+        let mut no_ui = SlopConfig::default();
+        no_ui.rules.ui_a11y = false;
+        let (report_no_ui, _) = analyze_snapshot(&snapshot, &no_ui);
+        let paths_no_ui: Vec<_> = report_no_ui
+            .files
+            .iter()
+            .map(|f| f.path.as_path())
+            .collect();
+        assert_eq!(paths_no_ui, vec![Path::new("src/lib.rs")]);
+
+        let mut with_ui = SlopConfig::default();
+        with_ui.rules.ui_a11y = true;
+        let (report_with_ui, _) = analyze_snapshot(&snapshot, &with_ui);
+        let paths_with_ui: Vec<_> = report_with_ui
+            .files
+            .iter()
+            .map(|f| f.path.as_path())
+            .collect();
+        assert_eq!(
+            paths_with_ui,
+            vec![Path::new("src/lib.rs"), Path::new("web/index.html")]
+        );
     }
 }

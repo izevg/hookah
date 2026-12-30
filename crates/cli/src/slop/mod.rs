@@ -1,5 +1,6 @@
 //! Wiring and presentation for `hookah slop`.
 
+pub(crate) mod branch;
 pub(crate) mod render;
 mod wire;
 
@@ -19,6 +20,9 @@ pub fn run(args: SlopArgs, report_limit: usize) -> i32 {
         return 2;
     }
     let root = canonical_dir(&absolute_dir(args.root.as_deref()));
+    if let Some(base) = args.base.as_deref() {
+        return branch::run(&root, base, &args, report_limit);
+    }
     let policy = if args.fail_on_regression {
         crate::check::resolve_policy(&root, None)
     } else {
@@ -66,6 +70,8 @@ mod tests {
         let args = |path: &str| SlopArgs {
             paths: vec![path.into()],
             changed: false,
+            base: None,
+            include_uncommitted: false,
             root: Some(
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),

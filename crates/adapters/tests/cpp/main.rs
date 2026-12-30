@@ -8,6 +8,7 @@ mod diagnostics;
 #[cfg(unix)]
 mod freshness;
 
+#[cfg(unix)]
 use baseline::require_live_clangxx;
 
 use std::fs;

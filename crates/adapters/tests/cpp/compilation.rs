@@ -649,6 +649,7 @@ fn assert_strict_skipped(
     );
 }
 
+#[cfg(unix)]
 fn assert_strict_lint_and_typecheck_skipped(
     run: &hookah_application::usecases::request::CheckRun,
     label: &str,
@@ -666,6 +667,7 @@ fn assert_strict_lint_and_typecheck_skipped(
     );
 }
 
+#[cfg(unix)]
 fn assert_finding_at_line_col(
     run: &hookah_application::usecases::request::CheckRun,
     kind: CheckKind,
@@ -6911,6 +6913,7 @@ fn run_relative_dir_diagnostic_preservation_case(label: &str, dir_name: &str) {
     run_relative_dir_diagnostic_preservation_with_decoy(label, dir_name, None);
 }
 
+#[cfg(unix)]
 fn run_relative_dir_diagnostic_preservation_with_decoy(
     label: &str,
     dir_name: &str,

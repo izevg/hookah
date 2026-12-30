@@ -6229,7 +6229,6 @@ fn real_tidy_and_clang_share_one_lazy_edit_budget_across_distinct_arguments() {
     );
 }
 
-#[cfg(unix)]
 fn require_llvm_tool(test_name: &str, tool: &str) -> std::path::PathBuf {
     find_real_llvm_bin(tool)
         .unwrap_or_else(|| panic!("{test_name}: requires live C/C++ host tool {tool} on PATH"))

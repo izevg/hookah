@@ -3,10 +3,10 @@ import type { BranchReport, EvidenceSummary, RoleEvidenceSummary } from '../../p
 import { dot } from '../../slop/metrics'
 
 const roleMetrics = [
-  ['Excess', 'structuralExcess'],
-  ['Over limit', 'overLimitEntities'],
-  ['Dup lines', 'duplicatedLines'],
-  ['Review sites', 'reviewSites'],
+  ['Complexity excess', 'structuralExcess'],
+  ['Items over limit', 'overLimitEntities'],
+  ['Repeated lines', 'duplicatedLines'],
+  ['Review items', 'reviewSites'],
   ['Findings', 'findingsCount']
 ] as const satisfies ReadonlyArray<readonly [string, keyof RoleEvidenceSummary]>
 

@@ -35,8 +35,8 @@ export function BranchRates({ report, target }: { report: BranchReport; target: 
   const [overAfter, dupAfter] = ratios(report.after)
   return (
     <Grid columns={2} gap="xs">
-      <RatioPair label="Entities over limit" before={overBefore} after={overAfter} target={target} />
-      <RatioPair label="Duplicated lines" before={dupBefore} after={dupAfter} target={target} />
+      <RatioPair label="Items over limit" before={overBefore} after={overAfter} target={target} />
+      <RatioPair label="Repeated code" before={dupBefore} after={dupAfter} target={target} />
     </Grid>
   )
 }

@@ -207,8 +207,7 @@ impl WinState {
     fn step_backslash(&mut self, chars: &mut Peekable<Chars<'_>>) {
         self.in_token = true;
         let mut slashes = 1usize;
-        while chars.peek() == Some(&'\\') {
-            chars.next();
+        while chars.next_if_eq(&'\\').is_some() {
             slashes += 1;
         }
         if chars.peek() == Some(&'"') {
@@ -361,5 +360,16 @@ mod tests {
             args,
             vec!["clang++", r#"-DMSG=a"b\c$d`e"#, "line1line2", r"-DLIT=\n"]
         );
+    }
+
+    #[test]
+    fn batch_wrappers_preserve_unc_paths_and_backslash_runs() {
+        for wrapper in ["cc.CMD", "cc.bat"] {
+            let cmd = format!(r#"{wrapper} \\share\src\a.cpp "dir\\" a\\\"b end\\"#);
+            assert_eq!(
+                parse_command_string_for(&cmd, false).unwrap(),
+                [wrapper, r"\\share\src\a.cpp", r"dir\", r#"a\"b"#, r"end\\"]
+            );
+        }
     }
 }

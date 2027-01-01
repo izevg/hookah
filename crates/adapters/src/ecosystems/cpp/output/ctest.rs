@@ -670,6 +670,7 @@ fn parse_junit_xml(text: &str) -> Result<JunitSummary, String> {
     let mut reader = Reader::from_str(text);
     let mut parser = JunitParser::default();
     loop {
+        let position = reader.buffer_position();
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Eof => break,
             Event::Start(e) => parser.on_start(&e, false)?,
@@ -686,6 +687,9 @@ fn parse_junit_xml(text: &str) -> Result<JunitSummary, String> {
             }
             _ => {}
         }
+        if reader.buffer_position() <= position {
+            return Err("JUnit XML reader did not advance".into());
+        }
     }
     parser.finish_document()
 }
@@ -694,15 +698,9 @@ fn resolve_entity(r: &quick_xml::events::BytesRef<'_>) -> Result<String, String>
     let name = r.decode().map_err(|e| e.to_string())?;
     match r.resolve_char_ref().map_err(|e| e.to_string())? {
         Some(ch) => Ok(ch.to_string()),
-        None => Ok(match name.as_ref() {
-            "amp" => "&",
-            "lt" => "<",
-            "gt" => ">",
-            "quot" => "\"",
-            "apos" => "'",
-            _ => "",
-        }
-        .to_owned()),
+        None => Ok(quick_xml::escape::resolve_xml_entity(&name)
+            .unwrap_or_default()
+            .to_owned()),
     }
 }
 
@@ -781,6 +779,97 @@ mod tests {
         assert_eq!(tests.len(), 2);
         assert_eq!(tests[0].name, "Foo.A");
         assert_eq!(tests[1].command, Vec::<String>::new());
+    }
+
+    #[test]
+    fn decodes_only_nonblank_working_directory_properties() {
+        let stdout = r#"{"tests":[
+          {"name":"Set","properties":[{"name":"LABELS","value":"fast"},
+           {"name":"WORKING_DIRECTORY","value":" build/tests "}]},
+          {"name":"Blank","properties":[{"name":"WORKING_DIRECTORY","value":"  "}]}
+        ]}"#;
+
+        let tests = decode_show_only_json(stdout).unwrap();
+
+        assert_eq!(
+            tests[0].working_directory,
+            Some(PathBuf::from("build/tests"))
+        );
+        assert_eq!(tests[1].working_directory, None);
+    }
+
+    #[test]
+    fn junit_collects_decoded_failure_text_before_other_messages() {
+        let xml = r#"<testsuite tests="1" failures="1">
+          <testcase name="Broken"><failure message="attribute"><![CDATA[bad]]> &amp; &lt;x&gt; &apos;y&apos; &#33;</failure><system-out>fallback</system-out></testcase>
+        </testsuite>"#;
+
+        let summary = parse_junit_xml(xml).unwrap();
+
+        assert_eq!(summary.failures[0].message, "bad & <x> 'y' !");
+    }
+
+    #[test]
+    fn junit_uses_system_output_when_failure_has_no_body() {
+        let xml = r#"<testsuite><testcase name="Broken"><failure message="attribute"/><system-out>actual failure</system-out></testcase></testsuite>"#;
+
+        let summary = parse_junit_xml(xml).unwrap();
+
+        assert_eq!(summary.failures[0].message, "actual failure");
+    }
+
+    #[test]
+    fn junit_ignores_text_after_an_empty_system_output_element() {
+        let xml = r#"<testsuite><testcase name="Broken"><failure message="attribute"/><system-out/><system-err>stderr text</system-err></testcase></testsuite>"#;
+
+        let summary = parse_junit_xml(xml).unwrap();
+
+        assert_eq!(summary.failures[0].message, "attribute");
+    }
+
+    #[test]
+    fn junit_skipped_child_marks_a_test_as_not_run() {
+        let xml = r#"<testsuite tests="1" skipped="1"><testcase name="Skipped"><skipped/></testcase></testsuite>"#;
+
+        let summary = parse_junit_xml(xml).unwrap();
+
+        assert_eq!(summary.skipped_names, ["Skipped"]);
+        assert!(summary.executed_names.is_empty());
+    }
+
+    #[test]
+    fn coverage_dispatch_accepts_clean_ctest_and_rejects_unexplained_exit() {
+        let root = scratch_dir("coverage-exit");
+        let junit = root.join("junit.xml");
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = ctest_tool(&root, &junit, &["Passed"]);
+        let xml = r#"<testsuite tests="1"><testcase name="Passed"/></testsuite>"#;
+        let parse_exit = |exit_code| {
+            fs::write(&junit, xml).unwrap();
+            super::super::parse_with_coverage_and_host(
+                &project,
+                &tool,
+                &ProcessOutput {
+                    exit_code: Some(exit_code),
+                    ..ProcessOutput::default()
+                },
+                &empty_host(),
+                None,
+                None,
+            )
+        };
+
+        let clean = parse_exit(0).unwrap();
+        let failed = parse_exit(8).unwrap_err();
+        fs::remove_dir_all(root).unwrap();
+
+        assert!(clean.findings.is_empty());
+        assert_eq!(clean.incomplete, None);
+        assert_eq!(failed.message(), "ctest failed with exit code 8");
     }
 
     #[test]
@@ -960,7 +1049,15 @@ names = ["Math.Adds"]
             ..ProcessOutput::default()
         };
 
-        let outcome = parse_ctest_with_coverage(&proj, &tool, &out, &empty_host(), None).unwrap();
+        let outcome = super::super::parse_with_coverage_and_host(
+            &proj,
+            &tool,
+            &out,
+            &empty_host(),
+            None,
+            None,
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(outcome.findings.len(), 1);

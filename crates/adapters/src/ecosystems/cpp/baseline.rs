@@ -213,3 +213,228 @@ fn is_skipped_dir(name: &str) -> bool {
             "build" | "CMakeFiles" | "_deps" | "node_modules" | "target" | "vendor" | "dist"
         )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::Duration;
+
+    use hookah_application::error::PortError;
+    use hookah_application::ports::{CheckRunner, ProcessOutput};
+    use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::{CheckKind, CommandSpec};
+
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "hookah-cpp-baseline-{label}-{}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).unwrap();
+            Self(dunce::canonicalize(root).unwrap())
+        }
+
+        fn write(&self, relative: &str, text: &str) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn host() -> Host {
+        Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        }
+    }
+
+    #[test]
+    fn project_walk_skips_generated_hidden_and_nested_projects() {
+        let dir = Fixture::new("walk");
+        dir.write("src/main.cpp", "");
+        dir.write("src/sub/file.hpp", "");
+        dir.write(".cache/hidden.cpp", "");
+        dir.write("cmake-build-asan/generated.cpp", "");
+        dir.write("out/artifact.cpp", "");
+        dir.write(
+            "thirdparty/CMakeLists.txt",
+            "project(Standalone LANGUAGES CXX)",
+        );
+        dir.write("thirdparty/source.cpp", "");
+        let cfg = CppConfig {
+            build_dir: Some("out".into()),
+            ..CppConfig::default()
+        };
+
+        let files = discover_polyscan_cpp_files(&dir.0, &cfg);
+
+        assert_eq!(files, ["src/main.cpp", "src/sub/file.hpp"]);
+    }
+
+    #[test]
+    fn excluded_build_key_accepts_only_a_strict_descendant() {
+        let dir = Fixture::new("build-root");
+        let build = dir.write("out/cache", "").parent().unwrap().to_path_buf();
+        let cfgs = [
+            PathBuf::from("out"),
+            PathBuf::from("."),
+            dir.0.parent().unwrap().to_path_buf(),
+        ]
+        .map(|path| CppConfig {
+            build_dir: Some(path),
+            ..CppConfig::default()
+        });
+
+        let excluded = cfgs.map(|cfg| excluded_build_key(&dir.0, &cfg));
+
+        assert_eq!(excluded, [Some(canonical_key(&build)), None, None]);
+    }
+
+    #[test]
+    fn clang_baselines_do_not_run_header_discovery_without_tidy_and_translation_units() {
+        let dir = Fixture::new("discovery");
+        dir.write("src/a.hpp", "");
+        let src = dir.write("src/a.cpp", "");
+        let database = dir.write(
+            "build/compile_commands.json",
+            &serde_json::json!([{
+                "directory": dir.0,
+                "file": src,
+                "arguments": ["clang++", "src/a.cpp"],
+            }])
+            .to_string(),
+        );
+        let project = Project {
+            root: dir.0.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tools =
+            [(CLANG, CheckKind::Typecheck), (CLANG_TIDY, CheckKind::Lint)].map(|(name, kind)| {
+                Tool {
+                    name: name.into(),
+                    kind,
+                    command: CommandSpec::new(name, vec![], &dir.0, Duration::ZERO),
+                }
+            });
+        let host = host();
+        let discover =
+            |tool| baseline_targets_inner(&project, tool, &host, specialize::CppCaches::default());
+
+        let clang = discover(&tools[0]);
+        let tidy = discover(&tools[1]);
+        fs::write(database, "[]").unwrap();
+        let empty = discover(&tools[1]);
+
+        assert_eq!(clang.targets, ["src/a.cpp"]);
+        assert!(!clang.incomplete);
+        assert_eq!(tidy.targets, ["src/a.cpp"]);
+        assert!(tidy.incomplete);
+        assert!(empty.targets.is_empty());
+        assert!(!empty.incomplete);
+    }
+
+    struct HeaderTrace {
+        exit_code: i32,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CheckRunner for HeaderTrace {
+        fn run(&self, spec: &CommandSpec, _: &[String]) -> Result<ProcessOutput, PortError> {
+            self.calls.set(self.calls.get() + 1);
+            let args = spec.expand_args(&[]);
+            let depfile = args.windows(2).find(|pair| pair[0] == "-MF").unwrap();
+            fs::write(&depfile[1], "probe: src/a.cpp src/a.hpp\n").unwrap();
+            Ok(ProcessOutput {
+                exit_code: Some(self.exit_code),
+                stdout: concat!(
+                    "#include \"a.hpp\" /* clang -E -dI */\n",
+                    "# 1 \"src/a.cpp\"\n# 1 \"src/a.hpp\" 1\n# 2 \"src/a.cpp\" 2\n",
+                )
+                .into(),
+                stderr: ". src/a.hpp\n".into(),
+                ..ProcessOutput::default()
+            })
+        }
+    }
+
+    #[test]
+    fn baseline_headers_require_certified_traces_and_do_not_repeat_targets() {
+        let dir = Fixture::new("header-trace");
+        let source = dir.write("src/a.cpp", "");
+        dir.write("src/a.hpp", "");
+        let compiler = dir.write(
+            if cfg!(windows) {
+                "bin/clang++.exe"
+            } else {
+                "bin/clang++"
+            },
+            "",
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = CppConfig::default();
+        dir.write(
+            "build/compile_commands.json",
+            &serde_json::json!([{
+                "directory": dir.0,
+                "file": source,
+                "arguments": [compiler, "src/a.cpp"],
+            }])
+            .to_string(),
+        );
+        let DatabaseDiscovery::Found(location) = locate_database(&dir.0, &cfg) else {
+            panic!("expected build compilation database");
+        };
+        let database = CompilationDatabase::load(&location).unwrap();
+        let host = host();
+        let discover = |runner: &HeaderTrace, targets: &mut Vec<String>| {
+            let probe = HeaderProbeContext::for_baseline(
+                &dir.0,
+                &host,
+                &[],
+                &[],
+                Duration::from_secs(5),
+                None,
+            )
+            .with_runner(runner);
+            append_resolvable_project_headers(&dir.0, &cfg, &database, &probe, targets)
+        };
+        let certified = HeaderTrace {
+            exit_code: 0,
+            calls: 0.into(),
+        };
+        let partial = HeaderTrace {
+            exit_code: 1,
+            calls: 0.into(),
+        };
+        let mut complete = vec!["src/a.cpp".into()];
+        let mut incomplete = complete.clone();
+
+        let complete_status = discover(&certified, &mut complete);
+        let incomplete_status = discover(&partial, &mut incomplete);
+        let repeated_status = discover(&certified, &mut complete);
+
+        assert!(!complete_status);
+        assert!(incomplete_status);
+        assert!(!repeated_status);
+        assert_eq!(complete, ["src/a.cpp", "src/a.hpp"]);
+        assert_eq!(incomplete, ["src/a.cpp"]);
+        assert_eq!(certified.calls.get(), 1);
+        assert_eq!(partial.calls.get(), 1);
+    }
+}

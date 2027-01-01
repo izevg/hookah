@@ -1082,24 +1082,21 @@ fn parse_make_depfile_keys(directory: &Path, dep_text: &str) -> Option<BTreeSet<
 
 fn split_depfile_colon(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b':' {
-            let is_win_drive = i >= 1
-                && bytes[i - 1].is_ascii_alphabetic()
-                && (i == 1 || bytes[i - 2].is_ascii_whitespace())
-                && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'));
-            if is_win_drive {
-                i += 1;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == ':' {
+            let drive = match &bytes[..i] {
+                [letter] => letter.is_ascii_alphabetic(),
+                [.., space, letter] => space.is_ascii_whitespace() && letter.is_ascii_alphabetic(),
+                _ => false,
+            };
+            if drive && matches!(chars.peek(), Some((_, '/' | '\\'))) {
                 continue;
             }
             return Some((&line[..i], &line[i + 1..]));
         }
-        i += 1;
     }
     None
 }
@@ -1186,6 +1183,7 @@ fn advance_lex_state(line: &str, state: &mut LexState) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        let start = i;
         match state {
             LexState::BlockComment => i = advance_block_comment(bytes, i, state),
             LexState::RawString(delim) => {
@@ -1201,11 +1199,12 @@ fn advance_lex_state(line: &str, state: &mut LexState) {
                 None => return,
             },
         }
+        debug_assert!(i > start, "lexer must consume at least one byte");
     }
 }
 
 fn advance_block_comment(bytes: &[u8], i: usize, state: &mut LexState) -> usize {
-    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+    if bytes[i..].starts_with(b"*/") {
         *state = LexState::Normal;
         i + 2
     } else {
@@ -1214,18 +1213,11 @@ fn advance_block_comment(bytes: &[u8], i: usize, state: &mut LexState) -> usize 
 }
 
 fn match_raw_string_end(bytes: &[u8], i: usize, delim: &str) -> Option<usize> {
-    if bytes[i] != b')' {
-        return None;
-    }
-    let close_start = i + 1;
-    let close_end = close_start + delim.len();
-    if close_end < bytes.len()
-        && &bytes[close_start..close_end] == delim.as_bytes()
-        && bytes[close_end] == b'"'
-    {
-        return Some(close_end + 1);
-    }
-    None
+    let rest = bytes[i..]
+        .strip_prefix(b")")?
+        .strip_prefix(delim.as_bytes())?
+        .strip_prefix(b"\"")?;
+    Some(bytes.len() - rest.len())
 }
 
 fn advance_normal_byte(bytes: &[u8], i: usize, state: &mut LexState) -> Option<usize> {
@@ -1254,67 +1246,44 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn is_raw_string_prefix_boundary(bytes: &[u8], r_idx: usize) -> bool {
-    if r_idx == 0 {
-        return true;
-    }
-    let prev = bytes[r_idx - 1];
-    if !is_ident_byte(prev) {
-        return true;
-    }
-    if matches!(prev, b'L' | b'u' | b'U') {
-        return r_idx == 1 || !is_ident_byte(bytes[r_idx - 2]);
-    }
-    if prev == b'8' && r_idx >= 2 && bytes[r_idx - 2] == b'u' {
-        return r_idx == 2 || !is_ident_byte(bytes[r_idx - 3]);
-    }
-    false
+    let prefix = &bytes[..r_idx];
+    let before = match prefix {
+        [before @ .., b'u', b'8'] | [before @ .., b'L' | b'u' | b'U'] => before,
+        _ => prefix,
+    };
+    before.last().is_none_or(|&b| !is_ident_byte(b))
 }
 
 fn parse_raw_string_header(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut end = start;
-    while end < bytes.len() && end - start <= 16 {
-        let b = bytes[end];
+    // A C++ raw delimiter has at most 16 bytes before the opening parenthesis.
+    for (offset, &b) in bytes[start..].iter().take(17).enumerate() {
         if b == b'(' {
+            let end = start + offset;
             let delim = std::str::from_utf8(&bytes[start..end]).ok()?.to_owned();
             return Some((delim, end + 1));
         }
         if b.is_ascii_whitespace() || matches!(b, b')' | b'\\') {
             return None;
         }
-        end += 1;
     }
     None
 }
 
 fn is_digit_separator(bytes: &[u8], quote_idx: usize) -> bool {
-    if quote_idx == 0 {
-        return false;
-    }
-    let prev = bytes[quote_idx - 1];
-    let Some(&next) = bytes.get(quote_idx + 1) else {
-        return false;
-    };
-    if !prev.is_ascii_hexdigit() || !next.is_ascii_hexdigit() {
-        return false;
-    }
-    // Check that we are not looking at a `u'...'`/`U'...'`/`L'...'` char literal prefix.
-    if matches!(prev, b'u' | b'U' | b'L') {
-        return quote_idx >= 2 && is_ident_byte(bytes[quote_idx - 2]);
-    }
-    true
+    bytes[..quote_idx].last().is_some_and(u8::is_ascii_hexdigit)
+        && bytes.get(quote_idx + 1).is_some_and(u8::is_ascii_hexdigit)
 }
 
-fn skip_quoted_literal(bytes: &[u8], mut i: usize, quote: u8) -> usize {
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == quote {
-            return i + 1;
-        } else {
-            i += 1;
+fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut tail = bytes[start..].iter();
+    while let Some(&b) = tail.next() {
+        if b == b'\\' {
+            tail.next();
+        } else if b == quote {
+            break;
         }
     }
-    bytes.len()
+    bytes.len() - tail.len()
 }
 
 /// Extracts header paths entered by an actual executed `#include`, `#include_next`, `#import`, or
@@ -1513,16 +1482,12 @@ fn record_di_entry(
 fn update_file_stack(stack: &mut Vec<String>, path: String, has_enter: bool, has_return: bool) {
     if has_enter {
         stack.push(path);
-    } else if has_return {
-        if stack.len() > 1 {
-            stack.pop();
-        }
-        if let Some(top) = stack.last_mut() {
-            *top = path;
-        } else {
-            stack.push(path);
-        }
-    } else if let Some(top) = stack.last_mut() {
+        return;
+    }
+    if has_return {
+        stack.pop();
+    }
+    if let Some(top) = stack.last_mut() {
         *top = path;
     } else {
         stack.push(path);
@@ -1579,7 +1544,7 @@ fn di_target_matches(expected_target: &str, entered_path: &str) -> bool {
     }
     let tail = &entered_segs[entered_segs.len() - target_segs.len()..];
     tail.iter().zip(&target_segs).all(|(actual, expected)| {
-        if cfg!(windows) || cfg!(target_os = "macos") {
+        if cfg!(any(windows, target_os = "macos")) {
             actual.eq_ignore_ascii_case(expected)
         } else {
             actual == expected
@@ -1607,21 +1572,18 @@ fn parse_linemarker(line: &str) -> Option<(u32, String, Vec<&str>)> {
 }
 
 fn parse_c_quoted_string(rest: &str) -> Option<(String, &str)> {
-    let bytes = rest.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            let decoded = String::from_utf8(out).ok()?;
-            return Some((decoded, &rest[i + 1..]));
-        }
-        if b == b'\\' {
-            i += 1;
-            out.push(decode_c_escape(bytes, &mut i)?);
-        } else {
-            out.push(b);
-            i += 1;
+    let mut bytes = rest.bytes().peekable();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some(b) = bytes.next() {
+        match b {
+            b'"' => {
+                return Some((
+                    String::from_utf8(out).ok()?,
+                    &rest[rest.len() - bytes.len()..],
+                ));
+            }
+            b'\\' => out.push(decode_c_escape(&mut bytes)?),
+            _ => out.push(b),
         }
     }
     None
@@ -1641,57 +1603,31 @@ const SIMPLE_C_ESCAPES: &[(u8, u8)] = &[
     (b'v', 0x0b),
 ];
 
-fn decode_c_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
-    let esc = *bytes.get(*i)?;
-    if (b'0'..=b'7').contains(&esc) {
-        return decode_c_octal_escape(bytes, i);
-    }
-    if esc == b'x' {
-        *i += 1;
-        return decode_c_hex_escape(bytes, i);
-    }
-    *i += 1;
-    let mapped = SIMPLE_C_ESCAPES
-        .iter()
-        .find_map(|&(k, v)| (k == esc).then_some(v));
-    Some(mapped.unwrap_or(esc))
-}
-
-fn decode_c_octal_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
-    let mut val = u32::from(bytes[*i] - b'0');
-    *i += 1;
-    for _ in 0..2 {
-        let Some(&next) = bytes.get(*i) else { break };
-        if !(b'0'..=b'7').contains(&next) {
-            break;
+fn decode_c_escape(bytes: &mut std::iter::Peekable<std::str::Bytes<'_>>) -> Option<u8> {
+    let esc = *bytes.peek()?;
+    let (radix, limit) = match esc {
+        b'0'..=b'7' => (8, 3),
+        b'x' => {
+            bytes.next();
+            (16, 2)
         }
-        val = val * 8 + u32::from(next - b'0');
-        *i += 1;
-    }
-    u8::try_from(val).ok()
-}
-
-fn decode_c_hex_escape(bytes: &[u8], i: &mut usize) -> Option<u8> {
-    let mut val: u32 = 0;
-    let mut digits = 0usize;
-    while digits < 2 {
-        let Some(d) = bytes.get(*i).copied().and_then(hex_nibble) else {
+        _ => {
+            bytes.next();
+            let mapped = SIMPLE_C_ESCAPES
+                .iter()
+                .find_map(|&(k, v)| (k == esc).then_some(v));
+            return Some(mapped.unwrap_or(esc));
+        }
+    };
+    let mut value = char::from(bytes.next()?).to_digit(radix)?;
+    for _ in 1..limit {
+        let Some(digit) = bytes.peek().and_then(|&b| char::from(b).to_digit(radix)) else {
             break;
         };
-        val = val * 16 + d;
-        *i += 1;
-        digits += 1;
+        bytes.next();
+        value = value * radix + digit;
     }
-    (digits > 0).then(|| u8::try_from(val).ok()).flatten()
-}
-
-fn hex_nibble(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some(u32::from(b - b'0')),
-        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
-        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
-        _ => None,
-    }
+    u8::try_from(value).ok()
 }
 
 fn normalized_rel(path: &Path) -> String {
@@ -2370,5 +2306,628 @@ mod tests {
         )));
         assert!(filter.contains(&format!(r"src{SEP}\.\.{SEP}include{SEP}\.{SEP}a\.hpp")));
         assert!(filter.contains(&format!(r"src{SEP}\.\.{SEP}include{SEP}alias\.hpp")));
+    }
+
+    #[test]
+    fn depfile_separator_skips_escaped_colons_and_drive_prefixes() {
+        for (lhs, rhs) in [
+            (r"obj\:name", " item.h"),
+            (r"C:\out\obj", " a.h"),
+            ("foo  D:/out", " b.h"),
+            ("target", "/src/a.h"),
+            ("dir d", "relative"),
+            ("x 7", "/src/a.h"),
+            ("", " empty"),
+        ] {
+            let line = format!("{lhs}:{rhs}");
+            assert_eq!(split_depfile_colon(&line), Some((lhs, rhs)), "{line}");
+        }
+        for invalid in ["", "missing", r"escaped\:", r"tail\", "C:/file"] {
+            assert_eq!(split_depfile_colon(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn depfile_ignores_blank_lines_and_comments_but_requires_a_probe_rule() {
+        let dir = Dir::new("depfile");
+        let header = dir.write("a.hpp", "");
+        let text = "  # generated\r\n\nprobe: \\\r\n a.hpp\n";
+        assert_eq!(
+            parse_make_depfile_keys(&dir.0, text),
+            Some(BTreeSet::from([canonical_key(&header)]))
+        );
+        assert_eq!(parse_make_depfile_keys(&dir.0, "\n# ignored\n"), None);
+        assert_eq!(parse_make_depfile_keys(&dir.0, "other: a.hpp"), None);
+    }
+
+    #[test]
+    fn lexical_state_hides_directives_only_inside_multiline_comments_and_raw_strings() {
+        let stdout = r##"int a = 1'000; /* start
+# 1 "comment.h" 1
+* still / inside
+# 2 "comment.h" 1
+*/ auto s = u8R"tag(
+#include "raw.h" /* clang -E -dI */
+)bad" )tagx
+# 1 "still-raw.h" 1
+)tag"; // /*
+# 1 "real.h" 1
+const char *p = "\"/*"; char c = '\''; // /*
+# 2 "real.h" 2"##;
+
+        assert_eq!(
+            extract_top_level_preprocessor_lines(stdout),
+            [r#"# 1 "real.h" 1"#, r#"# 2 "real.h" 2"#]
+        );
+    }
+
+    #[test]
+    fn block_comment_closes_only_on_a_star_slash_pair() {
+        let mut state = LexState::BlockComment;
+        let bytes = b" / **/";
+        for i in 0..4 {
+            assert_eq!(advance_block_comment(bytes, i, &mut state), i + 1);
+            assert!(matches!(state, LexState::BlockComment));
+        }
+        assert_eq!(advance_block_comment(bytes, 4, &mut state), 6);
+        assert!(matches!(state, LexState::Normal));
+    }
+
+    #[test]
+    fn raw_string_closer_requires_matching_delimiter_and_final_quote() {
+        assert_eq!(match_raw_string_end(br#"xx)tag";"#, 2, "tag"), Some(7));
+        assert_eq!(match_raw_string_end(br#")""#, 0, ""), Some(2));
+        for input in [")", ")tag", ")tagx", ")bad\"", "(tag\""] {
+            assert_eq!(
+                match_raw_string_end(input.as_bytes(), 0, "tag"),
+                None,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn normal_byte_distinguishes_operators_literals_and_comment_starts() {
+        for (line, index, next) in [
+            ("a / b", 2, Some(3)),
+            ("a // b", 2, None),
+            ("a + b", 2, Some(3)),
+            (r#"a "abc" z"#, 2, Some(7)),
+            (r"a 'x' z", 2, Some(5)),
+            ("0xff'0a", 4, Some(5)),
+            (r#"idR"tag("#, 2, Some(3)),
+            ("x Rabc(", 2, Some(3)),
+            (r#"x R"bad delim("#, 2, Some(3)),
+        ] {
+            let mut state = LexState::Normal;
+            assert_eq!(
+                advance_normal_byte(line.as_bytes(), index, &mut state),
+                next,
+                "{line}"
+            );
+            assert!(matches!(state, LexState::Normal), "{line}");
+        }
+
+        let mut state = LexState::Normal;
+        assert_eq!(advance_normal_byte(b"x /*", 2, &mut state), Some(4));
+        assert!(matches!(state, LexState::BlockComment));
+        state = LexState::Normal;
+        assert_eq!(advance_normal_byte(br#"xx R"tag("#, 3, &mut state), Some(9));
+        assert!(matches!(state, LexState::RawString(tag) if tag == "tag"));
+    }
+
+    #[test]
+    fn raw_prefix_must_start_a_token_even_with_an_encoding_prefix() {
+        for prefix in ["", " ", "L", "u", "U", "u8", "x L", ";u8"] {
+            assert!(
+                is_raw_string_prefix_boundary(prefix.as_bytes(), prefix.len()),
+                "{prefix}"
+            );
+        }
+        for prefix in ["name", "_", "0", "xL", "_u", "xU", "zu8", "8", "x8", "U8"] {
+            assert!(
+                !is_raw_string_prefix_boundary(prefix.as_bytes(), prefix.len()),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_string_delimiters_are_bounded_and_exclude_special_characters() {
+        assert_eq!(
+            parse_raw_string_header(br#"R"(body"#, 2),
+            Some((String::new(), 3))
+        );
+        assert_eq!(
+            parse_raw_string_header(br#"R"0123456789abcdef("#, 2),
+            Some(("0123456789abcdef".into(), 19))
+        );
+        for invalid in [
+            "",
+            "unfinished",
+            "0123456789abcdefg(",
+            "a b(",
+            "a\t(",
+            "a)(",
+            r"a\(",
+        ] {
+            assert_eq!(
+                parse_raw_string_header(invalid.as_bytes(), 0),
+                None,
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn apostrophes_require_hex_digits_on_both_sides_to_separate_digits() {
+        for (text, expected) in [
+            ("1'2", true),
+            ("0xa'B", true),
+            ("'a", false),
+            ("a'", false),
+            ("u'a'", false),
+            ("abcL'f'", false),
+            ("0'g", false),
+            ("f' ", false),
+        ] {
+            assert_eq!(
+                is_digit_separator(text.as_bytes(), text.find('\'').unwrap()),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_literals_skip_escapes_and_stop_at_line_end_if_unclosed() {
+        assert_eq!(skip_quoted_literal(br#""a\"bc" tail"#, 1, b'"'), 7);
+        assert_eq!(skip_quoted_literal(br"'\'' tail", 1, b'\''), 4);
+        assert_eq!(skip_quoted_literal(br#""abc\"#, 1, b'"'), 5);
+        assert_eq!(skip_quoted_literal(b"\"abc", 1, b'"'), 4);
+    }
+
+    #[test]
+    fn linemarkers_decode_bounded_numeric_and_simple_escapes_before_flags() {
+        let marker = r#"# 17 "dir\\a\"b\t\101\57\7z\x41B\x6a\x4F\x9z\q.h" 1 3"#;
+        assert_eq!(
+            parse_linemarker(marker),
+            Some((17, "dir\\a\"b\tA/\x07zABjO\tzq.h".into(), vec!["1", "3"]))
+        );
+        assert_eq!(
+            parse_c_quoted_string(r#"\303\xA9\1017" tail"#),
+            Some(("éA7".into(), " tail"))
+        );
+        assert_eq!(
+            parse_c_quoted_string(r#"\x0a\x0D\n"next"#),
+            Some(("\n\r\n".into(), "next"))
+        );
+    }
+
+    #[test]
+    fn malformed_linemarkers_do_not_supply_paths() {
+        for line in [
+            r#"# +1 "a""#,
+            r#"#  "a""#,
+            r#"# 1 """#,
+            r#"# 1 "open"#,
+            r#"# 1 "a\"#,
+            r#"# 1 "\x""#,
+            r#"# 1 "\xQ""#,
+            r#"# 1 "\400""#,
+            r#"# 1 "\xFF""#,
+        ] {
+            assert_eq!(parse_linemarker(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn source_entries_require_an_includer_reset_then_a_real_enter() {
+        let head = "# 1 \"main.cpp\"\n#include \"a.h\" /* clang -E -dI */\n";
+        for (markers, expected) in [
+            ("# 4 \"main.cpp\"\n# 1 \"a.h\" 1", Some("a.h")),
+            ("# 1 \"a.h\" 1", None),
+            ("# 4 \"wrong.cpp\"\n# 1 \"a.h\" 1", None),
+            ("# 4 \"main.cpp\" 2\n# 1 \"a.h\" 1", None),
+            ("# 4 \"main.cpp\" 1\n# 1 \"a.h\" 1", None),
+            ("# 4 \"main.cpp\"\n# 2 \"a.h\" 1", None),
+            ("# 4 \"main.cpp\"\n# 1 \"a.h\"", None),
+            ("# 4 \"main.cpp\"\n# 1 \"other.h\" 1", None),
+        ] {
+            let result = parse_di_entered_paths(&format!("{head}{markers}"));
+            assert_eq!(result.source_events.len(), 1);
+            assert_eq!(
+                result.source_events[0].entered_path.as_deref(),
+                expected,
+                "{markers}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_line_includes_can_enter_directly_until_return_to_source() {
+        let result = parse_di_entered_paths(
+            r#"# 1 "main.cpp"
+# 1 "<built-in>" 1
+#include "force.h" /* clang -E -dI */
+# 1 "force.h" 1
+#include "nested.h" /* clang -E -dI */
+# 1 "nested.h" 1
+# 2 "force.h" 2
+# 1 "<built-in>" 2
+# 1 "main.cpp" 2
+#include "local.h" /* clang -E -dI */
+# 4 "main.cpp"
+# 1 "local.h" 1"#,
+        );
+        assert_eq!(result.cmd_entered, ["force.h", "nested.h"]);
+        assert_eq!(result.source_events.len(), 1);
+        assert_eq!(result.source_events[0].depth, 1);
+        assert_eq!(
+            result.source_events[0].entered_path.as_deref(),
+            Some("local.h")
+        );
+        assert!(!result.has_conflict);
+    }
+
+    #[test]
+    fn command_context_still_requires_a_real_file_enter() {
+        for (target, line, expected) in [
+            ("<built-in>", 1, false),
+            ("<odd.h", 1, true),
+            ("odd.h>", 1, true),
+            ("late.h", 2, false),
+        ] {
+            let result = parse_di_entered_paths(&format!(
+                "# 1 \"<command line>\"\n#include \"{target}\" /* clang -E -dI */\n# {line} \"{target}\" 1"
+            ));
+            assert!(result.source_events.is_empty());
+            assert_eq!(!result.cmd_entered.is_empty(), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn repeated_directives_conflict_only_when_the_resolved_path_changes() {
+        let first = r#"# 1 "main.cpp"
+#include "a.h" /* clang -E -dI */
+# 4 "main.cpp"
+# 1 "inc/a.h" 1
+# 5 "main.cpp" 2
+#include "a.h" /* clang -E -dI */
+# 6 "main.cpp"
+"#;
+        for (path, conflict) in [("./inc//a.h", false), ("other/a.h", true)] {
+            let result = parse_di_entered_paths(&format!("{first}# 1 \"{path}\" 1"));
+            assert_eq!(result.has_conflict, conflict);
+            assert_eq!(result.source_events[1].entered_path.as_deref(), Some(path));
+        }
+    }
+
+    #[test]
+    fn directive_targets_match_complete_nonempty_path_suffixes() {
+        assert_eq!(
+            normalized_path_segments(r"./inc\\./sub/a.h"),
+            ["inc", "sub", "a.h"]
+        );
+        assert!(di_target_matches("inc/a.h", r"C:\proj\inc\.\a.h"));
+        assert!(!di_target_matches("inc/a.h", "a.h"));
+        assert!(!di_target_matches("inc/a.h", "other/a.h"));
+        assert!(!di_target_matches("./", "inc/a.h"));
+        assert_eq!(
+            di_target_matches("inc/a.h", "INC/A.H"),
+            cfg!(any(windows, target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn diagnostic_pragmas_that_hide_gnu_line_markers_invalidate_the_trace() {
+        for flag in ["-Wgnu-line-marker", "-Wgnu", "-Weverything"] {
+            let pragma = format!("  # pragma clang diagnostic ignored \"{flag}\"");
+            assert!(parse_di_entered_paths(&pragma).has_conflict, "{flag}");
+        }
+        for line in [
+            r#"#pragmaX clang diagnostic ignored "-Wgnu""#,
+            r#"#pragma clang diagnostic warning "-Wgnu""#,
+            r#"#pragma clang diagnostic ignored "-Wgnu-other""#,
+        ] {
+            assert!(!parse_di_entered_paths(line).has_conflict, "{line}");
+        }
+    }
+
+    #[test]
+    fn trace_ignores_sdk_metadata_without_losing_header_depth() {
+        let stderr = ". /SDK/SDKSettings.json\n.. inc/a.h\n. SDKSettings.json.h\n";
+        assert_eq!(
+            parse_include_trace_entries(stderr),
+            [(2, "inc/a.h".into()), (1, "SDKSettings.json.h".into())]
+        );
+    }
+
+    #[test]
+    fn header_filter_anchors_nonempty_spellings_and_escapes_metacharacters() {
+        let mut patterns = BTreeSet::new();
+        push_exact_path_pattern(&mut patterns, Path::new(""));
+        push_exact_path_pattern(&mut patterns, Path::new("v1+(api).h"));
+        assert_eq!(patterns, BTreeSet::from([r"^v1\+\(api\)\.h$".into()]));
+        assert_eq!(
+            escape_header_filter(Path::new("v1+(api).h")),
+            r"v1\+\(api\)\.h"
+        );
+    }
+
+    fn source_entry(dir: &Dir, name: &str) -> CompileEntry {
+        CompileEntry {
+            directory: dir.0.clone(),
+            file: dir.write(name, ""),
+            arguments: vec!["clang++".into(), name.to_owned()],
+            directory_was_relative: false,
+        }
+    }
+
+    #[test]
+    fn shared_probe_cache_rechecks_changed_dependencies_and_source_files() {
+        let dir = Dir::new("shared-cache");
+        dir.fake_clangxx();
+        let entry = source_entry(&dir, "a.cpp");
+        let header = dir.write("a.h", "");
+        let key = canonical_key(&header);
+        let (tu, (output, _)) = stub_dep_with_header(&entry.file, &header);
+        let runner =
+            StubDepRunner::new(BTreeMap::from([(tu, (output, "probe: a.cpp a.h".into()))]));
+        let host = empty_host();
+        let cache = HeaderProbeCache::default();
+        let path = [dir.0.join("bin")];
+        let run = || {
+            let probe = HeaderProbeContext::new(
+                &dir.0,
+                &host,
+                &path,
+                &[],
+                Duration::from_secs(5),
+                Some(&cache),
+            )
+            .with_runner(&runner);
+            let status = entry_includes_header(&entry, &[], &key, &probe);
+            assert_eq!(
+                status,
+                IncludeStatus::Included(vec![header.to_string_lossy().replace('\\', "/")])
+            );
+            runner.calls.load(Ordering::Relaxed)
+        };
+
+        assert_eq!(run(), 1);
+        assert_eq!(run(), 1);
+        dir.write("a.h", "int x;");
+        assert_eq!(run(), 2);
+        assert_eq!(run(), 2);
+        dir.write("a.cpp", "#include \"a.h\"");
+        assert_eq!(run(), 3);
+    }
+
+    #[test]
+    fn timed_out_probes_are_reused_only_until_the_request_is_cleared() {
+        let dir = Dir::new("request-cache");
+        dir.fake_clangxx();
+        let entry = source_entry(&dir, "a.cpp");
+        let runner = StubDepRunner::new(BTreeMap::from([stub_dep_timeout(&entry.file)]));
+        let host = empty_host();
+        let shared = HeaderProbeCache::default();
+        let request = RequestProbeCache::default();
+        let path = [dir.0.join("bin")];
+        let run = || {
+            let probe = HeaderProbeContext::new(
+                &dir.0,
+                &host,
+                &path,
+                &[],
+                Duration::from_secs(5),
+                Some(&shared),
+            )
+            .with_request_cache(Some(&request))
+            .with_runner(&runner);
+            assert!(matches!(
+                probe_compiler_deps(&entry, &[], &probe),
+                CompilerDepProbe::Inconclusive
+            ));
+            runner.calls.load(Ordering::Relaxed)
+        };
+
+        assert_eq!(run(), 1);
+        assert_eq!(run(), 1);
+        request.clear();
+        assert_eq!(run(), 2);
+    }
+
+    #[test]
+    fn shared_budget_is_lazy_expires_and_resets_without_sleeping() {
+        let host = empty_host();
+        let request = RequestProbeBudget::default();
+        let ctx = HeaderProbeContext::new(
+            Path::new("."),
+            &host,
+            &[],
+            &[],
+            Duration::from_secs(10),
+            None,
+        )
+        .with_request_budget(Some(&request));
+        let budget = ctx.budget();
+        assert!(!ctx.is_budget_exhausted());
+        assert_eq!(budget.per_probe_timeout(), Duration::from_millis(1500));
+        request.deadline(Duration::ZERO);
+        assert!(ctx.is_budget_exhausted());
+        assert!(budget.remaining().is_zero());
+
+        request.clear();
+        assert_eq!(budget.remaining(), Duration::from_millis(2500));
+        assert!(!budget.is_exhausted());
+    }
+
+    #[test]
+    fn probe_environment_overrides_base_values_in_the_entry_directory() {
+        let dir = Dir::new("probe-env");
+        let entry = source_entry(&dir, "a.cpp");
+        dir.write(".hookah.toml", "[env]\nCPATH = 'inc'\n");
+        let host = empty_host();
+        let base = [
+            ("OTHER".into(), "kept".into()),
+            ("CPATH".into(), "old".into()),
+        ];
+        let probe =
+            HeaderProbeContext::new(&dir.0, &host, &[], &base, Duration::from_secs(1), None);
+
+        assert_eq!(
+            effective_env_for_entry(&entry, &probe),
+            [
+                ("CPATH".into(), "inc".into()),
+                ("OTHER".into(), "kept".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn mappings_deduplicate_unique_and_conflicting_sources_and_skip_headers() {
+        let dir = Dir::new("mapped");
+        let db = dir.db(serde_json::json!([
+            {"directory":dir.0, "file":"a.cpp", "command":"clang++ a.cpp"},
+            {"directory":dir.0, "file":"a.h", "command":"clang++ a.h"},
+            {"directory":dir.0, "file":"b.cpp", "command":"clang++ b.cpp"},
+            {"directory":dir.0, "file":"b.cpp", "command":"clang++ -DB b.cpp"}
+        ]));
+        let paths = ["a.h", "a.cpp", "./a.cpp", "b.cpp", "b.cpp"].map(PathBuf::from);
+        let mut out = Vec::new();
+        collect_compiled_entries(&dir.0, &paths, &db, &mut BTreeSet::new(), &mut out);
+
+        assert!(
+            matches!(out.as_slice(), [HeaderCandidate::Unique { entry, .. }, HeaderCandidate::Ambiguous] if entry.file.ends_with("a.cpp"))
+        );
+        let same = same_stem_candidates(&dir.0, Path::new("a.h"), &db);
+        assert!(
+            matches!(same.as_slice(), [HeaderCandidate::Unique { entry, .. }] if entry.file.ends_with("a.cpp"))
+        );
+    }
+
+    #[test]
+    fn mapped_candidates_tie_break_only_on_a_single_matching_stem() {
+        let dir = Dir::new("tie-break");
+        let a = source_entry(&dir, "a.cpp");
+        let second = source_entry(&dir, "a.c");
+        let other = source_entry(&dir, "other.cpp");
+        let header = Path::new("a.hpp");
+        fn included(entry: &CompileEntry) -> IncludedCandidate<'_> {
+            IncludedCandidate {
+                entry,
+                spellings: std::slice::from_ref(&entry.file),
+                raw_spellings: vec!["a.hpp".into()],
+                diagnostic_only: false,
+            }
+        }
+
+        let candidates = vec![included(&other), included(&a)];
+        assert!(!is_already_ambiguous(&candidates, header, true));
+        assert!(matches!(pick_unique_candidate(candidates, header, "a.hpp"),
+            HeaderResolution::Resolved(entry, _, false) if entry == &a));
+        let tied = vec![included(&a), included(&second)];
+        assert!(is_already_ambiguous(&tied, header, true));
+        assert!(matches!(
+            pick_unique_candidate(tied, header, "a.hpp"),
+            HeaderResolution::Uncovered(_)
+        ));
+    }
+
+    #[test]
+    fn probe_flags_enable_warnings_once_and_leave_the_input_untouched() {
+        let args = ["-w", "-E", "-H", "--", "-w"].map(String::from);
+        let result = inject_depfile_flags(args.into(), Path::new("out.d"));
+        assert_eq!(
+            result,
+            [
+                "-E",
+                "-H",
+                "-dI",
+                "-fshow-skipped-includes",
+                "-MD",
+                "-MF",
+                "out.d",
+                "-MT",
+                "probe",
+                "-Wgnu-line-marker",
+                "-Wno-error=gnu-line-marker",
+                "--",
+                "-w"
+            ]
+        );
+    }
+
+    #[test]
+    fn temporary_depfile_is_removed_on_drop() {
+        let dir = Dir::new("depfile-cleanup");
+        let path = dir.write("out.d", "probe: a.cpp");
+        let guard = TempDepfileGuard(path.clone());
+        assert!(path.is_file());
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn incomplete_capture_marker_warning_or_missing_rule_invalidates_success() {
+        let dir = Dir::new("probe-output");
+        let entry = source_entry(&dir, "a.cpp");
+        let host = empty_host();
+        let run = |incomplete, stderr: &str, depfile: &str, exit| {
+            let (key, (mut output, _)) = stub_dep_empty(&entry.file);
+            output.output_incomplete = incomplete;
+            output.stderr = stderr.into();
+            output.exit_code = Some(exit);
+            let runner = StubDepRunner::new(BTreeMap::from([(key, (output, depfile.into()))]));
+            let probe =
+                HeaderProbeContext::new(&dir.0, &host, &[], &[], Duration::from_secs(5), None)
+                    .with_runner(&runner);
+            run_compiler_dep_probe(
+                &entry,
+                Path::new("clang++"),
+                vec!["-H".into(), "a.cpp".into()],
+                vec![],
+                &probe,
+            )
+        };
+        let valid = "probe: a.cpp";
+        for result in [
+            run(true, "", valid, 0),
+            run(false, "warning: extension [-Wgnu-line-marker]", valid, 0),
+            run(false, "", "", 0),
+        ] {
+            assert!(matches!(result, CompilerDepProbe::Inconclusive));
+        }
+        assert!(matches!(
+            run(false, "", "", 1),
+            CompilerDepProbe::Partial(_)
+        ));
+        assert!(matches!(
+            run(false, "", valid, 0),
+            CompilerDepProbe::Complete { .. }
+        ));
+    }
+
+    #[test]
+    fn forced_include_must_be_opened_and_retains_unique_spellings() {
+        let dir = Dir::new("forced-include");
+        let entry = source_entry(&dir, "a.cpp");
+        let key = canonical_key(&dir.write("a.h", ""));
+        let di = DiParseResult {
+            source_events: vec![],
+            cmd_entered: vec!["a.h".into(), "./a.h".into(), "a.h".into()],
+            has_conflict: false,
+        };
+
+        let absent = reconcile_complete_probe(&entry, &di, "", Some(&BTreeSet::new()));
+        assert!(matches!(absent, CompilerDepProbe::Inconclusive));
+        let opened = BTreeSet::from([key.clone()]);
+        let CompilerDepProbe::Complete { deps, .. } =
+            reconcile_complete_probe(&entry, &di, "", Some(&opened))
+        else {
+            panic!("expected verified forced include");
+        };
+        assert_eq!(deps[&key], ["a.h", "./a.h"]);
     }
 }

@@ -77,80 +77,67 @@ fn source_has_alias_include(
 }
 
 fn splice_line_continuations(text: &str) -> String {
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut seg = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && let Some(after) = continuation_end(bytes, i + 1)
+    let mut seg = 0;
+    for (i, _) in text.match_indices('\\') {
+        let tail = text[i + 1..].trim_start_matches([' ', '\t']);
+        if let Some(rest) = tail
+            .strip_prefix('\n')
+            .or_else(|| tail.strip_prefix("\r\n"))
         {
             out.push_str(&text[seg..i]);
-            i = after;
-            seg = after;
-            continue;
+            seg = text.len() - rest.len();
         }
-        i += 1;
     }
     out.push_str(&text[seg..]);
     out
 }
 
-fn continuation_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut j = start;
-    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-        j += 1;
-    }
-    if bytes.get(j) == Some(&b'\n') {
-        Some(j + 1)
-    } else if bytes.get(j) == Some(&b'\r') && bytes.get(j + 1) == Some(&b'\n') {
-        Some(j + 2)
-    } else {
-        None
-    }
-}
-
 fn strip_comments_preserving_literals(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        i = step_comment_stripper(text, bytes, i, &mut out)?;
+    let mut remaining = text;
+    while let Some(ch) = remaining.chars().next() {
+        let start = text.len() - remaining.len();
+        remaining = &remaining[ch.len_utf8()..];
+        if ch == '/'
+            && let Some(body) = remaining.strip_prefix('*')
+        {
+            let (_, rest) = body.split_once("*/")?;
+            out.push(' ');
+            remaining = rest;
+        } else if ch == '/' && remaining.starts_with('/') {
+            remaining = remaining.trim_start_matches(|c| c != '\n');
+        } else if let Some(closing) = raw_string_closer(text, start)
+            && let Some((_, rest)) = remaining.split_once(&closing)
+        {
+            out.push_str("\"\"");
+            remaining = rest;
+        } else if matches!(ch, '"' | '\'') {
+            remaining = copy_quoted_literal(remaining, ch, &mut out)?;
+        } else {
+            out.push(ch);
+            if starts_numeric_literal(text.as_bytes(), start) {
+                let len = remaining
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'.'))
+                    .count();
+                let (digits, rest) = remaining.split_at(len);
+                out.push_str(digits);
+                remaining = rest;
+            }
+        }
     }
     Some(out)
 }
 
-fn step_comment_stripper(text: &str, bytes: &[u8], i: usize, out: &mut String) -> Option<usize> {
-    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-        let rel_end = text[i + 2..].find("*/")?;
-        out.push(' ');
-        return Some(i + 2 + rel_end + 2);
-    }
-    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-        let nl = text[i + 2..].find('\n').map_or(bytes.len(), |p| i + 2 + p);
-        return Some(nl);
-    }
-    if let Some(after) = try_skip_raw_string(text, bytes, i) {
-        out.push_str("\"\"");
-        return Some(after);
-    }
-    if matches!(bytes[i], b'"' | b'\'') {
-        return copy_quoted_literal(text, bytes, i, out);
-    }
-    if bytes[i].is_ascii_digit() && (i == 0 || !is_ident_byte(bytes[i - 1])) {
-        return Some(copy_numeric_literal(text, bytes, i, out));
-    }
-    let ch = text[i..].chars().next()?;
-    out.push(ch);
-    Some(i + ch.len_utf8())
+fn starts_numeric_literal(bytes: &[u8], start: usize) -> bool {
+    bytes[start].is_ascii_digit() && (start == 0 || !is_ident_byte(bytes[start - 1]))
 }
 
-fn try_skip_raw_string(text: &str, bytes: &[u8], i: usize) -> Option<usize> {
-    let paren = raw_string_opener(bytes, i)?;
+fn raw_string_closer(text: &str, i: usize) -> Option<String> {
+    let paren = raw_string_opener(text.as_bytes(), i)?;
     let delim = &text[i + 2..paren];
-    let closing = format!("){delim}\"");
-    let rel_end = text[paren + 1..].find(&closing)?;
-    Some(paren + 1 + rel_end + closing.len())
+    Some(format!("){delim}\""))
 }
 
 fn raw_string_opener(bytes: &[u8], i: usize) -> Option<usize> {
@@ -161,57 +148,38 @@ fn raw_string_opener(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let delim_start = i + 2;
-    let max_end = (delim_start + 17).min(bytes.len());
-    let mut paren = delim_start;
-    while paren < max_end && bytes[paren] != b'(' {
-        if matches!(bytes[paren], b' ' | b'\t' | b'\r' | b'\n' | b')' | b'\\') {
-            return None;
+    for (offset, byte) in bytes[delim_start..].iter().take(17).enumerate() {
+        match byte {
+            b'(' => return Some(delim_start + offset),
+            b' ' | b'\t' | b'\r' | b'\n' | b')' | b'\\' => return None,
+            _ => {}
         }
-        paren += 1;
-    }
-    (paren < max_end && bytes[paren] == b'(').then_some(paren)
-}
-
-fn is_raw_string_prefix(bytes: &[u8], r_pos: usize) -> bool {
-    let prefix_start = r_pos.saturating_sub(2);
-    let one = r_pos >= 1
-        && matches!(bytes[r_pos - 1], b'L' | b'u' | b'U')
-        && (r_pos == 1 || !is_ident_byte(bytes[r_pos - 2]));
-    let two = r_pos >= 2
-        && &bytes[r_pos - 2..r_pos] == b"u8"
-        && (prefix_start == 0 || !is_ident_byte(bytes[prefix_start - 1]));
-    one || two
-}
-
-fn copy_quoted_literal(text: &str, bytes: &[u8], start: usize, out: &mut String) -> Option<usize> {
-    let quote = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            return None;
-        }
-        if bytes[i] == quote {
-            out.push_str(&text[start..=i]);
-            return Some(i + 1);
-        }
-        i += 1;
     }
     None
 }
 
-fn copy_numeric_literal(text: &str, bytes: &[u8], start: usize, out: &mut String) -> usize {
-    let mut i = start;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'\'' | b'.'))
-    {
-        i += 1;
+fn is_raw_string_prefix(bytes: &[u8], r_pos: usize) -> bool {
+    let before = match &bytes[..r_pos] {
+        [before @ .., b'L' | b'u' | b'U'] | [before @ .., b'u', b'8'] => before,
+        _ => return false,
+    };
+    before.last().is_none_or(|&b| !is_ident_byte(b))
+}
+
+fn copy_quoted_literal<'a>(body: &'a str, quote: char, out: &mut String) -> Option<&'a str> {
+    let mut chars = body.chars();
+    out.push(quote);
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        if ch == '\\' {
+            out.push(chars.next()?);
+        } else if ch == '\n' {
+            return None;
+        } else if ch == quote {
+            return Some(chars.as_str());
+        }
     }
-    out.push_str(&text[start..i]);
-    i
+    None
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -219,10 +187,16 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn same_file_name(a: Option<&OsStr>, b: Option<&OsStr>) -> bool {
-    match (a, b) {
-        (Some(x), Some(y)) if cfg!(windows) => x.eq_ignore_ascii_case(y),
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+    let (Some(x), Some(y)) = (a, b) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        x.eq_ignore_ascii_case(y)
+    }
+    #[cfg(not(windows))]
+    {
+        x == y
     }
 }
 
@@ -326,3 +300,6 @@ fn include_path_has_symlink(
         || has_project_symlink(&canon_root.join(inner), norm_root, canon_root)
         || has_project_symlink(&norm_root.join(inner), norm_root, canon_root)
 }
+
+#[cfg(test)]
+mod tests;

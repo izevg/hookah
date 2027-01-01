@@ -142,6 +142,16 @@ mod tests {
         )*};
     }
 
+    role_cases!(Cpp;
+        (classifies_cpp_test_directory, "src/test/helper.cpp", FileRole::Test),
+        (classifies_cpp_test_prefix, "src/test_math.cpp", FileRole::Test),
+        (classifies_cpp_singular_test_suffix, "src/math_test.c", FileRole::Test),
+        (classifies_cpp_plural_test_suffix, "src/math_tests.cxx", FileRole::Test),
+        (classifies_cpp_title_case_test_suffix, "src/MathTest.cpp", FileRole::Test),
+        (classifies_cpp_title_case_tests_suffix, "src/MathTests.cpp", FileRole::Test),
+        (classifies_cpp_production_source, "src/math.cpp", FileRole::Source),
+    );
+
     role_cases!(Node;
         (
             classifies_node_root_test_dir,

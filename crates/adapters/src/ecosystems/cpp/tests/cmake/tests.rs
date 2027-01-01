@@ -16,7 +16,7 @@ use super::{
     verify_registrations_checked,
 };
 
-fn scratch_dir(label: &str) -> PathBuf {
+pub(super) fn scratch_dir(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "hookah-cmake-test-{label}-{}-{}",
@@ -25,6 +25,230 @@ fn scratch_dir(label: &str) -> PathBuf {
     ));
     fs::create_dir_all(&dir).unwrap();
     dunce::canonicalize(dir).unwrap()
+}
+
+#[test]
+fn ctest_selection_deduplicates_nonempty_names_in_order() {
+    let targets = ["Beta", "", "Alpha", "Beta"].map(str::to_owned);
+
+    let names = super::deduplicate_targets(&targets).unwrap();
+    let malformed_regex = parse_anchored_exact_regex("^(Beta||Alpha)$");
+
+    assert_eq!(names, ["Beta", "Alpha"]);
+    assert_eq!(malformed_regex, None);
+}
+
+#[test]
+fn ctest_resolves_registered_artifact_paths_without_accepting_bare_commands() {
+    let root = crate::ecosystems::testing::abs("/ws/project");
+    let work_dir = root.join("run");
+    let abs = root.join("bin/unit");
+
+    let absolute =
+        super::resolve_registered_artifact(&root, None, "Case", "unit", abs.to_str().unwrap());
+    let drive =
+        super::resolve_registered_artifact(&root, Some(&work_dir), "Case", "unit", "C:unit");
+    let relative =
+        super::resolve_registered_artifact(&root, Some(&work_dir), "Case", "unit", "../bin/unit");
+    let bare = super::resolve_registered_artifact(&root, None, "Case", "unit", "unit");
+
+    assert_eq!(absolute.unwrap(), abs);
+    assert_eq!(drive.unwrap(), Path::new("C:unit"));
+    assert_eq!(relative.unwrap(), abs);
+    assert!(bare.unwrap_err().message().contains("non-artifact command"));
+}
+
+#[test]
+fn explicit_registration_obeys_platform_executable_suffix_rules() {
+    let root = scratch_dir("explicit-executable");
+    let build = root.join("build");
+    fs::create_dir(&build).unwrap();
+    fs::write(build.join("unit.exe"), "").unwrap();
+    fs::write(build.join("unrelated.exe"), "").unwrap();
+    let verify = |registered, expected| {
+        super::verify_executable_path(&root, &build, None, "Case", registered, Path::new(expected))
+            .is_ok()
+    };
+
+    let outcomes = [
+        verify("unit.exe", "build/unit"),
+        verify("unrelated.exe", "build/unit"),
+        verify("unit.exe", "build/unit.bin"),
+    ];
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(outcomes, [cfg!(windows), false, false]);
+}
+
+fn multi_config_build(proj: &Path) -> PathBuf {
+    let build = proj.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(
+        build.join("CMakeCache.txt"),
+        "CMAKE_GENERATOR:INTERNAL=Ninja Multi-Config\n",
+    )
+    .unwrap();
+    fs::write(
+        build.join("build-Debug.ninja"),
+        concat!(
+            "build shared.o: CXX_COMPILER__shared src.cpp\n",
+            "build Debug/first: CXX_EXECUTABLE_LINKER__first_Debug shared.o\n",
+            "build Debug/second: CXX_EXECUTABLE_LINKER__second_Debug shared.o\n",
+            "build first$:Debug: phony Debug/first\n",
+            "build second$:Debug: phony Debug/second\n",
+        ),
+    )
+    .unwrap();
+    build
+}
+
+#[test]
+fn cached_verification_uses_the_active_multi_config_manifest_and_validates_targets() {
+    let root = scratch_dir("active-config");
+    let build = multi_config_build(&root);
+    let mut cache = super::PostBuildVerificationCache::default();
+
+    let working = super::cache::verify_configured_build_target_abs_cached(
+        &build,
+        "first",
+        Some(&build.join("Debug/first")),
+        Some("Debug"),
+        &mut cache,
+    );
+    let artifact = super::cache::verify_configured_build_target_abs_cached(
+        &build,
+        "shared.o",
+        None,
+        Some("Debug"),
+        &mut cache,
+    );
+    let missing = super::cache::verify_configured_build_target_abs_cached(
+        &build,
+        "missing",
+        None,
+        Some("Debug"),
+        &mut cache,
+    );
+    fs::remove_dir_all(root).unwrap();
+
+    assert!(working.is_ok());
+    assert!(
+        artifact
+            .unwrap_err()
+            .message()
+            .contains("intermediate artifact")
+    );
+    assert!(missing.unwrap_err().message().contains("not defined"));
+}
+
+#[test]
+fn repair_selection_expands_to_other_consumers_of_a_multi_config_object() {
+    let root = scratch_dir("repair-consumers");
+    let build = multi_config_build(&root);
+    let req = super::RepairScan {
+        project_root: &root,
+        abs_build: &build,
+        build_dir: Path::new("build"),
+        cmake_program: "cmake",
+        cfg: &CppConfig::default(),
+        configuration: Some("Debug"),
+        targets: &[],
+        matched_inputs: &BTreeMap::new(),
+        project_env: &[],
+    };
+    let first = super::RepairGroup {
+        target: "first".into(),
+        explicit_exe: None,
+        rep_name: "First".into(),
+        matched_inputs: vec![],
+    };
+    let second = super::RepairGroup {
+        target: "second".into(),
+        explicit_exe: None,
+        rep_name: "Second".into(),
+        matched_inputs: vec![],
+    };
+    let object = build.join("shared.o");
+    let mut collected = super::RepairCollection::default();
+    super::record_group_repair(
+        &mut collected,
+        &first,
+        super::freshness::FreshnessOutcome {
+            ambiguous_objects: [object.clone()].into(),
+            ..Default::default()
+        },
+    );
+
+    super::expand_cross_target_consumers(
+        &req,
+        &[first, second],
+        &collected.ambiguous_objects,
+        &mut collected.affected_targets,
+        &mut collected.make_consumers,
+        &mut super::PostBuildVerificationCache::default(),
+    )
+    .unwrap();
+    fs::remove_dir_all(root).unwrap();
+
+    assert_eq!(collected.sample_name, "First");
+    assert_eq!(collected.ambiguous_objects, [object].into());
+    assert_eq!(
+        collected.affected_targets,
+        ["first".into(), "second".into()].into()
+    );
+}
+
+#[test]
+fn repairs_keep_first_explicit_artifact_and_reject_unmapped_selection() {
+    let root = crate::ecosystems::testing::abs("/ws/project");
+    let cfg = CppConfig {
+        test: vec![
+            CppTestMapping {
+                names: vec!["Implicit".into()],
+                target: "unit".into(),
+                ..CppTestMapping::default()
+            },
+            CppTestMapping {
+                names: vec!["First".into()],
+                target: "unit".into(),
+                executable: Some("build/first".into()),
+                ..CppTestMapping::default()
+            },
+            CppTestMapping {
+                names: vec!["Later".into()],
+                target: "unit".into(),
+                executable: Some("build/later".into()),
+                ..CppTestMapping::default()
+            },
+        ],
+        ..CppConfig::default()
+    };
+    let targets = ["Implicit", "First", "Later"].map(str::to_owned);
+    let req = super::RepairScan {
+        project_root: &root,
+        abs_build: &root,
+        build_dir: Path::new("build"),
+        cmake_program: "cmake",
+        cfg: &cfg,
+        configuration: None,
+        targets: &targets,
+        matched_inputs: &BTreeMap::new(),
+        project_env: &[],
+    };
+    let invalid = super::RepairScan {
+        targets: &["Unknown".into()],
+        ..req
+    };
+
+    let groups = super::collect_repair_groups(&req, &targets).unwrap();
+    let result = super::plan_post_build_repairs(&invalid);
+    let (repairs, cache) = super::plan_post_build_repairs(&req).unwrap();
+
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].explicit_exe, Some(root.join("build/first")));
+    assert!(matches!(result, Err(err) if err.message().contains("Unknown")));
+    assert!(repairs.is_empty());
+    assert!(cache.is_some());
 }
 
 #[test]

@@ -223,7 +223,7 @@ pub(crate) fn parse_anchored_exact_regex(pattern: &str) -> Option<Vec<String>> {
         .into_iter()
         .map(|alt| unescape_regex_literal(&alt))
         .collect();
-    (!names.is_empty() && names.iter().all(|name| !name.is_empty())).then_some(names)
+    names.iter().all(|name| !name.is_empty()).then_some(names)
 }
 
 /// Deduplicates non-empty selected CTest target names in stable order.

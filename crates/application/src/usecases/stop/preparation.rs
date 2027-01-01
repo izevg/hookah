@@ -242,6 +242,12 @@ fn cap_line(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn strips_csi_but_preserves_a_bare_escape_and_literal_brackets() {
+        let cleaned = super::strip_ansi("a\u{1b}[31mb[bytes]\u{1b}c\u{1b}[0m");
+
+        assert_eq!(cleaned, "ab[bytes]\u{1b}c");
+    }
     use std::path::PathBuf;
     use std::time::Duration;
 

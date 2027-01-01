@@ -176,20 +176,16 @@ pub(crate) fn validate_sole_input(directory: &Path, arguments: &[String], abs_tu
 
 fn extract_sole_input(rest: &[String]) -> Option<&str> {
     let mut input: Option<&str> = None;
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
         if arg == "--" {
-            return sole_double_dash_input(&rest[idx + 1..], input);
+            return sole_double_dash_input(args.as_slice(), input);
         }
         if is_two_token_option(arg) {
-            idx = next_after_value(idx, rest.len())?;
-            continue;
+            args.next()?;
+        } else if !arg.starts_with('-') {
+            input = Some(record_positional(input, arg)?);
         }
-        if !arg.starts_with('-') {
-            input = record_positional(input, arg)?;
-        }
-        idx += 1;
     }
     input
 }
@@ -205,12 +201,8 @@ fn is_two_token_option(arg: &str) -> bool {
     is_stripped_one_arg(arg) || is_allowed_two_token_flag(arg) || is_extra_two_token_flag(arg)
 }
 
-fn next_after_value(idx: usize, len: usize) -> Option<usize> {
-    (idx + 1 < len).then_some(idx + 2)
-}
-
-fn record_positional<'a>(existing: Option<&'a str>, arg: &'a str) -> Option<Option<&'a str>> {
-    (!arg.is_empty() && existing.is_none()).then_some(Some(arg))
+fn record_positional<'a>(existing: Option<&str>, arg: &'a str) -> Option<&'a str> {
+    (!arg.is_empty() && existing.is_none()).then_some(arg)
 }
 
 fn is_extra_two_token_flag(arg: &str) -> bool {
@@ -345,35 +337,19 @@ pub(crate) fn sanitize_dep_args(
 }
 
 fn sanitize_extra_args(extra: &[String]) -> Option<Vec<String>> {
-    if extra.is_empty() {
-        return Some(Vec::new());
-    }
     if has_unsafe_flags(extra) {
         return None;
     }
-    let mut filter = ArgFilter::default();
-    let mut idx = 0usize;
-    while idx < extra.len() {
-        if extra[idx] == "--" {
-            return None;
-        }
-        idx = filter.consume(extra, idx)?;
-    }
-    if filter.input.is_some() {
-        return None;
-    }
-    Some(filter.kept_before)
+    let filter = ArgFilter::parse(extra)?;
+    filter.input.is_none().then_some(filter.kept_before)
 }
 
 fn has_imacros_flag(args: &[String]) -> bool {
-    args.iter().any(|arg| {
-        arg == "-imacros" || (arg.starts_with("-imacros") && arg.len() > "-imacros".len())
-    })
+    args.iter().any(|arg| arg.starts_with("-imacros"))
 }
 
 fn has_language_flag(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| arg == "-x" || (arg.starts_with("-x") && arg.len() > "-x".len()))
+    args.iter().any(|arg| arg.starts_with("-x"))
 }
 
 struct SanitizedBaseArgs {
@@ -392,11 +368,7 @@ fn sanitize_base_args(
     if !is_clang_driver(program) || has_unsafe_flags(arguments) {
         return None;
     }
-    let mut filter = ArgFilter::default();
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        idx = filter.consume(rest, idx)?;
-    }
+    let filter = ArgFilter::parse(rest)?;
     let raw_input = filter.input?;
     let joined_input = join_entry_path(directory, &raw_input);
     if canonical_key(&joined_input) != canonical_key(abs_tu) {
@@ -426,50 +398,37 @@ impl ArgFilter {
         }
     }
 
-    fn consume(&mut self, rest: &[String], idx: usize) -> Option<usize> {
-        let arg = &rest[idx];
-        if arg == "--" {
-            return self.consume_double_dash(&rest[idx + 1..], rest.len());
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut filter = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                let input = sole_double_dash_input(args.as_slice(), filter.input.as_deref())?;
+                filter.input = Some(input.to_owned());
+                break;
+            }
+            if is_stripped_zero_arg(arg) || has_nonempty_prefix(arg, STRIPPED_JOINED_PREFIXES) {
+                continue;
+            }
+            if is_stripped_one_arg(arg) {
+                args.next()?;
+            } else if is_allowed_two_token_flag(arg) {
+                let value = args.next()?;
+                if arg == "-x" && !is_allowed_language(value) {
+                    return None;
+                }
+                filter.push_flag(arg.clone());
+                filter.push_flag(value.clone());
+            } else if is_allowed_single_flag(arg) {
+                filter.push_flag(arg.clone());
+            } else if arg.starts_with('-') {
+                return None;
+            } else {
+                let input = record_positional(filter.input.as_deref(), arg)?;
+                filter.input = Some(input.to_owned());
+            }
         }
-        if is_stripped_zero_arg(arg) || has_nonempty_prefix(arg, STRIPPED_JOINED_PREFIXES) {
-            return Some(idx + 1);
-        }
-        if is_stripped_one_arg(arg) {
-            return (idx + 1 < rest.len()).then_some(idx + 2);
-        }
-        if is_allowed_two_token_flag(arg) {
-            return self.consume_two_token(arg, rest.get(idx + 1)?, idx);
-        }
-        if is_allowed_single_flag(arg) {
-            self.push_flag(arg.clone());
-            return Some(idx + 1);
-        }
-        self.consume_positional(arg, idx)
-    }
-
-    fn consume_double_dash(&mut self, remaining: &[String], end: usize) -> Option<usize> {
-        if remaining.len() != 1 || self.input.is_some() || remaining[0].is_empty() {
-            return None;
-        }
-        self.input = Some(remaining[0].clone());
-        Some(end)
-    }
-
-    fn consume_two_token(&mut self, flag: &str, value: &str, idx: usize) -> Option<usize> {
-        if flag == "-x" && !is_allowed_language(value) {
-            return None;
-        }
-        self.push_flag(flag.to_owned());
-        self.push_flag(value.to_owned());
-        Some(idx + 2)
-    }
-
-    fn consume_positional(&mut self, arg: &str, idx: usize) -> Option<usize> {
-        if arg.is_empty() || arg.starts_with('-') || self.input.is_some() {
-            return None;
-        }
-        self.input = Some(arg.to_owned());
-        Some(idx + 1)
+        Some(filter)
     }
 }
 
@@ -1092,5 +1051,153 @@ mod tests {
     #[test]
     fn working_directory_double_dash_joined_flag_is_rejected() {
         assert_working_dir_flag_rejected(&["clang++", "--working-directory=other", "-c", "a.cpp"]);
+    }
+
+    #[test]
+    fn sole_input_skips_extra_option_values_and_rejects_incomplete_rows() {
+        assert_eq!(
+            extract_sole_input(&vec_s(&["-c", "-L", "lib", "-B", "bin", "a.cpp"])),
+            Some("a.cpp")
+        );
+        for row in [
+            &["a.cpp", "-I"],
+            &["a.cpp", "-o"],
+            &["", "a.cpp"],
+            &["a.cpp", "b.cpp"],
+        ] {
+            assert_eq!(extract_sole_input(&vec_s(row)), None, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn dependency_args_require_one_input_and_complete_options() {
+        let dir = abs("/project");
+        let tu = dir.join("a.cpp");
+        for rest in [
+            &["a.cpp", "-o"][..],
+            &["a.cpp", "-I"],
+            &["a.cpp", "--", "a.cpp"],
+            &["--", "a.cpp", "b.cpp"],
+            &["--", ""],
+            &["", "a.cpp"],
+            &["a.cpp", "a.cpp"],
+            &["-unknown", "a.cpp"],
+        ] {
+            let mut args = vec_s(&["clang++"]);
+            args.extend(vec_s(rest));
+            assert_eq!(sanitize_dep_args(&dir, &args, &tu), None, "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn dependency_args_keep_semantic_options_and_protect_dash_prefixed_input() {
+        let dir = abs("/project");
+        let tu = dir.join("-a.cpp");
+        let args = vec_s(&["clang++", "-c", "-o", "a.o", "-Wall", "--", "-a.cpp"]);
+        let (program, kept) = sanitize_dep_args(&dir, &args, &tu).unwrap();
+
+        assert_eq!(program, "clang++");
+        assert_eq!(
+            kept,
+            [
+                "-Wall",
+                "-E",
+                "-H",
+                "-fno-color-diagnostics",
+                "-fno-caret-diagnostics",
+                "--",
+                "-a.cpp"
+            ]
+        );
+        for lang in [vec_s(&["-xc++"]), vec_s(&["-x", "c"])] {
+            assert_eq!(
+                sanitize_dep_args_with_extra(&dir, &args, &tu, &[], &lang),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_args_preserve_extra_order_around_positional_language_changes() {
+        let dir = abs("/project");
+        let tu = dir.join("a.cpp");
+        let args = vec_s(&["clang++", "-DBASE", "a.cpp", "-Wextra"]);
+        let before = vec_s(&["-I", "inc", "-MD"]);
+        let after = vec_s(&["-DEND"]);
+
+        let sanitize = |after: &[String]| {
+            sanitize_dep_args_with_extra(&dir, &args, &tu, &before, after)
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            sanitize(&after),
+            [
+                "-I",
+                "inc",
+                "-DBASE",
+                "-Wextra",
+                "-DEND",
+                "-E",
+                "-H",
+                "-fno-color-diagnostics",
+                "-fno-caret-diagnostics",
+                "--",
+                "a.cpp"
+            ]
+        );
+        assert_eq!(
+            sanitize(&vec_s(&["-x", "c"])),
+            [
+                "-I",
+                "inc",
+                "-DBASE",
+                "-E",
+                "-H",
+                "-fno-color-diagnostics",
+                "-fno-caret-diagnostics",
+                "a.cpp",
+                "-Wextra",
+                "-x",
+                "c"
+            ]
+        );
+    }
+
+    #[test]
+    fn dependency_args_reject_macro_only_includes_in_every_option_group() {
+        let dir = abs("/project");
+        let tu = dir.join("a.cpp");
+        let args = vec_s(&["clang++", "a.cpp"]);
+        let base = vec_s(&["clang++", "-imacros", "a.hpp", "a.cpp"]);
+        let extra = vec_s(&["-imacrosa.hpp"]);
+
+        assert_eq!(sanitize_dep_args(&dir, &base, &tu), None);
+        assert_eq!(
+            sanitize_dep_args_with_extra(&dir, &args, &tu, &extra, &[]),
+            None
+        );
+        assert_eq!(
+            sanitize_dep_args_with_extra(&dir, &args, &tu, &[], &extra),
+            None
+        );
+        for extra in [&["--", "a.cpp"][..], &["a.cpp"], &["-I"], &["-Xclang"]] {
+            assert_eq!(sanitize_extra_args(&vec_s(extra)), None, "{extra:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_unix_driver_does_not_gain_an_exe_suffix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hookah-drv-exe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("clang.exe");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_explicit_driver_path("./clang", &dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(resolved, None);
     }
 }

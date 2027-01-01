@@ -25,6 +25,16 @@ fn computed_rules_and_disallowed_special_targets_disable_dispatch() {
 }
 
 #[test]
+fn allowed_special_targets_end_the_previous_rule_and_reject_inline_make_calls() {
+    let special = manifest("unit:;echo build\n.PHONY: unit\n\t@echo special");
+    let computed = manifest(".PHONY: unit; $(info computed)");
+
+    assert!(special.makesilent_safe);
+    assert_eq!(special.recipes["unit"], ["echo build"]);
+    assert!(!computed.makesilent_safe);
+}
+
+#[test]
 fn one_rule_can_have_multiple_recipe_lines_but_two_recipe_owners_conflict() {
     let same = manifest("unit: a;echo a\n\techo b");
     let conflict = manifest("unit: a;echo a\n./unit: b;echo b");

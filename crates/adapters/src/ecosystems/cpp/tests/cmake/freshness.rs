@@ -1,6 +1,10 @@
 //! Post-build freshness types, symlink/ancestor timestamp inspection, safe-artifact checks,
 //! and Make/Ninja path and dependency-word helpers.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -48,11 +52,14 @@ pub(super) struct RecordedDepTime {
 
 pub(super) fn same_target_token(actual: &str, expected: &str) -> bool {
     if cfg!(windows) {
-        actual.eq_ignore_ascii_case(expected)
-            || actual.eq_ignore_ascii_case(&format!("{expected}.exe"))
+        windows_target_token(actual, expected)
     } else {
         actual == expected
     }
+}
+
+fn windows_target_token(actual: &str, expected: &str) -> bool {
+    actual.eq_ignore_ascii_case(expected) || actual.eq_ignore_ascii_case(&format!("{expected}.exe"))
 }
 
 pub(super) fn resolve_build_artifact(abs_build: &Path, raw: &str) -> PathBuf {
@@ -78,12 +85,14 @@ pub(super) fn paths_match_executable(actual: &Path, expected: &Path) -> bool {
     let a = actual.to_string_lossy().replace('\\', "/");
     let e = expected.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
-        a.eq_ignore_ascii_case(&e)
-            || a.eq_ignore_ascii_case(&format!("{e}.exe"))
-            || format!("{a}.exe").eq_ignore_ascii_case(&e)
+        windows_executable_path(&a, &e)
     } else {
         a == e
     }
+}
+
+fn windows_executable_path(actual: &str, expected: &str) -> bool {
+    windows_target_token(actual, expected) || format!("{actual}.exe").eq_ignore_ascii_case(expected)
 }
 
 pub(super) fn parse_cmake_cache_value(cache_text: &str, key: &str) -> Option<String> {
@@ -403,23 +412,18 @@ fn apply_symlink_check(
 pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '$' && chars.get(i + 1) == Some(&'$') {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '$' && chars.next_if_eq(&'$').is_some() {
             cur.push('$');
-            i += 2;
         } else if ch == '\\' {
-            i = consume_make_dep_backslashes(&chars, i, &mut cur);
+            consume_make_dep_backslashes(&mut chars, &mut cur);
         } else if is_make_ascii_whitespace(ch) {
             if !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
             }
-            i += 1;
         } else {
             cur.push(ch);
-            i += 1;
         }
     }
     if !cur.is_empty() {
@@ -428,22 +432,23 @@ pub(crate) fn split_make_dep_words(input: &str) -> Vec<String> {
     out
 }
 
-fn consume_make_dep_backslashes(chars: &[char], start: usize, cur: &mut String) -> usize {
-    let mut i = start;
-    while i < chars.len() && chars[i] == '\\' {
-        i += 1;
+fn consume_make_dep_backslashes(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    cur: &mut String,
+) {
+    let mut count = 1;
+    while chars.next_if_eq(&'\\').is_some() {
+        count += 1;
     }
-    let count = i - start;
-    if let Some(&next) = chars.get(i)
+    if let Some(&next) = chars.peek()
         && (is_make_ascii_whitespace(next) || next == '#')
     {
         cur.extend(std::iter::repeat_n('\\', count / 2));
         if count % 2 == 1 {
             cur.push(next);
-            i += 1;
+            chars.next();
         }
     } else {
         cur.extend(std::iter::repeat_n('\\', count));
     }
-    i
 }

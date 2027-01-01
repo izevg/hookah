@@ -196,6 +196,17 @@ fn sensitive_values_are_limited_to_safe_commands_and_silence_flags() {
 }
 
 #[test]
+fn cmd_shell_is_allowed_only_on_windows() {
+    let expected = if cfg!(windows) {
+        SafeOrOther
+    } else {
+        UnsafeSensitive
+    };
+
+    assert_assignments(&[("SHELL = CmD.ExE", expected)]);
+}
+
+#[test]
 fn make_references_are_detected_even_when_embedded_in_other_tokens() {
     let recipes = ["echo pre$(MAKE)", "env X=${MAKE}", "echo $(MAKESILENT)"];
     let references = recipes.map(|line| recipe_mentions_make_anywhere(&split_recipe_tokens(line)));
@@ -257,4 +268,21 @@ fn unresolved_and_recursive_references_cannot_be_used_for_probes() {
         .map(|line| expand_make_vars(line, None, &vars));
 
     assert_eq!(results, [None, None, None, None, Some("cc $@".into())]);
+}
+
+#[test]
+fn expansion_consumes_adjacent_references_and_preserves_utf8_and_literal_dollars() {
+    let vars = HashMap::from([
+        ("FIRST".into(), "${NEXT}".into()),
+        ("SECOND".into(), "ß".into()),
+    ]);
+
+    assert_eq!(
+        expand_make_vars_once("é$(FIRST)${SECOND}雪$", None, &vars),
+        Some(("é${NEXT}ß雪$".into(), true))
+    );
+    assert_eq!(
+        expand_make_vars_once("é$@雪$", None, &vars),
+        Some(("é$@雪$".into(), false))
+    );
 }

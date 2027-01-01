@@ -1,6 +1,42 @@
 use super::*;
 use crate::ecosystems::cpp::tests::cmake::tests::BuildTree;
 
+#[test]
+fn artifact_verification_requires_a_non_phony_rule_with_a_recipe() {
+    let tree = BuildTree::new();
+    let dir = tree.0.join("CMakeFiles/check.dir");
+    let expected = tree.write("check-bin", "");
+    let verify = |rule| {
+        let text = format!("CMakeFiles/check.dir/build: check-bin\n{rule}");
+        verify_build_make_artifact(&tree.0, &dir, &text, "check", &expected)
+    };
+
+    assert!(verify("check-bin:\n\t@echo link\n").is_ok());
+    for rule in [
+        ".PHONY: check-bin\ncheck-bin:\n\t@echo run\n",
+        "check-bin:\n",
+    ] {
+        let err = verify(rule).unwrap_err();
+        assert!(err.message().contains("no verifiable non-phony artifact"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn lexical_build_marker_preserves_a_symlinked_target_subdirectory() {
+    let tree = BuildTree::new();
+    let build_make = tree.write(
+        "real/CMakeFiles/check.dir/build.make",
+        "sub/CMakeFiles/check.dir/build: check-bin\ncheck-bin:\n\t@echo link\n",
+    );
+    std::os::unix::fs::symlink("real", tree.0.join("sub")).unwrap();
+    let expected = tree.write("check-bin", "");
+    let target_dir = tree.0.join("sub/CMakeFiles/check.dir");
+
+    let text = fs::read_to_string(build_make).unwrap();
+    verify_build_make_artifact(&tree.0, &target_dir, &text, "check", &expected).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn canonical_build_marker_handles_a_symlinked_build_directory() {

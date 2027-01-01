@@ -317,6 +317,25 @@ mod tests {
     }
 
     #[test]
+    fn unescaped_character_literals_require_one_ascii_byte() {
+        let cases = [
+            ("'a'", Some(ExprVal::Known(CppVal::signed(97)))),
+            ("'ab'", None),
+            ("u'é'", None),
+        ];
+
+        let values = cases.map(|(literal, _)| {
+            parse_cpp_literal(
+                literal,
+                CharSignedness::default(),
+                &mut CharUsage::default(),
+            )
+        });
+
+        assert_eq!(values, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
     fn character_escapes_require_the_digits_for_their_radix() {
         let cases = [
             ("x41", Some(65)),

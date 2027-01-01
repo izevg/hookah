@@ -123,3 +123,21 @@ fn site(token: &Token<'_>, kind: PlaceholderKind) -> PlaceholderSite {
         kind,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn cpp_unsupported_operation_is_a_placeholder_only_when_thrown() {
+        let thrown = lex("throw UnsupportedOperationException{};", Language::Cpp);
+        let returned = lex("return UnsupportedOperationException{};", Language::Cpp);
+
+        let thrown_kind = sole_body(&thrown.tokens, Language::Cpp).map(|site| site.kind);
+        let returned_site = sole_body(&returned.tokens, Language::Cpp);
+
+        assert_eq!(thrown_kind, Some(PlaceholderKind::UnsupportedOperation));
+        assert!(returned_site.is_none());
+    }
+}

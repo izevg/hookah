@@ -49,6 +49,7 @@ fn drive_prefixed_paths_do_not_become_build_relative_on_unix() {
 
     assert!(probe.is_err());
     assert_eq!(raw, Path::new("C:obj"));
+    assert_eq!(resolve_dep_target(&tree.0, "C:obj.d"), Path::new("C:obj.d"));
 }
 
 fn writes_depfile(tree: &BuildTree, flags: &str) -> bool {

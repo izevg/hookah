@@ -975,6 +975,7 @@ names = ["Math.Adds"]
     fn parse_junit_rejects_truncated_xml_multiple_roots_count_mismatch_and_unknown_status() {
         let truncated =
             parse_junit_xml(r#"<testsuite tests="2"><testcase name="One"/><testcase name="Two">"#);
+        let open_suite = parse_junit_xml(r#"<testsuite tests="1"><testcase name="One"/>"#);
         let multi_root = parse_junit_xml(
             r#"<testsuite tests="1"><testcase name="One"/></testsuite><testsuite tests="1"><testcase name="Two"/></testsuite>"#,
         );
@@ -985,6 +986,7 @@ names = ["Math.Adds"]
         );
 
         assert!(truncated.unwrap_err().contains("truncated"));
+        assert!(open_suite.unwrap_err().contains("truncated"));
         assert!(multi_root.unwrap_err().contains("multiple root"));
         assert!(bad_count.unwrap_err().contains("tests=2"));
         assert!(unknown_status.unwrap_err().contains("unrecognized"));

@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn a_lone_exclamation_mark_is_a_literal_ignore_pattern() {
+    let dir = Dir::new("literal-bang");
+    dir.write(".clang-format-ignore", "!\n");
+
+    assert!(is_format_ignored(&dir.0, "!"));
+    assert!(!is_format_ignored(&dir.0, "!file.cpp"));
+}
+
+#[test]
 fn formatting_skips_empty_and_duplicate_paths_but_preserves_hash_names() {
     let dir = Dir::new("hash");
     dir.write(".clang-format-ignore", "\n#file.cpp\n");
@@ -29,6 +38,15 @@ fn absolute_ignores_match_either_spelling_but_not_unrelated_symlinks() {
     assert!(is_format_ignored(&dir.0, "alias.cc"));
     dir.write(".clang-format-ignore", "/unrelated.cc");
     assert!(!is_format_ignored(&dir.0, "alias.cc"));
+}
+
+#[test]
+fn relative_ignore_patterns_skip_empty_and_dot_segments() {
+    let dir = Dir::new("relative-segments");
+    dir.write(".clang-format-ignore", "src//./generated/*.cpp\n");
+
+    assert!(is_format_ignored(&dir.0, "src/generated/a.cpp"));
+    assert!(!is_format_ignored(&dir.0, "src/a.cpp"));
 }
 
 #[test]

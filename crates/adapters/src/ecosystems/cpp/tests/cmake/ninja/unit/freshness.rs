@@ -328,6 +328,26 @@ fn artifact_timestamp_accepts_an_exact_match() {
 }
 
 #[test]
+fn only_an_omitted_executable_can_skip_the_timestamp_check() {
+    let fixture = Fixture::new();
+    let exe = write_at(&fixture, "suite", "", time(100));
+
+    let omitted = read_optional_exe_mtime(None, "Case");
+    let present = read_optional_exe_mtime(Some(&exe), "Case");
+    fs::remove_file(&exe).unwrap();
+    let missing = read_optional_exe_mtime(Some(&exe), "Case");
+
+    assert_eq!(omitted.unwrap(), None);
+    assert_eq!(present.unwrap(), Some(time(100)));
+    assert!(
+        missing
+            .unwrap_err()
+            .message()
+            .contains("cannot read timestamp")
+    );
+}
+
+#[test]
 fn downstream_check_rejects_a_stale_executable_through_a_phony_alias() {
     let fixture = Fixture::new();
     let snapshot = fixture.snapshot(
@@ -415,4 +435,5 @@ fn concrete_consumer_revisits_if_its_output_is_newer_than_previously_seen() {
     let queue = revisit_consumer(&fixture, &snapshot, time(200), time(100));
 
     assert_eq!(queue, [(0, time(300))]);
+    assert!(revisit_consumer(&fixture, &snapshot, time(300), time(100)).is_empty());
 }

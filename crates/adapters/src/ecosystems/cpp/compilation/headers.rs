@@ -2301,6 +2301,7 @@ mod tests {
         const SEP: &str = r"[/\\]";
         #[cfg(not(windows))]
         const SEP: &str = "/";
+        assert!(filter.contains(&format!(r"^(\.{SEP})?include{SEP}a\.hpp$")));
         assert!(filter.contains(&format!(
             r"src{SEP}\.\.{SEP}mid{SEP}\.\.{SEP}include{SEP}a\.hpp"
         )));
@@ -2409,7 +2410,7 @@ const char *p = "\"/*"; char c = '\''; // /*
         }
 
         let mut state = LexState::Normal;
-        assert_eq!(advance_normal_byte(b"x /*", 2, &mut state), Some(4));
+        assert_eq!(advance_normal_byte(b"ab /*", 3, &mut state), Some(5));
         assert!(matches!(state, LexState::BlockComment));
         state = LexState::Normal;
         assert_eq!(advance_normal_byte(br#"xx R"tag("#, 3, &mut state), Some(9));
@@ -2786,6 +2787,31 @@ const char *p = "\"/*"; char c = '\''; // /*
     }
 
     #[test]
+    fn mapping_candidates_ignore_sources_mapped_to_other_headers() {
+        let dir = Dir::new("distinct-mappings");
+        let db = dir.db(serde_json::json!([
+            {"directory":dir.0, "file":"one.cpp", "command":"clang++ one.cpp"},
+            {"directory":dir.0, "file":"two.cpp", "command":"clang++ two.cpp"}
+        ]));
+        let cfg = CppConfig {
+            test: ["one", "two"]
+                .map(|name| CppTestMapping {
+                    sources: vec![format!("inc/{name}.h").into(), format!("{name}.cpp").into()],
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+
+        let (sources, _) = mapping_candidates(&dir.0, "src/../inc/two.h", &cfg, &db);
+
+        assert!(
+            matches!(sources.as_slice(), [HeaderCandidate::Unique { entry, .. }]
+            if entry.file == dir.0.join("two.cpp"))
+        );
+    }
+
+    #[test]
     fn mappings_deduplicate_unique_and_conflicting_sources_and_skip_headers() {
         let dir = Dir::new("mapped");
         let db = dir.db(serde_json::json!([
@@ -2907,6 +2933,33 @@ const char *p = "\"/*"; char c = '\''; // /*
             run(false, "", valid, 0),
             CompilerDepProbe::Complete { .. }
         ));
+    }
+
+    #[test]
+    fn source_includes_must_agree_with_the_trace_and_opened_files() {
+        let dir = Dir::new("source-includes");
+        let entry = source_entry(&dir, "a.cpp");
+        let key = canonical_key(&dir.write("a.h", ""));
+        let opened = BTreeSet::from([key.clone()]);
+        let other = BTreeSet::from([canonical_key(&dir.write("b.h", ""))]);
+        let di = DiParseResult {
+            source_events: vec![DiSourceEvent {
+                depth: 1,
+                entered_path: Some("a.h".into()),
+            }],
+            cmd_entered: vec![],
+            has_conflict: false,
+        };
+
+        let mismatch = reconcile_complete_probe(&entry, &di, ". b.h", Some(&opened));
+        let unopened = reconcile_complete_probe(&entry, &di, ". a.h", Some(&other));
+        let partial = reconcile_partial_probe(&entry, &di, Some(&opened));
+        let missing = reconcile_partial_probe(&entry, &di, Some(&other));
+
+        assert!(matches!(mismatch, CompilerDepProbe::Inconclusive));
+        assert!(matches!(unopened, CompilerDepProbe::Inconclusive));
+        assert!(matches!(partial, CompilerDepProbe::Partial(deps) if deps[&key] == ["a.h"]));
+        assert!(matches!(missing, CompilerDepProbe::Inconclusive));
     }
 
     #[test]

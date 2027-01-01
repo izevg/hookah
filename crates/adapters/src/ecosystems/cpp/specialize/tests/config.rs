@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn empty_and_null_header_filters_are_unset() {
+    for scalar in ["''", "null", "~"] {
+        let meta = parse_clang_tidy_meta(&format!("HeaderFilterRegex: {scalar}"));
+        assert_eq!(meta.header_filter, None, "{scalar}");
+    }
+}
+
+#[test]
 fn dump_preserves_block_arguments_across_comments_and_empty_lines() {
     let dump = "---\nHeaderFilterRegex: .*\nExtraArgsBefore: # pre\n  - -Wall\n# next\n  - -Iinc\nExtraArgs:\n  - -g\n\n  -\n  - -O2\n...";
     let config = parse_dumped_tidy_config(dump).unwrap();

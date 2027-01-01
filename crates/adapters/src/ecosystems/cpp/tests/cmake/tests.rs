@@ -92,13 +92,14 @@ fn explicit_registration_obeys_platform_executable_suffix_rules() {
     };
 
     let outcomes = [
+        verify("unit.exe", "build/unit.exe"),
         verify("unit.exe", "build/unit"),
         verify("unrelated.exe", "build/unit"),
         verify("unit.exe", "build/unit.bin"),
     ];
     fs::remove_dir_all(root).unwrap();
 
-    assert_eq!(outcomes, [cfg!(windows), false, false]);
+    assert_eq!(outcomes, [true, cfg!(windows), false, false]);
 }
 
 fn multi_config_build(proj: &Path) -> PathBuf {
@@ -220,6 +221,53 @@ fn repair_selection_expands_to_other_consumers_of_a_multi_config_object() {
 }
 
 #[test]
+fn repair_scan_distinguishes_a_fresh_build_from_a_missing_executable() {
+    let tree = BuildTree::new();
+    let input = tree.write("src.cpp", "");
+    tree.write("build/CMakeCache.txt", "CMAKE_GENERATOR:INTERNAL=Ninja\n");
+    tree.write(
+        "build/build.ninja",
+        "build unit: CXX_EXECUTABLE_LINKER__unit ../src.cpp\n",
+    );
+    let exe = tree.write("build/unit", "");
+    fs::File::options()
+        .write(true)
+        .open(&exe)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    let cfg = CppConfig {
+        test: vec![CppTestMapping {
+            names: vec!["Case".into()],
+            target: "unit".into(),
+            executable: Some("build/unit".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let req = super::RepairScan {
+        project_root: &tree.0,
+        abs_build: &tree.0.join("build"),
+        build_dir: Path::new("build"),
+        cmake_program: "cmake",
+        cfg: &cfg,
+        configuration: None,
+        targets: &["Case".into()],
+        matched_inputs: &BTreeMap::from([("Case".into(), vec![input])]),
+        project_env: &[],
+    };
+    let groups = super::collect_repair_groups(&req, req.targets).unwrap();
+    let mut cache = super::PostBuildVerificationCache::default();
+
+    let fresh = super::scan_repair_groups(&req, &groups, &mut cache);
+    fs::remove_file(exe).unwrap();
+    let missing = super::scan_repair_groups(&req, &groups, &mut cache);
+
+    assert!(fresh.unwrap().ambiguous_objects.is_empty());
+    assert!(missing.is_none());
+}
+
+#[test]
 fn repairs_keep_first_explicit_artifact_and_reject_unmapped_selection() {
     let root = crate::ecosystems::testing::abs("/ws/project");
     let cfg = CppConfig {
@@ -266,6 +314,8 @@ fn repairs_keep_first_explicit_artifact_and_reject_unmapped_selection() {
     let (repairs, cache) = super::plan_post_build_repairs(&req).unwrap();
 
     assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].target, "unit");
+    assert_eq!(groups[0].rep_name, "Implicit");
     assert_eq!(groups[0].explicit_exe, Some(root.join("build/first")));
     assert!(matches!(result, Err(err) if err.message().contains("Unknown")));
     assert!(repairs.is_empty());

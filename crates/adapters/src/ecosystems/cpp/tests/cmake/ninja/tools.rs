@@ -11,12 +11,16 @@ use serde::Deserialize;
 
 use crate::ecosystems::cpp::compilation::database::canonical_key_from_canonical;
 use crate::ecosystems::output::normalize;
-use crate::process::ProcessRunner;
 
 use super::super::INSPECT_TIMEOUT;
 use super::super::cache::has_drive_prefix;
 use super::super::freshness::parse_cmake_cache_value;
 use super::manifest::ninja_node_key;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "unit/tools.rs"]
+mod unit;
 
 pub(super) struct NinjaDepRecord {
     pub(super) valid: bool,
@@ -39,11 +43,16 @@ fn ninja_tool_args(abs_build: &Path, ninja_path: &Path, tool: &str) -> Vec<Arg> 
     args
 }
 
-fn run_ninja_tool(abs_build: &Path, ninja_path: &Path, tool: &str) -> Result<String, PortError> {
+fn run_ninja_tool(
+    abs_build: &Path,
+    ninja_path: &Path,
+    tool: &str,
+    runner: &impl CheckRunner,
+) -> Result<String, PortError> {
     let ninja_program = resolve_ninja_program(abs_build);
     let args = ninja_tool_args(abs_build, ninja_path, tool);
     let spec = CommandSpec::new(ninja_program, args, abs_build, INSPECT_TIMEOUT);
-    let output = ProcessRunner.run(&spec, &[]).map_err(|err| {
+    let output = runner.run(&spec, &[]).map_err(|err| {
         PortError::new(format!(
             "cannot query Ninja {tool} in {}: {err}",
             abs_build.display()
@@ -61,8 +70,9 @@ fn run_ninja_tool(abs_build: &Path, ninja_path: &Path, tool: &str) -> Result<Str
 pub(super) fn query_ninja_deps(
     abs_build: &Path,
     ninja_path: &Path,
+    runner: &impl CheckRunner,
 ) -> Result<HashMap<String, NinjaDepRecord>, PortError> {
-    let stdout = run_ninja_tool(abs_build, ninja_path, "deps")?;
+    let stdout = run_ninja_tool(abs_build, ninja_path, "deps", runner)?;
     Ok(parse_ninja_deps_output(&stdout))
 }
 
@@ -77,8 +87,9 @@ struct NinjaCompdbRow {
 pub(super) fn query_ninja_compdb(
     abs_build: &Path,
     ninja_path: &Path,
+    runner: &impl CheckRunner,
 ) -> Result<HashMap<String, (PathBuf, String)>, PortError> {
-    let stdout = run_ninja_tool(abs_build, ninja_path, "compdb")?;
+    let stdout = run_ninja_tool(abs_build, ninja_path, "compdb", runner)?;
     let rows: Vec<NinjaCompdbRow> = serde_json::from_str(&stdout).map_err(|err| {
         PortError::new(format!(
             "cannot parse ninja -t compdb JSON in {}: {err}",

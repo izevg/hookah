@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use hookah_application::error::PortError;
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
+use crate::process::ProcessRunner;
 
 use super::super::freshness::{
     FreshnessCheck, FreshnessOutcome, RecordedDepTime, artifact_matches_abs,
@@ -21,6 +22,11 @@ use super::super::probe::{
 use super::manifest::{NinjaBuildEdge, ninja_node_key};
 use super::tools::{query_ninja_deps, resolve_ninja_dep_entry, resolve_ninja_depfile_entry};
 use super::{NinjaSnapshot, NinjaTargetQuery, collect_active_ninja_edges};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "unit/freshness.rs"]
+mod unit;
 
 pub(in crate::ecosystems::cpp::tests::cmake) fn verify_ninja_freshness(
     req: &FreshnessCheck<'_>,
@@ -42,7 +48,11 @@ pub(in crate::ecosystems::cpp::tests::cmake) fn verify_ninja_freshness(
         .iter()
         .any(|&ei| snap.edges[ei].rule != "phony" && snap.edges[ei].has_depfile);
     if needs_dep_query && snap.deps.is_none() {
-        snap.deps = Some(query_ninja_deps(req.abs_build, &snap.ninja_path)?);
+        snap.deps = Some(query_ninja_deps(
+            req.abs_build,
+            &snap.ninja_path,
+            &ProcessRunner,
+        )?);
     }
     let (edge_dep_keys, data_flow_consumers) =
         build_ninja_dep_index(req.abs_build, snap, &active_edges, req.name)?;
@@ -335,7 +345,6 @@ fn probe_one_ninja_object(
     }
     let primary_out = snap.edges[ei].outputs[0].clone();
     let primary_key = ninja_node_key(&primary_out);
-    ensure_depfile_record_present(snap, has_depfile, &primary_out, &primary_key, req.name)?;
     let probe_req = ObjectProbeRequest {
         project_root: req.project_root,
         obj_path: artifact_path,
@@ -367,33 +376,13 @@ fn probe_one_ninja_object(
     Ok(true)
 }
 
-fn ensure_depfile_record_present(
-    snap: &NinjaSnapshot,
-    has_depfile: bool,
-    primary_out: &str,
-    primary_key: &str,
-    name: &str,
-) -> Result<(), PortError> {
-    if has_depfile
-        && !snap
-            .deps
-            .as_ref()
-            .is_some_and(|map| map.contains_key(primary_key))
-    {
-        return Err(PortError::new(format!(
-            "Ninja dependency record for {primary_out} (ctest {name:?}) is missing after build; cannot prove freshness"
-        )));
-    }
-    Ok(())
-}
-
 fn lookup_ninja_probe_command(
     snap: &mut NinjaSnapshot,
     abs_build: &Path,
     primary_key: &str,
     primary_out: &str,
 ) -> Result<ProbeCommand, PortError> {
-    let compdb = snap.ensure_compdb(abs_build)?;
+    let compdb = snap.ensure_compdb(abs_build, &ProcessRunner)?;
     let (cwd, command) = compdb.get(primary_key).cloned().ok_or_else(|| {
         PortError::new(format!(
             "ninja -t compdb did not report a compile command for {primary_out}"

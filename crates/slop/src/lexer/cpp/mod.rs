@@ -8,6 +8,7 @@ mod directives;
 mod literals;
 
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 
 use super::{Language, Lexed, Scanner, TokenClass, symbol_class, word_class, word_len};
 
@@ -23,7 +24,7 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
         } else if matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c) {
             scanner.advance(1);
         } else if let Some(splice) = line_splice_len(input) {
-            scanner.advance(splice);
+            scanner.advance(splice.get());
         } else if let Some((end, closed, doc)) = comment(input) {
             scanner.lexed.incomplete |= !closed;
             scanner.comment(end, doc);
@@ -127,7 +128,7 @@ pub(crate) fn unsplice_cpp(raw: &str) -> String {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
         if let Some(splice) = line_splice_len(tail) {
-            rest = &tail[splice..];
+            rest = &tail[splice.get()..];
         } else {
             out.push('\\');
             rest = &tail[1..];
@@ -137,9 +138,9 @@ pub(crate) fn unsplice_cpp(raw: &str) -> String {
     out
 }
 
-pub(super) fn line_splice_len(input: &str) -> Option<usize> {
+pub(super) fn line_splice_len(input: &str) -> Option<NonZeroUsize> {
     let tail = line_splice_tail(input.as_bytes())?;
-    Some(input.len() - tail.len())
+    NonZeroUsize::new(input.len() - tail.len())
 }
 
 fn line_splice_tail(bytes: &[u8]) -> Option<&[u8]> {
@@ -178,45 +179,38 @@ pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
         return None;
     }
     let second = skip_splices_bytes(bytes, 1);
-    match bytes.get(second) {
-        Some(b'/') => {
-            let third = skip_splices_bytes(bytes, second + 1);
-            let doc = bytes.get(third) == Some(&b'!')
-                || (bytes.get(third) == Some(&b'/')
-                    && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'/'));
-            let end = line_comment_end_from(bytes, third);
-            Some((end, true, doc))
-        }
-        Some(b'*') => {
-            let third = skip_splices_bytes(bytes, second + 1);
-            let doc = bytes.get(third) == Some(&b'!')
-                || (bytes.get(third) == Some(&b'*')
-                    && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'*'));
-            let (end, closed) = block_comment_end_from(bytes, second + 1);
-            Some((end, closed, doc))
-        }
-        _ => None,
-    }
+    let (marker, body) = bytes[second..].split_first()?;
+    let (tail, closed) = match marker {
+        b'/' => (line_comment_tail(body), true),
+        b'*' => block_comment_tail(body),
+        _ => return None,
+    };
+    let first = skip_splices_bytes(body, 0);
+    let doc = body.get(first) == Some(&b'!')
+        || (body.get(first) == Some(marker)
+            && body.get(skip_splices_bytes(body, first + 1)) != Some(marker));
+    Some((bytes.len() - tail.len(), closed, doc))
 }
 
-fn line_comment_end_from(bytes: &[u8], start: usize) -> usize {
-    logical_byte_indices(bytes, start)
+fn line_comment_tail(body: &[u8]) -> &[u8] {
+    logical_byte_indices(body, 0)
         .find(|&(_, byte)| byte == b'\n')
-        .map_or(bytes.len(), |(i, _)| {
-            bytes[..i].strip_suffix(b"\r").unwrap_or(&bytes[..i]).len()
+        .map_or(&[], |(i, _)| {
+            let line = &body[..i];
+            &body[line.strip_suffix(b"\r").unwrap_or(line).len()..]
         })
 }
 
-fn block_comment_end_from(bytes: &[u8], start: usize) -> (usize, bool) {
-    for (i, byte) in logical_byte_indices(bytes, start) {
+fn block_comment_tail(body: &[u8]) -> (&[u8], bool) {
+    for (i, byte) in logical_byte_indices(body, 0) {
         if byte == b'*' {
-            let next = skip_splices_bytes(bytes, i + 1);
-            if bytes.get(next) == Some(&b'/') {
-                return (next + 1, true);
+            let next = skip_splices_bytes(body, i + 1);
+            if let Some((b'/', tail)) = body[next..].split_first() {
+                return (tail, true);
             }
         }
     }
-    (bytes.len(), false)
+    (&[], false)
 }
 
 const MULTI_CHAR_OPERATORS: &[&str] = &[

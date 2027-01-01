@@ -46,11 +46,10 @@ pub(super) fn cpp_body_after_params(
             }
         }
         if expect_requires_body {
-            let Some(next) = skip_requires_params(tokens, pairs, at).filter(|&next| next > at)
-            else {
+            let Some(close) = pairs.partner(at).filter(|_| token.is("(")) else {
                 return CppBodyOutcome::Incomplete;
             };
-            at = next;
+            at = close.saturating_add(1);
             continue;
         }
         let Some(next) = cpp_tail_step(
@@ -111,12 +110,6 @@ fn cpp_brace_step(
         body: at,
         try_body: saw_try,
     })
-}
-
-fn skip_requires_params(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> Option<usize> {
-    is(tokens, at, "(")
-        .then(|| pairs.partner(at).map(|close| close + 1))
-        .flatten()
 }
 
 fn cpp_tail_step(
@@ -307,6 +300,25 @@ mod tests {
             bodies,
             cases.map(|(source, is_try)| source.find("{ body; }").map(|i| (i, is_try)))
         );
+    }
+
+    #[test]
+    fn cpp_requires_parameter_list_needs_matched_parentheses() {
+        let cases = [
+            "() requires requires [T] { x; } { body; }",
+            "() requires requires ({ x; } { body; }",
+        ];
+
+        let incomplete = cases.map(|source| {
+            let lexed = lex(source, Language::Cpp);
+            let pairs = Delimiters::new(&lexed.tokens);
+            matches!(
+                cpp_body_after_params(&lexed.tokens, &pairs, 2),
+                CppBodyOutcome::Incomplete
+            )
+        });
+
+        assert_eq!(incomplete, [true; 2]);
     }
 
     #[test]

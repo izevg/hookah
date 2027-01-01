@@ -27,7 +27,7 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>, intro_len: usize) {
             continue;
         }
         if let Some(splice) = line_splice_len(input) {
-            scanner.advance(splice);
+            scanner.advance(splice.get());
             continue;
         }
         if let Some((end, closed, doc)) = comment(input) {

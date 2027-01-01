@@ -380,6 +380,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ctest_is_not_offered_without_a_cmake_executable() {
+        let dir = Dir::new("ctest-without-cmake");
+        dir.bin("ctest");
+        let mut state = DetectState::default();
+        let config = CppConfig {
+            tests: Some(CppTestRunner::Ctest),
+            test: vec![crate::config::cpp::CppTestMapping::default()],
+            ..CppConfig::default()
+        };
+
+        detect_ctest(&dir.0, &config, &[dir.0.join("bin")], &mut state);
+
+        assert!(state.tools.is_empty());
+        assert_eq!(
+            state
+                .missing
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cmake"]
+        );
+    }
+
     fn host_with_user_config(user_path: &Path) -> Host {
         let user = user_path.to_string_lossy().into_owned();
         Host {

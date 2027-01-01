@@ -860,6 +860,201 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct CoverageDetector {
+        findings: Vec<Finding>,
+        cleaned: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl crate::ports::ToolchainDetector for CoverageDetector {
+        fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
+            Ok(Toolchain::default())
+        }
+
+        fn select_tests(
+            &self,
+            _: &Project,
+            _: &[PathBuf],
+        ) -> Result<hookah_domain::toolchain::TestSelection, PortError> {
+            Ok(hookah_domain::toolchain::TestSelection::None)
+        }
+
+        fn parse(
+            &self,
+            _: &Project,
+            _: &Tool,
+            _: &crate::ports::ProcessOutput,
+        ) -> Result<Vec<Finding>, PortError> {
+            Ok(self.findings.clone())
+        }
+
+        fn parse_with_coverage(
+            &self,
+            _: &Project,
+            _: &Tool,
+            _: &crate::ports::ProcessOutput,
+        ) -> Result<crate::ports::ParseOutcome, PortError> {
+            Ok(crate::ports::ParseOutcome {
+                findings: self.findings.clone(),
+                incomplete: Some("incomplete capture".into()),
+            })
+        }
+
+        fn cleanup_tool(&self, _: &Project, tool: &Tool) {
+            self.cleaned.borrow_mut().push(tool.name.clone());
+        }
+    }
+
+    fn warning(message: &str) -> Finding {
+        Finding::new(
+            CheckKind::Lint,
+            Severity::Warning,
+            Location::line("header.h", 7),
+            message,
+        )
+    }
+
+    #[test]
+    fn tool_resources_are_cleaned_after_runner_error() {
+        let mut world = World::new("/r/Cargo.toml", vec![]);
+        world.run_fails.push("clang-tidy".into());
+        let detector = CoverageDetector::default();
+        let mut ports = world.ports();
+        ports.detector = &detector;
+        let mut log = RunLog::default();
+
+        log.run_tool_direct(
+            &ports,
+            &project(),
+            &tool("clang-tidy", CheckKind::Lint),
+            &[],
+        );
+
+        assert_eq!(detector.cleaned.into_inner(), ["clang-tidy"]);
+    }
+
+    #[test]
+    fn incomplete_coverage_records_only_checks_with_verified_findings_or_a_skip_reason() {
+        let world = World::new("/r/Cargo.toml", vec![]);
+        let empty = CoverageDetector::default();
+        let partial = CoverageDetector {
+            findings: vec![warning("verified")],
+            ..Default::default()
+        };
+        let mut ports = world.ports();
+        let mut log = RunLog::default();
+        let tool = tool("clang-tidy", CheckKind::Lint);
+        ports.detector = &empty;
+        log.run_tool_direct(&ports, &project(), &tool, &[]);
+        ports.detector = &partial;
+        log.run_tool_direct(&ports, &project(), &tool, &[]);
+
+        let statuses: Vec<_> = log.checks.iter().map(|check| check.status).collect();
+
+        assert_eq!(
+            statuses,
+            [
+                CheckStatus::Skipped,
+                CheckStatus::Fail,
+                CheckStatus::Skipped
+            ]
+        );
+        assert_eq!(log.findings, [warning("verified")]);
+    }
+
+    #[test]
+    fn cross_check_dedup_preserves_same_run_and_other_tool_findings() {
+        let mut log = RunLog::default();
+        let first = log.push_check(CheckRecord::new(
+            ".",
+            CheckKind::Lint,
+            "clang-tidy",
+            CheckStatus::Fail,
+        ));
+        let second = log.push_check(CheckRecord::new(
+            ".",
+            CheckKind::Lint,
+            "clang-tidy",
+            CheckStatus::Fail,
+        ));
+        let third = log.push_check(CheckRecord::new(
+            ".",
+            CheckKind::Lint,
+            "clang",
+            CheckStatus::Fail,
+        ));
+        let repeated = warning("repeated header warning");
+        let distinct = warning("another header warning");
+        log.push_findings(vec![repeated.clone(), repeated.clone()], Some(first));
+        log.push_findings(vec![repeated.clone(), distinct.clone()], Some(second));
+        log.push_findings(vec![repeated.clone()], Some(third));
+
+        log.dedup_cross_check_findings();
+
+        assert_eq!(
+            log.findings,
+            [repeated.clone(), repeated.clone(), distinct, repeated]
+        );
+        assert_eq!(
+            log.finding_checks,
+            [Some(first), Some(first), Some(second), Some(third)]
+        );
+    }
+
+    #[test]
+    fn phase_notes_are_kept_only_for_matching_phase_without_duplicate_checks() {
+        use hookah_domain::toolchain::ToolNote;
+
+        let notes = Toolchain::default().with_notes(vec![
+            ToolNote::skipped_tool(CheckKind::Lint, "clang-tidy", "selected").always_in_phase(),
+            ToolNote::skipped_tool(CheckKind::Format, "clang-format", "always").always_in_phase(),
+            ToolNote::skipped_tool(CheckKind::Format, "optional", "optional"),
+            ToolNote::skipped_tool(CheckKind::Test, "ctest", "other phase").always_in_phase(),
+        ]);
+        let mut log = RunLog::default();
+
+        log.report_missing_in_phase(&notes, Phase::Edit, |kind| kind == CheckKind::Lint);
+
+        assert_eq!(
+            log.checks
+                .iter()
+                .map(|check| check.tool.as_str())
+                .collect::<Vec<_>>(),
+            ["clang-tidy", "clang-format"]
+        );
+    }
+
+    #[test]
+    fn sibling_absorption_deduplicates_only_shared_regressions_and_offsets_owners() {
+        let mut log = RunLog::default();
+        let mut sibling = RunLog::default();
+        let first = log.push_check(CheckRecord::new(
+            ".",
+            CheckKind::Slop,
+            "slop",
+            CheckStatus::Fail,
+        ));
+        let second = sibling.push_check(CheckRecord::new(
+            ".",
+            CheckKind::Slop,
+            "sibling",
+            CheckStatus::Fail,
+        ));
+        let ordinary = warning("same message");
+        let shared = warning("shared regression").with_rule("slop/regression");
+        let distinct = warning("distinct regression").with_rule("slop/regression");
+        log.push_findings(vec![ordinary.clone(), shared.clone()], Some(first));
+        sibling.push_findings(
+            vec![ordinary.clone(), shared.clone(), distinct.clone()],
+            Some(second),
+        );
+
+        log.absorb_sibling_root(sibling);
+
+        assert_eq!(log.findings, [ordinary.clone(), shared, ordinary, distinct]);
+        assert_eq!(log.finding_checks, [Some(0), Some(0), Some(1), Some(1)]);
+    }
+
     #[test]
     fn run_tool_records_pass_status_when_no_findings_are_reported() {
         let w = World::new("/r/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);

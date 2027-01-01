@@ -857,6 +857,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpp_scalar_emits_a_table_warning() {
+        let (_, warnings) = parse_project_toml("cpp = false", "hookah.toml");
+
+        assert_eq!(warnings, ["hookah.toml: cpp must be a table; ignoring it"]);
+    }
+
+    #[test]
+    fn ctest_names_conflict_when_either_owner_attribute_changes() {
+        let base = CppTestMapping {
+            target: "unit".into(),
+            executable: Some("build/unit".into()),
+            names: vec!["Unit.Passes".into()],
+            ..CppTestMapping::default()
+        };
+        let owners = HashMap::from([(
+            "Unit.Passes".into(),
+            (base.target.clone(), base.executable.clone()),
+        )]);
+        let different_target = CppTestMapping {
+            target: "other".into(),
+            ..base.clone()
+        };
+        let different_exe = CppTestMapping {
+            executable: Some("build/other".into()),
+            ..base.clone()
+        };
+
+        let collisions = [&base, &different_target, &different_exe]
+            .map(|mapping| conflicting_test_name(&owners, mapping));
+
+        assert_eq!(collisions, [None, Some("Unit.Passes"), Some("Unit.Passes")]);
+    }
+
+    #[test]
+    fn cpp_apply_preserves_invalid_entries_even_without_a_test_array() {
+        let invalid = InvalidCppTestMapping {
+            sources: vec!["src/a.cpp".into()],
+            applies_to_all: false,
+            reason: "invalid mapping".into(),
+        };
+        let section = CppSection {
+            parse_invalid_tests: vec![invalid.clone()],
+            ..CppSection::default()
+        };
+        let mut config = CppConfig::default();
+
+        section.apply(&mut config, "hookah.toml", &mut Vec::new());
+
+        assert_eq!(config.invalid_tests, [invalid]);
+    }
+
+    #[test]
     fn parses_valid_cpp_config_and_test_mapping() {
         let toml = r#"
 [cpp]

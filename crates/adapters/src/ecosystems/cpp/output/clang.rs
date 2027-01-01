@@ -15,8 +15,8 @@ use crate::ecosystems::cpp::specialize::{
 use crate::ecosystems::output::{cap, strip_ansi};
 
 use super::clang_path::{
-    CandidateRank, absolute_diag_path, candidate_path_rank, is_non_diagnostic_line,
-    is_suspicious_excerpt_prefix, prefers_candidate, raw_path_exists_on_disk, resolve_diag_path,
+    CandidateRank, absolute_diag_path, candidate_path_rank, is_suspicious_excerpt_prefix,
+    prefers_candidate, raw_path_exists_on_disk, resolve_diag_path,
 };
 use super::compact_tool_error;
 
@@ -165,10 +165,8 @@ fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
     let stderr = strip_ansi(&output.stderr).replace('\r', "");
     let stdout = strip_ansi(&output.stdout).replace('\r', "");
     for line in stderr.lines().chain(stdout.lines()) {
-        if line.starts_with(char::is_whitespace)
-            || is_non_diagnostic_line(line)
-            || split_severity(line).is_some()
-        {
+        // The status prefixes below already exclude indented lines and source gutters.
+        if split_severity(line).is_some() {
             continue;
         }
         if (line.starts_with("Skipping ") && line.contains("Compile command not found"))
@@ -470,6 +468,100 @@ mod tests {
             kind,
             command: CommandSpec::new(name, vec![], cwd, Duration::from_secs(30)),
         }
+    }
+
+    #[test]
+    fn run_context_adds_only_the_missing_translation_unit_alias() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let project = cpp_project(root.clone());
+        let mut tidy = tool("clang-tidy", CheckKind::Lint, root.clone());
+        tidy.command.args.push(Arg::Literal(
+            root.join("src/lib.rs").to_string_lossy().into_owned(),
+        ));
+        let cache = TargetAliasCache::default();
+        let tu = root.join("src/lib.rs");
+        let key = canonical_key(&tu);
+
+        let context = build_run_context(&project, &tidy, Some(&cache));
+        cache.record(
+            &root,
+            &tu,
+            &["Cargo.toml".into()],
+            TidyHeaderFilterMode::default(),
+            vec![],
+        );
+        let cached = build_run_context(&project, &tidy, Some(&cache));
+
+        assert_eq!(
+            context.aliases,
+            [(key.clone(), PathBuf::from("src/lib.rs"))]
+        );
+        assert_eq!(
+            cached.aliases,
+            [
+                (
+                    canonical_key(&root.join("Cargo.toml")),
+                    PathBuf::from("Cargo.toml")
+                ),
+                (key, PathBuf::from("src/lib.rs")),
+            ]
+        );
+    }
+
+    #[test]
+    fn clang_tidy_recognizes_anchored_database_errors_and_ignores_diagnostics() {
+        let stdout = concat!(
+            " Skipping indented. Compile command not found\n",
+            "Skipping example.cpp:10:2: warning: Compile command not found\n",
+            "Error while trying to load a compilation database: build missing\n",
+        );
+
+        let status = tidy_skipped_command_line(&ProcessOutput {
+            stdout: stdout.into(),
+            ..ProcessOutput::default()
+        });
+
+        assert_eq!(
+            status.as_deref(),
+            Some("Error while trying to load a compilation database: build missing")
+        );
+    }
+
+    #[test]
+    fn coverage_dispatch_keeps_clang_findings_when_capture_is_incomplete() {
+        let root = abs("/ws/proj");
+        let project = cpp_project(root.clone());
+        let clang = tool("clang", CheckKind::Typecheck, root);
+        let output = ProcessOutput {
+            exit_code: Some(0),
+            stdout: "src/foo.cpp:4: warning: unused variable".into(),
+            output_incomplete: true,
+            ..ProcessOutput::default()
+        };
+
+        let outcome = super::super::parse_with_coverage_and_host(
+            &project,
+            &clang,
+            &output,
+            &crate::config::env::Host::from_process(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.findings,
+            [Finding::new(
+                CheckKind::Typecheck,
+                Severity::Warning,
+                Location::line("src/foo.cpp", 4),
+                "unused variable",
+            )]
+        );
+        assert_eq!(
+            outcome.incomplete.as_deref(),
+            Some("clang output was incomplete (pipe capture timed out or failed)")
+        );
     }
 
     #[test]

@@ -152,6 +152,21 @@ mod tests {
     }
 
     #[test]
+    fn baseline_records_incomplete_coverage_without_losing_fingerprints() {
+        let finding = lint("src/main.rs", 3, "known warning");
+        let baseline =
+            Baseline::from_findings([&finding]).with_uncovered_kinds([CheckKind::Typecheck]);
+
+        assert_eq!(baseline.count(&Fingerprint::of(&finding)), 1);
+        assert!(baseline.covers_kind(CheckKind::Lint));
+        assert!(!baseline.covers_kind(CheckKind::Typecheck));
+        assert_eq!(
+            baseline.uncovered_kinds().collect::<Vec<_>>(),
+            [CheckKind::Typecheck]
+        );
+    }
+
+    #[test]
     fn only_static_kinds_are_covered() {
         for kind in [
             CheckKind::Format,

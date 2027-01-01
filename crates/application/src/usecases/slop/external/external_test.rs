@@ -479,3 +479,42 @@ fn full_audit_respects_nearest_project_boundary_for_cpp_parent_and_nested_child(
     assert_eq!(w.calls(), ["polyscan a.cpp"]);
     assert_single_external(&audit, "polyscan", CheckStatus::Pass);
 }
+
+#[test]
+fn cpp_directory_audit_does_not_infer_node_in_a_manifested_cpp_tree() {
+    let mut world = World::new("/r/CMakeLists.txt", vec![]);
+    world.slop_project.files = vec![file("sub/main.cpp", 10), file("sub/app.js", 10)];
+    register_engine(&mut world, "/r/sub", Ecosystem::Node, "polyscan");
+    register_engine(&mut world, "/r", Ecosystem::Cpp, "polyscan");
+
+    let audit = run_paths(&world, &[]);
+
+    assert_eq!(world.calls(), ["polyscan sub/main.cpp"]);
+    assert_single_external(&audit, "polyscan", CheckStatus::Pass);
+}
+
+#[test]
+fn directory_coverage_requires_path_containment_and_project_ownership() {
+    use hookah_domain::project::Project;
+    use hookah_domain::slop::ExternalSlopEngine;
+
+    let mut world = World::new("/r/package.json", vec![]);
+    add_manifest(&mut world, "/r/src/nested/package.json");
+    let project = Project {
+        root: "/r".into(),
+        ecosystem: Ecosystem::Node,
+        manifests: vec![],
+    };
+    let files = ["outside.ts", "src/nested/app.ts"].map(PathBuf::from);
+    let ctx = super::AuditContext {
+        ports: &world.ports(),
+        audit_root: &project.root,
+        discovered_files: &files,
+        manifests_by_dir: Default::default(),
+    };
+
+    let covered =
+        super::dir_has_supported_file(&ctx, &project, "src", ExternalSlopEngine::Polyscan);
+
+    assert!(!covered);
+}

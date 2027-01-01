@@ -369,6 +369,49 @@ mod tests {
     }
 
     #[test]
+    fn registry_preserves_incomplete_cpp_baseline_discovery() {
+        use crate::ecosystems::node::detect::package::scratch::Scratch;
+        use hookah_domain::toolchain::{CheckKind, CommandSpec};
+        use std::time::Duration;
+
+        let scratch = Scratch::new();
+        let root = scratch.path("");
+        scratch.write("a.cpp", "");
+        scratch.write("a.hpp", "");
+        scratch.write(
+            "compile_commands.json",
+            &serde_json::json!([{
+                "directory": root,
+                "file": root.join("a.cpp"),
+                "arguments": ["clang++", "a.cpp"],
+            }])
+            .to_string(),
+        );
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = Tool {
+            name: "clang-tidy".into(),
+            kind: CheckKind::Lint,
+            command: CommandSpec::new("clang-tidy", vec![], root, Duration::ZERO),
+        };
+        let registry = Ecosystems::with_cache_and_host(
+            CacheConfig::from_lookup(|_| None),
+            Host {
+                var: Box::new(|_| None),
+                windows: cfg!(windows),
+            },
+        );
+
+        let baseline = registry.baseline_targets_with_coverage(&project, &tool);
+
+        assert_eq!(baseline.targets, ["a.cpp"]);
+        assert!(baseline.incomplete);
+    }
+
+    #[test]
     fn python_projects_go_to_the_python_adapter() {
         let reg = Ecosystems::from_env();
         let p = project(Ecosystem::Python);
@@ -492,8 +535,10 @@ mod tests {
         };
 
         let result = reg.parse(&proj, &tool, &out);
+        let coverage = reg.parse_with_coverage(&proj, &tool, &out);
 
         assert!(result.is_err());
+        assert!(coverage.is_err());
     }
 
     #[test]
@@ -561,6 +606,22 @@ names = ["Math.Adds"]
         let prep = reg
             .prepare_tests(&proj, &tool, &["Math.Adds".into()])
             .unwrap();
+        let targets = ["Math.Adds".into()];
+        let repairs = reg.post_build_repairs(&proj, &tool, &targets).unwrap();
+        let cached = reg
+            .cpp
+            .take_post_build_verification(&dir, &dir.join("build"));
+        let invalid = reg.post_build_repairs(&proj, &tool, &["Unknown".into()]);
+        reg.post_build_repairs(&proj, &tool, &targets).unwrap();
+        reg.cpp.begin_request();
+        let after_cpp_reset = reg
+            .cpp
+            .take_post_build_verification(&dir, &dir.join("build"));
+        reg.post_build_repairs(&proj, &tool, &targets).unwrap();
+        reg.begin_request();
+        let after_registry_reset = reg
+            .cpp
+            .take_post_build_verification(&dir, &dir.join("build"));
         let finalized = reg
             .finalize_tests(&proj, &tool, &["Math.Adds".into()], &[inspect_out])
             .unwrap();
@@ -572,6 +633,11 @@ names = ["Math.Adds"]
                 if builds.len() == 1 && inspect.len() == 1
         ));
         assert_eq!(finalized.len(), 1);
+        assert!(repairs.is_empty());
+        assert!(cached.is_some());
+        assert!(invalid.is_err());
+        assert!(after_cpp_reset.is_none());
+        assert!(after_registry_reset.is_none());
         let args = finalized[0].command.expand_args(&[]);
         assert!(args.contains(&r"^(Math\.Adds)$".to_owned()));
         assert!(args.contains(&"--output-junit".to_owned()));

@@ -154,6 +154,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_until_reports_incompleteness_when_only_one_pipe_stays_open() {
+        let spec = CommandSpec::new(
+            "sh",
+            vec![
+                Arg::Literal("-c".into()),
+                Arg::Literal("sleep 2 >&- & sleep 0.05; printf ready".into()),
+            ],
+            std::env::temp_dir(),
+            Duration::from_secs(5),
+        );
+
+        let out = ProcessRunner
+            .run_until(&spec, &[], Instant::now() + Duration::from_millis(350))
+            .unwrap();
+
+        assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.stdout, "ready");
+        assert!(out.output_incomplete);
+    }
+
+    #[test]
     fn run_until_bounds_post_exit_pipe_drain_across_both_streams() {
         let dir = std::env::temp_dir();
         let spec = CommandSpec::new(

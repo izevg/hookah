@@ -718,6 +718,129 @@ mod tests {
     }
 
     #[test]
+    fn static_baseline_ignores_informational_and_nonbaseline_skip_notes() {
+        use hookah_domain::toolchain::ToolNote;
+
+        let mut world = World::new("/r/Cargo.toml", vec![tool("lint", CheckKind::Lint)]);
+        world.toolchain = world.toolchain.with_notes(vec![
+            ToolNote::new(CheckKind::Lint, "informational"),
+            ToolNote::skipped_tool(CheckKind::Test, "test", "no tests"),
+            ToolNote::skipped_tool(CheckKind::Typecheck, "types", "unavailable"),
+        ]);
+
+        run(&world).unwrap();
+        let BaselineState::Ready(baseline) = world.baseline_state("s") else {
+            panic!("expected ready baseline");
+        };
+
+        assert_eq!(
+            baseline.uncovered_kinds().collect::<Vec<_>>(),
+            [CheckKind::Typecheck]
+        );
+    }
+
+    #[test]
+    fn unsupported_cpp_files_do_not_mark_missing_polyscan_as_uncovered() {
+        use hookah_domain::toolchain::{MissingTool, ToolNote, Toolchain};
+
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let files = ["main.c", "app.ts"].map(PathBuf::from);
+        let mut world = World::new("/r/CMakeLists.txt", vec![]);
+        world.external_slop_by_project.insert(
+            (project.root.clone(), project.ecosystem),
+            Ok(Toolchain::default()
+                .with_missing(vec![
+                    MissingTool::new("polyscan", CheckKind::Slop, "install polyscan"),
+                    MissingTool::new("other", CheckKind::Lint, "install other"),
+                ])
+                .with_notes(vec![
+                    ToolNote::new(CheckKind::Slop, "informational"),
+                    ToolNote::skipped_tool(CheckKind::Lint, "other", "not available"),
+                ])),
+        );
+        let mut uncovered = BTreeSet::new();
+
+        ComputeBaseline::new(world.ports()).plan_ecosystem_external_slop(
+            &project,
+            Ecosystem::Cpp,
+            &files,
+            &mut RunLog::default(),
+            &mut uncovered,
+            &mut Vec::new(),
+        );
+
+        assert!(uncovered.is_empty());
+    }
+
+    #[test]
+    fn supported_cpp_files_mark_missing_polyscan_as_uncovered() {
+        use hookah_domain::toolchain::{MissingTool, Toolchain};
+
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let mut world = World::new("/r/CMakeLists.txt", vec![]);
+        world.external_slop_by_project.insert(
+            (project.root.clone(), project.ecosystem),
+            Ok(Toolchain::default().with_missing(vec![MissingTool::new(
+                "polyscan",
+                CheckKind::Slop,
+                "install polyscan",
+            )])),
+        );
+        let mut uncovered = BTreeSet::new();
+
+        ComputeBaseline::new(world.ports()).plan_ecosystem_external_slop(
+            &project,
+            Ecosystem::Cpp,
+            &["main.cpp".into()],
+            &mut RunLog::default(),
+            &mut uncovered,
+            &mut Vec::new(),
+        );
+
+        assert_eq!(uncovered, BTreeSet::from([CheckKind::Slop]));
+    }
+
+    #[test]
+    fn external_slop_skip_note_marks_baseline_uncovered() {
+        use hookah_domain::toolchain::{ToolNote, Toolchain};
+
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Node,
+            manifests: vec![],
+        };
+        let mut world = World::new("/r/package.json", vec![]);
+        world.external_slop_by_project.insert(
+            (project.root.clone(), project.ecosystem),
+            Ok(Toolchain::default().with_notes(vec![ToolNote::skipped_tool(
+                CheckKind::Slop,
+                "polyscan",
+                "invalid project config",
+            )])),
+        );
+        let mut uncovered = BTreeSet::new();
+
+        ComputeBaseline::new(world.ports()).plan_ecosystem_external_slop(
+            &project,
+            Ecosystem::Node,
+            &["app.ts".into()],
+            &mut RunLog::default(),
+            &mut uncovered,
+            &mut Vec::new(),
+        );
+
+        assert_eq!(uncovered, BTreeSet::from([CheckKind::Slop]));
+    }
+
+    #[test]
     fn baseline_captures_all_external_slop_engines_in_mixed_ecosystem_repo() {
         use hookah_domain::project::Manifest;
         use hookah_domain::slop::{FileSlop, SlopMode};
@@ -987,6 +1110,93 @@ mod tests {
         p2.detector = &det2;
         ComputeBaseline::new(p2).run(Path::new("/r"), "s2").unwrap();
         assert_eq!(w2.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn baseline_runs_cpp_slop_when_file_discovery_succeeds() {
+        use hookah_domain::slop::FileSlop;
+
+        let mut world = World::new("/r/CMakeLists.txt", vec![tool("polyscan", CheckKind::Slop)]);
+        world.slop_config.mode = SlopMode::Warn;
+        world.slop_project.files = vec![FileSlop {
+            path: "main.cpp".into(),
+            sloc: 10,
+            ..Default::default()
+        }];
+
+        run(&world).unwrap();
+
+        assert_eq!(world.calls(), ["polyscan ."]);
+    }
+
+    #[test]
+    fn external_slop_does_not_run_partial_baseline_specialization() {
+        use crate::ports::{ProcessOutput, ToolchainDetector};
+        use hookah_domain::toolchain::{
+            SkippedTargets, Specialization, TestSelection, Tool, Toolchain,
+        };
+
+        struct PartialDetector;
+
+        impl ToolchainDetector for PartialDetector {
+            fn detect(&self, _: &Project) -> Result<Toolchain, PortError> {
+                Ok(Toolchain::new(vec![tool("polyscan", CheckKind::Slop)]))
+            }
+
+            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+                Ok(TestSelection::None)
+            }
+
+            fn specialize_with_coverage(
+                &self,
+                _: &Project,
+                tool: &Tool,
+                _: &[String],
+            ) -> Specialization {
+                Specialization {
+                    commands: vec![SpecializedTool {
+                        tool: tool.clone(),
+                        covered: vec!["src/a.cpp".into()],
+                    }],
+                    skipped: vec![SkippedTargets {
+                        targets: vec!["src/b.cpp".into()],
+                        reason: "cannot cover src/b.cpp".into(),
+                    }],
+                }
+            }
+
+            fn parse(
+                &self,
+                _: &Project,
+                _: &Tool,
+                _: &ProcessOutput,
+            ) -> Result<Vec<Finding>, PortError> {
+                Ok(vec![])
+            }
+        }
+
+        let world = World::new("/r/CMakeLists.txt", vec![]);
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let mut ports = world.ports();
+        ports.detector = &PartialDetector;
+        let mut uncovered = BTreeSet::new();
+        let mut planned = Vec::new();
+
+        ComputeBaseline::new(ports).plan_ecosystem_external_slop(
+            &project,
+            Ecosystem::Cpp,
+            &["src/a.cpp".into(), "src/b.cpp".into()],
+            &mut RunLog::default(),
+            &mut uncovered,
+            &mut planned,
+        );
+
+        assert!(planned.is_empty());
+        assert_eq!(uncovered, BTreeSet::from([CheckKind::Slop]));
     }
 
     #[test]

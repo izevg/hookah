@@ -166,7 +166,7 @@ impl FunctionScanState {
         index: usize,
         incomplete: &mut bool,
     ) -> Option<Span<'a>> {
-        self.cpp_header_tails.retain(|range| index < range.end);
+        self.expire_cpp_header_tails(index);
         if self
             .cpp_header_tails
             .iter()
@@ -184,6 +184,10 @@ impl FunctionScanState {
             }
         }
         matched
+    }
+
+    fn expire_cpp_header_tails(&mut self, index: usize) {
+        self.cpp_header_tails.retain(|range| index < range.end);
     }
 }
 
@@ -618,20 +622,34 @@ mod tests {
         let pairs = Delimiters::new(tokens);
         let mut state = FunctionScanState::new();
         let mut incomplete = false;
+        let expected_tail = 3..8;
 
-        let Some(constructor) = state.match_cpp_method(tokens, &pairs, 1, &mut incomplete) else {
-            panic!("expected a constructor definition");
-        };
+        let body = state
+            .match_cpp_method(tokens, &pairs, 1, &mut incomplete)
+            .map(|span| span.body);
+
+        assert_eq!(body, Some(expected_tail.end));
         assert_eq!(
             state.cpp_header_tails.as_slice(),
-            std::slice::from_ref(&(3..constructor.body))
+            std::slice::from_ref(&expected_tail)
         );
+    }
 
-        assert!(
-            state
-                .match_cpp_method(tokens, &pairs, constructor.body, &mut incomplete)
-                .is_none()
+    #[test]
+    fn cpp_header_tail_expires_at_its_exclusive_end() {
+        let ending_tail = 3..8;
+        let active_tail = 7..10;
+        let index = ending_tail.end;
+        let mut state = FunctionScanState {
+            cpp_header_tails: vec![ending_tail, active_tail.clone()],
+            ..FunctionScanState::new()
+        };
+
+        state.expire_cpp_header_tails(index);
+
+        assert_eq!(
+            state.cpp_header_tails.as_slice(),
+            std::slice::from_ref(&active_tail)
         );
-        assert!(state.cpp_header_tails.is_empty());
     }
 }

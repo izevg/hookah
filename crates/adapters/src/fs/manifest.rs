@@ -257,8 +257,11 @@ mod tests {
 
     #[test]
     fn project_prefix_does_not_make_a_manifest() {
-        assert!(!cmake_has_project("project_version()"));
-        assert!(!meson_has_project("project_version = '1.0.0'"));
+        let cmake_has_call = cmake_has_project("project_version()");
+        let meson_has_call = meson_has_project("project_version = '1.0.0'");
+
+        assert!(!cmake_has_call);
+        assert!(!meson_has_call);
     }
 
     #[test]

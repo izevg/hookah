@@ -1,5 +1,6 @@
 //! Path ranking, excerpt filtering, and platform-aware path resolution for Clang diagnostics.
 
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
@@ -23,7 +24,7 @@ pub(super) fn candidate_path_rank(
     if aliases.iter().any(|(alias_key, _)| *alias_key == key) {
         return CandidateRank::KnownTarget;
     }
-    if abs_diag.is_file() || dunce::canonicalize(&abs_diag).is_ok_and(|canon| canon.is_file()) {
+    if is_diagnostic_file(&abs_diag) {
         return CandidateRank::ExistingFile;
     }
     CandidateRank::Unverified
@@ -31,17 +32,27 @@ pub(super) fn candidate_path_rank(
 
 pub(super) fn raw_path_exists_on_disk(project_root: &Path, cwd: &Path, raw_path: &str) -> bool {
     let abs_diag = absolute_diag_path(project_root, cwd, raw_path);
-    abs_diag.is_file() || dunce::canonicalize(&abs_diag).is_ok_and(|canon| canon.is_file())
+    is_diagnostic_file(&abs_diag)
+}
+
+fn is_diagnostic_file(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    dunce::canonicalize(path).is_ok_and(|canon| canon.is_file())
 }
 
 pub(super) fn prefers_candidate(
     cand: (CandidateRank, bool, usize),
     best: (CandidateRank, bool, usize),
 ) -> bool {
-    if cand.0 != best.0 {
-        return cand.0 > best.0;
+    match cand.0.cmp(&best.0) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => {
+            cand.0 >= CandidateRank::ExistingFile && cand.1 && (!best.1 || cand.2 > best.2)
+        }
     }
-    cand.0 >= CandidateRank::ExistingFile && cand.1 && (!best.1 || cand.2 > best.2)
 }
 
 pub(super) fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
@@ -51,27 +62,6 @@ pub(super) fn is_suspicious_excerpt_prefix(raw_path: &str) -> bool {
         || raw_path.starts_with("In file included from ")
         || raw_path.starts_with("In member function ")
         || raw_path.starts_with("In function ")
-}
-
-pub(super) fn is_non_diagnostic_line(line: &str) -> bool {
-    if line.is_empty() {
-        return true;
-    }
-    let trimmed = line.trim_start();
-    if trimmed.is_empty()
-        || trimmed.starts_with(['|', '^', '~'])
-        || line.starts_with("In file included from ")
-        || line.starts_with("In member function ")
-        || line.starts_with("In function ")
-    {
-        return true;
-    }
-    is_numbered_gutter(trimmed)
-}
-
-fn is_numbered_gutter(line: &str) -> bool {
-    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-    digits > 0 && line[digits..].trim_start().starts_with('|')
 }
 
 pub(super) fn resolve_diag_path(
@@ -172,4 +162,120 @@ pub(super) fn relative_windows_paths(root: &str, file: &str) -> PathBuf {
         return normalize(Path::new(&norm_file[norm_root.len() + 1..]));
     }
     normalize(Path::new(&norm_file))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::ecosystems::testing::abs;
+
+    #[test]
+    fn ranks_paths_by_exact_alias_then_file_existence() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let aliases = [(canonical_key(&root.join("src/lib.rs")), "mapped.rs".into())];
+
+        let declared = candidate_path_rank(root, root, "src/lib.rs", &aliases);
+        let file = candidate_path_rank(root, root, "Cargo.toml", &aliases);
+        let missing = candidate_path_rank(root, root, "missing.cpp", &aliases);
+        let directory = raw_path_exists_on_disk(root, root, "src");
+
+        assert_eq!(declared, CandidateRank::KnownTarget);
+        assert_eq!(file, CandidateRank::ExistingFile);
+        assert_eq!(missing, CandidateRank::Unverified);
+        assert!(!directory);
+    }
+
+    #[test]
+    fn candidate_ranking_breaks_ties_only_in_favor_of_verified_column_locations() {
+        use CandidateRank::{ExistingFile, KnownTarget, Unverified};
+
+        let decisions = [
+            ((KnownTarget, false, 3), (ExistingFile, true, 8)),
+            ((ExistingFile, true, 3), (ExistingFile, false, 8)),
+            ((ExistingFile, true, 9), (ExistingFile, true, 8)),
+            ((ExistingFile, true, 8), (ExistingFile, true, 8)),
+            ((ExistingFile, false, 9), (ExistingFile, false, 8)),
+            ((Unverified, true, 9), (Unverified, false, 8)),
+        ]
+        .map(|(candidate, best)| prefers_candidate(candidate, best));
+
+        assert_eq!(decisions, [true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn recognizes_clang_excerpt_prefixes_in_unverified_paths() {
+        let suspicious = [
+            " indented.cpp",
+            "^",
+            "a|b",
+            "In file included from item",
+            "In member function f",
+            "In function f",
+            "main.cpp",
+        ]
+        .map(is_suspicious_excerpt_prefix);
+
+        assert_eq!(suspicious, [true, true, true, true, true, true, false]);
+    }
+
+    #[test]
+    fn resolves_existing_aliases_before_using_working_directory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cwd = root.join("src");
+        let aliases = [(
+            canonical_key(&root.join("src/lib.rs")),
+            PathBuf::from("mapped.rs"),
+        )];
+
+        let mapped = resolve_diag_path(root, &cwd, "lib.rs", &aliases);
+        let unmapped = resolve_diag_path(root, &cwd, "missing.cpp", &aliases);
+        let absolute = absolute_diag_path(root, Path::new(""), "Cargo.toml");
+
+        assert_eq!(mapped, Path::new("mapped.rs"));
+        assert_eq!(unmapped, Path::new("src/missing.cpp"));
+        assert_eq!(absolute, root.join("Cargo.toml"));
+    }
+
+    #[test]
+    fn canonicalizes_existing_parent_traversal_only() {
+        let root = dunce::canonicalize(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let cwd = root.join("src");
+        let parent_path = "../Cargo.toml";
+        let plain_path = "lib.rs";
+
+        let traversed = resolve_parent_traversal(&root, &cwd, parent_path, Path::new(parent_path));
+        let plain = resolve_parent_traversal(&root, &cwd, plain_path, Path::new(plain_path));
+
+        assert_eq!(traversed.as_deref(), Some(Path::new("Cargo.toml")));
+        assert_eq!(plain, None);
+    }
+
+    #[test]
+    fn path_resolution_handles_relative_working_directories_and_foreign_drive_roots() {
+        let native = abs("/ws/project");
+        let drive = Path::new("C:/project");
+        let relative = Path::new("project");
+
+        let paths = [
+            resolve_diag_path(&native, Path::new("src"), "file.cpp", &[]),
+            resolve_diag_path(relative, relative, "file.cpp", &[]),
+            resolve_diag_path(drive, Path::new("src"), "file.cpp", &[]),
+            resolve_diag_path(drive, Path::new("C:/project/src"), "file.cpp", &[]),
+        ];
+
+        assert_eq!(
+            paths,
+            ["src/file.cpp", "file.cpp", "src/file.cpp", "src/file.cpp"].map(PathBuf::from)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_path_normalization_does_not_change_a_native_relative_backslash() {
+        let raw = r"src\file.cpp";
+        let resolved = resolve_diag_path(Path::new("C:/project"), Path::new(""), raw, &[]);
+
+        assert_eq!(resolved, Path::new(raw));
+    }
 }

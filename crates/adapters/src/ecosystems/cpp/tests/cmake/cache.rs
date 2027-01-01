@@ -399,3 +399,116 @@ pub(super) fn verify_post_build_freshness_cached(
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::tests::scratch_dir;
+    use super::*;
+
+    #[test]
+    fn drive_prefix_recognizes_short_and_drive_relative_paths() {
+        let drives = ["C:", "a:source.cpp", "", "x", "1:", "ab", "file.cpp"].map(has_drive_prefix);
+
+        assert_eq!(drives, [true, true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn make_continuations_flush_only_pending_text_at_eof() {
+        let normal = join_make_continuations("a.o: a.cpp \\\r\n a.h\r\n");
+        let pending = join_make_continuations("a.o: a.cpp\\");
+
+        assert_eq!(normal, ["a.o: a.cpp   a.h"]);
+        assert_eq!(pending, ["a.o: a.cpp "]);
+    }
+
+    #[test]
+    fn fingerprints_detect_an_edited_file_and_a_newly_created_file() {
+        let dir = scratch_dir("fingerprints");
+        let tracked = dir.join("build.ninja");
+        let missing = dir.join("optional.ninja");
+        fs::write(&tracked, "initial").unwrap();
+        let entries = [
+            (tracked.clone(), capture_file_stamp(&tracked)),
+            (missing.clone(), capture_file_stamp(&missing)),
+        ];
+
+        let unchanged = fingerprint_matches(&entries);
+        fs::write(&tracked, "updated manifest").unwrap();
+        let changed = fingerprint_matches(&entries);
+        fs::write(&missing, "first version").unwrap();
+        let created = fingerprint_matches(&entries[1..]);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!([unchanged, changed, created], [true, false, false]);
+    }
+
+    #[test]
+    fn cache_is_reusable_only_for_the_same_build_configuration_and_unchanged_stamp() {
+        let dir = scratch_dir("cache-validity");
+        let other = dir.join("other");
+        fs::create_dir(&other).unwrap();
+        let manifest = dir.join("CMakeCache.txt");
+        fs::write(&manifest, "CMAKE_GENERATOR:INTERNAL=Ninja\n").unwrap();
+        let mut cache = PostBuildVerificationCache::with_env(Some("Debug"), vec![]);
+        cache.generator(&dir).unwrap();
+
+        let same = cache.is_valid_for(&dir, Some("Debug"));
+        let different_config = cache.is_valid_for(&dir, Some("Release"));
+        let different_build = cache.is_valid_for(&other, Some("Debug"));
+        fs::write(&manifest, "CMAKE_GENERATOR:INTERNAL=Ninja Multi-Config\n").unwrap();
+        let changed = cache.is_valid_for(&dir, Some("Debug"));
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(
+            [same, different_config, different_build, changed],
+            [true, false, false, false]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_cache_passes_project_environment_to_dependency_probe() {
+        use super::super::probe::{ObjectProbeRequest, ProbeCommand, ProbeMatch};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir("probe-env");
+        fs::write(root.join("src.cpp"), "").unwrap();
+        let compiler = root.join("clang");
+        fs::write(&compiler, "#!/bin/sh\n[ \"$HOOKAH_TEST_DEP_PROBE\" = expected ] || exit 5\nprintf 'probe: src.cpp\\n'\n").unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+        let object = root.join("obj.o");
+        let input = root.join("unrelated.hpp");
+        let request = ObjectProbeRequest {
+            project_root: &root,
+            obj_path: &object,
+            obj_mtime: SystemTime::UNIX_EPOCH,
+            input: &input,
+            input_key: &input,
+            input_mtime: SystemTime::UNIX_EPOCH,
+            historical_deps: None,
+            test_name: "Unit",
+            is_direct_hit: false,
+        };
+        let mut cache = PostBuildVerificationCache::with_env(
+            Some("Debug"),
+            vec![("HOOKAH_TEST_DEP_PROBE".into(), "expected".into())],
+        );
+
+        let result = cache
+            .probe_cache
+            .verify_object_excludes_input(&request, || {
+                Ok(ProbeCommand::Argv {
+                    cwd: root.clone(),
+                    argv: vec![
+                        compiler.to_string_lossy().into_owned(),
+                        "-c".into(),
+                        "src.cpp".into(),
+                    ],
+                })
+            });
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(result.unwrap(), ProbeMatch::NoMatch);
+    }
+}

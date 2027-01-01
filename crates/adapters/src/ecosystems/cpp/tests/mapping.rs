@@ -314,6 +314,35 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn invalid_mapping_skips_are_local_to_ctest_and_source_scoped_errors() {
+        let project = Project {
+            root: abs("/ws/proj"),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let changed = [project.root.join("src/math.cpp")];
+        let mut ctest = sample_cfg();
+        ctest
+            .invalid_tests
+            .push(crate::config::cpp::InvalidCppTestMapping {
+                sources: vec!["src/math.cpp".into()],
+                applies_to_all: false,
+                reason: "invalid local mapping".into(),
+            });
+        let disabled = CppConfig {
+            tests: None,
+            ..ctest.clone()
+        };
+        let mut global = ctest.clone();
+        global.invalid_tests[0].applies_to_all = true;
+
+        let counts = [&ctest, &disabled, &global]
+            .map(|cfg| invalid_mapping_skips(&project, &changed, cfg).len());
+
+        assert_eq!(counts, [1, 0, 0]);
+    }
+
     fn sample_cfg() -> CppConfig {
         CppConfig {
             tests: Some(CppTestRunner::Ctest),

@@ -221,11 +221,10 @@ pub trait ToolchainDetector {
     /// commands needed before post-build inspection runs. Default returns an empty list.
     fn post_build_repairs(
         &self,
-        project: &Project,
-        tool: &Tool,
-        targets: &[String],
+        _project: &Project,
+        _tool: &Tool,
+        _targets: &[String],
     ) -> Result<Vec<Tool>, PortError> {
-        let _ = (project, tool, targets);
         Ok(Vec::new())
     }
 
@@ -269,9 +268,7 @@ pub trait ToolchainDetector {
 
     /// Releases any temporary files allocated for `tool` after execution completes (including
     /// after process launch errors or timeouts when `parse` is not called). Default is a no-op.
-    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
-        let _ = (project, tool);
-    }
+    fn cleanup_tool(&self, _project: &Project, _tool: &Tool) {}
 
     /// Resets request-local failure caches at the start of a new logical check request
     /// (`CheckEdit`, `CheckSession`, or `ComputeBaseline`) while keeping verified cross-request

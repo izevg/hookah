@@ -110,10 +110,6 @@ pub(super) fn functions<'a>(
         }
         let text = token.spelling();
         let skip = match language {
-            Language::Cpp => {
-                state.cpp_header_tails.retain(|range| index < range.end);
-                false
-            }
             Language::Node => state.update_node_type_alias(tokens, pairs, &ends, index, text),
             Language::Java => state.update_java_switch(tokens, pairs, index, text),
             _ => false,
@@ -170,6 +166,7 @@ impl FunctionScanState {
         index: usize,
         incomplete: &mut bool,
     ) -> Option<Span<'a>> {
+        self.expire_cpp_header_tails(index);
         if self
             .cpp_header_tails
             .iter()
@@ -180,11 +177,17 @@ impl FunctionScanState {
         let matched = method(tokens, pairs, index, Language::Cpp, incomplete);
         if let Some(ref span) = matched
             && let Some(close) = pairs.partner(index)
-            && span.body > close + 1
         {
-            self.cpp_header_tails.push((close + 1)..span.body);
+            let tail = (close + 1)..span.body;
+            if !tail.is_empty() {
+                self.cpp_header_tails.push(tail);
+            }
         }
         matched
+    }
+
+    fn expire_cpp_header_tails(&mut self, index: usize) {
+        self.cpp_header_tails.retain(|range| index < range.end);
     }
 }
 
@@ -605,4 +608,48 @@ pub(super) fn word(token: &Token<'_>) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn cpp_method_header_tail_covers_only_tokens_between_parameters_and_body() {
+        let lexed = lex("Widget() : value(0) {}", Language::Cpp);
+        let tokens = &lexed.tokens;
+        let pairs = Delimiters::new(tokens);
+        let mut state = FunctionScanState::new();
+        let mut incomplete = false;
+        let expected_tail = 3..8;
+
+        let body = state
+            .match_cpp_method(tokens, &pairs, 1, &mut incomplete)
+            .map(|span| span.body);
+
+        assert_eq!(body, Some(expected_tail.end));
+        assert_eq!(
+            state.cpp_header_tails.as_slice(),
+            std::slice::from_ref(&expected_tail)
+        );
+    }
+
+    #[test]
+    fn cpp_header_tail_expires_at_its_exclusive_end() {
+        let ending_tail = 3..8;
+        let active_tail = 7..10;
+        let index = ending_tail.end;
+        let mut state = FunctionScanState {
+            cpp_header_tails: vec![ending_tail, active_tail.clone()],
+            ..FunctionScanState::new()
+        };
+
+        state.expire_cpp_header_tails(index);
+
+        assert_eq!(
+            state.cpp_header_tails.as_slice(),
+            std::slice::from_ref(&active_tail)
+        );
+    }
 }

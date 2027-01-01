@@ -420,6 +420,61 @@ mod tests {
     use crate::structure::tests::assert_functions;
 
     #[test]
+    fn control_words_after_member_access_do_not_count_as_decisions() {
+        let cases = [
+            (Language::Cpp, "object->if"),
+            (Language::Php, "<?php $object?->if();"),
+        ];
+
+        let decisions = cases.map(|(language, source)| {
+            let lexed = lex(source, language);
+            lexed
+                .tokens
+                .iter()
+                .position(|token| token.spelling() == "if")
+                .map(|at| decision(&lexed.tokens, at, "if", language, false))
+        });
+
+        assert_eq!(decisions, [Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn cpp_without_directives_preserves_incomplete_delimiters() {
+        let lexed = lex("struct Incomplete {", Language::Cpp);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let result = extract(&lexed, Language::Cpp, &pairs);
+
+        assert!(result.incomplete);
+    }
+
+    #[test]
+    fn cpp_constructor_initializers_are_not_separate_function_definitions() {
+        let lexed = lex(
+            "Widget::Widget() : first(0), second{1} { work(); }",
+            Language::Cpp,
+        );
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let (spans, incomplete) = functions(&lexed.tokens, Language::Cpp, &pairs);
+        let names: Vec<_> = spans.iter().map(|span| span.name).collect();
+
+        assert!(!incomplete);
+        assert_eq!(names, ["Widget"]);
+    }
+
+    #[test]
+    fn cpp_member_call_before_a_brace_is_not_a_function_definition() {
+        let lexed = lex("object->method() {}", Language::Cpp);
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let (spans, incomplete) = functions(&lexed.tokens, Language::Cpp, &pairs);
+
+        assert!(!incomplete);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
     fn typescript_arrow_ends_at_the_next_statement_after_type_assertions() {
         let source = concat!(
             "type Mapper<T> = (value: T) => T\n",

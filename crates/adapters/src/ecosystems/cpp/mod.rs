@@ -87,6 +87,15 @@ impl CppEcosystem {
         self.snapshots.clear_verification_caches();
     }
 
+    #[cfg(test)]
+    pub(super) fn take_post_build_verification(
+        &self,
+        root: &Path,
+        build: &Path,
+    ) -> Option<tests::cmake::PostBuildVerificationCache> {
+        self.snapshots.take_verification_cache(root, build)
+    }
+
     /// Returns bounded baseline targets while sharing this adapter's include-trace probe cache so
     /// subsequent baseline specialization reuses verified `-E -H` evidence.
     pub(crate) fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
@@ -288,10 +297,98 @@ impl ToolchainDetector for CppEcosystem {
 #[allow(clippy::unwrap_used)]
 mod unit_tests {
     use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::CheckKind;
 
     use crate::ecosystems::testing::abs;
 
     use super::*;
+
+    #[test]
+    fn debug_shows_the_adapter_name_without_dumping_its_state() {
+        let ecosystem = CppEcosystem::new();
+
+        let rendered = format!("{ecosystem:?}");
+
+        assert_eq!(rendered, "CppEcosystem { .. }");
+    }
+
+    #[test]
+    fn ctest_cleanup_removes_its_cached_report_file() {
+        use hookah_domain::toolchain::{Arg, CommandSpec};
+
+        let root = abs("/ws/hookah-ctest-cleanup-test");
+        let junit = tests::cmake::allocate_junit_path(&root).unwrap();
+        std::fs::write(&junit, "report").unwrap();
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = Tool {
+            name: "ctest".into(),
+            kind: CheckKind::Test,
+            command: CommandSpec::new(
+                "ctest",
+                vec![
+                    Arg::Literal("--output-junit".into()),
+                    Arg::Literal(junit.to_string_lossy().into_owned()),
+                ],
+                &root,
+                std::time::Duration::from_secs(1),
+            ),
+        };
+
+        CppEcosystem::new().cleanup_tool(&project, &tool);
+        let remains = junit.exists();
+        let _ = std::fs::remove_file(junit);
+
+        assert!(!remains);
+    }
+
+    #[test]
+    fn clang_tidy_cleanup_discards_the_translation_unit_alias() {
+        assert_cleanup_removes_translation_unit_alias(CLANG_TIDY, CheckKind::Lint);
+    }
+
+    #[test]
+    fn clang_cleanup_discards_the_translation_unit_alias() {
+        assert_cleanup_removes_translation_unit_alias(detect::CLANG, CheckKind::Typecheck);
+    }
+
+    fn assert_cleanup_removes_translation_unit_alias(name: &str, kind: CheckKind) {
+        use hookah_domain::toolchain::{Arg, CommandSpec};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let source = root.join("src/lib.rs");
+        let project = Project {
+            root: root.clone(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: vec![],
+        };
+        let tool = Tool {
+            name: name.into(),
+            kind,
+            command: CommandSpec::new(
+                name,
+                vec![Arg::Literal(source.to_string_lossy().into_owned())],
+                &root,
+                std::time::Duration::from_secs(1),
+            ),
+        };
+        let ecosystem = CppEcosystem::new();
+        ecosystem.aliases.record(
+            &root,
+            &source,
+            &["src/lib.rs".into()],
+            Default::default(),
+            vec![],
+        );
+
+        ecosystem.cleanup_tool(&project, &tool);
+        let cached = ecosystem.aliases.lookup_for_tool(&tool);
+
+        assert!(cached.aliases.is_empty());
+    }
 
     #[test]
     fn select_mutants_always_returns_none() {
@@ -420,7 +517,8 @@ mod unit_tests {
 
         let fmt_targets = CppEcosystem::baseline_targets_with_host(&proj, &fmt, &host);
         let tidy_targets = CppEcosystem::baseline_targets_with_host(&proj, &tidy, &host);
-        let poly_targets = CppEcosystem::baseline_targets_with_host(&proj, &poly, &host);
+        let ecosystem = CppEcosystem::with_host(Arc::new(host));
+        let poly_targets = ToolchainDetector::baseline_targets(&ecosystem, &proj, &poly);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(fmt_targets.is_empty());

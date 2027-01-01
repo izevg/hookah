@@ -4,11 +4,15 @@
 mod freshness;
 mod manifest;
 mod tools;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod unit;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
+use hookah_application::ports::CheckRunner;
 
 use crate::ecosystems::cpp::compilation::database::canonical_key;
 
@@ -57,9 +61,10 @@ impl NinjaSnapshot {
     pub(super) fn ensure_compdb(
         &mut self,
         abs_build: &Path,
+        runner: &impl CheckRunner,
     ) -> Result<&HashMap<String, (PathBuf, String)>, PortError> {
         if self.compdb.is_none() {
-            self.compdb = Some(query_ninja_compdb(abs_build, &self.ninja_path)?);
+            self.compdb = Some(query_ninja_compdb(abs_build, &self.ninja_path, runner)?);
         }
         self.compdb
             .as_ref()
@@ -244,7 +249,7 @@ fn inspect_matching_artifact_edges(
             || !edge
                 .outputs
                 .iter()
-                .any(|out| ninja_edge_output_matches_node(out, node))
+                .any(|out| ninja_edge_output_matches_node(out, node, cfg!(windows)))
         {
             continue;
         }
@@ -291,13 +296,13 @@ fn record_concrete_outputs(
     false
 }
 
-fn ninja_edge_output_matches_node(out: &str, node: &str) -> bool {
+fn ninja_edge_output_matches_node(out: &str, node: &str, match_exe_suffix: bool) -> bool {
     let out_key = ninja_node_key(out);
     let node_key = ninja_node_key(node);
     if out_key == node_key {
         return true;
     }
-    if cfg!(windows) && !out_key.starts_with("cfg:") && !node_key.starts_with("cfg:") {
+    if match_exe_suffix && !out_key.starts_with("cfg:") && !node_key.starts_with("cfg:") {
         return out_key == format!("{node_key}.exe") || format!("{out_key}.exe") == node_key;
     }
     false

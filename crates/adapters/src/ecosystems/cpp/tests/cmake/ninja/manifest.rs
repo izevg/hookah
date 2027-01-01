@@ -11,6 +11,11 @@ use crate::ecosystems::cpp::compilation::database::canonical_key;
 use super::super::cache::{has_drive_prefix, is_make_ascii_whitespace};
 use super::super::freshness::resolve_build_artifact;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[path = "unit/manifest.rs"]
+mod unit;
+
 pub(in crate::ecosystems::cpp::tests::cmake) struct NinjaBuildEdge {
     pub(super) outputs: Vec<String>,
     pub(super) implicit_outputs: Vec<String>,

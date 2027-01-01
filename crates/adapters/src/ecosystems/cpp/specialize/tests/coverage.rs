@@ -96,6 +96,29 @@ fn polyscan_excludes_nested_build_outputs_and_unsupported_inputs() {
 }
 
 #[test]
+fn polyscan_keeps_sources_when_the_project_is_inside_a_parent_build_directory() {
+    let dir = Dir::new("parent-build");
+    dir.write(".hookah.toml", "[cpp]\nbuild_dir = \"out\"\n");
+    dir.write("out/project/src/main.cpp", "");
+    let project = Project {
+        root: dir.0.join("out/project"),
+        ..dir.project()
+    };
+    let tool = dir.tool(ExternalSlopEngine::Polyscan.name(), CheckKind::Slop);
+
+    let spec = specialize_with_coverage(
+        &project,
+        &dir.host_with_bin(),
+        &tool,
+        &["src/main.cpp".into()],
+        CppCaches::default(),
+    );
+
+    assert_eq!(spec.commands.len(), 1);
+    assert_eq!(spec.commands[0].covered, ["src/main.cpp"]);
+}
+
+#[test]
 fn other_slop_engines_keep_the_original_targets() {
     let dir = Dir::new("other-engine");
     let tool = dir.tool("other", CheckKind::Slop);

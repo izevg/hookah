@@ -261,6 +261,7 @@ fn contains_shell_op(argv: &[String]) -> bool {
 }
 
 fn strip_compile_output_flags(rest: &[String]) -> Result<Vec<String>, String> {
+    const OUTPUT_FLAGS: [&str; 5] = ["-o", "-MF", "-MT", "-MQ", "-MJ"];
     let mut out = Vec::with_capacity(rest.len() + 5);
     let mut args = rest.iter();
     while let Some(value) = args.next() {
@@ -281,7 +282,7 @@ fn strip_compile_output_flags(rest: &[String]) -> Result<Vec<String>, String> {
         ) {
             continue;
         }
-        if matches!(arg, "-o" | "-MF" | "-MT" | "-MQ" | "-MJ") {
+        if OUTPUT_FLAGS.contains(&arg) {
             if args.next().is_none() {
                 return Err(format!(
                     "compile command flag {arg} is missing its argument"
@@ -289,17 +290,11 @@ fn strip_compile_output_flags(rest: &[String]) -> Result<Vec<String>, String> {
             }
             continue;
         }
-        if !has_joined_output_prefix(arg) {
+        if !OUTPUT_FLAGS.iter().any(|prefix| arg.starts_with(prefix)) {
             out.push(value.clone());
         }
     }
     Ok(out)
-}
-
-fn has_joined_output_prefix(arg: &str) -> bool {
-    ["-o", "-MF", "-MT", "-MQ", "-MJ"]
-        .iter()
-        .any(|prefix| arg.starts_with(prefix) && arg.len() > prefix.len())
 }
 
 fn evaluate_probe_match(

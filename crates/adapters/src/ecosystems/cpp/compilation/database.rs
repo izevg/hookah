@@ -1073,6 +1073,42 @@ mod tests {
         assert!(db.unique_entries().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unresolved_header_alias_conflicts_only_with_its_canonical_source() {
+        let root = dunce::canonicalize(temp_locate_dir("header-alias")).unwrap();
+        let source = root.join("a.cpp");
+        fs::write(&source, "").unwrap();
+        for alias in ["alias.cpp", "alias.h"] {
+            std::os::unix::fs::symlink(&source, root.join(alias)).unwrap();
+        }
+        let loc = DatabaseLocation {
+            db_path: root.join("compile_commands.json"),
+            build_dir: root.clone(),
+        };
+        let db = CompilationDatabase::parse(
+            r#"[
+                {"directory":".","file":"a.cpp","command":"clang++ a.cpp"},
+                {"directory":".","file":"alias.cpp","command":"clang++ a.cpp"},
+                {"directory":".","file":"alias.cpp","command":"clang++ a.cpp"},
+                {"directory":".","file":"b.cpp","command":"clang++ b.cpp"},
+                {"directory":"missing/..","file":"alias.h","command":"clang++ alias.h"}
+            ]"#,
+            loc,
+        )
+        .unwrap();
+
+        let conflict = db.lookup_with_spellings(&source);
+        let other = db.lookup(&root.join("b.cpp"));
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(
+            conflict,
+            Some(CandidateEntry::Ambiguous(&[source, root.join("alias.cpp")]))
+        );
+        assert!(matches!(other, LookupResult::Unique(_)));
+    }
+
     #[test]
     fn unresolved_absolute_source_conflicts_only_with_its_own_key() {
         let root = abs("/ws/proj");

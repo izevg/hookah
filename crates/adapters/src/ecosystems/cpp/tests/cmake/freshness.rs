@@ -133,19 +133,21 @@ pub(super) fn input_modified_time(input: &Path) -> Option<SystemTime> {
     Some(latest)
 }
 
-#[cfg(unix)]
 pub(super) fn metadata_ctime(meta: &fs::Metadata) -> Option<SystemTime> {
-    use std::os::unix::fs::MetadataExt;
-    let secs = u64::try_from(meta.ctime()).ok()?;
-    let nsecs = u64::try_from(meta.ctime_nsec()).ok()?;
-    UNIX_EPOCH
-        .checked_add(Duration::from_secs(secs))
-        .and_then(|t| t.checked_add(Duration::from_nanos(nsecs)))
-}
-
-#[cfg(not(unix))]
-pub(super) fn metadata_ctime(_meta: &fs::Metadata) -> Option<SystemTime> {
-    None
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(meta.ctime()).ok()?;
+        let nsecs = u64::try_from(meta.ctime_nsec()).ok()?;
+        UNIX_EPOCH
+            .checked_add(Duration::from_secs(secs))
+            .and_then(|t| t.checked_add(Duration::from_nanos(nsecs)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 pub(super) fn is_safe_removable_build_artifact(abs_build: &Path, path: &Path) -> bool {

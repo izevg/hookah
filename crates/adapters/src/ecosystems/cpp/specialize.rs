@@ -800,22 +800,14 @@ fn allocate_tidy_db_dir(project_root: &Path) -> Result<PathBuf, String> {
 }
 
 fn collect_clang_tidy_configs(project_root: &Path, tu_path: &Path) -> Vec<PathBuf> {
-    let mut current = tu_path.parent().unwrap_or(project_root).to_path_buf();
     let mut found = Vec::new();
-    loop {
+    for current in tu_path.parent().unwrap_or(project_root).ancestors() {
         for name in [".clang-tidy", "_clang-tidy"] {
             let cfg_path = current.join(name);
             if cfg_path.is_file() {
                 found.push(cfg_path);
             }
         }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
     }
     found
 }
@@ -1186,8 +1178,7 @@ fn parse_clang_tidy_meta(yaml: &str) -> ClangTidyMeta {
         let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
         if indent == min_indent {
             active_list = apply_tidy_key_value(trimmed, &mut meta);
-        } else if indent > min_indent
-            && let Some(field) = active_list
+        } else if let Some(field) = active_list
             && let Some(item_rest) = trimmed.strip_prefix('-')
             && (item_rest.is_empty() || item_rest.starts_with(char::is_whitespace))
             && let Some(val) = parse_yaml_scalar_allow_empty(item_rest)
@@ -1282,9 +1273,6 @@ fn parse_yaml_scalar(raw: &str) -> Option<String> {
 
 fn parse_yaml_scalar_allow_empty(raw: &str) -> Option<String> {
     let trimmed = raw.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return Some(String::new());
-    }
     if let Some(rest) = trimmed.strip_prefix('\'') {
         parse_yaml_single_quoted(rest)
     } else if let Some(rest) = trimmed.strip_prefix('"') {
@@ -1607,10 +1595,10 @@ fn normalize_ignore_pattern_for(raw: &str, windows: bool) -> (bool, String) {
         raw.to_owned()
     };
     let is_win_drive = windows
-        && normalized.len() >= 3
-        && normalized.as_bytes()[0].is_ascii_alphabetic()
-        && normalized.as_bytes()[1] == b':'
-        && normalized.as_bytes()[2] == b'/';
+        && matches!(
+            normalized.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'/', ..]
+        );
     if normalized.starts_with('/') || is_win_drive {
         return (true, normalized);
     }
@@ -1655,57 +1643,42 @@ enum GlobToken {
 fn parse_glob_tokens(pattern: &str) -> Vec<GlobToken> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut tokens = Vec::with_capacity(chars.len());
-    let mut idx = 0usize;
-    while idx < chars.len() {
-        match chars[idx] {
-            '*' => {
-                tokens.push(GlobToken::Star);
-                idx += 1;
-            }
-            '?' => {
-                tokens.push(GlobToken::AnyChar);
-                idx += 1;
-            }
+    let mut remaining = chars.as_slice();
+    while let Some((&ch, rest)) = remaining.split_first() {
+        remaining = rest;
+        match ch {
+            '*' => tokens.push(GlobToken::Star),
+            '?' => tokens.push(GlobToken::AnyChar),
             '[' => {
-                if let Some((token, next_idx)) = parse_char_class(&chars, idx + 1) {
+                if let Some((token, tail)) = parse_char_class(rest) {
                     tokens.push(token);
-                    idx = next_idx;
+                    remaining = tail;
                 } else {
                     tokens.push(GlobToken::Literal('['));
-                    idx += 1;
                 }
             }
-            ch => {
-                tokens.push(GlobToken::Literal(ch));
-                idx += 1;
-            }
+            ch => tokens.push(GlobToken::Literal(ch)),
         }
     }
     tokens
 }
 
-fn parse_char_class(chars: &[char], start: usize) -> Option<(GlobToken, usize)> {
-    let mut idx = start;
-    if idx >= chars.len() {
-        return None;
-    }
-    let negated = chars[idx] == '!';
-    if negated {
-        idx += 1;
-    }
+fn parse_char_class(chars: &[char]) -> Option<(GlobToken, &[char])> {
+    let negated = chars.starts_with(&['!']);
+    let mut remaining = chars.strip_prefix(&['!']).unwrap_or(chars);
     let mut ranges = Vec::new();
-    let content_start = idx;
-    while idx < chars.len() {
-        if chars[idx] == ']' && idx > content_start {
-            return Some((GlobToken::Class { negated, ranges }, idx + 1));
+    while let Some((&lo, rest)) = remaining.split_first() {
+        if lo == ']' && !ranges.is_empty() {
+            return Some((GlobToken::Class { negated, ranges }, rest));
         }
-        let lo = chars[idx];
-        if idx + 2 < chars.len() && chars[idx + 1] == '-' && chars[idx + 2] != ']' {
-            ranges.push((lo, chars[idx + 2]));
-            idx += 3;
+        if let ['-', hi, tail @ ..] = rest
+            && *hi != ']'
+        {
+            ranges.push((lo, *hi));
+            remaining = tail;
         } else {
             ranges.push((lo, lo));
-            idx += 1;
+            remaining = rest;
         }
     }
     None
@@ -1752,6 +1725,10 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    mod config;
+    mod coverage;
+    mod format;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1762,6 +1739,19 @@ mod tests {
     struct Dir(PathBuf);
 
     impl Dir {
+        fn tool(&self, name: &str, kind: CheckKind) -> Tool {
+            Tool {
+                name: name.into(),
+                kind,
+                command: CommandSpec::new(
+                    name,
+                    vec![Arg::Targets],
+                    &self.0,
+                    Duration::from_secs(30),
+                ),
+            }
+        }
+
         fn new(label: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(

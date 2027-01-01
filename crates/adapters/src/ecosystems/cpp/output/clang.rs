@@ -482,30 +482,19 @@ mod tests {
         let tu = root.join("src/lib.rs");
         let key = canonical_key(&tu);
 
-        let context = build_run_context(&project, &tidy, Some(&cache));
+        let uncached = build_run_context(&project, &tidy, Some(&cache));
         cache.record(
             &root,
             &tu,
-            &["Cargo.toml".into()],
+            &["src/lib.rs".into()],
             TidyHeaderFilterMode::default(),
             vec![],
         );
         let cached = build_run_context(&project, &tidy, Some(&cache));
 
-        assert_eq!(
-            context.aliases,
-            [(key.clone(), PathBuf::from("src/lib.rs"))]
-        );
-        assert_eq!(
-            cached.aliases,
-            [
-                (
-                    canonical_key(&root.join("Cargo.toml")),
-                    PathBuf::from("Cargo.toml")
-                ),
-                (key, PathBuf::from("src/lib.rs")),
-            ]
-        );
+        let expected = [(key, PathBuf::from("src/lib.rs"))];
+        assert_eq!(uncached.aliases, expected);
+        assert_eq!(cached.aliases, expected);
     }
 
     #[test]

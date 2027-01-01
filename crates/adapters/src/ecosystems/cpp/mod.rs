@@ -297,6 +297,7 @@ impl ToolchainDetector for CppEcosystem {
 #[allow(clippy::unwrap_used)]
 mod unit_tests {
     use hookah_domain::project::Ecosystem;
+    use hookah_domain::toolchain::CheckKind;
 
     use crate::ecosystems::testing::abs;
 
@@ -313,7 +314,7 @@ mod unit_tests {
 
     #[test]
     fn ctest_cleanup_removes_its_cached_report_file() {
-        use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec};
+        use hookah_domain::toolchain::{Arg, CommandSpec};
 
         let root = abs("/ws/hookah-ctest-cleanup-test");
         let junit = tests::cmake::allocate_junit_path(&root).unwrap();
@@ -346,7 +347,16 @@ mod unit_tests {
 
     #[test]
     fn clang_tidy_cleanup_discards_the_translation_unit_alias() {
-        use hookah_domain::toolchain::{Arg, CheckKind, CommandSpec};
+        assert_cleanup_removes_translation_unit_alias(CLANG_TIDY, CheckKind::Lint);
+    }
+
+    #[test]
+    fn clang_cleanup_discards_the_translation_unit_alias() {
+        assert_cleanup_removes_translation_unit_alias(detect::CLANG, CheckKind::Typecheck);
+    }
+
+    fn assert_cleanup_removes_translation_unit_alias(name: &str, kind: CheckKind) {
+        use hookah_domain::toolchain::{Arg, CommandSpec};
 
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let source = root.join("src/lib.rs");
@@ -356,10 +366,10 @@ mod unit_tests {
             manifests: vec![],
         };
         let tool = Tool {
-            name: CLANG_TIDY.into(),
-            kind: CheckKind::Lint,
+            name: name.into(),
+            kind,
             command: CommandSpec::new(
-                CLANG_TIDY,
+                name,
                 vec![Arg::Literal(source.to_string_lossy().into_owned())],
                 &root,
                 std::time::Duration::from_secs(1),

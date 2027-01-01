@@ -60,8 +60,11 @@ fn ctest_resolves_registered_artifact_paths_without_accepting_bare_commands() {
 
 #[test]
 fn explicit_registration_obeys_platform_executable_suffix_rules() {
-    let root = crate::ecosystems::testing::abs("/ws/project");
+    let root = scratch_dir("explicit-executable");
     let build = root.join("build");
+    fs::create_dir(&build).unwrap();
+    fs::write(build.join("unit.exe"), "").unwrap();
+    fs::write(build.join("unrelated.exe"), "").unwrap();
     let verify = |registered, expected| {
         super::verify_executable_path(&root, &build, None, "Case", registered, Path::new(expected))
             .is_ok()
@@ -72,6 +75,7 @@ fn explicit_registration_obeys_platform_executable_suffix_rules() {
         verify("unrelated.exe", "build/unit"),
         verify("unit.exe", "build/unit.bin"),
     ];
+    fs::remove_dir_all(root).unwrap();
 
     assert_eq!(outcomes, [cfg!(windows), false, false]);
 }

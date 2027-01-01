@@ -483,11 +483,16 @@ fn full_audit_respects_nearest_project_boundary_for_cpp_parent_and_nested_child(
 #[test]
 fn cpp_directory_audit_does_not_infer_node_in_a_manifested_cpp_tree() {
     let mut world = World::new("/r/CMakeLists.txt", vec![]);
-    world.slop_project.files = vec![file("sub/main.cpp", 10), file("sub/app.js", 10)];
+    world.slop_project.files = vec![
+        file("sub/main.cpp", 10),
+        file("sub/app.js", 10),
+        file("outside.cpp", 10),
+    ];
+    add_dir_target(&mut world, "sub", "sub");
     register_engine(&mut world, "/r/sub", Ecosystem::Node, "polyscan");
     register_engine(&mut world, "/r", Ecosystem::Cpp, "polyscan");
 
-    let audit = run_paths(&world, &[]);
+    let audit = run_paths(&world, &["sub"]);
 
     assert_eq!(world.calls(), ["polyscan sub/main.cpp"]);
     assert_single_external(&audit, "polyscan", CheckStatus::Pass);

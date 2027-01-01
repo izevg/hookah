@@ -369,10 +369,11 @@ fn root_ecosystems(project: &Project) -> Vec<Ecosystem> {
 mod tests {
     use hookah_domain::finding::fingerprint::Fingerprint;
     use hookah_domain::finding::{Finding, Location, Severity};
+    use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
 
     use super::*;
-    use crate::ports::BaselineState;
     use crate::ports::fakes::{World, tool};
+    use crate::ports::{BaselineState, ProcessOutput, ToolchainDetector};
 
     fn claimed_world(
         pre_edit_at: Option<std::time::SystemTime>,
@@ -1010,43 +1011,74 @@ mod tests {
         assert_eq!(w.calls(), ["polyscan ."]);
     }
 
+    struct CppTargetsDetector<'a> {
+        inner: &'a World,
+        cpp_targets: Vec<String>,
+    }
+
+    impl ToolchainDetector for CppTargetsDetector<'_> {
+        fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+            self.inner.detect(project)
+        }
+
+        fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
+            self.inner.detect_external_slop(project)
+        }
+
+        fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
+            Ok(TestSelection::None)
+        }
+
+        fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+            if project.ecosystem == Ecosystem::Cpp && tool.name == "polyscan" {
+                self.cpp_targets.clone()
+            } else {
+                vec![".".into()]
+            }
+        }
+
+        fn parse(
+            &self,
+            project: &Project,
+            tool: &Tool,
+            out: &ProcessOutput,
+        ) -> Result<Vec<Finding>, PortError> {
+            self.inner.parse(project, tool, out)
+        }
+    }
+
+    #[test]
+    fn baseline_skips_cpp_polyscan_when_discovery_returns_no_targets() {
+        let world = World::new("/r/CMakeLists.txt", vec![tool("polyscan", CheckKind::Slop)]);
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: world.manifests.clone(),
+        };
+        let detector = CppTargetsDetector {
+            inner: &world,
+            cpp_targets: vec![],
+        };
+        let mut ports = world.ports();
+        ports.detector = &detector;
+        let mut planned = Vec::new();
+
+        ComputeBaseline::new(ports).plan_ecosystem_external_slop(
+            &project,
+            Ecosystem::Cpp,
+            &["generated/obj/a.cpp".into()],
+            &mut RunLog::default(),
+            &mut BTreeSet::new(),
+            &mut planned,
+        );
+
+        assert!(planned.is_empty());
+    }
+
     #[test]
     fn baseline_colocated_cmake_and_node_preserves_node_polyscan_coverage() {
-        use crate::ports::{ProcessOutput, ToolchainDetector};
         use hookah_domain::project::Manifest;
         use hookah_domain::slop::{FileSlop, SlopMode};
-        use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
-
-        struct MixedDetector<'a> {
-            inner: &'a World,
-            cpp_targets: Vec<String>,
-        }
-        impl ToolchainDetector for MixedDetector<'_> {
-            fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
-                self.inner.detect(project)
-            }
-            fn detect_external_slop(&self, project: &Project) -> Result<Toolchain, PortError> {
-                self.inner.detect_external_slop(project)
-            }
-            fn select_tests(&self, _: &Project, _: &[PathBuf]) -> Result<TestSelection, PortError> {
-                Ok(TestSelection::None)
-            }
-            fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
-                if project.ecosystem == Ecosystem::Cpp && tool.name == "polyscan" {
-                    self.cpp_targets.clone()
-                } else {
-                    vec![".".into()]
-                }
-            }
-            fn parse(
-                &self,
-                project: &Project,
-                tool: &Tool,
-                out: &ProcessOutput,
-            ) -> Result<Vec<Finding>, PortError> {
-                self.inner.parse(project, tool, out)
-            }
-        }
 
         // Case 1: Cpp has only generated/obj/a.cpp (0 eligible targets) alongside app.js.
         // Node polyscan baseline MUST still run.
@@ -1071,7 +1103,7 @@ mod tests {
             .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
         w1.external_slop_by_project
             .insert(("/r".into(), Ecosystem::Node), poly.clone());
-        let det1 = MixedDetector {
+        let det1 = CppTargetsDetector {
             inner: &w1,
             cpp_targets: vec![],
         };
@@ -1102,7 +1134,7 @@ mod tests {
             .insert(("/r".into(), Ecosystem::Cpp), poly.clone());
         w2.external_slop_by_project
             .insert(("/r".into(), Ecosystem::Node), poly);
-        let det2 = MixedDetector {
+        let det2 = CppTargetsDetector {
             inner: &w2,
             cpp_targets: vec!["a.cpp".into()],
         };

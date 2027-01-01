@@ -301,6 +301,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reports_non_table_cpp_in_both_project_list_syntaxes() {
+        let array = "project = [{ path = '/example', cpp = false }]";
+        let tables = "[[project]]\npath = '/example'\ncpp = false";
+
+        let warnings = [array, tables].map(|text| {
+            let mut config = parse(text).unwrap();
+            std::mem::take(&mut config.project[0].cpp.parse_warnings)
+        });
+
+        assert_eq!(
+            warnings,
+            [(); 2].map(|()| vec!["cpp must be a table; ignoring it".to_owned()])
+        );
+    }
+
+    #[test]
     fn reads_env_and_project_sections() {
         let file = parse(
             "[env]\nA = \"1\"\n[[project]]\npath = \"/x/**\"\n[project.env]\nB = \"2\"\n[[project]]\npath = \"/y\"\n",

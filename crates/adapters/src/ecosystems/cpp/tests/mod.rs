@@ -491,6 +491,79 @@ mod unit_tests {
     }
 
     #[test]
+    fn verification_cache_only_reuses_a_matching_build_once() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let build = root.join("build");
+        let other = root.join("other");
+        let snapshots = TestConfigSnapshots::default();
+        let store = || {
+            snapshots.store_verification_cache(
+                root,
+                &build,
+                Some(cmake::PostBuildVerificationCache::default()),
+            )
+        };
+
+        store();
+        let matching = snapshots.take_verification_cache(root, &build);
+        let consumed = snapshots.take_verification_cache(root, &build);
+        store();
+        let unrelated = snapshots.take_verification_cache(root, &other);
+        store();
+        snapshots.clear_verification_caches();
+        let cleared = snapshots.take_verification_cache(root, &build);
+
+        assert!(matching.is_some());
+        assert!(consumed.is_none());
+        assert!(unrelated.is_none());
+        assert!(cleared.is_none());
+    }
+
+    #[test]
+    fn test_role_cache_reloads_when_project_mapping_changes() {
+        let (dir, project, _, _, host) = setup_selected_config_drift_dir("roles");
+        let cache = TestRoleCache::default();
+        let file = dir.join("src/check.cpp");
+        let path = dir.join(".hookah.toml");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let first = classify_with_cache(&project, &file, &host, &cache);
+        std::fs::write(
+            path,
+            "[cpp]\ntests = 'ctest'\n[[cpp.test]]\ntest_sources = ['src/check.cpp']\ntarget = 'unit'\nnames = ['Check']\n",
+        ).unwrap();
+
+        let changed = classify_with_cache(&project, &file, &host, &cache);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!((first, changed), (FileRole::Source, FileRole::Test));
+    }
+
+    #[test]
+    fn cmake_resolution_uses_fallback_when_no_ctest_sibling_is_available() {
+        let program = resolve_cmake_program("ctest", &empty_host());
+
+        assert_eq!(program, "cmake");
+    }
+
+    #[test]
+    fn cmake_resolution_prefers_the_executable_next_to_ctest() {
+        let (dir, _, _, _, host) = setup_selected_config_drift_dir("cmake");
+        let executable = dir.join(if cfg!(windows) { "cmake.exe" } else { "cmake" });
+        std::fs::write(&executable, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let found = resolve_cmake_program(&dir.join("ctest").to_string_lossy(), &host);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(Path::new(&found), executable);
+    }
+
+    #[test]
     fn non_ctest_tool_passes_through_while_unconfigured_ctest_refuses_direct_execution() {
         let dir = std::env::temp_dir().join(format!("hookah-cpp-tests-mod-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

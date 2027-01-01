@@ -21,6 +21,8 @@ minimum_test_timeout = 60
 # it with `Default::default()` is identical.
 # `CheckPolicy::assist` literally returns `Self::default()`, so replacing it with
 # `Default::default()` is identical.
+# `ToolchainDetector::post_build_repairs` defaults to `Ok(Vec::new())`, so replacing it with
+# `Ok(vec![])` is identical.
 # In `apportion_points`, IEEE 754 `f64` cannot satisfy `|sum - total| == 1e-9` for `total >= 0.5`
 # (by Sterbenz's Lemma), and for `|total| < 2^-29` both branches allocate zero points.
 # In `including_comments`, lexer token and comment byte ranges are strictly disjoint, and a zero-gap
@@ -31,6 +33,7 @@ exclude_re = [
     'path\.rs:\d+:\d+: replace is_driveless_root -> bool with false',
     'ports/slop/mod\.rs:\d+:\d+: replace SlopAnalyzer::config_for -> SlopConfig with Default::default\(\)',
     'light/policy/mod\.rs:\d+:\d+: replace CheckPolicy::assist -> Self with Default::default\(\)',
+    'ports/discovery\.rs:\d+:\d+: replace ToolchainDetector::post_build_repairs -> Result<Vec<Tool>, PortError> with Ok\(vec!\[\]\)',
     'slop/score\.rs:\d+:\d+: replace < with <= in apportion_points',
     'structure/rust/mod\.rs:\d+:\d+: replace < with <= in including_comments',
 ]

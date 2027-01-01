@@ -149,15 +149,18 @@ fn build_prerequisites_are_checked_even_without_matched_inputs() {
         allow_repair: false,
     };
 
-    let result =
-        verify_unix_makefiles_freshness(&req, &mf, None, &mut ObjectDepProbeCache::default());
+    let check =
+        || verify_unix_makefiles_freshness(&req, &mf, None, &mut ObjectDepProbeCache::default());
 
     assert!(
-        result
+        check()
             .unwrap_err()
             .message()
             .contains("predates build prerequisite")
     );
+
+    set_time(&obj, timestamp(1));
+    assert!(check().is_ok());
 }
 
 #[test]
@@ -189,6 +192,30 @@ fn newer_ancestor_with_equal_input_time_marks_object_and_transitive_consumers() 
 
     assert_eq!(outcome.ambiguous_objects, BTreeSet::from([obj]));
     assert_eq!(outcome.ambiguous_make_consumers, BTreeSet::from([lib, exe]));
+}
+
+#[test]
+fn ancestor_timestamp_equal_to_the_object_does_not_require_repair() {
+    let tree = BuildTree::new();
+    let obj = tree.write("a.o", "");
+    let owner = graph(vec![], vec![]);
+    let time = RecordedDepTime {
+        definite_time: timestamp(0),
+        ancestor_ctime: Some(timestamp(1)),
+        symlink_time: None,
+    };
+    let mut outcome = FreshnessOutcome::default();
+
+    check_make_object_dep_time(
+        &context(&tree, &[]),
+        &owner,
+        (&obj, timestamp(1)),
+        (Path::new("a.h"), time),
+        &mut outcome,
+    )
+    .unwrap();
+
+    assert!(outcome.ambiguous_objects.is_empty());
 }
 
 #[test]

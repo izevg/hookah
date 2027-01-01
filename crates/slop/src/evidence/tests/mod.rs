@@ -9,6 +9,7 @@ fn cpp_handler_classifies_builtin_types_and_exception_bindings() {
         ("(unsigned long long int value)", (Specific, Some("value"))),
         ("(unsigned long long long int)", (Unknown, None)),
         ("(const int* const)", (Specific, None)),
+        ("(std::exception)", (Broad, None)),
         ("(exception &err)", (Broad, Some("err"))),
         ("(42 err)", (Unknown, None)),
         ("(int 42)", (Unknown, None)),

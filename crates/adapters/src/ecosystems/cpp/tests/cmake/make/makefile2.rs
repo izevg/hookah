@@ -1,6 +1,10 @@
 //! `CMakeFiles/Makefile2` parsing, special-target validation, dispatch verification, and
 //! target-dependency closure collection for Unix Makefiles builds.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -382,31 +386,33 @@ fn verify_all_recipe_line(
 }
 
 fn contains_make_recipe_shell_op(tok: &str) -> bool {
-    matches!(tok, ";" | "&&" | "||" | "|" | "&" | ">" | ">>" | "<")
-        || tok.contains([';', '|', '&', '>', '<', '`'])
+    tok.contains([';', '|', '&', '>', '<', '`'])
 }
 
 enum MakeArgStep {
-    Manifest(String, usize),
-    Ignore(usize),
+    Manifest(String),
+    Ignore,
     Goal(String),
     Reject,
 }
 
-fn parse_recursive_make_arg(tokens: &[String], idx: usize, makesilent_safe: bool) -> MakeArgStep {
-    let tok = tokens[idx].as_str();
+fn parse_recursive_make_arg(
+    tok: &str,
+    args: &mut std::slice::Iter<'_, String>,
+    makesilent_safe: bool,
+) -> MakeArgStep {
     if contains_make_recipe_shell_op(tok) {
         return MakeArgStep::Reject;
     }
-    if let Some(step) = parse_manifest_flag_arg(tokens, idx) {
+    if let Some(step) = parse_manifest_flag_arg(tok, args) {
         return step;
     }
     if matches!(tok, "-s" | "--silent" | "--quiet" | "--no-print-directory") {
-        return MakeArgStep::Ignore(1);
+        return MakeArgStep::Ignore;
     }
     if matches!(tok, "$(MAKESILENT)" | "${MAKESILENT}") {
         return if makesilent_safe {
-            MakeArgStep::Ignore(1)
+            MakeArgStep::Ignore
         } else {
             MakeArgStep::Reject
         };
@@ -417,19 +423,19 @@ fn parse_recursive_make_arg(tokens: &[String], idx: usize, makesilent_safe: bool
     MakeArgStep::Goal(tok.to_owned())
 }
 
-fn parse_manifest_flag_arg(tokens: &[String], idx: usize) -> Option<MakeArgStep> {
-    let tok = tokens[idx].as_str();
+fn parse_manifest_flag_arg(
+    tok: &str,
+    args: &mut std::slice::Iter<'_, String>,
+) -> Option<MakeArgStep> {
     if matches!(tok, "-f" | "--file" | "--makefile") {
-        let next = tokens
-            .get(idx + 1)
-            .filter(|n| !contains_make_recipe_shell_op(n));
-        return Some(next.map_or(MakeArgStep::Reject, |n| MakeArgStep::Manifest(n.clone(), 2)));
+        let next = args.next().filter(|n| !contains_make_recipe_shell_op(n));
+        return Some(next.map_or(MakeArgStep::Reject, |n| MakeArgStep::Manifest(n.clone())));
     }
     tok.strip_prefix("-f")
         .or_else(|| tok.strip_prefix("--file="))
         .or_else(|| tok.strip_prefix("--makefile="))
         .filter(|rest| !rest.is_empty())
-        .map(|rest| MakeArgStep::Manifest(rest.to_owned(), 1))
+        .map(|rest| MakeArgStep::Manifest(rest.to_owned()))
 }
 
 fn is_disallowed_make_arg(tok: &str) -> bool {
@@ -445,21 +451,17 @@ fn parse_recursive_make_invocation(
     }
     let mut manifest: Option<String> = None;
     let mut goals = Vec::new();
-    let mut idx = 1usize;
-    while idx < tokens.len() {
-        match parse_recursive_make_arg(tokens, idx, makesilent_safe) {
-            MakeArgStep::Manifest(path, step) => {
+    let mut args = tokens[1..].iter();
+    while let Some(tok) = args.next() {
+        match parse_recursive_make_arg(tok, &mut args, makesilent_safe) {
+            MakeArgStep::Manifest(path) => {
                 if manifest.is_some() {
                     return None;
                 }
                 manifest = Some(path);
-                idx += step;
             }
-            MakeArgStep::Ignore(step) => idx += step,
-            MakeArgStep::Goal(goal) => {
-                goals.push(goal);
-                idx += 1;
-            }
+            MakeArgStep::Ignore => {}
+            MakeArgStep::Goal(goal) => goals.push(goal),
             MakeArgStep::Reject => return None,
         }
     }

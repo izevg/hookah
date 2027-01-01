@@ -676,14 +676,13 @@ fn verify_executable_path(
     let actual_path = resolve_against_base(base, project_root, Path::new(registered_exe));
     let actual_key = canonical_key(&actual_path);
     let expected_abs = project_root.join(expected_rel);
-    if actual_key == canonical_key(&expected_abs) {
+    let matches = |expected: &Path| actual_key == canonical_key(expected);
+    if matches(&expected_abs)
+        || (cfg!(windows)
+            && expected_abs.extension().is_none()
+            && matches(&expected_abs.with_extension("exe")))
+    {
         return Ok(actual_path);
-    }
-    if cfg!(windows) && expected_abs.extension().is_none() {
-        let with_exe = expected_abs.with_extension("exe");
-        if actual_key == canonical_key(&with_exe) {
-            return Ok(actual_path);
-        }
     }
     Err(PortError::new(format!(
         "ctest registration for {name:?} runs {registered_exe:?}, expected {}",

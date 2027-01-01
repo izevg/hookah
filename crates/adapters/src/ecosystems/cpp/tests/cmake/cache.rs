@@ -466,6 +466,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reuse_retains_the_make_graph_only_until_makefile2_changes() {
+        let tree = super::super::tests::BuildTree::new();
+        let manifest = tree.write("CMakeFiles/Makefile2", "unit: first/rule\n");
+        let mut cache = PostBuildVerificationCache::with_env(Some("Debug"), vec![]);
+        cache.ensure_makefile2(&tree.0).unwrap();
+
+        let reused = cache.validate_for_reuse(&tree.0, Some("Debug"), &[]);
+        let unchanged = reused.is_valid_for(&tree.0, Some("Debug"));
+        fs::write(manifest, "unit: second/rule\n").unwrap();
+        let changed = reused.is_valid_for(&tree.0, Some("Debug"));
+        let refreshed = reused.validate_for_reuse(&tree.0, Some("Debug"), &[]);
+
+        assert!(unchanged);
+        assert!(!changed);
+        assert!(refreshed.is_valid_for(&tree.0, Some("Debug")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn verification_cache_passes_project_environment_to_dependency_probe() {

@@ -111,6 +111,20 @@ fn make_output_preserves_all_spellings_of_resolved_files() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn foreign_drive_paths_do_not_resolve_to_local_probe_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = Dir::new()?;
+    fs::create_dir(dir.0.join("C:"))?;
+    fs::write(dir.0.join("C:/foreign.h"), "")?;
+
+    let result = resolve_probe_dep_entry(&dir.0, "C:/foreign.h");
+
+    assert!(result.is_err_and(|err| err.contains("cannot resolve compiler dependency")));
+    Ok(())
+}
+
 #[test]
 fn empty_or_unexpected_rules_cannot_prove_exclusion() -> Result<(), Box<dyn std::error::Error>> {
     let dir = Dir::new()?;

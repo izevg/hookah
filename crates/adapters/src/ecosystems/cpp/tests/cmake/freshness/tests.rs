@@ -97,6 +97,24 @@ fn a_symlink_can_match_an_artifact_but_cannot_be_removed_as_an_object() {
     assert!(!removable);
 }
 
+#[test]
+fn file_change_time_is_available_only_on_unix() {
+    let tree = BuildTree::new();
+    let meta = fs::metadata(tree.write("a.h", "")).unwrap();
+
+    let changed = metadata_ctime(&meta);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let since_epoch = changed.unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(since_epoch.as_secs(), meta.ctime() as u64);
+        assert_eq!(since_epoch.subsec_nanos(), meta.ctime_nsec() as u32);
+    }
+    #[cfg(not(unix))]
+    assert_eq!(changed, None);
+}
+
 #[cfg(unix)]
 #[test]
 fn ancestor_time_excludes_either_root_and_paths_outside_both() {

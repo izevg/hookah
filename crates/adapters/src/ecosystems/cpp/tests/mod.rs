@@ -632,6 +632,25 @@ mod unit_tests {
     }
 
     #[test]
+    fn preparation_rejects_a_mapped_target_missing_from_the_build() {
+        let (dir, proj, ctest, snapshots, host) = setup_selected_config_drift_dir("missing-target");
+        std::fs::write(
+            dir.join("build/CMakeCache.txt"),
+            "CMAKE_GENERATOR:INTERNAL=Ninja\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("build/build.ninja"), "build other: phony\n").unwrap();
+
+        let result = prepare_tests_with_host(&proj, &ctest, &["A.Case".into()], &host, &snapshots);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert!(
+            matches!(result, Err(err) if err.message().contains("a_unit")
+            && err.message().contains("not defined"))
+        );
+    }
+
+    #[test]
     fn config_mutated_between_selection_and_preparation_is_rejected() {
         let (dir, proj, ctest, snapshots, host) = setup_selected_config_drift_dir("mutated");
         std::fs::write(

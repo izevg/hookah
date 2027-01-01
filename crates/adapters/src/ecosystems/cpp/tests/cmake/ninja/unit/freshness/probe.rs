@@ -244,7 +244,7 @@ fn repairable_leaf_on_a_safe_object_is_planned_when_enabled() {
 
 #[cfg(unix)]
 fn alias_case() -> ProbeCase {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     let mut case = ProbeCase::new("CXX_COMPILER__", true, "");
     let collapsed = case.fixture.write("changed.h", "");
@@ -256,16 +256,15 @@ fn alias_case() -> ProbeCase {
         BTreeMap::from([(canonical_key(&collapsed), vec![collapsed])]),
     )]);
 
-    let compiler = case.fixture.write(
-        "compiler",
-        "#!/bin/sh\nprintf 'probe: alias/../changed.h\\n'\n",
-    );
-    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    // A concurrent fork can hold the script open for writing and make direct execution fail.
+    let compiler = case
+        .fixture
+        .write("compiler", "printf 'probe: alias/../changed.h\\n'\n");
     case.snapshot.compdb = Some(HashMap::from([(
         "rel:main.o".into(),
         (
             case.fixture.build.clone(),
-            format!("\"{}\"", compiler.display()),
+            format!("/bin/sh \"{}\"", compiler.display()),
         ),
     )]));
     case

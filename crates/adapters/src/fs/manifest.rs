@@ -256,6 +256,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_prefix_does_not_make_a_manifest() {
+        assert!(!cmake_has_project("project_version()"));
+        assert!(!meson_has_project("project_version = '1.0.0'"));
+    }
+
+    #[test]
     fn cmake_detects_top_level_project_and_ignores_comments_strings_and_fragments() {
         let valid = (
             cmake_has_project("cmake_minimum_required(VERSION 3.20)\nproject(demo)\n"),

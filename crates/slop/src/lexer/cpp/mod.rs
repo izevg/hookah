@@ -153,21 +153,19 @@ fn line_splice_tail(bytes: &[u8]) -> Option<&[u8]> {
         .or_else(|| newline.strip_prefix(b"\r\n"))
 }
 
-fn skip_splices(mut bytes: &[u8]) -> &[u8] {
-    while let Some(tail) = line_splice_tail(bytes).filter(|tail| tail.len() < bytes.len()) {
-        bytes = tail;
-    }
-    bytes
-}
-
 pub(super) fn skip_splices_bytes(bytes: &[u8], at: usize) -> usize {
-    bytes.len() - skip_splices(&bytes[at..]).len()
+    let mut remaining = &bytes[at..];
+    while let Some(tail) = line_splice_tail(remaining) {
+        debug_assert!(tail.len() < remaining.len());
+        remaining = tail;
+    }
+    bytes.len() - remaining.len()
 }
 
 fn logical_byte_indices(bytes: &[u8], start: usize) -> impl Iterator<Item = (usize, u8)> {
     let mut remaining = &bytes[start..];
     std::iter::from_fn(move || {
-        let after_splices = skip_splices(remaining);
+        let after_splices = &remaining[skip_splices_bytes(remaining, 0)..];
         let (&byte, tail) = after_splices.split_first()?;
         remaining = tail;
         Some((bytes.len() - after_splices.len(), byte))
@@ -195,7 +193,7 @@ pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
                 || (bytes.get(third) == Some(&b'*')
                     && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'*'));
             let (end, closed) = block_comment_end_from(bytes, second + 1);
-            (end > second).then_some((end, closed, doc))
+            Some((end, closed, doc))
         }
         _ => None,
     }

@@ -60,10 +60,10 @@ pub(super) fn cpp_body_after_params(
             &mut state,
             &mut expect_requires_body,
             &mut saw_try,
-        )
-        .filter(|&next| next > at) else {
+        ) else {
             return CppBodyOutcome::NotFunction;
         };
+        debug_assert!(next > at);
         at = next;
     }
     if expect_requires_body {

@@ -605,3 +605,33 @@ pub(super) fn word(token: &Token<'_>) -> bool {
             .next()
             .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn cpp_method_header_tail_covers_only_tokens_between_parameters_and_body() {
+        let lexed = lex("Widget() : value(0) {}", Language::Cpp);
+        let tokens = &lexed.tokens;
+        let pairs = Delimiters::new(tokens);
+        let mut state = FunctionScanState::new();
+        let mut incomplete = false;
+
+        let Some(constructor) = state.match_cpp_method(tokens, &pairs, 1, &mut incomplete) else {
+            panic!("expected a constructor definition");
+        };
+        assert_eq!(
+            state.cpp_header_tails.as_slice(),
+            std::slice::from_ref(&(3..constructor.body))
+        );
+
+        assert!(
+            state
+                .match_cpp_method(tokens, &pairs, constructor.body, &mut incomplete)
+                .is_none()
+        );
+        assert!(state.cpp_header_tails.is_empty());
+    }
+}

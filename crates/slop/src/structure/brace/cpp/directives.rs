@@ -65,22 +65,21 @@ pub(crate) fn filter_cpp_directives<'t>(lexed: &Lexed<'t>) -> (Vec<Token<'t>>, V
     let mut stack: Vec<CondFrame> = Vec::new();
     let mut incomplete = false;
     let mut range_iter = lexed.directive_ranges.iter().peekable();
-    let mut idx = 0usize;
-    while idx < lexed.tokens.len() {
+    let mut skip_until = 0;
+    for (idx, token) in lexed.tokens.iter().enumerate() {
+        if idx < skip_until {
+            continue;
+        }
         if let Some(range) = range_iter.peek().filter(|r| r.start == idx) {
             let dir = &lexed.tokens[(*range).clone()];
             apply_cond_directive(dir, &mut stack, &mut incomplete);
-            idx = range.end;
+            skip_until = range.end;
             range_iter.next();
-            continue;
-        }
-        let token = &lexed.tokens[idx];
-        if !token.directive && is_cond_active(&stack) {
+        } else if is_cond_active(&stack) {
             record_unknown_branch_token(&mut stack, token);
             code.push(token.clone());
             orig_indices.push(idx);
         }
-        idx += 1;
     }
     incomplete |= !stack.is_empty();
     (code, orig_indices, incomplete)
@@ -279,6 +278,19 @@ fn apply_endif_frame(stack: &mut Vec<CondFrame>, incomplete: &mut bool) {
 mod tests {
     use super::*;
     use crate::lexer::{Language, lex};
+
+    #[test]
+    fn preserves_code_indices_around_a_multi_token_directive() {
+        let lexed = lex("before\n#define VALUE (1 + 2)\nafter", Language::Cpp);
+
+        let (tokens, original_indices, _) = filter_cpp_directives(&lexed);
+        let spellings: Vec<_> = tokens.iter().map(Token::spelling).collect();
+
+        assert_eq!(
+            (spellings, original_indices),
+            (vec!["before", "after"], vec![0, 9])
+        );
+    }
 
     #[test]
     fn macro_guard_accepts_balanced_array_and_initializer_delimiters() {

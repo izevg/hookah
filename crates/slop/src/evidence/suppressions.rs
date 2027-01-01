@@ -386,10 +386,10 @@ fn scan_cpp_nolint_line(text: &str, line: u32) -> Vec<CppNolintMatch> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find(is_nolint_word_char) {
-        rest = &rest[start..];
-        let word_end = rest.find(|c| !is_nolint_word_char(c)).unwrap_or(rest.len());
-        let word;
-        (word, rest) = rest.split_at(word_end);
+        let word_start = &rest[start..];
+        // The first word character is ASCII and always consumes one byte.
+        rest = word_start[1..].trim_start_matches(is_nolint_word_char);
+        let word = &word_start[..word_start.len() - rest.len()];
         let Some((kind, directive)) = (match word {
             "NOLINTNEXTLINE" => Some((CppNolintKind::NextLine, "NOLINTNEXTLINE")),
             "NOLINTBEGIN" => Some((CppNolintKind::Begin, "NOLINTBEGIN")),

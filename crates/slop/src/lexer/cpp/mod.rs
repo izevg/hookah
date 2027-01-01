@@ -138,37 +138,39 @@ pub(crate) fn unsplice_cpp(raw: &str) -> String {
 }
 
 pub(super) fn line_splice_len(input: &str) -> Option<usize> {
-    line_splice_len_bytes(input.as_bytes())
+    let tail = line_splice_tail(input.as_bytes())?;
+    Some(input.len() - tail.len())
 }
 
-pub(crate) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
+fn line_splice_tail(bytes: &[u8]) -> Option<&[u8]> {
     let after_slash = bytes.strip_prefix(b"\\")?;
     let offset = after_slash
         .iter()
         .position(|&byte| !is_cpp_splice_ws(byte))?;
-    match &after_slash[offset..] {
-        [b'\n', ..] => Some(offset + 2),
-        [b'\r', b'\n', ..] => Some(offset + 3),
-        _ => None,
-    }
+    let newline = &after_slash[offset..];
+    newline
+        .strip_prefix(b"\n")
+        .or_else(|| newline.strip_prefix(b"\r\n"))
 }
 
-pub(super) fn skip_splices_bytes(bytes: &[u8], mut at: usize) -> usize {
-    while let Some(splice) = line_splice_len_bytes(&bytes[at..]) {
-        at += splice;
+fn skip_splices(mut bytes: &[u8]) -> &[u8] {
+    while let Some(tail) = line_splice_tail(bytes).filter(|tail| tail.len() < bytes.len()) {
+        bytes = tail;
     }
-    at
+    bytes
 }
 
-fn logical_byte_indices(bytes: &[u8], mut at: usize) -> impl Iterator<Item = (usize, u8)> {
+pub(super) fn skip_splices_bytes(bytes: &[u8], at: usize) -> usize {
+    bytes.len() - skip_splices(&bytes[at..]).len()
+}
+
+fn logical_byte_indices(bytes: &[u8], start: usize) -> impl Iterator<Item = (usize, u8)> {
+    let mut remaining = &bytes[start..];
     std::iter::from_fn(move || {
-        let next = skip_splices_bytes(bytes, at);
-        if next < at {
-            return None;
-        }
-        let &byte = bytes.get(next)?;
-        at = next + 1;
-        Some((next, byte))
+        let after_splices = skip_splices(remaining);
+        let (&byte, tail) = after_splices.split_first()?;
+        remaining = tail;
+        Some((bytes.len() - after_splices.len(), byte))
     })
 }
 
@@ -287,6 +289,14 @@ fn digraph_delimiter(logical: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpp_array_digraphs_have_bracket_spellings() {
+        let lexed = lex("a<:12:>");
+        let spellings: Vec<_> = lexed.tokens.iter().map(|token| token.spelling()).collect();
+
+        assert_eq!(spellings, ["a", "[", "12", "]"]);
+    }
 
     #[test]
     fn cpp_spliced_comments_preserve_documentation_kind_and_physical_end() {

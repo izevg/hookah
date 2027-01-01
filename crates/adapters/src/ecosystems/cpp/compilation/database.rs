@@ -152,19 +152,33 @@ fn locate_default(root: &Path) -> DatabaseDiscovery {
     }
 }
 
+fn check_db_size(path: &Path, bytes: u64) -> Result<(), PortError> {
+    if bytes > MAX_DB_BYTES {
+        return Err(PortError::new(format!(
+            "{} exceeds maximum size of {} MiB",
+            path.display(),
+            MAX_DB_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+fn check_entry_count(entries: usize) -> Result<(), PortError> {
+    if entries > MAX_DB_ENTRIES {
+        return Err(PortError::new(format!(
+            "compile_commands.json has {entries} entries (max {MAX_DB_ENTRIES})"
+        )));
+    }
+    Ok(())
+}
+
 impl CompilationDatabase {
     /// Loads and indexes `compile_commands.json` from `location`.
     pub(crate) fn load(location: &DatabaseLocation) -> Result<Self, PortError> {
         let meta = fs::metadata(&location.db_path).map_err(|err| {
             PortError::new(format!("cannot read {}: {err}", location.db_path.display()))
         })?;
-        if meta.len() > MAX_DB_BYTES {
-            return Err(PortError::new(format!(
-                "{} exceeds maximum size of {} MiB",
-                location.db_path.display(),
-                MAX_DB_BYTES / (1024 * 1024)
-            )));
-        }
+        check_db_size(&location.db_path, meta.len())?;
         let text = fs::read_to_string(&location.db_path).map_err(|err| {
             PortError::new(format!("cannot read {}: {err}", location.db_path.display()))
         })?;
@@ -175,12 +189,7 @@ impl CompilationDatabase {
     pub(crate) fn parse(text: &str, location: DatabaseLocation) -> Result<Self, PortError> {
         let raw: Vec<RawEntry> = serde_json::from_str(text)
             .map_err(|err| PortError::new(format!("invalid compile_commands.json: {err}")))?;
-        if raw.len() > MAX_DB_ENTRIES {
-            return Err(PortError::new(format!(
-                "compile_commands.json has {} entries (max {MAX_DB_ENTRIES})",
-                raw.len()
-            )));
-        }
+        check_entry_count(raw.len())?;
         let db_dir = location
             .db_path
             .parent()
@@ -349,7 +358,7 @@ fn os_file_names_match(a: &OsStr, b: &OsStr) -> bool {
     if a == b {
         return true;
     }
-    if (cfg!(windows) || cfg!(target_os = "macos"))
+    if cfg!(any(windows, target_os = "macos"))
         && let (Some(sa), Some(sb)) = (a.to_str(), b.to_str())
     {
         return sa.eq_ignore_ascii_case(sb);
@@ -457,9 +466,6 @@ fn canonical_key_best_effort(path: &Path) -> PathBuf {
         if let Some(last) = cur.components().next_back() {
             suffix.push(last);
         }
-        if parent == cur {
-            break;
-        }
         if let Ok(canon_parent) = dunce::canonicalize(parent) {
             let mut rebuilt = canon_parent;
             for comp in suffix.into_iter().rev() {
@@ -509,9 +515,9 @@ fn display_relative_path(entry_file: &Path, rel_key: &Path) -> String {
     let display_abs = dunce::canonicalize(entry_file).unwrap_or_else(|_| normalize(entry_file));
     let rel_len = rel_key.components().count();
     let abs_parts: Vec<Component<'_>> = display_abs.components().collect();
-    if rel_len > 0 && abs_parts.len() >= rel_len {
+    if let Some(start) = abs_parts.len().checked_sub(rel_len) {
         let mut rel = PathBuf::new();
-        for comp in &abs_parts[abs_parts.len() - rel_len..] {
+        for comp in &abs_parts[start..] {
             rel.push(comp.as_os_str());
         }
         return rel.to_string_lossy().replace('\\', "/");
@@ -747,11 +753,15 @@ mod tests {
         };
         let db = CompilationDatabase::parse(&json, loc).unwrap();
 
-        let bounded = db.project_tus(&abs("/ws/proj"), 32);
+        let bounded = db.project_tus(&abs("/ws/proj"), 2);
         let over_limit = db.project_tus(&abs("/ws/proj"), 1);
 
         assert_eq!(bounded, vec!["src/a.c", "src/b.cpp"]);
         assert!(over_limit.is_empty());
+        assert_eq!(
+            db.select_project_tus(&abs("/ws/proj"), 0),
+            BaselineTuSelection::ExceedsLimit { limit: 0 }
+        );
     }
 
     fn parse_mixed_command_fixture() -> CompilationDatabase {
@@ -1008,5 +1018,129 @@ mod tests {
         let generated = is_generated_rel_path(Path::new("src/Main.cpp"), true);
 
         assert!(!generated);
+    }
+
+    #[test]
+    fn database_limits_allow_exactly_64_mib_and_100000_rows() {
+        let path = Path::new("compile_commands.json");
+        assert!(check_db_size(path, 67_108_864).is_ok());
+        assert!(
+            check_db_size(path, 67_108_865)
+                .unwrap_err()
+                .to_string()
+                .contains("64 MiB")
+        );
+        assert!(check_entry_count(100_000).is_ok());
+        assert!(check_entry_count(100_001).is_err());
+    }
+
+    #[test]
+    fn database_parent_takes_precedence_over_build_directory() {
+        let loc = DatabaseLocation {
+            db_path: abs("/ws/export/compile_commands.json"),
+            build_dir: abs("/ws/build"),
+        };
+        let json = r#"[{"directory":"src","file":"a.cpp","arguments":["clang++","a.cpp"]}]"#;
+        let db = CompilationDatabase::parse(json, loc.clone()).unwrap();
+        assert_eq!(db.unique_entries()[0].file, abs("/ws/export/src/a.cpp"));
+
+        let bare = DatabaseLocation {
+            db_path: "compile_commands.json".into(),
+            ..loc
+        };
+        let db = CompilationDatabase::parse(json, bare).unwrap();
+        assert_eq!(db.unique_entries()[0].file, abs("/ws/build/src/a.cpp"));
+    }
+
+    #[test]
+    fn unresolved_relative_source_can_alias_any_unique_tu() {
+        let root = abs("/ws/proj");
+        let loc = DatabaseLocation {
+            db_path: root.join("compile_commands.json"),
+            build_dir: root.clone(),
+        };
+        let db = CompilationDatabase::parse(
+            r#"[
+            {"directory":".","file":"a.cpp","command":"clang++ a.cpp"},
+            {"directory":"missing/../unbuilt","file":"b.cpp","command":"clang++ b.cpp"}
+        ]"#,
+            loc,
+        )
+        .unwrap();
+
+        assert!(db.has_unresolvable_stem(OsStr::new("a")));
+        assert_eq!(db.lookup(&root.join("a.cpp")), LookupResult::Ambiguous);
+        assert!(db.unique_entries().is_empty());
+    }
+
+    #[test]
+    fn unresolved_absolute_source_conflicts_only_with_its_own_key() {
+        let root = abs("/ws/proj");
+        let loc = DatabaseLocation {
+            db_path: root.join("compile_commands.json"),
+            build_dir: root.clone(),
+        };
+        let json = rooted(
+            r#"[
+            {"directory":".","file":"a.cpp","command":"clang++ a.cpp"},
+            {"directory":"missing/../unbuilt","file":"/ws/proj/a.cpp","command":"clang++ a.cpp"},
+            {"directory":"missing/../unbuilt","file":"/ws/proj/b.cpp","command":"clang++ b.cpp"}
+        ]"#,
+        );
+        let db = CompilationDatabase::parse(&json, loc).unwrap();
+
+        assert!(db.has_unresolvable_stem(OsStr::new("a")));
+        assert!(!db.has_unresolvable_stem(OsStr::new("c")));
+        for name in ["a.cpp", "b.cpp"] {
+            let path = root.join(name);
+            assert_eq!(
+                db.lookup_with_spellings(&path),
+                Some(CandidateEntry::Ambiguous(std::slice::from_ref(&path)))
+            );
+        }
+    }
+
+    #[test]
+    fn missing_descendants_retain_unresolved_parent_components() {
+        let dir = temp_locate_dir("missing-child");
+        let prefix = dunce::canonicalize(&dir).unwrap();
+        let key = canonical_key_best_effort(&dir.join("missing/inner/../a.cpp"));
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(
+            key,
+            canonical_key_from_canonical(prefix.join("missing/inner/../a.cpp"))
+        );
+    }
+
+    #[test]
+    fn filename_matching_respects_host_case_rules() {
+        let name = OsStr::new("lib.h");
+        assert!(os_file_names_match(name, name));
+        assert!(!os_file_names_match(name, OsStr::new("other.h")));
+        assert_eq!(
+            os_file_names_match(name, OsStr::new("LIB.H")),
+            cfg!(any(windows, target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn display_uses_original_case_only_when_a_matching_length_suffix_exists() {
+        let file = Path::new("Source/Name.cpp");
+        assert_eq!(
+            display_relative_path(file, Path::new("name.cpp")),
+            "Name.cpp"
+        );
+        assert_eq!(
+            display_relative_path(file, Path::new("long/src/name.cpp")),
+            "long/src/name.cpp"
+        );
+        assert_eq!(display_relative_path(file, Path::new("")), "");
+    }
+
+    #[test]
+    fn foreign_drive_paths_are_not_relative_to_the_row_directory() {
+        let path = r"C:\src\file.cpp";
+        assert_eq!(join_entry_path(Path::new("build"), path), Path::new(path));
     }
 }

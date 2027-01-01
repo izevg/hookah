@@ -180,6 +180,21 @@ mod tests {
     }
 
     #[test]
+    fn default_project_analysis_with_roles_delegates_to_analyze_project() {
+        let project = Project {
+            root: "/r".into(),
+            ecosystem: hookah_domain::project::Ecosystem::Rust,
+            manifests: vec![],
+        };
+
+        let analyzed =
+            Plain.analyze_project_with_roles(&project, &SlopConfig::default(), &|_| true);
+
+        assert!(matches!(analyzed, Ok(project)
+            if matches!(project.files.as_slice(), [file] if file.path == Path::new("src/parser.rs"))));
+    }
+
+    #[test]
     fn default_baseline_analysis_measures_project_without_certifying_coherence() {
         let project = Project {
             root: "/r".into(),

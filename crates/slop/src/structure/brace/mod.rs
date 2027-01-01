@@ -449,6 +449,20 @@ mod tests {
     }
 
     #[test]
+    fn cpp_unfinished_requires_expression_marks_structure_incomplete() {
+        let lexed = lex(
+            "template <typename T> void check() requires requires (T value)",
+            Language::Cpp,
+        );
+        let pairs = Delimiters::new(&lexed.tokens);
+
+        let result = extract(&lexed, Language::Cpp, &pairs);
+
+        assert!(!lexed.incomplete && !pairs.incomplete);
+        assert!(result.incomplete);
+    }
+
+    #[test]
     fn cpp_constructor_initializers_are_not_separate_function_definitions() {
         let lexed = lex(
             "Widget::Widget() : first(0), second{1} { work(); }",

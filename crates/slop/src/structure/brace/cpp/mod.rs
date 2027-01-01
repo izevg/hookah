@@ -286,8 +286,9 @@ mod tests {
         let cases = [
             ("() requires requires (T x) { x + x; } { body; }", false),
             ("() requires 1 { body; }", false),
-            ("() : a{0}, b{1} { body; }", false),
+            ("() : a{1, 2}, b{3} { body; }", false),
             ("() try : a{0} { body; }", true),
+            ("() [[nodiscard]] { body; }", false),
             ("() noexcept(false) const { body; }", false),
             ("() noexcept { body; }", false),
             ("() -> decltype(x) { body; }", false),

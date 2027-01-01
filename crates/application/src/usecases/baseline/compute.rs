@@ -1232,6 +1232,29 @@ mod tests {
     }
 
     #[test]
+    fn baseline_marks_a_tool_without_specialized_commands_uncovered() {
+        let mut world = World::new(
+            "/r/Cargo.toml",
+            vec![
+                tool("lint", CheckKind::Lint),
+                tool("types", CheckKind::Typecheck),
+            ],
+        );
+        world.specialized.insert("lint".into(), vec![]);
+
+        run(&world).unwrap();
+
+        let BaselineState::Ready(baseline) = world.baseline_state("s") else {
+            panic!("expected a ready baseline");
+        };
+        assert_eq!(world.calls(), ["types ."]);
+        assert_eq!(
+            baseline.uncovered_kinds().collect::<Vec<_>>(),
+            [CheckKind::Lint]
+        );
+    }
+
+    #[test]
     fn incomplete_baseline_discovery_marks_kind_uncovered_without_running_tool() {
         use crate::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
         use hookah_domain::slop::{FileSlop, SlopMode};

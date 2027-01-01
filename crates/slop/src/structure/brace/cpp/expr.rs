@@ -78,14 +78,13 @@ pub(super) fn eval_cpp_cond(tokens: &[Token<'_>]) -> CondEval {
 fn eval_cpp_cond_with(tokens: &[Token<'_>], signedness: CharSignedness) -> (CondEval, CharUsage) {
     let mut parser = Parser {
         tokens,
-        pos: 0,
         signedness,
         char_usage: CharUsage::default(),
     };
     let Some(val) = parser.parse_ternary(true) else {
         return (CondEval::Unsupported, parser.char_usage);
     };
-    if parser.pos != tokens.len() {
+    if !parser.tokens.is_empty() {
         return (CondEval::Unsupported, parser.char_usage);
     }
     let eval = match val {
@@ -97,14 +96,13 @@ fn eval_cpp_cond_with(tokens: &[Token<'_>], signedness: CharSignedness) -> (Cond
 
 struct Parser<'a, 't> {
     tokens: &'a [Token<'t>],
-    pos: usize,
     signedness: CharSignedness,
     char_usage: CharUsage,
 }
 
 impl<'a, 't> Parser<'a, 't> {
     fn peek(&self) -> Option<&'a Token<'t>> {
-        self.tokens.get(self.pos)
+        self.tokens.first()
     }
 
     fn peek_op(&self) -> Option<&'a str> {
@@ -114,7 +112,7 @@ impl<'a, 't> Parser<'a, 't> {
 
     fn consume_if(&mut self, pred: impl FnOnce(&str) -> bool) -> bool {
         if self.peek_op().is_some_and(pred) {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             true
         } else {
             false
@@ -200,7 +198,7 @@ impl<'a, 't> Parser<'a, 't> {
             .peek_op()
             .filter(|s| matches!(*s, "==" | "!=" | "not_eq"))
         {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let right = self.parse_rel(eval)?;
             let is_eq = op == "==";
             left = apply_bin(left, right, |a, b| {
@@ -216,7 +214,7 @@ impl<'a, 't> Parser<'a, 't> {
             .peek_op()
             .filter(|s| matches!(*s, "<" | "<=" | ">" | ">="))
         {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let right = self.parse_shift(eval)?;
             left = apply_bin(left, right, |a, b| Some(eval_rel(op, a, b)))?;
         }
@@ -226,7 +224,7 @@ impl<'a, 't> Parser<'a, 't> {
     fn parse_shift(&mut self, eval: bool) -> Option<ExprVal> {
         let mut left = self.parse_add(eval)?;
         while let Some(op) = self.peek_op().filter(|s| matches!(*s, "<<" | ">>")) {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let right = self.parse_add(eval)?;
             left = apply_bin(left, right, |a, b| {
                 if !eval {
@@ -244,7 +242,7 @@ impl<'a, 't> Parser<'a, 't> {
     fn parse_add(&mut self, eval: bool) -> Option<ExprVal> {
         let mut left = self.parse_mul(eval)?;
         while let Some(op) = self.peek_op().filter(|s| matches!(*s, "+" | "-")) {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let right = self.parse_mul(eval)?;
             left = apply_bin(left, right, |a, b| {
                 let bits = if op == "+" {
@@ -264,7 +262,7 @@ impl<'a, 't> Parser<'a, 't> {
     fn parse_mul(&mut self, eval: bool) -> Option<ExprVal> {
         let mut left = self.parse_unary(eval)?;
         while let Some(op) = self.peek_op().filter(|s| matches!(*s, "*" | "/" | "%")) {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let right = self.parse_unary(eval)?;
             left = apply_bin(left, right, |a, b| {
                 if !eval {
@@ -287,7 +285,7 @@ impl<'a, 't> Parser<'a, 't> {
             return self.parse_defined();
         }
         if matches!(op, "!" | "not" | "+" | "-" | "~" | "compl") {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let inner = self.parse_unary(eval)?;
             return apply_unary(op, inner);
         }
@@ -295,13 +293,13 @@ impl<'a, 't> Parser<'a, 't> {
     }
 
     fn parse_defined(&mut self) -> Option<ExprVal> {
-        self.pos += 1;
+        self.tokens = &self.tokens[1..];
         let has_paren = self.consume_if(|s| s == "(");
         let ident = self.peek()?;
         if ident.literal() || !is_cpp_ident(ident.spelling()) {
             return None;
         }
-        self.pos += 1;
+        self.tokens = &self.tokens[1..];
         if has_paren && !self.consume_if(|s| s == ")") {
             return None;
         }
@@ -311,18 +309,18 @@ impl<'a, 't> Parser<'a, 't> {
     fn parse_primary(&mut self, eval: bool) -> Option<ExprVal> {
         let tok = self.peek()?;
         if tok.literal() {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             return parse_cpp_literal(tok.spelling(), self.signedness, &mut self.char_usage);
         }
         let spelling = tok.spelling();
         if spelling == "(" {
-            self.pos += 1;
+            self.tokens = &self.tokens[1..];
             let val = self.parse_ternary(eval)?;
             return self.consume_if(|s| s == ")").then_some(val);
         }
         if is_cpp_ident(spelling) && !is_operator_word(spelling) {
-            self.pos += 1;
-            if spelling.starts_with("__has_") && self.peek_op() == Some("(") {
+            self.tokens = &self.tokens[1..];
+            if spelling.starts_with("__has_") && self.consume_if(|s| s == "(") {
                 self.skip_balanced_parens()?;
             }
             return Some(ExprVal::Macro);
@@ -331,19 +329,16 @@ impl<'a, 't> Parser<'a, 't> {
     }
 
     fn skip_balanced_parens(&mut self) -> Option<()> {
-        if !self.consume_if(|s| s == "(") {
-            return None;
-        }
         let mut depth = 1usize;
-        while let Some(tok) = self.peek() {
-            self.pos += 1;
-            if !tok.literal() {
-                depth = match tok.spelling() {
-                    "(" => depth + 1,
-                    ")" if depth == 1 => return Some(()),
-                    ")" => depth - 1,
-                    _ => depth,
-                };
+        for (i, tok) in self.tokens.iter().enumerate() {
+            if tok.is("(") {
+                depth += 1;
+            } else if tok.is(")") {
+                depth -= 1;
+                if depth == 0 {
+                    self.tokens = &self.tokens[i + 1..];
+                    return Some(());
+                }
             }
         }
         None
@@ -432,4 +427,71 @@ fn is_operator_word(s: &str) -> bool {
             | "xor"
             | "xor_eq"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CondEval, eval_cpp_cond};
+    use crate::lexer::{Language, lex};
+
+    fn evaluate(expression: &str) -> CondEval {
+        eval_cpp_cond(&lex(expression, Language::Cpp).tokens)
+    }
+
+    #[test]
+    fn integer_operators_preserve_values_and_mixed_signedness() {
+        let expressions = [
+            "(3 | 1) == 3",
+            "(3 ^ 1) == 2",
+            "(3 & 1) == 1",
+            "(-2 | 1u) > 0",
+            "(-2 + 1u) > 0",
+            "!1 == 0",
+            "+4 == 4",
+            "~0 == -1",
+            "3 == 3",
+            "2 < 3",
+            "(4 >> 1) == 2",
+            "2 + 3 == 5",
+            "2 * 3 == 6",
+        ];
+
+        let outcomes = expressions.map(evaluate);
+
+        assert_eq!(outcomes, expressions.map(|_| CondEval::Known(true)));
+    }
+
+    #[test]
+    fn macro_guards_are_distinguished_from_unsupported_expressions() {
+        use CondEval::{Known, MacroGuard, Unsupported};
+        let cases = [
+            ("_FEATURE", MacroGuard),
+            ("defined(FEATURE)", MacroGuard),
+            ("defined(true)", Unsupported),
+            ("defined($FEATURE)", Unsupported),
+            ("defined(feature$name)", Unsupported),
+            ("and_eq", Unsupported),
+            ("^", Unsupported),
+            ("FEATURE(1)", Unsupported),
+            ("__has_feature", MacroGuard),
+            ("__has_feature(a(b) c(d))", MacroGuard),
+            ("__has_feature(a(b) c(d)", Unsupported),
+            ("__has_feature(\"(\" ')')", MacroGuard),
+            ("__has_feature(a(b)) || true", Known(true)),
+            ("FEATURE || true", Known(true)),
+            ("FEATURE || false", MacroGuard),
+            ("FEATURE && false", Known(false)),
+            ("FEATURE && true", MacroGuard),
+            ("FEATURE || (1 / 0)", Unsupported),
+            ("true || (1 / 0)", Known(true)),
+            ("false ? (1 / 0) : true", Known(true)),
+            ("false", Known(false)),
+            ("nullptr", MacroGuard),
+            ("NULL", MacroGuard),
+        ];
+
+        let outcomes = cases.map(|(expression, _)| evaluate(expression));
+
+        assert_eq!(outcomes, cases.map(|(_, outcome)| outcome));
+    }
 }

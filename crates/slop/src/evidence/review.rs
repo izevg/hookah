@@ -184,12 +184,11 @@ fn cpp_handler<'a>(inner: &'a [Token<'_>]) -> (HandlerBreadth, Option<&'a str>) 
             parts = before;
         }
     }
-    while parts
-        .last()
-        .is_some_and(|t| matches!(t.spelling(), "&" | "&&" | "*" | "const" | "volatile"))
-    {
-        parts = &parts[..parts.len() - 1];
-    }
+    let type_end = parts
+        .iter()
+        .rposition(|t| !matches!(t.spelling(), "&" | "&&" | "*" | "const" | "volatile"))
+        .map_or(0, |last| last + 1);
+    parts = &parts[..type_end];
     while parts
         .first()
         .is_some_and(|t| matches!(t.spelling(), "const" | "volatile"))

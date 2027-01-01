@@ -7,6 +7,9 @@
 
 mod alias;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -259,9 +262,9 @@ fn contains_shell_op(argv: &[String]) -> bool {
 
 fn strip_compile_output_flags(rest: &[String]) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(rest.len() + 5);
-    let mut idx = 0usize;
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
+    let mut args = rest.iter();
+    while let Some(value) = args.next() {
+        let arg = value.as_str();
         if matches!(
             arg,
             "-c" | "-S"
@@ -276,24 +279,19 @@ fn strip_compile_output_flags(rest: &[String]) -> Result<Vec<String>, String> {
                 | "-MV"
                 | "-fsyntax-only"
         ) {
-            idx += 1;
             continue;
         }
         if matches!(arg, "-o" | "-MF" | "-MT" | "-MQ" | "-MJ") {
-            if idx + 1 >= rest.len() {
+            if args.next().is_none() {
                 return Err(format!(
                     "compile command flag {arg} is missing its argument"
                 ));
             }
-            idx += 2;
             continue;
         }
-        if has_joined_output_prefix(arg) {
-            idx += 1;
-            continue;
+        if !has_joined_output_prefix(arg) {
+            out.push(value.clone());
         }
-        out.push(rest[idx].clone());
-        idx += 1;
     }
     Ok(out)
 }
@@ -322,6 +320,13 @@ fn evaluate_probe_match(
     let raw_paths: Vec<PathBuf> = entries.iter().map(|entry| entry.raw_path.clone()).collect();
     let dep_time =
         effective_recorded_dep_time(req.project_root, req.input, req.input_mtime, &raw_paths)?;
+    classify_alias_freshness(req, dep_time)
+}
+
+fn classify_alias_freshness(
+    req: &ObjectProbeRequest<'_>,
+    dep_time: super::RecordedDepTime,
+) -> Result<ProbeMatch, PortError> {
     let ancestor_changed = dep_time.ancestor_ctime.is_some_and(|ct| ct > req.obj_mtime);
     let symlink_changed = dep_time.symlink_time.is_some_and(|st| st > req.obj_mtime);
     if dep_time.definite_time > req.obj_mtime {
@@ -351,16 +356,14 @@ fn parse_dep_probe_output(
     stdout: &str,
 ) -> Result<BTreeMap<PathBuf, Vec<ProbeDepEntry>>, String> {
     let mut deps: BTreeMap<PathBuf, Vec<ProbeDepEntry>> = BTreeMap::new();
-    let mut saw_probe = false;
     for line in join_make_continuations(stdout) {
         let trimmed = line.trim_matches(is_make_ascii_whitespace);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         parse_probe_rule_line(cwd, trimmed, &mut deps)?;
-        saw_probe = true;
     }
-    if !saw_probe || deps.is_empty() {
+    if deps.is_empty() {
         return Err("compiler -M output produced no resolved dependencies".into());
     }
     Ok(deps)
@@ -405,24 +408,22 @@ fn resolve_probe_dep_entry(cwd: &Path, raw_dep: &str) -> Result<(PathBuf, ProbeD
 
 fn split_probe_colon(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
+    let mut chars = line.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
             continue;
         }
-        if bytes[i] == b':' {
+        if ch == ':' {
             let is_win_drive = i >= 1
                 && bytes[i - 1].is_ascii_alphabetic()
                 && (i == 1 || bytes[i - 2].is_ascii_whitespace())
                 && bytes.get(i + 1).is_some_and(|b| matches!(b, b'/' | b'\\'));
             if is_win_drive {
-                i += 1;
                 continue;
             }
-            return Some((&line[..i], &line[i + 1..]));
+            return Some((&line[..i], chars.as_str()));
         }
-        i += 1;
     }
     None
 }

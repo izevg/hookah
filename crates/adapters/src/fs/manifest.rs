@@ -60,24 +60,17 @@ pub(crate) fn cmake_has_project(source: &str) -> bool {
     let mut paren_depth = 0_usize;
     let mut def_depth = 0_usize;
     while i < bytes.len() {
-        if let Some(next) = skip_cmake_non_code(bytes, i) {
-            i = next;
-        } else if paren_depth > 0 && bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-        } else if bytes[i] == b'(' {
-            paren_depth += 1;
-            i += 1;
-        } else if bytes[i] == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            i += 1;
-        } else if paren_depth == 0 {
-            match step_cmake_top_level(bytes, i, &mut def_depth) {
-                TopLevelStep::FoundProject => return true,
-                TopLevelStep::Advance(next) => i = next,
-            }
-        } else {
-            i += 1;
+        let step = skip_cmake_non_code(bytes, i)
+            .map(TopLevelStep::Advance)
+            .unwrap_or_else(|| step_cmake_code(bytes, i, &mut paren_depth, &mut def_depth));
+        let next = match step {
+            TopLevelStep::FoundProject => return true,
+            TopLevelStep::Advance(end) => end,
+        };
+        if next <= i {
+            return false;
         }
+        i = next;
     }
     false
 }
@@ -85,6 +78,22 @@ pub(crate) fn cmake_has_project(source: &str) -> bool {
 enum TopLevelStep {
     FoundProject,
     Advance(usize),
+}
+
+fn step_cmake_code(
+    bytes: &[u8],
+    i: usize,
+    paren_depth: &mut usize,
+    def_depth: &mut usize,
+) -> TopLevelStep {
+    match bytes[i] {
+        b'\\' if *paren_depth > 0 => return TopLevelStep::Advance((i + 2).min(bytes.len())),
+        b'(' => *paren_depth += 1,
+        b')' => *paren_depth = paren_depth.saturating_sub(1),
+        _ if *paren_depth == 0 => return step_cmake_top_level(bytes, i, def_depth),
+        _ => {}
+    }
+    TopLevelStep::Advance(i + 1)
 }
 
 fn step_cmake_top_level(bytes: &[u8], i: usize, def_depth: &mut usize) -> TopLevelStep {
@@ -114,11 +123,8 @@ fn match_cmake_command(bytes: &[u8], at: usize, keyword: &[u8]) -> Option<usize>
     if !slice.eq_ignore_ascii_case(keyword) {
         return None;
     }
-    let mut next = at + keyword.len();
-    while bytes.get(next).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        next += 1;
-    }
-    (bytes.get(next) == Some(&b'(')).then_some(at + keyword.len())
+    let word_end = at + keyword.len();
+    starts_with_call(&bytes[word_end..]).then_some(word_end)
 }
 
 fn skip_cmake_non_code(bytes: &[u8], i: usize) -> Option<usize> {
@@ -136,12 +142,16 @@ pub(crate) fn meson_has_project(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'#' => i = skip_line_comment(bytes, i),
-            b'\'' => i = skip_meson_string(bytes, i),
+        let next = match bytes[i] {
+            b'#' => skip_line_comment(bytes, i),
+            b'\'' => skip_meson_string(bytes, i),
             _ if matches_project_call(bytes, i, false) => return true,
-            _ => i += 1,
+            _ => i + 1,
+        };
+        if next <= i {
+            return false;
         }
+        i = next;
     }
     false
 }
@@ -162,11 +172,11 @@ fn matches_project_call(bytes: &[u8], at: usize, case_insensitive: bool) -> bool
     if !word_matches {
         return false;
     }
-    let mut next = at + KEYWORD.len();
-    while bytes.get(next).is_some_and(|b| matches!(b, b' ' | b'\t')) {
-        next += 1;
-    }
-    bytes.get(next) == Some(&b'(')
+    starts_with_call(&bytes[at + KEYWORD.len()..])
+}
+
+fn starts_with_call(bytes: &[u8]) -> bool {
+    bytes.iter().find(|b| !matches!(b, b' ' | b'\t')) == Some(&b'(')
 }
 
 fn is_ident_byte(byte: u8) -> bool {
@@ -192,22 +202,17 @@ fn cmake_bracket_open_len(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&b'[') {
         return None;
     }
-    let mut i = start + 1;
-    while bytes.get(i) == Some(&b'=') {
-        i += 1;
-    }
-    (bytes.get(i) == Some(&b'[')).then_some(i - start - 1)
+    let rest = &bytes[start + 1..];
+    let eq_count = rest.iter().take_while(|&&b| b == b'=').count();
+    (rest.get(eq_count) == Some(&b'[')).then_some(eq_count)
 }
 
 fn skip_cmake_bracket(bytes: &[u8], start: usize, eq_count: usize) -> usize {
-    let mut i = start + eq_count + 2;
-    while i < bytes.len() {
-        if bytes[i] == b']' && matches_cmake_bracket_close(bytes, i, eq_count) {
-            return i + eq_count + 2;
-        }
-        i += 1;
-    }
-    bytes.len()
+    let delimiter_len = eq_count + 2;
+    let body = start + delimiter_len;
+    (body..bytes.len())
+        .find(|&i| bytes[i] == b']' && matches_cmake_bracket_close(bytes, i, eq_count))
+        .map_or(bytes.len(), |i| i + delimiter_len)
 }
 
 fn matches_cmake_bracket_close(bytes: &[u8], at: usize, eq_count: usize) -> bool {
@@ -218,15 +223,7 @@ fn matches_cmake_bracket_close(bytes: &[u8], at: usize, eq_count: usize) -> bool
 }
 
 fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i = (i + 2).min(bytes.len()),
-            b'"' => return i + 1,
-            _ => i += 1,
-        }
-    }
-    bytes.len()
+    skip_quoted(bytes, start, b'"')
 }
 
 fn skip_meson_string(bytes: &[u8], start: usize) -> usize {
@@ -237,12 +234,18 @@ fn skip_meson_string(bytes: &[u8], start: usize) -> usize {
             .position(|window| window == b"'''")
             .map_or(bytes.len(), |offset| body_start + offset + 3);
     }
-    let mut i = start + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i = (i + 2).min(bytes.len()),
-            b'\'' => return i + 1,
-            _ => i += 1,
+    skip_quoted(bytes, start, b'\'')
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut body = bytes.iter().enumerate().skip(start + 1);
+    while let Some((i, &byte)) = body.next() {
+        match byte {
+            b'\\' => {
+                body.next();
+            }
+            b if b == quote => return i + 1,
+            _ => {}
         }
     }
     bytes.len()
@@ -251,6 +254,15 @@ fn skip_meson_string(bytes: &[u8], start: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_prefix_does_not_make_a_manifest() {
+        let cmake_has_call = cmake_has_project("project_version()");
+        let meson_has_call = meson_has_project("project_version = '1.0.0'");
+
+        assert!(!cmake_has_call);
+        assert!(!meson_has_call);
+    }
 
     #[test]
     fn cmake_detects_top_level_project_and_ignores_comments_strings_and_fragments() {
@@ -414,5 +426,18 @@ mod tests {
         assert!(!in_function);
         assert!(!in_macro);
         assert!(after_function);
+    }
+    #[test]
+    fn cmake_requires_a_whole_definition_command_at_top_level() {
+        let sources = [
+            ("my_function(helper) project(real)", true),
+            ("function \t (helper) project(fake)", false),
+            ("macro \t (helper) endmacro \t () project(real)", true),
+            (r"\(project(fake))", false),
+        ];
+
+        let found = sources.map(|(source, _)| cmake_has_project(source));
+
+        assert_eq!(found, sources.map(|(_, expected)| expected));
     }
 }

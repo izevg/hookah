@@ -274,3 +274,40 @@ fn apply_endif_frame(stack: &mut Vec<CondFrame>, incomplete: &mut bool) {
         *incomplete = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::{Language, lex};
+
+    #[test]
+    fn macro_guard_accepts_balanced_array_and_initializer_delimiters() {
+        let lexed = lex(
+            "#ifndef EXTERNAL\nint values[] = {0};\n#endif",
+            Language::Cpp,
+        );
+
+        let (tokens, _, incomplete) = filter_cpp_directives(&lexed);
+        let spellings: Vec<_> = tokens.iter().map(Token::spelling).collect();
+
+        assert!(!incomplete);
+        assert_eq!(
+            spellings,
+            ["int", "values", "[", "]", "=", "{", "0", "}", ";"]
+        );
+    }
+
+    #[test]
+    fn constant_false_elif_leaves_the_else_branch_active() {
+        let lexed = lex(
+            "#if 0\ndead\n#elif 0\nalso_dead\n#else\nlive\n#endif",
+            Language::Cpp,
+        );
+
+        let (tokens, _, incomplete) = filter_cpp_directives(&lexed);
+        let spellings: Vec<_> = tokens.iter().map(Token::spelling).collect();
+
+        assert!(!incomplete);
+        assert_eq!(spellings, ["live"]);
+    }
+}

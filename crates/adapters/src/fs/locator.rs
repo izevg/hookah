@@ -143,3 +143,49 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
     dirs.sort();
     dirs
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn nested_roots_skip_build_dirs_configured_by_either_file() {
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "hookah-locator-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let shared = root.0.join("shared");
+        let local = root.0.join("local");
+        let shared_output = shared.join("generated");
+        let local_output = local.join("generated");
+        fs::create_dir_all(&shared_output).unwrap();
+        fs::create_dir_all(&local_output).unwrap();
+        let config = "[cpp]\nbuild_dir = 'generated'\n";
+        fs::write(shared.join(PROJECT_FILE), config).unwrap();
+        fs::write(local.join(LOCAL_FILE), config).unwrap();
+        fs::write(
+            shared_output.join("CMakeLists.txt"),
+            "project(shared_output)",
+        )
+        .unwrap();
+        fs::write(local_output.join("CMakeLists.txt"), "project(local_output)").unwrap();
+
+        let found = FsLocator::with_home(None).nested_roots(&root.0, 2).unwrap();
+
+        assert_eq!(found, [shared]);
+    }
+}

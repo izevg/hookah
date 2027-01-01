@@ -134,10 +134,10 @@ mod tests {
         let thrown = lex("throw UnsupportedOperationException{};", Language::Cpp);
         let returned = lex("return UnsupportedOperationException{};", Language::Cpp);
 
-        assert_eq!(
-            sole_body(&thrown.tokens, Language::Cpp).map(|site| site.kind),
-            Some(PlaceholderKind::UnsupportedOperation)
-        );
-        assert!(sole_body(&returned.tokens, Language::Cpp).is_none());
+        let thrown_kind = sole_body(&thrown.tokens, Language::Cpp).map(|site| site.kind);
+        let returned_site = sole_body(&returned.tokens, Language::Cpp);
+
+        assert_eq!(thrown_kind, Some(PlaceholderKind::UnsupportedOperation));
+        assert!(returned_site.is_none());
     }
 }

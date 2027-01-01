@@ -324,17 +324,15 @@ mod tests {
             ("u'é'", None),
         ];
 
-        for (literal, expected) in cases {
-            assert_eq!(
-                parse_cpp_literal(
-                    literal,
-                    CharSignedness::default(),
-                    &mut CharUsage::default()
-                ),
-                expected,
-                "{literal}"
-            );
-        }
+        let values = cases.map(|(literal, _)| {
+            parse_cpp_literal(
+                literal,
+                CharSignedness::default(),
+                &mut CharUsage::default(),
+            )
+        });
+
+        assert_eq!(values, cases.map(|(_, expected)| expected));
     }
 
     #[test]

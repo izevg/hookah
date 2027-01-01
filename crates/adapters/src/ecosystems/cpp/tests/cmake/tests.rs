@@ -16,6 +16,27 @@ use super::{
     verify_registrations_checked,
 };
 
+pub(super) struct BuildTree(pub(super) PathBuf);
+
+impl BuildTree {
+    pub(super) fn new() -> Self {
+        Self(scratch_dir("make"))
+    }
+
+    pub(super) fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for BuildTree {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
 fn scratch_dir(label: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(

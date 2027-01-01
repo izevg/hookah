@@ -1,6 +1,10 @@
 //! Compile-command effective dependency-generation analysis, probe command parsing, and Make
 //! depfile edge collection for Unix Makefiles builds.
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -90,104 +94,84 @@ pub(super) fn compile_command_writes_dot_d(
     let dot_d_key = canonical_key(&PathBuf::from(format!("{}.d", obj_path.to_string_lossy())));
     let obj_key = canonical_key(obj_path);
     let mut state = DepGenState::default();
-    let mut idx = 0usize;
-    while idx < flags.len() {
-        let tok = flags[idx].as_str();
+    let dirs = (cwd.as_path(), abs_build, subdir_base);
+    let mut flags = flags.iter();
+    while let Some(tok) = flags.next() {
         if tok == "--" {
             break;
         }
-        let Some(step) = consume_depgen_flag(
-            flags,
-            idx,
-            (&cwd, abs_build, subdir_base),
-            &obj_key,
-            &mut state,
-        ) else {
+        if consume_depgen_flag(tok, &mut flags, dirs, &obj_key, &mut state).is_none() {
             return false;
-        };
-        idx += step;
+        }
     }
     state.enabled && state.last_depfile.as_deref() == Some(dot_d_key.as_path())
 }
 
 fn consume_depgen_flag(
-    flags: &[String],
-    idx: usize,
+    tok: &str,
+    flags: &mut std::slice::Iter<'_, String>,
     dirs: (&Path, &Path, &Path),
     obj_key: &Path,
     state: &mut DepGenState,
-) -> Option<usize> {
-    let (cwd, abs_build, subdir_base) = dirs;
-    let tok = flags[idx].as_str();
+) -> Option<()> {
+    let cwd = dirs.0;
     if matches!(tok, "-MD" | "-MMD" | "-M" | "-MM") {
         state.enabled = true;
-        return Some(1);
+        return Some(());
     }
     if tok == "-MF" {
-        let raw = flags.get(idx + 1).filter(|s| !s.is_empty())?;
+        let raw = flags.next().filter(|s| !s.is_empty())?;
         state.last_depfile = Some(resolve_dep_target(cwd, raw));
-        return Some(2);
+        return Some(());
     }
     if let Some(rest) = tok.strip_prefix("-MF").filter(|r| !r.is_empty()) {
         state.last_depfile = Some(resolve_dep_target(cwd, rest));
-        return Some(1);
+        return Some(());
     }
     if let Some(rest) = tok.strip_prefix("-Wp,") {
-        consume_wp_depgen(rest, cwd, state)?;
-        return Some(1);
+        return consume_wp_depgen(rest, cwd, state);
     }
-    consume_secondary_depgen_flag(flags, idx, (cwd, abs_build, subdir_base), obj_key)
+    consume_secondary_depgen_flag(tok, flags, dirs, obj_key)
 }
 
 fn consume_secondary_depgen_flag(
-    flags: &[String],
-    idx: usize,
+    tok: &str,
+    flags: &mut std::slice::Iter<'_, String>,
     dirs: (&Path, &Path, &Path),
     obj_key: &Path,
-) -> Option<usize> {
-    let tok = flags[idx].as_str();
+) -> Option<()> {
     if matches!(tok, "-MT" | "-MQ") {
-        let raw = flags.get(idx + 1)?;
-        return mt_target_matches_obj(raw, dirs, obj_key).then_some(2);
+        return mt_target_matches_obj(flags.next()?, dirs, obj_key).then_some(());
     }
     if let Some(rest) = tok
         .strip_prefix("-MT")
         .or_else(|| tok.strip_prefix("-MQ"))
         .filter(|r| !r.is_empty())
     {
-        return mt_target_matches_obj(rest, dirs, obj_key).then_some(1);
+        return mt_target_matches_obj(rest, dirs, obj_key).then_some(());
     }
     if matches!(tok, "-Xpreprocessor" | "-Xclang") {
-        let next = flags.get(idx + 1)?;
-        return (!is_dep_related_flag(next)).then_some(2);
+        return (!is_dep_related_flag(flags.next()?)).then_some(());
     }
     if matches!(tok, "-dependency-file" | "-sys-header-deps") {
         return None;
     }
-    Some(1)
+    Some(())
 }
 
 fn consume_wp_depgen(rest: &str, cwd: &Path, state: &mut DepGenState) -> Option<()> {
-    let parts: Vec<&str> = rest.split(',').collect();
-    let mut i = 0usize;
-    while i < parts.len() {
-        let part = parts[i];
-        if matches!(part, "-MD" | "-MMD") {
-            let raw = parts.get(i + 1).filter(|s| !s.is_empty())?;
-            state.enabled = true;
+    let mut parts = rest.split(',');
+    while let Some(part) = parts.next() {
+        if matches!(part, "-MD" | "-MMD" | "-MF") {
+            let raw = parts.next().filter(|s| !s.is_empty())?;
+            if part != "-MF" {
+                state.enabled = true;
+            }
             state.last_depfile = Some(resolve_dep_target(cwd, raw));
-            i += 2;
-        } else if part == "-MF" {
-            let raw = parts.get(i + 1).filter(|s| !s.is_empty())?;
-            state.last_depfile = Some(resolve_dep_target(cwd, raw));
-            i += 2;
         } else if let Some(raw) = part.strip_prefix("-MF").filter(|r| !r.is_empty()) {
             state.last_depfile = Some(resolve_dep_target(cwd, raw));
-            i += 1;
         } else if is_dep_related_flag(part) {
             return None;
-        } else {
-            i += 1;
         }
     }
     Some(())

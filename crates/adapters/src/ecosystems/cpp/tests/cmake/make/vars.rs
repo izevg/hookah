@@ -1,6 +1,9 @@
 //! Make syntax classification, variable/assignment inspection, recipe tokenization, and
 //! `flags.make` variable expansion helpers.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -49,6 +52,7 @@ const SENSITIVE_MAKE_VARS: &[&str] = &[
     ".ONESHELL",
 ];
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum AssignmentDisposition {
     UnsafeSensitive,
     SafeOrOther,
@@ -62,37 +66,18 @@ pub(super) enum AssignmentDisposition {
 /// excluded from `header` so inline recipe `=` tokens cannot be misclassified as assignments.
 pub(super) fn split_make_header_and_recipe(line: &str) -> (&str, Option<&str>) {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut stack = Vec::new();
-    while i < bytes.len() {
-        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
-            i = next;
-            continue;
+    let mut in_rule = false;
+    for (i, byte) in top_level_bytes(line) {
+        match byte {
+            b'#' => return (&line[..i], None),
+            b'=' => return (strip_make_comment(line), None),
+            // For := and ::= the following '=' ends the scan before any recipe.
+            b':' if !is_win_drive_colon(bytes, i) => in_rule = true,
+            b';' if in_rule => return (&line[..i], Some(&line[i + 1..])),
+            _ => {}
         }
-        if stack.is_empty()
-            && let Some(split) = split_pre_colon_marker(line, bytes, i)
-        {
-            return split;
-        }
-        i += 1;
     }
     (line, None)
-}
-
-fn split_pre_colon_marker<'a>(
-    line: &'a str,
-    bytes: &[u8],
-    i: usize,
-) -> Option<(&'a str, Option<&'a str>)> {
-    match bytes[i] {
-        b'#' => Some((&line[..i], None)),
-        b'=' => Some((strip_make_comment(line), None)),
-        b':' if !is_win_drive_colon(bytes, i) => Some(match rule_colon_rhs_start(bytes, i) {
-            Some(rhs_start) => split_rule_rhs_inline_recipe(line, rhs_start),
-            None => (strip_make_comment(line), None),
-        }),
-        _ => None,
-    }
 }
 
 fn rule_colon_rhs_start(bytes: &[u8], i: usize) -> Option<usize> {
@@ -105,46 +90,18 @@ fn rule_colon_rhs_start(bytes: &[u8], i: usize) -> Option<usize> {
     Some(i + 1)
 }
 
-fn split_rule_rhs_inline_recipe(line: &str, start: usize) -> (&str, Option<&str>) {
-    let bytes = line.as_bytes();
-    let mut i = start;
-    let mut stack = Vec::new();
-    while i < bytes.len() {
-        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
-            i = next;
-            continue;
-        }
-        if stack.is_empty() {
-            match bytes[i] {
-                b'#' => return (&line[..i], None),
-                b'=' => return (strip_make_comment(line), None),
-                b';' => return (&line[..i], Some(&line[i + 1..])),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    (line, None)
-}
-
 /// Strips an unescaped trailing `#...` comment from a non-recipe Make logical line while
 /// preserving escaped `\#` (and `\\#` as a literal backslash followed by a comment).
 pub(super) fn strip_make_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if matches!(bytes.get(i + 1), Some(b'#' | b'\\')) {
-                i += 2;
-            } else {
-                i += 1;
+    let mut bytes = line.bytes().enumerate().peekable();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next_if(|&(_, next)| matches!(next, b'#' | b'\\'));
             }
-            continue;
+            b'#' => return &line[..i],
+            _ => {}
         }
-        if bytes[i] == b'#' {
-            return &line[..i];
-        }
-        i += 1;
     }
     line
 }
@@ -304,7 +261,6 @@ fn non_sensitive_disposition(var_name: &str, target_specific: bool) -> Assignmen
 
 fn is_safe_sensitive_var_value(var_name: &str, rhs: &str, is_append_assign: bool) -> bool {
     match var_name {
-        "MAKESILENT" => is_safe_makesilent_value(rhs),
         "SHELL" => !is_append_assign && is_safe_make_shell(rhs),
         "MAKE" => {
             let tokens = split_recipe_tokens(rhs);
@@ -337,19 +293,26 @@ fn parse_define_directive_var(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn advance_make_var_ref(bytes: &[u8], i: usize, stack: &mut Vec<u8>) -> Option<usize> {
-    if bytes[i] == b'\\' {
-        return Some(i + 2);
-    }
-    if bytes[i] == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
-        stack.push(if bytes[i + 1] == b'(' { b')' } else { b'}' });
-        return Some(i + 2);
-    }
-    if stack.last() == Some(&bytes[i]) {
-        stack.pop();
-        return Some(i + 1);
-    }
-    None
+/// Only unescaped bytes outside variable references can delimit Make rules and assignments.
+fn top_level_bytes(line: &str) -> impl Iterator<Item = (usize, u8)> + '_ {
+    let mut bytes = line.bytes().enumerate().peekable();
+    let mut stack = Vec::new();
+    std::iter::from_fn(move || {
+        while let Some((i, byte)) = bytes.next() {
+            if byte == b'\\' {
+                bytes.next();
+            } else if byte == b'$'
+                && let Some((_, open)) = bytes.next_if(|&(_, b)| matches!(b, b'(' | b'{'))
+            {
+                stack.push(if open == b'(' { b')' } else { b'}' });
+            } else if stack.last() == Some(&byte) {
+                stack.pop();
+            } else if stack.is_empty() {
+                return Some((i, byte));
+            }
+        }
+        None
+    })
 }
 
 fn is_win_drive_colon(bytes: &[u8], i: usize) -> bool {
@@ -360,38 +323,14 @@ fn is_win_drive_colon(bytes: &[u8], i: usize) -> bool {
 }
 
 fn find_assignment_equals(trimmed: &str) -> Option<usize> {
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    let mut stack = Vec::new();
-    while i < bytes.len() {
-        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
-            i = next;
-            continue;
-        }
-        if stack.is_empty() && bytes[i] == b'=' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    top_level_bytes(trimmed).find_map(|(i, b)| (b == b'=').then_some(i))
 }
 
 fn split_target_specific_lhs(lhs: &str) -> Option<&str> {
-    let bytes = lhs.as_bytes();
-    let mut i = 0usize;
-    let mut stack = Vec::new();
-    let mut last_colon = None;
-    while i < bytes.len() {
-        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
-            i = next;
-            continue;
-        }
-        if stack.is_empty() && bytes[i] == b':' && !is_win_drive_colon(bytes, i) {
-            last_colon = Some(i);
-        }
-        i += 1;
-    }
-    last_colon.map(|pos| &lhs[pos + 1..])
+    top_level_bytes(lhs)
+        .filter(|&(i, b)| b == b':' && !is_win_drive_colon(lhs.as_bytes(), i))
+        .last()
+        .map(|(pos, _)| &lhs[pos + 1..])
 }
 
 fn is_safe_makesilent_value(val: &str) -> bool {
@@ -403,22 +342,22 @@ fn is_safe_makesilent_value(val: &str) -> bool {
     })
 }
 
-pub(super) fn has_make_function_call(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'$' {
-            if bytes[i + 1] == b'$' {
-                i += 2;
-                continue;
-            }
-            if matches!(bytes[i + 1], b'(' | b'{') && is_make_func_open(&bytes[i + 2..]) {
-                return true;
+fn unescaped_dollars(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let mut bytes = text.bytes().enumerate().peekable();
+    std::iter::from_fn(move || {
+        while let Some((i, byte)) = bytes.next() {
+            if byte == b'$' && bytes.next_if(|&(_, b)| b == b'$').is_none() {
+                return Some(i);
             }
         }
-        i += 1;
-    }
-    false
+        None
+    })
+}
+
+pub(super) fn has_make_function_call(text: &str) -> bool {
+    unescaped_dollars(text).any(|i| {
+        matches!(&text.as_bytes()[i..], [b'$', b'(' | b'{', rest @ ..] if is_make_func_open(rest))
+    })
 }
 
 fn is_make_func_open(rest: &[u8]) -> bool {
@@ -436,19 +375,7 @@ fn is_make_func_open(rest: &[u8]) -> bool {
 }
 
 pub(super) fn contains_make_expansion(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            if bytes.get(i + 1) == Some(&b'$') {
-                i += 2;
-                continue;
-            }
-            return true;
-        }
-        i += 1;
-    }
-    false
+    unescaped_dollars(text).next().is_some()
 }
 
 pub(super) fn recipe_is_recursive_make(tokens: &[String]) -> bool {
@@ -468,50 +395,19 @@ pub(super) fn recipe_is_recursive_make(tokens: &[String]) -> bool {
 }
 
 pub(super) fn recipe_mentions_make_anywhere(tokens: &[String]) -> bool {
-    tokens.iter().any(|tok| {
-        let stripped = tok.trim_start_matches(['@', '-', '+']);
-        matches!(stripped, "$(MAKE)" | "${MAKE}")
-            || tok.contains("$(MAKE)")
-            || tok.contains("${MAKE}")
-    })
+    tokens
+        .iter()
+        .any(|tok| tok.contains("$(MAKE)") || tok.contains("${MAKE}"))
 }
 
 pub(super) fn split_make_rule_header_raw(line: &str) -> Option<(&str, &str)> {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut stack = Vec::new();
-    while i < bytes.len() {
-        if let Some(next) = advance_make_var_ref(bytes, i, &mut stack) {
-            i = next;
-            continue;
-        }
-        if !stack.is_empty() {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'=' {
-            return None;
-        }
-        if bytes[i] == b':' && !is_win_drive_colon(bytes, i) {
-            return split_rule_colon(line, bytes, i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn split_rule_colon<'a>(line: &'a str, bytes: &[u8], i: usize) -> Option<(&'a str, &'a str)> {
-    if bytes.get(i + 1) == Some(&b'=') {
+    let (i, marker) = top_level_bytes(line)
+        .find(|&(i, b)| b == b'=' || (b == b':' && !is_win_drive_colon(bytes, i)))?;
+    if marker == b'=' {
         return None;
     }
-    let rhs_start = if bytes.get(i + 1) == Some(&b':') {
-        if bytes.get(i + 2) == Some(&b'=') {
-            return None;
-        }
-        i + 2
-    } else {
-        i + 1
-    };
+    let rhs_start = rule_colon_rhs_start(bytes, i)?;
     let lhs = line[..i].trim_matches(is_make_ascii_whitespace);
     (!lhs.is_empty()).then_some((lhs, &line[rhs_start..]))
 }

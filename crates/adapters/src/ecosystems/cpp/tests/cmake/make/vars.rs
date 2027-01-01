@@ -607,26 +607,24 @@ fn expand_make_vars_once(
     target_vars: Option<&HashMap<String, String>>,
     global_vars: &HashMap<String, String>,
 ) -> Option<(String, bool)> {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
+    let mut chars = input.chars();
     let mut changed = false;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
-            let close = if bytes[i + 1] == b'(' { b')' } else { b'}' };
-            let start = i + 2;
-            let end = bytes[start..].iter().position(|&b| b == close)? + start;
-            let name = &input[start..end];
+    while let Some(ch) = chars.next() {
+        let rest = chars.as_str();
+        if ch == '$'
+            && let Some(open @ ('(' | '{')) = rest.chars().next()
+        {
+            let close = if open == '(' { ')' } else { '}' };
+            let (name, tail) = rest[1..].split_once(close)?;
             let val = target_vars
                 .and_then(|map| map.get(name))
                 .or_else(|| global_vars.get(name))?;
             out.push_str(val);
             changed = true;
-            i = end + 1;
+            chars = tail.chars();
         } else {
-            let ch = input[i..].chars().next()?;
             out.push(ch);
-            i += ch.len_utf8();
         }
     }
     Some((out, changed))

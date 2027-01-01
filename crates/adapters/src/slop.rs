@@ -171,6 +171,30 @@ mod tests {
     }
 
     #[test]
+    fn configured_project_analysis_honors_explicit_test_roles() {
+        let fixture = Fixture::new("explicit-role");
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let path = Path::new("helper.ts");
+        fs::write(root.join(path), "function helper() { return 1; }").unwrap();
+        let project = Project {
+            root,
+            ecosystem: Ecosystem::Node,
+            manifests: vec![],
+        };
+        let analyzer = ConfiguredSlopAnalyzer::new(Host {
+            var: Box::new(|_| None),
+            windows: cfg!(windows),
+        });
+        let config = analyzer.config_for(&project);
+
+        let result = analyzer
+            .analyze_project_with_roles(&project, &config, &|candidate| candidate.ends_with(path))
+            .unwrap();
+
+        assert!(matches!(&result.files[..], [file] if file.path == path && file.is_test));
+    }
+
+    #[test]
     fn configured_analyzer_resolves_settings_and_audits_both_targets() {
         let fixture = Fixture::new("configured");
         let root = dunce::canonicalize(fixture.path()).unwrap();

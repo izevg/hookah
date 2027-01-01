@@ -152,7 +152,7 @@ fn parse_char_escape(esc: &str) -> Option<u64> {
             .or_else(|| matches!(b, b'0'..=b'7').then(|| u64::from(b - b'0')));
     }
     if let Some(hex) = esc.strip_prefix('x') {
-        return (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        return (hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .then(|| u64::from_str_radix(hex, 16).ok())
             .flatten();
     }
@@ -251,7 +251,8 @@ pub(super) fn eval_rel(op: &str, a: CppVal, b: CppVal) -> CppVal {
 }
 
 pub(super) fn eval_shift(op: &str, a: CppVal, b: CppVal) -> Option<CppVal> {
-    if (!b.unsigned && b.as_i64() < 0) || b.bits >= 64 {
+    // Negative signed counts also have a bit representation above the limit.
+    if b.bits >= 64 {
         return None;
     }
     let shift = b.bits as u32;
@@ -291,4 +292,116 @@ pub(super) fn eval_mul(op: &str, a: CppVal, b: CppVal) -> Option<CppVal> {
         a.as_i64().checked_rem(b.as_i64())? as u64
     };
     Some(CppVal { bits, unsigned })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signedness_alternatives_match_the_char_kinds_in_use() {
+        let ordinary_only = CharUsage {
+            ordinary: true,
+            wide: false,
+        };
+
+        let modes = ordinary_only.alt_signedness();
+
+        assert!(matches!(
+            modes.as_slice(),
+            [CharSignedness {
+                ordinary_unsigned: true,
+                wide_unsigned: false
+            }]
+        ));
+    }
+
+    #[test]
+    fn character_escapes_require_the_digits_for_their_radix() {
+        let cases = [
+            ("x41", Some(65)),
+            ("x+41", None),
+            ("x", None),
+            ("101", Some(65)),
+            ("+10", None),
+            ("0101", None),
+        ];
+
+        let values = cases.map(|(escape, _)| parse_char_escape(escape));
+
+        assert_eq!(values, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn integer_base_determines_digits_and_large_literal_signedness() {
+        let cases = [
+            ("0", Some(CppVal::signed(0))),
+            ("010", Some(CppVal::signed(8))),
+            ("0b10", Some(CppVal::signed(2))),
+            ("0xAB", Some(CppVal::signed(171))),
+            ("0x8000000000000000", Some(CppVal::unsigned(1 << 63))),
+            ("9223372036854775808", None),
+        ];
+
+        let values = cases.map(|(literal, _)| parse_cpp_int_literal(literal));
+
+        assert_eq!(values, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn strict_comparisons_exclude_equality_for_signed_and_unsigned_values() {
+        let signed = CppVal::signed(-1);
+        let unsigned = CppVal::unsigned(3);
+        let cases = [
+            ("<", signed, signed, false),
+            (">", signed, signed, false),
+            ("<", unsigned, unsigned, false),
+            (">", unsigned, unsigned, false),
+            ("<=", unsigned, CppVal::signed(5), true),
+            (">=", unsigned, unsigned, true),
+        ];
+
+        let values = cases.map(|(op, left, right, _)| eval_rel(op, left, right));
+
+        assert_eq!(
+            values,
+            cases.map(|(_, _, _, expected)| CppVal::from_bool(expected))
+        );
+    }
+
+    #[test]
+    fn shifts_preserve_the_left_operand_signedness_and_reject_out_of_range_counts() {
+        let signed = CppVal::signed(-4);
+        let unsigned = CppVal::unsigned(12);
+        let two = CppVal::signed(2);
+        let cases = [
+            ("<<", signed, two, Some(CppVal::signed(-16))),
+            (">>", signed, two, Some(CppVal::signed(-1))),
+            (">>", unsigned, two, Some(CppVal::unsigned(3))),
+            ("<<", signed, CppVal::signed(-1), None),
+            ("<<", unsigned, CppVal::unsigned(64), None),
+        ];
+
+        let values = cases.map(|(op, left, right, _)| eval_shift(op, left, right));
+
+        assert_eq!(values, cases.map(|(_, _, _, expected)| expected));
+    }
+
+    #[test]
+    fn division_and_remainder_use_the_converted_operand_type() {
+        let unsigned = CppVal::unsigned(13);
+        let negative = CppVal::signed(-13);
+        let three = CppVal::signed(3);
+        let cases = [
+            ("/", unsigned, three, Some(CppVal::unsigned(4))),
+            ("%", unsigned, three, Some(CppVal::unsigned(1))),
+            ("/", negative, three, Some(CppVal::signed(-4))),
+            ("%", negative, three, Some(CppVal::signed(-1))),
+            ("/", unsigned, CppVal::signed(0), None),
+        ];
+
+        let values = cases.map(|(op, left, right, _)| eval_mul(op, left, right));
+
+        assert_eq!(values, cases.map(|(_, _, _, expected)| expected));
+    }
 }

@@ -517,6 +517,45 @@ mod tests {
     }
 
     #[test]
+    fn role_aware_analyzer_ports_project_the_overridden_role() {
+        let fixture = Fixture::new("role-aware-ports");
+        let path = Path::new("checks.cpp");
+        fs::write(fixture.path().join(path), "int example() { return 1; }\n").unwrap();
+        let project = Project {
+            root: fixture.path().into(),
+            ecosystem: Ecosystem::Cpp,
+            manifests: Vec::new(),
+        };
+        let config = SlopConfig::default();
+        let test_override = |candidate: &Path| candidate == path;
+
+        let project_report = NativeSlopAnalyzer
+            .analyze_project_with_roles(&project, &config, &test_override)
+            .unwrap();
+        let (with_evidence, evidence) = NativeSlopAnalyzer
+            .analyze_project_evidence_with_roles(&project, &config, &test_override)
+            .unwrap();
+        let (baseline, baseline_evidence, coherent) = NativeSlopAnalyzer
+            .analyze_baseline_evidence_with_roles(&project, &config, None, &test_override)
+            .unwrap();
+
+        let roles = [&project_report, &with_evidence, &baseline].map(|report| {
+            report
+                .files
+                .iter()
+                .map(|file| (file.path.as_path(), file.is_test))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            roles,
+            [vec![(path, true)], vec![(path, true)], vec![(path, true)]]
+        );
+        assert!(evidence.get(path).is_some());
+        assert_eq!(baseline_evidence, evidence);
+        assert!(!coherent);
+    }
+
+    #[test]
     fn resolves_targets_and_reports_unreadable_paths() {
         let fixture = Fixture::new("targets");
         let root = dunce::canonicalize(fixture.path()).unwrap();

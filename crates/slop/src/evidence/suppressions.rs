@@ -383,19 +383,13 @@ pub(crate) fn cpp_comment_nolints(comment: &Comment<'_>) -> Vec<CppNolintMatch> 
 }
 
 fn scan_cpp_nolint_line(text: &str, line: u32) -> Vec<CppNolintMatch> {
-    let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_word_byte(bytes[i]) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && is_word_byte(bytes[i]) {
-            i += 1;
-        }
-        let word = &text[start..i];
+    let mut rest = text;
+    while let Some(start) = rest.find(is_nolint_word_char) {
+        rest = &rest[start..];
+        let word_end = rest.find(|c| !is_nolint_word_char(c)).unwrap_or(rest.len());
+        let word;
+        (word, rest) = rest.split_at(word_end);
         let Some((kind, directive)) = (match word {
             "NOLINTNEXTLINE" => Some((CppNolintKind::NextLine, "NOLINTNEXTLINE")),
             "NOLINTBEGIN" => Some((CppNolintKind::Begin, "NOLINTBEGIN")),
@@ -405,15 +399,16 @@ fn scan_cpp_nolint_line(text: &str, line: u32) -> Vec<CppNolintMatch> {
         }) else {
             continue;
         };
-        let rest = &text[i..];
         // clang-tidy requires `(` immediately after the directive with NO intervening whitespace;
         // `NOLINT (check-name)` is a blanket suppression.
-        let (breadth, consumed) = if let Some(after_open) = rest.strip_prefix('(')
-            && let Some((inside, _)) = after_open.split_once(')')
+        let breadth = if let Some((inside, remaining)) = rest
+            .strip_prefix('(')
+            .and_then(|after_open| after_open.split_once(')'))
         {
-            (named(inside.trim()), inside.len() + 2)
+            rest = remaining;
+            named(inside.trim())
         } else {
-            (SuppressionBreadth::Blanket, 0)
+            SuppressionBreadth::Blanket
         };
         out.push(CppNolintMatch {
             line,
@@ -421,13 +416,12 @@ fn scan_cpp_nolint_line(text: &str, line: u32) -> Vec<CppNolintMatch> {
             directive,
             breadth,
         });
-        i += consumed;
     }
     out
 }
 
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+fn is_nolint_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
 }
 
 fn cpp_comment_sites(lexed: &Lexed<'_>) -> Vec<SuppressionSite> {

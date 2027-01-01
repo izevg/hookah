@@ -86,8 +86,11 @@ pub(super) fn scan_spliced_word(input: &str) -> Option<(usize, Cow<'_, str>)> {
     let mut end = first_len;
     let mut logical = String::new();
     let mut spliced = false;
-    while let Some(splice) = line_splice_len_bytes(&bytes[end..]) {
-        let after = skip_splices_bytes(bytes, end + splice);
+    loop {
+        let after = skip_splices_bytes(bytes, end);
+        if after <= end {
+            break;
+        }
         let next_len = word_continue_len(&input[after..]);
         if next_len == 0 {
             break;
@@ -118,18 +121,19 @@ pub(crate) fn is_cpp_splice_ws(byte: u8) -> bool {
 }
 
 pub(crate) fn unsplice_cpp(raw: &str) -> String {
-    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
-            i += splice;
-            continue;
+    let mut rest = raw;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if let Some(splice) = line_splice_len(tail) {
+            rest = &tail[splice..];
+        } else {
+            out.push('\\');
+            rest = &tail[1..];
         }
-        let ch = raw[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
     }
+    out.push_str(rest);
     out
 }
 
@@ -138,16 +142,13 @@ pub(super) fn line_splice_len(input: &str) -> Option<usize> {
 }
 
 pub(crate) fn line_splice_len_bytes(bytes: &[u8]) -> Option<usize> {
-    if bytes.first() != Some(&b'\\') {
-        return None;
-    }
-    let mut i = 1usize;
-    while bytes.get(i).copied().is_some_and(is_cpp_splice_ws) {
-        i += 1;
-    }
-    match bytes.get(i) {
-        Some(b'\n') => Some(i + 1),
-        Some(b'\r') if bytes.get(i + 1) == Some(&b'\n') => Some(i + 2),
+    let after_slash = bytes.strip_prefix(b"\\")?;
+    let offset = after_slash
+        .iter()
+        .position(|&byte| !is_cpp_splice_ws(byte))?;
+    match &after_slash[offset..] {
+        [b'\n', ..] => Some(offset + 2),
+        [b'\r', b'\n', ..] => Some(offset + 3),
         _ => None,
     }
 }
@@ -157,6 +158,18 @@ pub(super) fn skip_splices_bytes(bytes: &[u8], mut at: usize) -> usize {
         at += splice;
     }
     at
+}
+
+fn logical_byte_indices(bytes: &[u8], mut at: usize) -> impl Iterator<Item = (usize, u8)> {
+    std::iter::from_fn(move || {
+        let next = skip_splices_bytes(bytes, at);
+        if next < at {
+            return None;
+        }
+        let &byte = bytes.get(next)?;
+        at = next + 1;
+        Some((next, byte))
+    })
 }
 
 pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
@@ -171,7 +184,7 @@ pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
             let doc = bytes.get(third) == Some(&b'!')
                 || (bytes.get(third) == Some(&b'/')
                     && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'/'));
-            let end = line_comment_end_from(bytes, second + 1);
+            let end = line_comment_end_from(bytes, third);
             Some((end, true, doc))
         }
         Some(b'*') => {
@@ -180,43 +193,28 @@ pub(super) fn comment(input: &str) -> Option<(usize, bool, bool)> {
                 || (bytes.get(third) == Some(&b'*')
                     && bytes.get(skip_splices_bytes(bytes, third + 1)) != Some(&b'*'));
             let (end, closed) = block_comment_end_from(bytes, second + 1);
-            Some((end, closed, doc))
+            (end > second).then_some((end, closed, doc))
         }
         _ => None,
     }
 }
 
-fn line_comment_end_from(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'\n' {
-            return if i > 0 && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-        }
-        i += 1;
-    }
-    bytes.len()
+fn line_comment_end_from(bytes: &[u8], start: usize) -> usize {
+    logical_byte_indices(bytes, start)
+        .find(|&(_, byte)| byte == b'\n')
+        .map_or(bytes.len(), |(i, _)| {
+            bytes[..i].strip_suffix(b"\r").unwrap_or(&bytes[..i]).len()
+        })
 }
 
-fn block_comment_end_from(bytes: &[u8], mut i: usize) -> (usize, bool) {
-    while i < bytes.len() {
-        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'*' {
+fn block_comment_end_from(bytes: &[u8], start: usize) -> (usize, bool) {
+    for (i, byte) in logical_byte_indices(bytes, start) {
+        if byte == b'*' {
             let next = skip_splices_bytes(bytes, i + 1);
             if bytes.get(next) == Some(&b'/') {
                 return (next + 1, true);
             }
         }
-        i += 1;
     }
     (bytes.len(), false)
 }
@@ -289,6 +287,64 @@ fn digraph_delimiter(logical: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpp_spliced_comments_preserve_documentation_kind_and_physical_end() {
+        let line = "/\\\n// doc\r\nint a;";
+        let block = "/\\\n*\\\n* doc *\\\n/int b;";
+        let regular = "//// regular\nint c;";
+        let unclosed = "/*/";
+
+        let outcomes = [line, block, regular, unclosed].map(comment);
+
+        assert_eq!(
+            outcomes,
+            [
+                line.find("\r\n").map(|end| (end, true, true)),
+                block.find("int").map(|end| (end, true, true)),
+                regular.find('\n').map(|end| (end, true, false)),
+                Some((unclosed.len(), false, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn cpp_splice_removal_preserves_unicode_and_normal_backslashes() {
+        let source = "α\\q\\ \t\r\nβ\\\nγ\\\rδ";
+
+        let logical = unsplice_cpp(source);
+
+        assert_eq!(logical, "α\\qβγ\\\rδ");
+    }
+
+    #[test]
+    fn cpp_spliced_directive_digraph_has_hash_spelling_and_full_range() {
+        let lexed = lex("%\\\n: include <some\\\n/path.h>\nint n;");
+        let spellings: Vec<_> = lexed.tokens.iter().map(|t| t.spelling()).collect();
+
+        assert!(!lexed.incomplete);
+        assert_eq!(
+            lexed.directive_ranges,
+            std::iter::once(0..3).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            spellings,
+            ["#", "include", "<some\\\n/path.h>", "int", "n", ";"]
+        );
+    }
+
+    #[test]
+    fn cpp_unclosed_angle_header_ends_at_newline_or_eof() {
+        let sources = ["#include <foo\nint n;", "#include <foo"];
+
+        let outcomes = sources.map(|source| {
+            let lexed = lex(source);
+            let header = &lexed.tokens[2];
+            (header.text, header.end_line, lexed.incomplete)
+        });
+
+        assert_eq!(outcomes, [("<foo", 1, true); 2]);
+    }
 
     fn token_pairs<'a>(lexed: &Lexed<'a>) -> Vec<(&'a str, bool)> {
         lexed.tokens.iter().map(|t| (t.text, t.literal())).collect()

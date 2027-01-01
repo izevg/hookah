@@ -36,6 +36,9 @@ pub(super) fn cpp_body_after_params(
         if !token.literal() && token.spelling() == "{" {
             match cpp_brace_step(tokens, pairs, at, state, &mut expect_requires_body, saw_try) {
                 BraceStep::Advance(next) => {
+                    if next <= at {
+                        return CppBodyOutcome::Incomplete;
+                    }
                     at = next;
                     continue;
                 }
@@ -43,7 +46,8 @@ pub(super) fn cpp_body_after_params(
             }
         }
         if expect_requires_body {
-            let Some(next) = skip_requires_params(tokens, pairs, at) else {
+            let Some(next) = skip_requires_params(tokens, pairs, at).filter(|&next| next > at)
+            else {
                 return CppBodyOutcome::Incomplete;
             };
             at = next;
@@ -56,7 +60,8 @@ pub(super) fn cpp_body_after_params(
             &mut state,
             &mut expect_requires_body,
             &mut saw_try,
-        ) else {
+        )
+        .filter(|&next| next > at) else {
             return CppBodyOutcome::NotFunction;
         };
         at = next;
@@ -265,4 +270,80 @@ pub(super) fn is_cpp_disallowed_method_prev(prev: &str) -> bool {
         prev,
         "->" | "->*" | ".*" | "delete" | "throw" | "," | "(" | "?" | "&&" | "||"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    fn body_at(source: &str) -> Option<(usize, bool)> {
+        let lexed = lex(source, Language::Cpp);
+        let pairs = Delimiters::new(&lexed.tokens);
+        match cpp_body_after_params(&lexed.tokens, &pairs, 2) {
+            CppBodyOutcome::Found { body, try_body } => {
+                Some((lexed.tokens[body].start_byte, try_body))
+            }
+            CppBodyOutcome::Incomplete | CppBodyOutcome::NotFunction => None,
+        }
+    }
+
+    #[test]
+    fn cpp_function_body_starts_after_the_full_header_tail() {
+        let cases = [
+            ("() requires requires (T x) { x + x; } { body; }", false),
+            ("() requires 1 { body; }", false),
+            ("() : a{0}, b{1} { body; }", false),
+            ("() try : a{0} { body; }", true),
+            ("() noexcept(false) const { body; }", false),
+            ("() noexcept { body; }", false),
+            ("() -> decltype(x) { body; }", false),
+            ("() -> Box<(N)> { body; }", false),
+        ];
+
+        let bodies = cases.map(|(source, _)| body_at(source));
+
+        assert_eq!(
+            bodies,
+            cases.map(|(source, is_try)| source.find("{ body; }").map(|i| (i, is_try)))
+        );
+    }
+
+    #[test]
+    fn cpp_invalid_qualifier_and_return_type_tails_are_rejected() {
+        let tails = [
+            "() bogus { body; }",
+            "() <T> { body; }",
+            "() -> Result() { body; }",
+        ];
+
+        let bodies = tails.map(body_at);
+
+        assert_eq!(bodies, [None; 3]);
+    }
+
+    #[test]
+    fn cpp_tail_context_controls_recovery_for_malformed_headers() {
+        let cases = ["() -> T : value{ body; } { extra; }", "() : try { body; }"];
+
+        let bodies = cases.map(body_at);
+
+        assert_eq!(
+            bodies,
+            cases.map(|source| source.find("{ body; }").map(|i| (i, false)))
+        );
+    }
+
+    #[test]
+    fn cpp_negated_consteval_requires_the_consteval_keyword() {
+        let source = ["! consteval {}", "! invalid {}", "if consteval {}"];
+
+        let bodies = source.map(|text| {
+            let lexed = lex(text, Language::Cpp);
+            let pairs = Delimiters::new(&lexed.tokens);
+            cpp_consteval_body(&lexed.tokens, &pairs, 0)
+        });
+
+        assert_eq!(bodies, [Some((2, 3)), None, None]);
+    }
 }

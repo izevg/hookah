@@ -1,6 +1,6 @@
 //! C/C++ literal scanners: raw strings, prefixed strings/chars, and C++14 digit-separated numbers.
 
-use super::{line_splice_len_bytes, skip_splices_bytes};
+use super::{logical_byte_indices, skip_splices_bytes};
 
 /// Scans a C/C++ string or character literal (including raw and prefixed forms).
 ///
@@ -53,18 +53,12 @@ pub(super) fn number_len(input: &str) -> usize {
     let is_hex = bytes.starts_with(b"0x") || bytes.starts_with(b"0X");
     let mut seen_dot = bytes.first() == Some(&b'.');
     let mut seen_exp = false;
-    let mut end = 1;
-    while end < bytes.len() {
-        let byte = bytes[end];
+    for (end, &byte) in bytes.iter().enumerate().skip(1) {
         if byte == b'.' && !seen_dot && !seen_exp && is_fractional_dot(bytes, end, is_hex) {
             seen_dot = true;
-            end += 1;
         } else if is_exp_marker(byte, is_hex) && !seen_exp {
             seen_exp = true;
-            end += 1;
-        } else if is_number_continuation(bytes, end, is_hex) {
-            end += 1;
-        } else {
+        } else if !is_number_continuation(bytes, end, is_hex) {
             return end;
         }
     }
@@ -133,31 +127,68 @@ fn is_raw_delim_char(byte: u8) -> bool {
 
 fn scan_quoted_body(after_open_quote: &str, quote: u8) -> (usize, bool) {
     let bytes = after_open_quote.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        match bytes[i] {
+    let mut body = logical_byte_indices(bytes, 0);
+    while let Some((i, byte)) = body.next() {
+        match byte {
             b'\\' => {
-                let escaped = skip_splices_bytes(bytes, i + 1);
-                if escaped >= bytes.len() {
-                    return (bytes.len(), false);
+                if let Some((end, b'\n')) = body.next() {
+                    return (end, false);
                 }
-                if bytes[escaped] == b'\n' {
-                    return (escaped, false);
-                }
-                let char_len = after_open_quote[escaped..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
-                i = escaped + char_len;
             }
             b if b == quote => return (i + 1, true),
             b'\n' => return (i, false),
-            _ => i += 1,
+            _ => {}
         }
     }
     (bytes.len(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpp_literal_prefix_can_contain_a_splice_after_its_first_character() {
+        let prefix = b"u8\"";
+        let cases = [b"u\\\n8\"".as_slice(), b"\\\nu8\""];
+
+        let lengths = cases.map(|source| match_logical_bytes(source, prefix));
+
+        assert_eq!(lengths, [Some(5), None]);
+    }
+
+    #[test]
+    fn cpp_number_stops_at_nonfractional_dots_and_accepts_hex_exponent_after_a_dot() {
+        let cases = [
+            ("1e3.5", 3),
+            ("42..field", 2),
+            ("123.field", 3),
+            ("3.5f", 4),
+            ("0x1.fp3", 7),
+            ("0x1.p3", 6),
+            ("0x1.z", 3),
+        ];
+
+        let lengths = cases.map(|(source, _)| number_len(source));
+
+        assert_eq!(lengths, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn cpp_quoted_literals_advance_across_splices_and_escapes() {
+        let quoted = "\"a\\\n\\\"b\"";
+        let wide = "L'\\é'";
+        let unterminated = "\"a\\q\n";
+
+        let lengths = [quoted, wide, unterminated].map(scan_literal);
+
+        assert_eq!(
+            lengths,
+            [
+                Some((quoted.len(), true)),
+                Some((wide.len(), true)),
+                Some((unterminated.len() - 1, false)),
+            ]
+        );
+    }
 }

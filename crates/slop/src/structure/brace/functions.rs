@@ -110,10 +110,6 @@ pub(super) fn functions<'a>(
         }
         let text = token.spelling();
         let skip = match language {
-            Language::Cpp => {
-                state.cpp_header_tails.retain(|range| index < range.end);
-                false
-            }
             Language::Node => state.update_node_type_alias(tokens, pairs, &ends, index, text),
             Language::Java => state.update_java_switch(tokens, pairs, index, text),
             _ => false,
@@ -170,6 +166,7 @@ impl FunctionScanState {
         index: usize,
         incomplete: &mut bool,
     ) -> Option<Span<'a>> {
+        self.cpp_header_tails.retain(|range| index < range.end);
         if self
             .cpp_header_tails
             .iter()
@@ -180,9 +177,11 @@ impl FunctionScanState {
         let matched = method(tokens, pairs, index, Language::Cpp, incomplete);
         if let Some(ref span) = matched
             && let Some(close) = pairs.partner(index)
-            && span.body > close + 1
         {
-            self.cpp_header_tails.push((close + 1)..span.body);
+            let tail = (close + 1)..span.body;
+            if !tail.is_empty() {
+                self.cpp_header_tails.push(tail);
+            }
         }
         matched
     }

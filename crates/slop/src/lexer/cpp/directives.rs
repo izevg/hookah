@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::super::{Language, Scanner, TokenClass, symbol_class, word_class};
 use super::{
-    comment, line_splice_len, line_splice_len_bytes, literals, scan_cpp_symbol, scan_spliced_word,
+    comment, line_splice_len, literals, logical_byte_indices, scan_cpp_symbol, scan_spliced_word,
 };
 
 /// Scans one preprocessor directive beginning at `#` or its `%:` digraph (including spliced
@@ -50,10 +50,10 @@ pub(super) fn scan_directive(scanner: &mut Scanner<'_>, intro_len: usize) {
         }
         debug_assert!(scanner.rest().len() < input.len());
     }
-    let end_tok = scanner.lexed.tokens.len();
-    if end_tok > start_tok {
-        scanner.lexed.directive_ranges.push(start_tok..end_tok);
-    }
+    scanner
+        .lexed
+        .directive_ranges
+        .push(start_tok..scanner.lexed.tokens.len());
 }
 
 fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> bool {
@@ -90,19 +90,13 @@ fn scan_directive_token(scanner: &mut Scanner<'_>, input: &str, byte: u8) -> boo
 
 fn scan_angle_header(input: &str) -> (usize, bool) {
     let bytes = input.as_bytes();
-    let mut i = 1;
-    while i < bytes.len() {
-        if let Some(splice) = line_splice_len_bytes(&bytes[i..]) {
-            i += splice;
-            continue;
-        }
-        if bytes[i] == b'>' {
+    for (i, byte) in logical_byte_indices(bytes, 1) {
+        if byte == b'>' {
             return (i + 1, true);
         }
-        if bytes[i] == b'\n' {
+        if byte == b'\n' {
             return (i, false);
         }
-        i += 1;
     }
     (bytes.len(), false)
 }

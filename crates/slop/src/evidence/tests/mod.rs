@@ -3,6 +3,106 @@ use super::{BodyShape, DecisionKind, DecisionProfile, HandlerBreadth, TrackDecis
 use crate::lexer::{Language, lex};
 
 #[test]
+fn cpp_handler_classifies_builtin_types_and_exception_bindings() {
+    use HandlerBreadth::{Broad, Specific, Unknown};
+    let cases = [
+        ("(unsigned long long int value)", (Specific, Some("value"))),
+        ("(unsigned long long long int)", (Unknown, None)),
+        ("(const int* const)", (Specific, None)),
+        ("(exception &err)", (Broad, Some("err"))),
+        ("(42 err)", (Unknown, None)),
+        ("(int 42)", (Unknown, None)),
+    ];
+
+    let handlers = cases.map(|(source, _)| {
+        let lexed = lex(source, Language::Cpp);
+        let (breadth, binding) = brace_handler(&lexed.tokens, Language::Cpp);
+        (breadth, binding.map(str::to_owned))
+    });
+
+    assert_eq!(
+        handlers,
+        cases.map(|(_, (breadth, binding))| (breadth, binding.map(str::to_owned)))
+    );
+}
+
+#[test]
+fn cpp_review_only_counts_complete_ignored_diagnostic_pragmas() {
+    use hookah_domain::slop::SuppressionBreadth;
+    let lexed = lex(
+        concat!(
+            "#pragma clang diagnostic ignored \"-Wpadded\"\n",
+            "#pragma GCC diagnostic ignored \"-Wall\"\n",
+            "#pragma clang diagnostic ignored\n",
+            "#pragma other diagnostic ignored \"-Wextra\"\n",
+            "#define clang diagnostic ignored \"-Wextra\"\n",
+            "#pragma clang warning ignored \"-Wextra\"\n",
+            "#pragma clang diagnostic warning \"-Wextra\"\n",
+        ),
+        Language::Cpp,
+    );
+
+    let sites = super::suppressions::cpp_pragma_sites(&lexed);
+    let summaries: Vec<_> = sites
+        .into_iter()
+        .map(|site| (site.line, site.breadth))
+        .collect();
+
+    assert_eq!(
+        summaries,
+        [
+            (1, SuppressionBreadth::Named(vec!["-Wpadded".into()])),
+            (2, SuppressionBreadth::Blanket),
+        ]
+    );
+}
+
+#[test]
+fn cpp_review_nolint_end_includes_code_only_on_the_comment_start_line() {
+    let lexed = lex(
+        concat!(
+            "// NOLINTBEGIN\n",
+            "int a; // NOLINTEND\n",
+            "// NOLINTBEGIN\n",
+            "int b; /* continuing\n",
+            "NOLINTEND */ int c;\n",
+        ),
+        Language::Cpp,
+    );
+
+    let report = super::suppressions::scan(&lexed, Language::Cpp);
+
+    assert_eq!(report.affected_code_lines, [2, 4]);
+}
+
+#[test]
+fn cpp_review_nolint_selectors_are_consumed_as_a_single_directive() {
+    use hookah_domain::slop::SuppressionBreadth;
+    let lexed = lex(
+        "// café _NOLINT NOLINT(NOLINT) NOLINTNEXTLINE(check)\n",
+        Language::Cpp,
+    );
+
+    let report = super::suppressions::scan(&lexed, Language::Cpp);
+    let summaries: Vec<_> = report
+        .sites
+        .into_iter()
+        .map(|site| (site.directive, site.breadth))
+        .collect();
+
+    assert_eq!(
+        summaries,
+        [
+            ("NOLINT", SuppressionBreadth::Named(vec!["NOLINT".into()])),
+            (
+                "NOLINTNEXTLINE",
+                SuppressionBreadth::Named(vec!["check".into()])
+            ),
+        ]
+    );
+}
+
+#[test]
 fn recording_supported_events_preserves_an_incomplete_profile() {
     let mut profile = DecisionProfile::new(0);
     profile.complete = false;

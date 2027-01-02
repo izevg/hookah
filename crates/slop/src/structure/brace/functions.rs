@@ -463,7 +463,7 @@ fn is_disallowed_method_prev(prev: &str, language: Language) -> bool {
     ) || (language == Language::Cpp && is_cpp_disallowed_method_prev(prev))
 }
 
-fn method_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+pub(super) fn method_start(tokens: &[Token<'_>], open: usize) -> Option<usize> {
     let previous = open.checked_sub(1)?;
     if matches!(tokens[previous].text, ">" | ">>" | ">>>") {
         generic_open(tokens, previous)?.checked_sub(1)
@@ -522,7 +522,7 @@ pub(super) fn body_after_type(
     None
 }
 
-fn arrow<'a>(
+pub(super) fn arrow<'a>(
     tokens: &'a [Token<'_>],
     pairs: &Delimiters,
     ends: &[usize],
@@ -542,7 +542,9 @@ fn arrow<'a>(
             start,
             parameter_count(tokens, pairs, open + 1, close, language),
         )
-    } else if word(tokens.get(previous)?) {
+    } else if word(tokens.get(previous)?)
+        || (language == Language::CSharp && tokens[previous].ident())
+    {
         (previous, 1)
     } else {
         return None;
@@ -575,7 +577,7 @@ fn arrow_param_close(tokens: &[Token<'_>], previous: usize, language: Language) 
         })
 }
 
-fn body_end(
+pub(super) fn body_end(
     tokens: &[Token<'_>],
     pairs: &Delimiters,
     ends: &[usize],

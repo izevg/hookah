@@ -1,10 +1,11 @@
-//! Structural extraction for brace-delimited languages (C/C++, Rust, JS/TS, Java, PHP).
+//! Structural extraction for brace-delimited languages (C/C++, C#, Rust, JS/TS, Java, PHP).
 //!
 //! For C/C++, structural navigation operates over the non-directive token sequence while retaining
 //! each token's physical source line numbers and original indices, so preprocessor conditionals
 //! between signatures, `try`/`catch` blocks, or control heads never break structural adjacency.
 
 mod cpp;
+mod csharp;
 mod decisions;
 mod functions;
 
@@ -35,6 +36,15 @@ pub(super) struct Span<'a> {
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
+    if language == Language::CSharp && lexed.tokens.iter().any(|t| t.directive) {
+        let code: Vec<_> = lexed
+            .tokens
+            .iter()
+            .filter(|t| !t.directive)
+            .cloned()
+            .collect();
+        return extract_tokens(lexed, &code, None, language, &Delimiters::new(&code));
+    }
     if language == Language::Cpp {
         if lexed.tokens.iter().any(|token| token.directive) {
             let (code_tokens, orig_indices, cond_incomplete) = cpp::filter_cpp_directives(lexed);
@@ -63,20 +73,24 @@ fn extract_tokens(
     language: Language,
     pairs: &Delimiters,
 ) -> Structure {
-    let (mut spans, fn_incomplete) = functions(tokens, language, pairs);
-    spans.sort_by_key(|span| span.start);
-    let php_arms = if language == Language::Php {
-        php::match_arms(tokens, pairs, &spans)
+    let mut extra_decisions = Vec::new();
+    let (mut spans, fn_incomplete) = if language == Language::CSharp {
+        extra_decisions = csharp::decisions(tokens, pairs);
+        (csharp::functions(tokens, pairs, &extra_decisions), false)
     } else {
-        Vec::new()
+        functions(tokens, language, pairs)
     };
+    spans.sort_by_key(|span| span.start);
+    if language == Language::Php {
+        extra_decisions = php::match_arms(tokens, pairs, &spans);
+    }
     let mut ctx = ExtractCtx {
         lexed,
         tokens,
         orig_indices,
         language,
         pairs,
-        php_arms,
+        extra_decisions,
         spans: spans.into_iter().peekable(),
         result: Structure {
             incomplete: fn_incomplete,
@@ -116,7 +130,7 @@ struct ExtractCtx<'a, 't> {
     orig_indices: Option<&'a [usize]>,
     language: Language,
     pairs: &'a Delimiters,
-    php_arms: Vec<bool>,
+    extra_decisions: Vec<bool>,
     spans: Peekable<IntoIter<Span<'a>>>,
     result: Structure,
     active: Vec<Active>,
@@ -199,6 +213,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         self.result.functions.push(FunctionMetrics {
             name: if span.name.is_empty() {
                 format!("<anonymous:{}>", token.line)
+            } else if self.language == Language::CSharp {
+                csharp::display_name(token.text, span.name)
             } else {
                 span.name.into()
             },
@@ -214,11 +230,16 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         if span.try_body && is(self.tokens, span.body, "{") {
             self.brace_controls[span.body] = Some(Control::Try);
         }
+        let body = if is(self.tokens, span.body, "{") {
+            &self.tokens[span.body + 1..span.end]
+        } else if self.language == Language::CSharp {
+            &self.tokens[span.body..=span.end]
+        } else {
+            &[]
+        };
         if !span.try_body
-            && is(self.tokens, span.body, "{")
             && !self.crosses_cut(span.body, span.end)
-            && let Some(site) =
-                placeholders::sole_body(&self.tokens[span.body + 1..span.end], self.language)
+            && let Some(site) = placeholders::sole_body(body, self.language)
         {
             self.result.placeholders.push(site);
         }
@@ -365,7 +386,7 @@ impl<'a, 't> ExtractCtx<'a, 't> {
                 index,
                 kw,
                 self.language,
-                arm || self.php_arms.get(index) == Some(&true),
+                arm || self.extra_decisions.get(index) == Some(&true),
             )
         {
             self.result

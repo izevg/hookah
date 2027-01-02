@@ -468,13 +468,20 @@ fn language_for_path(path: &Path) -> Option<Language> {
     {
         return None;
     }
-    Language::from_extension(path.extension()?.to_str()?)
+    use hookah_domain::project::Ecosystem;
+    match Language::from_extension(path.extension()?.to_str()?)? {
+        Language::CSharp => Ecosystem::CSharp
+            .can_check(path)
+            .then_some(Language::CSharp),
+        language => Some(language),
+    }
 }
 
 fn is_test(path: &Path, language: Language) -> bool {
     use hookah_domain::project::Ecosystem;
     let ecosystem = match language {
         Language::Cpp => Ecosystem::Cpp,
+        Language::CSharp => Ecosystem::CSharp,
         Language::Node => Ecosystem::Node,
         Language::Python => Ecosystem::Python,
         Language::Rust => Ecosystem::Rust,
@@ -1017,16 +1024,42 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_skips_csharp_files_until_native_analysis_supports_them() {
-        let snapshot = SourceSnapshot::from([(
-            PathBuf::from("src/Billing.cs"),
-            Ok("public class Billing {}".to_owned()),
-        )]);
+    fn snapshot_projects_csharp_evidence_and_test_roles() {
+        use hookah_domain::slop::EvidenceVector;
+        let source = "#pragma warning disable CS0168\nclass Billing {
+            void Pay() { try { Run(); } catch (Exception) {} }
+            int Total() => throw new NotImplementedException();
+        }";
+        let snapshot = SourceSnapshot::from([
+            (PathBuf::from("src/Billing.cs"), Ok(source.to_owned())),
+            (
+                PathBuf::from("Billing.Tests/Checks.cs"),
+                Ok(source.to_owned()),
+            ),
+        ]);
         let config = SlopConfig::default();
 
-        let (report, _) = analyze_snapshot(&snapshot, &config);
+        let (report, native) = analyze_snapshot(&snapshot, &config);
+        let vector = EvidenceVector::from_project(&report, &native, &config, None);
+        let roles = report
+            .files
+            .iter()
+            .map(|file| (file.path.as_path(), file.is_test))
+            .collect::<Vec<_>>();
 
-        assert!(report.files.is_empty());
+        assert_eq!(
+            roles,
+            [
+                (Path::new("Billing.Tests/Checks.cs"), true),
+                (Path::new("src/Billing.cs"), false)
+            ]
+        );
+        assert!(!vector.partial());
+        assert_eq!(vector.structural.functions, 2);
+        assert_eq!(vector.buckets[0].language, "csharp");
+        assert_eq!(vector.review.counts.handlers, 1);
+        assert_eq!(vector.review.counts.placeholders, 1);
+        assert_eq!(vector.review.counts.suppressions, 1);
     }
 
     #[test]

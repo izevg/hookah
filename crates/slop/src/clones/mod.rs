@@ -83,6 +83,8 @@ impl Source {
             };
             symbols.push(if token.ident() {
                 Symbol::Identifier(code)
+            } else if language == Language::CSharp && token.literal() {
+                Symbol::Literal(code)
             } else {
                 Symbol::Fixed(code)
             });

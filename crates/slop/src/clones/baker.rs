@@ -10,12 +10,15 @@ pub(super) const BASE: u64 = 0x9e37_79b1_85eb_ca87;
 pub(super) enum Symbol {
     Fixed(u32),
     Identifier(u32),
+    // Retain spelling for exact matches while normalizing literal values in Baker tags.
+    Literal(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tag {
     Fixed(u32),
     Distance(u32),
+    Literal,
 }
 
 impl Tag {
@@ -24,6 +27,7 @@ impl Tag {
         match self {
             Self::Fixed(id) => (1u64 << 32) + u64::from(id),
             Self::Distance(distance) => u64::from(distance),
+            Self::Literal => u64::MAX,
         }
     }
 }
@@ -32,6 +36,7 @@ impl Tag {
 pub(super) enum Predecessor {
     Fixed(u32),
     FirstOffset(usize),
+    Literal,
 }
 
 #[derive(Default)]
@@ -62,6 +67,7 @@ impl<'a> Encoded<'a> {
         let index = start + offset;
         match self.symbols[index] {
             Symbol::Fixed(id) => Tag::Fixed(id),
+            Symbol::Literal(_) => Tag::Literal,
             Symbol::Identifier(_) => {
                 let distance = self.links[index].previous;
                 Tag::Distance(if distance as usize <= offset {
@@ -76,6 +82,7 @@ impl<'a> Encoded<'a> {
     pub fn predecessor(&self, start: usize, length: usize) -> Predecessor {
         match self.symbols[start - 1] {
             Symbol::Fixed(id) => Predecessor::Fixed(id),
+            Symbol::Literal(_) => Predecessor::Literal,
             Symbol::Identifier(_) => {
                 let first = self.links[start - 1].next as usize;
                 Predecessor::FirstOffset(if first <= length { first } else { 0 })

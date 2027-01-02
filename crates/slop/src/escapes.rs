@@ -6,12 +6,7 @@ use hookah_domain::slop::warning;
 use super::lexer::{Language, Lexed, Token};
 use crate::evidence::{CppNolintKind, cpp_comment_nolints, cpp_pragma_sites};
 
-pub(super) fn findings(
-    path: &Path,
-    lexed: &Lexed<'_>,
-    language: Language,
-    is_test: bool,
-) -> Vec<Finding> {
+fn comment_findings(path: &Path, lexed: &Lexed<'_>, language: Language) -> Vec<Finding> {
     let mut findings = Vec::new();
     for comment in lexed
         .comments
@@ -50,6 +45,16 @@ pub(super) fn findings(
             }
         }
     }
+    findings
+}
+
+pub(super) fn findings(
+    path: &Path,
+    lexed: &Lexed<'_>,
+    language: Language,
+    is_test: bool,
+) -> Vec<Finding> {
+    let mut findings = comment_findings(path, lexed, language);
     let tokens = &lexed.tokens;
     match language {
         Language::Node => {
@@ -119,6 +124,21 @@ pub(super) fn findings(
         _ => {}
     }
     findings
+}
+
+pub(super) fn csharp(path: &Path, report: &crate::evidence::SuppressionReport) -> Vec<Finding> {
+    report
+        .sites
+        .iter()
+        .map(|site| {
+            warning(
+                path,
+                site.line,
+                "slop/escape-hatch",
+                "Suppresses C# diagnostics",
+            )
+        })
+        .collect()
 }
 
 fn cpp_pragmas(path: &Path, lexed: &Lexed<'_>, findings: &mut Vec<Finding>) {

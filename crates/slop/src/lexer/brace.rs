@@ -365,7 +365,7 @@ fn template_chunk(input: &str) -> (usize, Option<u8>) {
     (input.len(), None)
 }
 
-fn comment(input: &str, language: Language) -> Option<(usize, bool, bool)> {
+pub(super) fn comment(input: &str, language: Language) -> Option<(usize, bool, bool)> {
     if input.starts_with("//") {
         let end = input.find('\n').unwrap_or(input.len());
         let doc =

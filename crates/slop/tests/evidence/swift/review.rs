@@ -16,6 +16,16 @@ fn decorative_block_comments_reach_banner_review() {
 }
 
 #[test]
+fn distinguishes_a_named_error_pattern_from_a_wildcard() {
+    let source = "do { try fetch() } catch offlineError { retry() } catch _ { recover() }";
+
+    let (_, evidence) = measure(source);
+    let breadths: Vec<_> = evidence.handlers.iter().map(|h| h.breadth).collect();
+
+    assert_eq!(breadths, [HandlerBreadth::Specific, HandlerBreadth::Broad]);
+}
+
+#[test]
 fn empty_broad_catches_are_swallowed_even_with_a_binding() {
     let source = "do {} catch let error {}\ndo {} catch _ {}\ndo {} catch let _ {}";
 

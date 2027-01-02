@@ -26,9 +26,7 @@ pub(super) fn functions<'a>(
                 .checked_sub(1)
                 .and_then(|start| property(tokens, pairs, &ends, start))
                 .or_else(|| arrow(tokens, pairs, &ends, at, Language::CSharp)),
-            "get" | "set" | "init" if !is(tokens, at + 1, "=>") => {
-                property(tokens, pairs, &ends, at)
-            }
+            "get" | "set" | "init" => property(tokens, pairs, &ends, at),
             _ => None,
         };
         if let Some(span) = span {
@@ -108,10 +106,17 @@ fn identifier(token: &Token<'_>) -> bool {
     token.ident() || word(token)
 }
 
+pub(super) fn after_parens(tokens: &[Token<'_>], pairs: &Delimiters, open: usize) -> Option<usize> {
+    if !is(tokens, open, "(") {
+        return None;
+    }
+    Some(pairs.partner(open)? + 1)
+}
+
 fn after_parameters(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> Option<usize> {
     match tokens.get(at)?.text {
         ":" if matches!(tokens.get(at + 1)?.text, "base" | "this") => {
-            Some(pairs.partner(at + 2)? + 1)
+            after_parens(tokens, pairs, at + 2)
         }
         "where" => (at..tokens.len()).find(|&i| matches!(tokens[i].text, "{" | "=>" | ";" | "}")),
         _ => Some(at),
@@ -149,7 +154,7 @@ fn property<'a>(
     let (body, end) = if accessor && is(tokens, next, ";") {
         (next, next)
     } else {
-        if !accessor && !expression_property(tokens, start) {
+        if !accessor && !expression_property(tokens, pairs, start) {
             return None;
         }
         member_body(tokens, pairs, ends, next)?
@@ -164,7 +169,7 @@ fn property<'a>(
     })
 }
 
-fn expression_property(tokens: &[Token<'_>], at: usize) -> bool {
+fn expression_property(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> bool {
     if !is(tokens, at + 1, "=>") || !identifier(&tokens[at]) {
         return false;
     }
@@ -172,6 +177,12 @@ fn expression_property(tokens: &[Token<'_>], at: usize) -> bool {
     match prior.text {
         "return" | "async" | "static" | "throw" => false,
         ">" | ">>" | "]" | "?" => true,
+        ")" => pairs.partner(at - 1).is_some_and(|open| {
+            tokens[..open].last().is_none_or(|t| {
+                super::decisions::control(t.text, Language::CSharp).is_none()
+                    && !matches!(t.text, "using" | "lock" | "fixed")
+            })
+        }),
         _ => identifier(prior),
     }
 }

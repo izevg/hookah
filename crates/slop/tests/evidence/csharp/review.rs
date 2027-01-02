@@ -71,6 +71,96 @@ fn filtered_catches_keep_binding_and_count_guards() {
 }
 
 #[test]
+fn malformed_catch_filters_do_not_claim_a_following_block() {
+    let source = "void Run() { try {} catch when {} {} }";
+
+    let (file, obs) = measure(source);
+    let handler = &obs.handlers[0];
+
+    assert_eq!(handler.body, hookah_slop::evidence::BodyShape::Unknown);
+    assert_eq!(file.swallowed_error_count, 0);
+}
+
+#[test]
+fn global_alias_handlers_preserve_breadth_and_binding() {
+    let source = "void Run() {
+        try {} catch (global::System.Exception e) { throw e; }
+        try {} catch (global::System.IO.IOException) { Recover(); }
+        try {} catch (global::Other.Exception) { throw; }
+    }";
+
+    let (_, obs) = measure(source);
+    let handlers = obs
+        .handlers
+        .iter()
+        .map(|h| (h.breadth, h.body))
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        handlers,
+        [(Broad, Rethrow), (Specific, Other), (Specific, Rethrow)]
+    );
+}
+
+#[test]
+fn only_the_global_alias_qualifies_system_placeholders() {
+    let source = "void A() => throw new global::System.NotImplementedException();
+        void B() => throw new other::System.NotImplementedException();
+        void C() => throw new global.System.NotImplementedException();";
+
+    let (_, obs) = measure(source);
+    let lines = obs.placeholders.iter().map(|p| p.line).collect::<Vec<_>>();
+
+    assert_eq!(lines, [1]);
+}
+
+#[test]
+fn verbatim_and_empty_check_ids_are_classified_by_value() {
+    let source = r#"[SuppressMessage("Style", @"CA1010:Title")]
+        [SuppressMessage("Style", "")]
+        [SuppressMessage("Style", @"")]
+        void Run() {}"#;
+
+    let (_, obs) = measure(source);
+    let rules = obs
+        .suppressions
+        .sites
+        .iter()
+        .map(|site| &site.breadth)
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        rules,
+        [
+            &SuppressionBreadth::Named(vec!["CA1010".into()]),
+            &SuppressionBreadth::Unknown,
+            &SuppressionBreadth::Unknown
+        ]
+    );
+}
+
+#[test]
+fn suppression_sites_point_to_each_attribute_in_a_multiline_list() {
+    let source = r#"[
+        Fact,
+        SuppressMessage("Usage", "CA1010"),
+        global::System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA1020")
+    ]
+    [other::System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA1030")]
+    void Run() {}"#;
+
+    let (_, obs) = measure(source);
+    let lines = obs
+        .suppressions
+        .sites
+        .iter()
+        .map(|site| site.line)
+        .collect::<Vec<_>>();
+
+    assert_eq!(lines, [3, 4]);
+}
+
+#[test]
 fn only_sole_not_implemented_throws_are_placeholders() {
     let source = r#"void Run() { throw new NotImplementedException(); }
 int Map(int x) => throw new System.NotImplementedException(nameof(x));

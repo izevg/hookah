@@ -542,9 +542,7 @@ pub(super) fn arrow<'a>(
             start,
             parameter_count(tokens, pairs, open + 1, close, language),
         )
-    } else if word(tokens.get(previous)?)
-        || (language == Language::CSharp && tokens[previous].ident())
-    {
+    } else if word(&tokens[previous]) || tokens[previous].ident() {
         (previous, 1)
     } else {
         return None;

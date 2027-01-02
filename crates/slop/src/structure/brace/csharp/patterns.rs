@@ -6,19 +6,16 @@ pub(in crate::structure::brace) fn decisions(
 ) -> Vec<bool> {
     let mut decisions = vec![false; tokens.len()];
     let mut questions = Ternaries::default();
+    let mut label_end = None;
     for (at, token) in tokens.iter().enumerate() {
         if token.literal() {
             continue;
         }
         match token.spelling() {
             "switch" if is(tokens, at + 1, "{") => arms(tokens, pairs, at + 1, &mut decisions),
-            "case" => mark_guard(tokens, pairs, at + 1, &mut decisions),
-            "catch" => {
-                let head = catch_head(tokens, pairs, at + 1);
-                if is(tokens, head, "when") {
-                    decisions[head] = true;
-                }
-            }
+            "case" => label_end = mark_guard(tokens, pairs, at, &mut decisions),
+            ":" if label_end == Some(at) => questions.clear_group(),
+            "catch" => mark_filter(tokens, pairs, at + 1, &mut decisions),
             _ => questions.track(at, token.spelling(), &mut decisions),
         }
     }
@@ -34,6 +31,10 @@ struct Ternaries {
 }
 
 impl Ternaries {
+    fn clear_group(&mut self) {
+        self.questions.truncate(self.base);
+    }
+
     fn track(&mut self, at: usize, text: &str, decisions: &mut [bool]) {
         match text {
             "{" | "${" | "(" | "[" => {
@@ -41,10 +42,10 @@ impl Ternaries {
                 self.base = self.questions.len();
             }
             "}" | ")" | "]" => {
-                self.questions.truncate(self.base);
+                self.clear_group();
                 self.base = self.groups.pop().unwrap_or(0);
             }
-            "," | ";" | "=>" => self.questions.truncate(self.base),
+            "," | ";" | "=>" => self.clear_group(),
             "?" => self.questions.push(at),
             ":" => {
                 if let Some(&question) = self.questions[self.base..].last() {
@@ -54,6 +55,13 @@ impl Ternaries {
             }
             _ => {}
         }
+    }
+}
+
+fn mark_filter(tokens: &[Token<'_>], pairs: &Delimiters, at: usize, decisions: &mut [bool]) {
+    let head = catch_head(tokens, pairs, at);
+    if is(tokens, head, "when") {
+        decisions[head] = true;
     }
 }
 
@@ -89,15 +97,22 @@ fn arms(tokens: &[Token<'_>], pairs: &Delimiters, open: usize, decisions: &mut [
     }
 }
 
-fn mark_guard(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize, decisions: &mut [bool]) {
+/// The label colon terminates the pattern and its guard. A nullable type or
+/// conditional element access in either part cannot use it as a ternary colon.
+fn mark_guard(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    mut at: usize,
+    decisions: &mut [bool],
+) -> Option<usize> {
     while let Some(token) = tokens.get(at) {
         match token.text {
-            ":" | ";" | "}" => break,
-            "when" => {
-                decisions[at] = true;
-                break;
-            }
-            _ => at = pairs.after_group(at),
+            ":" => return Some(at),
+            ";" | "}" => break,
+            "when" => decisions[at] = true,
+            _ => {}
         }
+        at = pairs.after_group(at);
     }
+    None
 }

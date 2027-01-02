@@ -80,7 +80,6 @@ fn attribute_list(
     end: usize,
     sites: &mut Vec<SuppressionSite>,
 ) {
-    let token = &tokens[index];
     let mut start = index + 1;
     let mut positions = start..end;
     while let Some(at) = positions.next() {
@@ -92,7 +91,7 @@ fn attribute_list(
                 };
                 if suppress_message(&tokens[start..at]) {
                     sites.push(SuppressionSite {
-                        line: token.line,
+                        line: tokens[start].line,
                         directive: "SuppressMessage",
                         breadth: check_id(&tokens[positions.start..close]),
                         scope: SuppressionScope::Unknown,
@@ -106,6 +105,7 @@ fn attribute_list(
 }
 
 fn suppress_message(path: &[Token<'_>]) -> bool {
+    let path = crate::evidence::review::csharp::without_global(path);
     let Some((name, prefix)) = path.split_last() else {
         return false;
     };
@@ -126,7 +126,8 @@ fn check_id(args: &[Token<'_>]) -> SuppressionBreadth {
         .split(|t| t.is(","))
         .nth(1)
         .and_then(|arg| arg.last())
-        .and_then(|token| token.text.strip_prefix('"')?.strip_suffix('"'))
+        .map(|token| token.text.strip_prefix('@').unwrap_or(token.text))
+        .and_then(|value| value.strip_prefix('"')?.strip_suffix('"'))
         .and_then(|value| value.split(':').next())
         .filter(|id| !id.is_empty());
     id.map_or(SuppressionBreadth::Unknown, named)

@@ -151,7 +151,7 @@ fn switch_patterns_and_guard_calls_are_not_members() {
         .map(|f| (f.name.as_str(), f.cc))
         .collect::<Vec<_>>();
 
-    assert_eq!(metrics, [("Score", 5)]);
+    assert_eq!(metrics, [("Score", 4)]);
 }
 
 #[test]
@@ -171,11 +171,158 @@ fn switch_patterns_allow_lambdas_inside_arm_expressions() {
         .collect::<Vec<_>>();
     let profile = &evidence.decisions[0];
 
-    assert_eq!(metrics, [("Score", 8, 1), ("<anonymous:3>", 2, 0)]);
-    assert_eq!(profile.histogram[&(1, Arm)], 4);
+    assert_eq!(metrics, [("Score", 7, 1), ("<anonymous:3>", 2, 0)]);
+    assert_eq!(profile.histogram[&(1, Arm)], 3);
     assert_eq!(profile.histogram[&(1, Conditional)], 1);
     assert_eq!(profile.histogram[&(1, ConditionalExpression)], 1);
     assert!(profile.complete);
+}
+
+#[test]
+fn tuple_return_types_belong_to_parameterless_expression_properties() {
+    let source = "class Point {
+        public (int A, int B) Pair => (1, 2);
+        (int, (int, int)) Nested => (1, (2, 3));
+    }";
+
+    let (file, _) = measure(source);
+    let members = file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.param_count))
+        .collect::<Vec<_>>();
+
+    assert_eq!(members, [("Pair", 0), ("Nested", 0)]);
+}
+
+#[test]
+fn a_control_header_before_an_arrow_parameter_is_not_a_tuple_type() {
+    let source = "void F() { if (ready) x => x + 1; }";
+
+    let (file, _) = measure(source);
+    let members = file
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.param_count))
+        .collect::<Vec<_>>();
+
+    assert_eq!(members, [("F", 0), ("<anonymous:1>", 1)]);
+}
+
+#[test]
+fn an_indexer_bracket_does_not_introduce_a_lambda() {
+    let source = "class Box { public int this[int i] => items[i]; }";
+
+    let (file, _) = measure(source);
+    let anonymous = file
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .filter(|name| name.starts_with("<anonymous"))
+        .collect::<Vec<_>>();
+
+    assert!(anonymous.is_empty());
+}
+
+#[test]
+fn constructor_initializers_require_parenthesized_arguments() {
+    let source = "class Box {
+        Box() : base {} {}
+        Box(int n) : this [] {}
+        void Valid() {}
+    }";
+
+    let (file, _) = measure(source);
+    let names = file
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["Valid"]);
+}
+
+#[test]
+fn only_unguarded_discard_arms_are_fallbacks() {
+    let source = "int Pick(object x) => x switch { int _ => 0, _ when ready => 1, _ => 2 };";
+
+    let (file, obs) = measure(source);
+    let profile = &obs.decisions[0];
+
+    assert_eq!(file.functions.len(), 1);
+    assert_eq!(file.functions[0].cc, 4);
+    assert_eq!(profile.histogram[&(1, Arm)], 2);
+    assert_eq!(profile.histogram[&(1, Conditional)], 1);
+}
+
+#[test]
+fn case_label_colons_do_not_complete_nullable_or_conditional_access_tokens() {
+    let source = "void Visit(object item) {
+        switch (item) {
+            case int? n: break;
+            case var x when arr?[0] > 0: break;
+        }
+    }";
+
+    let (file, obs) = measure(source);
+    let profile = &obs.decisions[0];
+    let ternaries = profile.histogram.get(&(1, ConditionalExpression));
+
+    assert_eq!(ternaries, None);
+    assert_eq!(file.functions[0].cc, 4);
+    assert_eq!(profile.histogram[&(1, Conditional)], 1);
+}
+
+#[test]
+fn goto_case_does_not_turn_a_later_identifier_into_a_guard() {
+    let source = "void Pick(int n) {
+        switch (n) { case 1: break; case 2: goto case 1; }
+        var when = Now();
+    }";
+
+    let (_, obs) = measure(source);
+    let guards = obs.decisions[0].histogram.get(&(0, Conditional));
+
+    assert_eq!(guards, None);
+}
+
+#[test]
+fn separators_clear_pending_questions_before_statement_and_argument_labels() {
+    let source = "void Run() {
+        int? n = null;
+        next: Use(items?[0], fallback: n);
+    }";
+
+    let (file, obs) = measure(source);
+
+    assert_eq!(file.functions[0].cc, 1);
+    assert_eq!(obs.decisions[0].event_count, 0);
+}
+
+#[test]
+fn unparenthesized_nested_ternaries_consume_distinct_questions() {
+    let source = "int Pick() => a ? b ? 1 : 2 : 3;";
+
+    let (_, obs) = measure(source);
+    let profile = &obs.decisions[0];
+
+    assert_eq!(profile.histogram[&(0, ConditionalExpression)], 2);
+}
+
+#[test]
+fn multiline_unbraced_returns_keep_their_decisions_inside_the_control_body() {
+    let source = "bool Check() {
+        if (ok)
+            return
+                ready && valid;
+        return left || right;
+    }";
+
+    let (_, obs) = measure(source);
+    let profile = &obs.decisions[0];
+
+    assert_eq!(profile.histogram[&(1, Logical)], 1);
+    assert_eq!(profile.histogram[&(0, Logical)], 1);
 }
 
 #[test]

@@ -36,6 +36,16 @@ fn baker_preserves_identifier_reuse_and_keyword_identity() {
 }
 
 #[test]
+fn normalized_literal_predecessors_prevent_redundant_suffix_matches() {
+    let first = "const int A = 1; int Add(int x) { return x + x + 1; }";
+    let second = "long B = 2; int Sum(int y) { return y + y + 2; }";
+
+    let pairs = matches_for(first, second);
+
+    assert_eq!(pairs, [(19, MatchClass::Parameterized)]);
+}
+
+#[test]
 fn literal_only_edits_preserve_the_entire_parameterized_span() {
     let first = r#"void Log() { Print("old", 1, true, null); }"#;
     let second = r#"void Log() { Print(@"new", 2, false, null); }"#;

@@ -6,6 +6,23 @@ fn texts<'a>(lexed: &Lexed<'a>) -> Vec<&'a str> {
 }
 
 #[test]
+fn alias_and_indexer_colons_inside_holes_remain_code() {
+    let source = r#"$"{global::A}" $"{items[ok ? 0 : 1]}""#;
+
+    let result = lex(source);
+    let values = texts(&result);
+
+    assert_eq!(
+        values,
+        [
+            "$\"", "{", "global", "::", "A", "}", "\"", "$\"", "{", "items", "[", "ok", "?", "0",
+            ":", "1", "]", "}", "\""
+        ]
+    );
+    assert!(!result.incomplete);
+}
+
+#[test]
 fn regular_verbatim_and_character_literals_protect_escapes_and_delimiters() {
     let source = r#""\"\\\n\u0041" 'a' '\'' '\u0041' @"a""b\
     { // π" @"""quoted""" """raw \""" tail"#;

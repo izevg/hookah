@@ -100,7 +100,7 @@ fn control_body_start(
         (Language::CSharp, Control::Catch) => {
             let head = super::csharp::catch_head(tokens, pairs, next);
             if is(tokens, head, "when") {
-                Some(pairs.partner(head + 1)? + 1)
+                super::csharp::after_parens(tokens, pairs, head + 1)
             } else {
                 Some(head)
             }
@@ -311,24 +311,25 @@ pub(super) fn decision(
             text,
             "if" | "for" | "while" | "do" | "case" | "catch" | "&&" | "||" | "and" | "or" | "?"
         ),
-        Language::CSharp => {
-            arm || matches!(
-                text,
-                "if" | "for"
-                    | "foreach"
-                    | "while"
-                    | "do"
-                    | "case"
-                    | "catch"
-                    | "&&"
-                    | "||"
-                    | "??"
-                    | "??="
-            )
-        }
+        Language::CSharp => csharp_decision(&tokens[..at], text, arm),
         Language::Php => php_decision(text, arm, previous),
         // A do-while loop contributes one decision, at its 'do' token.
         Language::Node | Language::Java => node_java_decision(tokens, at, text, language),
+        _ => false,
+    }
+}
+
+fn csharp_decision(before: &[Token<'_>], text: &str, marked: bool) -> bool {
+    match text {
+        // Only a standalone discard is unconditional. A typed discard still tests the type.
+        "=>" => {
+            marked
+                && !matches!(before, [.., boundary, name]
+            if name.is("_") && matches!(boundary.text, "{" | ","))
+        }
+        "when" | "?" => marked,
+        "if" | "for" | "foreach" | "while" | "do" | "case" | "catch" | "&&" | "||" | "??"
+        | "??=" => true,
         _ => false,
     }
 }

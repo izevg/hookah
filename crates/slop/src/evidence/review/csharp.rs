@@ -1,6 +1,14 @@
 use super::{HandlerBreadth, Token, name_list_breadth};
 
+pub(in crate::evidence) fn without_global<'a, 's>(path: &'a [Token<'s>]) -> &'a [Token<'s>] {
+    match path {
+        [alias, separator, rest @ ..] if alias.is("global") && separator.is("::") => rest,
+        _ => path,
+    }
+}
+
 pub(in crate::evidence) fn system_type(path: &[Token<'_>], name: &str) -> bool {
+    let path = without_global(path);
     matches!(path, [kind] if kind.is(name))
         || path.iter().map(Token::spelling).eq(["System", ".", name])
 }
@@ -12,7 +20,7 @@ pub(super) fn handler<'a>(inner: &'a [Token<'_>]) -> (HandlerBreadth, Option<&'a
         }
         _ => (inner, None),
     };
-    let breadth = name_list_breadth(std::iter::once(path), ".", |path| {
+    let breadth = name_list_breadth(std::iter::once(without_global(path)), ".", |path| {
         system_type(path, "Exception")
     });
     (breadth, binding)

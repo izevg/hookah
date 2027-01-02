@@ -887,10 +887,13 @@ changed test's project, directly referenced production projects, and selected fi
 For test-only edits, the `FooTest.cs` or `FooTests.cs` filename selects `Foo.cs`. Survivors are read
 from Stryker.NET's JSON report in the cache.
 
-**Limits.** The adapter targets SDK-style C# projects and selects checks for `.cs` files outside
-`bin/` and `obj/`, excluding `.g.cs` and `.designer.cs`. It reads the project graph without
-evaluating MSBuild conditions or imports, so dynamic references and nonstandard test layouts can
-reduce coverage. Builds and tests require an installed SDK and restored dependencies. Projects
-without a usable SDK still have native slop analysis.
+**Limits.** The adapter targets SDK-style C# projects. On edit, Hookah checks lowercase `.cs`
+files and skips paths with the exact suffixes `.g.cs` or `.Designer.cs` or the exact directory
+names `bin` or `obj`. Test selection matches these suffixes and directory names case-insensitively,
+so it also skips `.designer.cs` files.
+
+Hookah reads the project graph without evaluating MSBuild conditions or imports, so dynamic
+references and nonstandard test layouts can reduce coverage. Builds and tests require an installed
+SDK and restored dependencies. Projects without a usable SDK still have native slop analysis.
 
 [php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

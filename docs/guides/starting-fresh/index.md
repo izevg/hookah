@@ -125,7 +125,7 @@ Keep the Gradle daemon enabled (or front `mvn` with `mvnd`) to keep edit-phase l
 | Unused code | optional | **Roslyn + Roslynator** | none | Enable rules such as `IDE0005`, `IDE0051`, `CS0168`, and `RCS1163` |
 | Test | **required** | **xUnit.net (v2/v3)** | TUnit, NUnit, MSTest | Add a test project that references the production project |
 | Mutation | optional | **Stryker.NET** | none | Pin `dotnet-stryker` in `.config/dotnet-tools.json` |
-| Slop | optional | **Native Slop v2** | none | Set thresholds in `[slop]`; the scanner runs without the .NET SDK |
+| Slop | optional | **Native Slop v2** | none | Set thresholds in `[slop.thresholds]`. The scanner runs without the .NET SDK |
 
 The recommended stack omits `ast-grep` because syntax patterns cannot resolve C# types or symbols.
 Roslyn analyzers cover rules that need that context, and native Slop v2 covers structural metrics,

@@ -126,18 +126,15 @@ pub(super) fn findings(
     findings
 }
 
-pub(super) fn csharp(path: &Path, report: &crate::evidence::SuppressionReport) -> Vec<Finding> {
+pub(super) fn diagnostics(
+    path: &Path,
+    report: &crate::evidence::SuppressionReport,
+    message: &'static str,
+) -> Vec<Finding> {
     report
         .sites
         .iter()
-        .map(|site| {
-            warning(
-                path,
-                site.line,
-                "slop/escape-hatch",
-                "Suppresses C# diagnostics",
-            )
-        })
+        .map(|site| warning(path, site.line, "slop/escape-hatch", message))
         .collect()
 }
 

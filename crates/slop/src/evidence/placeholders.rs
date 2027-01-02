@@ -7,6 +7,18 @@ pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<Plac
     let tokens = trim_semicolons(tokens);
     let (head, expression) = tokens.split_first()?;
     let kind = match language {
+        Language::Swift => {
+            let (callee, _) = call(tokens)?;
+            let name = match callee {
+                [name] => name,
+                [module, dot, name] if module.is("Swift") && dot.is(".") => name,
+                _ => return None,
+            };
+            if !matches!(name.text, "fatalError" | "preconditionFailure") {
+                return None;
+            }
+            PlaceholderKind::UnsupportedOperation
+        }
         Language::Python if head.is("raise") => {
             let name = call(expression).map_or(expression, |(callee, _)| callee);
             if !matches!(name, [name] if name.is("NotImplementedError")) {

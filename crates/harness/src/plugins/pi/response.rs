@@ -16,86 +16,15 @@
 //! - Non-blocking stop advisories, degradation, and missing-tool notices go to `user_text`.
 //! - Anything else: `{"v":1,"block":false}`.
 
-use hookah_application::Outcome;
-use hookah_domain::session::Phase;
-use serde::Serialize;
-
-use crate::plugins::pi::payload::VERSION;
-use crate::protocol::{
-    Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_context, stop_warnings,
-};
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-struct Reply {
-    v: u32,
-    block: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_text: Option<String>,
-}
-
-/// Renders `outcome` for the Pi extension.
-pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
-    let warnings =
-        if matches!(invocation, Invocation::Stop { .. }) && blocking_report(outcome).is_none() {
-            stop_warnings(outcome)
-        } else {
-            degraded_warnings(outcome)
-        };
-    let user_text = (!warnings.is_empty()).then(|| warnings.join("\n"));
-    let mut reply = Reply {
-        v: VERSION,
-        block: false,
-        model_text: None,
-        user_text,
-    };
-    match invocation {
-        Invocation::ShellCommand { .. } => {
-            return crate::protocol::shell_response(outcome, |text| {
-                let value = serde_json::json!({"v": VERSION, "model_text": text});
-                format!("{value}\n")
-            });
-        }
-        Invocation::Ignore => {}
-        Invocation::Start(_) => reply.model_text = start_context(outcome),
-        Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {
-            Some(report) => {
-                reply.block = true;
-                reply.model_text = Some(report_feedback(Phase::Edit, report, outcome));
-            }
-            None => reply.model_text = edit_context(outcome),
-        },
-        Invocation::Stop {
-            already_continuing, ..
-        } => {
-            if let Some(report) = blocking_report(outcome) {
-                if *already_continuing {
-                    reply.user_text = Some(format!(
-                        "hookah: {} still failing; not blocking again.\n{report}",
-                        problems(report)
-                    ));
-                } else {
-                    reply.block = true;
-                    reply.model_text = Some(report_feedback(Phase::Stop, report, outcome));
-                }
-            }
-        }
-    }
-    Response {
-        exit_code: 0,
-        stdout: format!("{}\n", serde_json::to_string(&reply).unwrap_or_default()),
-        stderr: String::new(),
-    }
-}
+pub use crate::plugins::reply::render;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::PathBuf;
 
-    use hookah_application::{EditRequest, StopRequest};
+    use crate::protocol::{Invocation, Response};
+    use hookah_application::{EditRequest, Outcome, StopRequest};
     use hookah_domain::finding::{Finding, Location, Severity};
     use hookah_domain::toolchain::{CheckKind, MissingTool};
     use hookah_domain::verdict::{Notice, Report, Verdict};

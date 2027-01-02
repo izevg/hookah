@@ -15,8 +15,8 @@
 
 use hookah_application::Outcome;
 use hookah_domain::session::Phase;
-use serde_json::json;
 
+use crate::hooks::verdict::{block, context};
 use crate::protocol::{
     Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
     report_feedback, start_response, stop_warnings,
@@ -28,21 +28,13 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
         Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start_response(outcome),
-        Invocation::Edit(_) => match blocking_report(outcome) {
-            Some(report) => context(report_feedback(Phase::Edit, report, outcome)),
-            None => match edit_context(outcome) {
-                Some(text) => context(text).with_warnings(outcome),
-                None => warnings(degraded_warnings(outcome)),
-            },
-        },
+        Invocation::Edit(_) => edit_response(outcome),
         Invocation::Stop {
             already_continuing, ..
         } => match blocking_report(outcome) {
-            Some(report) if !already_continuing => Response {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: report_feedback(Phase::Stop, report, outcome),
-            },
+            Some(report) if !already_continuing => {
+                block(report_feedback(Phase::Stop, report, outcome))
+            }
             Some(report) => Response {
                 exit_code: 0,
                 stdout: String::new(),
@@ -56,15 +48,15 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
     }
 }
 
-fn context(text: String) -> Response {
-    let value = json!({
-        "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}
-    });
-    Response {
-        exit_code: 0,
-        stdout: format!("{value}\n"),
-        stderr: String::new(),
+fn edit_response(outcome: &Outcome) -> Response {
+    if let Some(report) = blocking_report(outcome) {
+        return context(report_feedback(Phase::Edit, report, outcome));
     }
+    let mut response = warnings(degraded_warnings(outcome));
+    if let Some(text) = edit_context(outcome) {
+        response.stdout = context(text).stdout;
+    }
+    response
 }
 
 fn warnings(lines: Vec<String>) -> Response {
@@ -76,13 +68,6 @@ fn warnings(lines: Vec<String>) -> Response {
         } else {
             format!("{}\n", lines.join("\n"))
         },
-    }
-}
-
-impl Response {
-    fn with_warnings(mut self, outcome: &Outcome) -> Self {
-        self.stderr = warnings(degraded_warnings(outcome)).stderr;
-        self
     }
 }
 

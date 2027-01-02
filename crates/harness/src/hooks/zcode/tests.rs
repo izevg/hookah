@@ -161,3 +161,35 @@ fn a_passing_edit_explains_that_the_formatter_rewrote_the_file() {
             .contains("Re-read")
     );
 }
+
+#[test]
+fn incomplete_edits_never_check_the_worktree_as_a_file() {
+    for (tool, input) in [
+        ("Edit", json!({"file_path": ""})),
+        ("Write", json!({})),
+        ("ApplyPatch", json!({"command": "*** Add File: a.rs"})),
+    ] {
+        let payload = json!({
+            "hook_event_name": "PostToolUse", "cwd": abs("/p"),
+            "tool_name": tool, "tool_input": input,
+        });
+        assert_eq!(parse(&payload.to_string()), Invocation::Ignore);
+    }
+}
+
+#[test]
+fn both_stop_attempts_append_runtime_warnings_to_stderr() {
+    let mut outcome = failure();
+    outcome.notices.push(Notice::Degraded("timed out".into()));
+    for continuing in [false, true] {
+        let stop = Invocation::Stop {
+            request: StopRequest::new(abs("/p")),
+            already_continuing: continuing,
+        };
+        let response = ZCode.render(&stop, &outcome);
+        assert_eq!(response.exit_code, 0);
+        assert_eq!(response.stdout.is_empty(), continuing);
+        assert_eq!(response.stderr.contains("still failing"), continuing);
+        assert!(response.stderr.ends_with("timed out\n"), "{response:?}");
+    }
+}

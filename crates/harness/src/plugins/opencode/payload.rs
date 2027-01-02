@@ -15,41 +15,8 @@
 //! - `session_id` tags every edit and stop request, so they find the session's baseline. The
 //!   plugin owns the per-session loop state.
 
-use std::path::PathBuf;
-
-use hookah_application::{EditRequest, StopRequest};
-use serde::Deserialize;
-
-use crate::protocol::{
-    Invocation, ModelHint, Parsed, PayloadError, clean_model, display_root, resolve_path,
-    start_invocation,
-};
-
-/// The contract version this build understands.
-pub const VERSION: u32 = 1;
-
-#[derive(Deserialize)]
-struct Payload {
-    v: u32,
-    event: Event,
-    command: Option<String>,
-    cwd: Option<PathBuf>,
-    session_id: Option<String>,
-    model: Option<String>,
-    #[serde(default)]
-    files: Vec<PathBuf>,
-    #[serde(default)]
-    already_continuing: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Event {
-    Start,
-    Edit,
-    Shell,
-    Stop,
-}
+pub use crate::plugins::contract::VERSION;
+use crate::protocol::{Invocation, Parsed, PayloadError};
 
 /// Parses an opencode plugin payload.
 pub fn parse(stdin: &str) -> Result<Invocation, PayloadError> {
@@ -63,52 +30,7 @@ pub fn parse_for(stdin: &str, harness: &str) -> Result<Invocation, PayloadError>
 
 /// Parses a payload of this contract along with its model metadata.
 pub fn parse_event_for(stdin: &str, harness: &str) -> Result<Parsed, PayloadError> {
-    let p: Payload = serde_json::from_str(stdin).map_err(|e| PayloadError(e.to_string()))?;
-    if p.v != VERSION {
-        return Err(PayloadError(format!(
-            "unsupported plugin contract version {} (expected {VERSION}); reinstall the plugin \
-             with `hookah plugin {harness}`",
-            p.v
-        )));
-    }
-    let model = ModelHint {
-        model: clean_model(p.model.clone()),
-        session: p.session_id.clone().filter(|s| !s.is_empty()),
-        cwd: p.cwd.clone().filter(|c| c.is_absolute()),
-        ..ModelHint::default()
-    };
-    let invocation = match p.event {
-        Event::Start => start_invocation(p.cwd, p.session_id),
-        Event::Edit => edit(&p)?,
-        Event::Shell => {
-            crate::protocol::shell_invocation(p.command.as_deref(), p.cwd, p.session_id)
-        }
-        Event::Stop => {
-            let root = p
-                .cwd
-                .filter(|c| c.is_absolute())
-                .ok_or_else(|| PayloadError("stop event without an absolute cwd".into()))?;
-            Invocation::Stop {
-                request: StopRequest::new(root).with_session(p.session_id),
-                already_continuing: p.already_continuing,
-            }
-        }
-    };
-    Ok(Parsed { invocation, model })
-}
-
-fn edit(p: &Payload) -> Result<Invocation, PayloadError> {
-    let mut requests = Vec::new();
-    for path in &p.files {
-        let file = resolve_path(path, p.cwd.as_deref())?;
-        let root = display_root(&file, p.cwd.as_deref());
-        requests.push(EditRequest::new(file, root).with_session(p.session_id.clone()));
-    }
-    Ok(match requests.len() {
-        0 => Invocation::Ignore,
-        1 => Invocation::Edit(requests.remove(0)),
-        _ => Invocation::EditBatch(requests),
-    })
+    crate::plugins::contract::parse(stdin, "plugin", format_args!("plugin {harness}"))
 }
 
 #[cfg(test)]
@@ -116,11 +38,12 @@ fn edit(p: &Payload) -> Result<Invocation, PayloadError> {
 mod tests {
     use super::*;
     use crate::testing::{abs, os_json};
+    use std::path::PathBuf;
 
     fn parse(json: &str) -> Result<Invocation, PayloadError> {
         super::parse(&os_json(json))
     }
-    use hookah_application::StartRequest;
+    use hookah_application::{StartRequest, StopRequest};
 
     fn edit_files(json: &str) -> Vec<PathBuf> {
         match parse(json).unwrap() {

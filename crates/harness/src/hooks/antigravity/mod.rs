@@ -4,6 +4,7 @@ mod payload;
 
 pub use payload::{EDIT_TOOLS, Event, Payload, parse};
 
+use crate::hooks::verdict::json_response;
 use hookah_application::Outcome;
 use serde_json::json;
 
@@ -60,13 +61,6 @@ fn append_warnings(response: &mut Response, warnings: Vec<String>) {
     for warning in warnings {
         response.stderr.push_str(&warning);
         response.stderr.push('\n');
-    }
-}
-
-fn json_response(value: serde_json::Value) -> Response {
-    Response {
-        stdout: format!("{value}\n"),
-        ..Response::silent()
     }
 }
 

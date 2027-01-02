@@ -30,21 +30,7 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
         }),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start_response(outcome),
-        Invocation::Edit(request) => {
-            let mut lines = Vec::new();
-            if let Some(report) = blocking_report(outcome) {
-                lines.push(format!(
-                    "hookah: {} after editing {}:\n{}",
-                    problems(report),
-                    request.shown_file().display(),
-                    report_text(report, outcome).trim_end()
-                ));
-            } else if let Some(text) = edit_context(outcome) {
-                lines.push(text);
-            }
-            lines.extend(degraded_warnings(outcome));
-            stderr(&lines)
-        }
+        Invocation::Edit(request) => edit_response(request, outcome),
         Invocation::Stop {
             already_continuing, ..
         } => match blocking_report(outcome) {
@@ -63,6 +49,22 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
             None => stderr(&stop_warnings(outcome)),
         },
     }
+}
+
+fn edit_response(request: &hookah_application::EditRequest, outcome: &Outcome) -> Response {
+    let mut lines = Vec::new();
+    if let Some(report) = blocking_report(outcome) {
+        lines.push(format!(
+            "hookah: {} after editing {}:\n{}",
+            problems(report),
+            request.shown_file().display(),
+            report_text(report, outcome).trim_end()
+        ));
+    } else if let Some(text) = edit_context(outcome) {
+        lines.push(text);
+    }
+    lines.extend(degraded_warnings(outcome));
+    stderr(&lines)
 }
 
 fn stderr(lines: &[String]) -> Response {

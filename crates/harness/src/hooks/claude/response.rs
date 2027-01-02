@@ -18,14 +18,11 @@
 //! - Anything else: exit 0, no output.
 
 use hookah_application::Outcome;
-use hookah_domain::session::Phase;
 use hookah_domain::verdict::Notice;
 use serde_json::{Value, json};
 
-use crate::protocol::{
-    Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_context, start_response, stop_warnings,
-};
+use crate::hooks::verdict::{self, block, json_response};
+use crate::protocol::{Invocation, Response, start_context, start_response};
 
 /// Renders `outcome` for Claude Code.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
@@ -33,29 +30,13 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
         Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore | Invocation::EditBatch(_) => Response::silent(),
         Invocation::Start(_) => start(outcome),
-        Invocation::Edit(_) => match blocking_report(outcome) {
-            Some(report) => block(report_feedback(Phase::Edit, report, outcome)),
-            None => allow(outcome, true),
-        },
+        Invocation::Edit(_) => verdict::edit(outcome, block),
         Invocation::Stop {
             already_continuing, ..
-        } => match blocking_report(outcome) {
-            Some(report) if !already_continuing => {
-                block(report_feedback(Phase::Stop, report, outcome))
-            }
-            Some(report) => json_response(json!({
-                "systemMessage": format!(
-                    "hookah: {} still failing; not blocking again.\n{report}",
-                    problems(report)
-                ),
-            })),
-            None => allow(outcome, false),
-        },
+        } => verdict::stop(outcome, *already_continuing, block),
     }
 }
 
-/// Session start: update notices go out as `systemMessage`, and advisories go to the model via
-/// `hookSpecificOutput.additionalContext`.
 fn start(outcome: &Outcome) -> Response {
     let updates: Vec<String> = outcome
         .notices
@@ -82,47 +63,6 @@ fn start(outcome: &Outcome) -> Response {
         response.stdout = json_response(Value::Object(out)).stdout;
     }
     response
-}
-
-fn block(stderr: String) -> Response {
-    Response {
-        exit_code: 2,
-        stdout: String::new(),
-        stderr,
-    }
-}
-
-/// Non-blocking output: model context for rewritten files (edit phase only) and a user warning
-/// for degradation.
-fn allow(outcome: &Outcome, edit_phase: bool) -> Response {
-    let mut out = serde_json::Map::new();
-    if edit_phase && let Some(context) = edit_context(outcome) {
-        out.insert(
-            "hookSpecificOutput".into(),
-            json!({"hookEventName": "PostToolUse", "additionalContext": context}),
-        );
-    }
-    let warnings = if edit_phase {
-        degraded_warnings(outcome)
-    } else {
-        stop_warnings(outcome)
-    };
-    if !warnings.is_empty() {
-        out.insert("systemMessage".into(), Value::String(warnings.join("\n")));
-    }
-    if out.is_empty() {
-        Response::silent()
-    } else {
-        json_response(Value::Object(out))
-    }
-}
-
-fn json_response(value: Value) -> Response {
-    Response {
-        exit_code: 0,
-        stdout: format!("{value}\n"),
-        stderr: String::new(),
-    }
 }
 
 #[cfg(test)]

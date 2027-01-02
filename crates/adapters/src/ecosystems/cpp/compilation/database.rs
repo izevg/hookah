@@ -3,35 +3,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use hookah_application::error::PortError;
 use serde::Deserialize;
 
-use crate::config::cpp::{CppConfig, is_safe_relative_path};
 use crate::ecosystems::output::normalize;
 
 use super::headers::is_compiled_source;
-use super::{has_windows_drive, parse_command_string};
+use super::parse_command_string;
 
 const MAX_DB_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DB_ENTRIES: usize = 100_000;
 
-/// Location of a validated `compile_commands.json` and its owning build directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DatabaseLocation {
-    pub(crate) db_path: PathBuf,
-    pub(crate) build_dir: PathBuf,
-}
+mod discovery;
+mod paths;
+mod selection;
 
-/// Result of deterministic `compile_commands.json` discovery for a project.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DatabaseDiscovery {
-    Found(DatabaseLocation),
-    MissingExplicit(PathBuf),
-    MissingDefault,
-    Ambiguous(Vec<PathBuf>),
-}
+pub(crate) use discovery::{DatabaseDiscovery, DatabaseLocation, locate_database};
+pub(crate) use paths::{
+    canonical_key, canonical_key_from_canonical, join_entry_path, resolve_entry_file,
+};
+use paths::{canonical_key_best_effort, is_absolute_entry_path, resolve_entry_directory};
+pub(crate) use selection::BaselineTuSelection;
 
 /// One decoded translation unit entry from `compile_commands.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,61 +89,6 @@ struct RawEntry {
     arguments: Option<Vec<String>>,
     #[serde(default)]
     command: Option<String>,
-}
-
-/// Locates `compile_commands.json` without unbounded search or fallback from an explicit path.
-pub(crate) fn locate_database(root: &Path, cfg: &CppConfig) -> DatabaseDiscovery {
-    match &cfg.build_dir {
-        Some(build_dir) => locate_explicit(root, build_dir),
-        None => locate_default(root),
-    }
-}
-
-fn locate_explicit(root: &Path, build_dir: &Path) -> DatabaseDiscovery {
-    if !is_safe_relative_path(build_dir) {
-        return DatabaseDiscovery::MissingExplicit(root.join(build_dir));
-    }
-    let dir = root.join(build_dir);
-    let db_path = dir.join("compile_commands.json");
-    if db_path.is_file() {
-        DatabaseDiscovery::Found(DatabaseLocation {
-            db_path,
-            build_dir: dir,
-        })
-    } else {
-        DatabaseDiscovery::MissingExplicit(db_path)
-    }
-}
-
-fn locate_default(root: &Path) -> DatabaseDiscovery {
-    let candidates = [
-        (root.join("compile_commands.json"), root.to_path_buf()),
-        (
-            root.join("build").join("compile_commands.json"),
-            root.join("build"),
-        ),
-    ];
-    let mut unique: Vec<(PathBuf, DatabaseLocation)> = Vec::new();
-    for (db_path, build_dir) in candidates {
-        if db_path.is_file() {
-            let canonical = canonical_key(&db_path);
-            if !unique.iter().any(|(seen, _)| seen == &canonical) {
-                unique.push((canonical, DatabaseLocation { db_path, build_dir }));
-            }
-        }
-    }
-    if unique.is_empty() {
-        DatabaseDiscovery::MissingDefault
-    } else if unique.len() == 1 {
-        unique
-            .into_iter()
-            .next()
-            .map_or(DatabaseDiscovery::MissingDefault, |(_, loc)| {
-                DatabaseDiscovery::Found(loc)
-            })
-    } else {
-        DatabaseDiscovery::Ambiguous(unique.into_iter().map(|(_, l)| l.db_path).collect())
-    }
 }
 
 fn check_db_size(path: &Path, bytes: u64) -> Result<(), PortError> {
@@ -366,49 +305,6 @@ fn os_file_names_match(a: &OsStr, b: &OsStr) -> bool {
     false
 }
 
-/// Outcome of selecting project TUs for a whole-project baseline.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BaselineTuSelection {
-    /// Complete list of project-owned compiled TUs within the configured limit.
-    Complete(Vec<String>),
-    /// Project has more eligible TUs than `limit`; baseline cannot cover every TU.
-    ExceedsLimit { limit: usize },
-}
-
-impl CompilationDatabase {
-    /// Returns all project-relative compiled TUs inside `project_root`, or `ExceedsLimit` when
-    /// the count exceeds `limit`.
-    pub(crate) fn select_project_tus(
-        &self,
-        project_root: &Path,
-        limit: usize,
-    ) -> BaselineTuSelection {
-        let root_key = canonical_key(project_root);
-        let build_key = canonical_key(&self.location.build_dir);
-        let exclude_build = build_key != root_key && build_key.starts_with(&root_key);
-        let mut tus = BTreeSet::new();
-        for entry in self.unique_entries() {
-            if let Some(rel) = eligible_baseline_rel(entry, &root_key, &build_key, exclude_build) {
-                tus.insert(rel);
-                if tus.len() > limit {
-                    return BaselineTuSelection::ExceedsLimit { limit };
-                }
-            }
-        }
-        BaselineTuSelection::Complete(tus.into_iter().collect())
-    }
-
-    /// Returns up to `limit` project-relative compiled TUs inside `project_root` for baseline
-    /// checks. Returns empty if no TUs qualify or if the count exceeds `limit`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn project_tus(&self, project_root: &Path, limit: usize) -> Vec<String> {
-        match self.select_project_tus(project_root, limit) {
-            BaselineTuSelection::Complete(tus) => tus,
-            BaselineTuSelection::ExceedsLimit { .. } => Vec::new(),
-        }
-    }
-}
-
 fn insert_entry(records: &mut BTreeMap<PathBuf, TuRecord>, entry: CompileEntry) {
     let key = canonical_key(&entry.file);
     match records.get_mut(&key) {
@@ -456,73 +352,10 @@ fn insert_unresolvable(records: &mut BTreeMap<PathBuf, TuRecord>, path: PathBuf)
     }
 }
 
-fn canonical_key_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = dunce::canonicalize(path) {
-        return canonical_key_from_canonical(canon);
-    }
-    let mut suffix: Vec<Component<'_>> = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(last) = cur.components().next_back() {
-            suffix.push(last);
-        }
-        if let Ok(canon_parent) = dunce::canonicalize(parent) {
-            let mut rebuilt = canon_parent;
-            for comp in suffix.into_iter().rev() {
-                rebuilt.push(comp.as_os_str());
-            }
-            let has_parent_dir = rebuilt
-                .components()
-                .any(|comp| matches!(comp, Component::ParentDir));
-            return if has_parent_dir {
-                canonical_key_from_canonical(rebuilt)
-            } else {
-                canonical_key_from_canonical(normalize(&rebuilt))
-            };
-        }
-        cur = parent;
-    }
-    canonical_key(path)
-}
-
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !paths.contains(&candidate) {
         paths.push(candidate);
     }
-}
-
-fn eligible_baseline_rel(
-    entry: &CompileEntry,
-    root_key: &Path,
-    build_key: &Path,
-    exclude_build: bool,
-) -> Option<String> {
-    if !is_compiled_source(&entry.file) {
-        return None;
-    }
-    let file_key = canonical_key(&entry.file);
-    if exclude_build && file_key.starts_with(build_key) {
-        return None;
-    }
-    let rel_key = file_key.strip_prefix(root_key).ok()?;
-    if is_generated_rel_path(rel_key, cfg!(windows)) {
-        return None;
-    }
-    Some(display_relative_path(&entry.file, rel_key))
-}
-
-fn display_relative_path(entry_file: &Path, rel_key: &Path) -> String {
-    let display_abs = dunce::canonicalize(entry_file).unwrap_or_else(|_| normalize(entry_file));
-    let rel_len = rel_key.components().count();
-    let abs_parts: Vec<Component<'_>> = display_abs.components().collect();
-    if let Some(start) = abs_parts.len().checked_sub(rel_len) {
-        let mut rel = PathBuf::new();
-        for comp in &abs_parts[start..] {
-            rel.push(comp.as_os_str());
-        }
-        return rel.to_string_lossy().replace('\\', "/");
-    }
-    rel_key.to_string_lossy().replace('\\', "/")
 }
 
 enum DecodedRow {
@@ -541,20 +374,18 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<DecodedRow, PortError> 
     if dir_raw.is_empty() || file_raw.is_empty() {
         return Ok(DecodedRow::Skip);
     }
-    let arguments = match item.arguments {
-        Some(args) if !args.is_empty() => args,
-        _ => match item.command {
-            Some(cmd) => parse_command_string(&cmd)?,
-            None => return Ok(DecodedRow::Skip),
-        },
+    let arguments = match (item.arguments, item.command) {
+        (Some(args), _) if !args.is_empty() => args,
+        (_, Some(command)) => parse_command_string(&command)?,
+        _ => return Ok(DecodedRow::Skip),
     };
     if arguments.is_empty() || contains_shell_operator(&arguments) {
         return Ok(DecodedRow::Skip);
     }
-    let directory_was_relative = !(Path::new(dir_raw).is_absolute() || has_windows_drive(dir_raw));
+    let directory_was_relative = !is_absolute_entry_path(dir_raw);
     let Some(directory) = resolve_entry_directory(db_dir, dir_raw) else {
         let raw_file = PathBuf::from(file_raw);
-        let abs_file = if raw_file.is_absolute() || has_windows_drive(file_raw) {
+        let abs_file = if is_absolute_entry_path(file_raw) {
             Some(resolve_entry_file(db_dir, file_raw))
         } else {
             None
@@ -574,87 +405,8 @@ fn decode_entry(item: RawEntry, db_dir: &Path) -> Result<DecodedRow, PortError> 
     }))
 }
 
-fn resolve_entry_directory(db_dir: &Path, dir_raw: &str) -> Option<PathBuf> {
-    let joined = join_entry_path(db_dir, dir_raw);
-    if let Ok(canon) = dunce::canonicalize(&joined) {
-        return Some(canon);
-    }
-    // Never lexically collapse `..` when filesystem canonicalization fails, because a path ending
-    // in `<root>/link/..` would silently point to the wrong directory instead of failing closed.
-    if joined
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        return None;
-    }
-    Some(normalize(&joined))
-}
-
 fn same_effective_command(a: &CompileEntry, b: &CompileEntry) -> bool {
     canonical_key(&a.directory) == canonical_key(&b.directory) && a.arguments == b.arguments
-}
-
-/// Joins `file` onto `directory` without lexically collapsing `..` segments across symlinks.
-pub(crate) fn join_entry_path(directory: &Path, file: &str) -> PathBuf {
-    let raw = Path::new(file);
-    if raw.is_absolute() || has_windows_drive(file) {
-        raw.to_path_buf()
-    } else {
-        directory.join(raw)
-    }
-}
-
-pub(crate) fn resolve_entry_file(directory: &Path, file: &str) -> PathBuf {
-    let joined = join_entry_path(directory, file);
-    if joined
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-        && let (Some(parent), Some(name)) = (joined.parent(), joined.file_name())
-        && let Ok(canon_parent) = dunce::canonicalize(parent)
-    {
-        return canon_parent.join(name);
-    }
-    normalize(&joined)
-}
-
-/// Normalizes an already-canonicalized path into a lookup key (case-folded on Windows).
-pub(crate) fn canonical_key_from_canonical(resolved: PathBuf) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(
-            resolved
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase(),
-        )
-    } else {
-        resolved
-    }
-}
-
-/// Normalizes a path into a canonical lookup key, resolving symlinks when the path exists.
-pub(crate) fn canonical_key(path: &Path) -> PathBuf {
-    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| normalize(path));
-    canonical_key_from_canonical(resolved)
-}
-
-fn is_generated_rel_path(rel: &Path, ignore_case: bool) -> bool {
-    rel.components().any(|comp| match comp {
-        Component::Normal(part) => part
-            .to_str()
-            .is_some_and(|name| is_generated_component(name, ignore_case)),
-        Component::ParentDir | Component::RootDir | Component::Prefix(_) => true,
-        Component::CurDir => false,
-    })
-}
-
-fn is_generated_component(name: &str, ignore_case: bool) -> bool {
-    if ignore_case {
-        let lower = name.to_ascii_lowercase();
-        matches!(lower.as_str(), "cmakefiles" | "_deps" | "build")
-            || lower.starts_with("cmake-build-")
-    } else {
-        matches!(name, "CMakeFiles" | "_deps" | "build") || name.starts_with("cmake-build-")
-    }
 }
 
 fn contains_shell_operator(args: &[String]) -> bool {
@@ -672,7 +424,26 @@ fn contains_shell_operator(args: &[String]) -> bool {
 mod tests {
     use crate::ecosystems::testing::{abs, rooted};
 
+    use super::selection::{display_relative_path, is_generated_rel_path};
     use super::*;
+    use crate::config::cpp::CppConfig;
+
+    #[test]
+    fn missing_arguments_and_commands_are_skipped_but_invalid_commands_fail() {
+        let row = |command| RawEntry {
+            directory: ".".into(),
+            file: "a.cpp".into(),
+            arguments: Some(vec![]),
+            command,
+        };
+        let directory = Path::new("build");
+
+        let missing = decode_entry(row(None), directory);
+        let malformed = decode_entry(row(Some("clang \"a.cpp".into())), directory);
+
+        assert!(matches!(missing, Ok(DecodedRow::Skip)));
+        assert!(malformed.is_err());
+    }
 
     #[test]
     fn parse_prefers_arguments_over_command_and_resolves_relative_file() {

@@ -96,14 +96,7 @@ impl<'a> RunUpdate<'a> {
             }
         };
         let latest = release.version;
-        let policy = Policy {
-            check: true,
-            auto: match mode {
-                Mode::Background => self.env.policy.auto,
-                Mode::Install => true,
-                Mode::Check => false,
-            },
-        };
+        let policy = self.policy(mode);
         match decide(&self.env.current, &latest, policy) {
             Decision::DevBuild => Report::DevBuild,
             Decision::UpToDate => {
@@ -117,31 +110,53 @@ impl<'a> RunUpdate<'a> {
                 }
                 Report::Available { latest }
             }
-            Decision::Install => match self.install(&release) {
-                Ok(()) => {
-                    state.record_checked(now, &latest);
-                    state.record_updated(&self.env.current, &latest);
-                    if mode != Mode::Background {
-                        // The user is reading the result right now.
-                        state.take_pending();
-                    }
-                    Report::Updated {
-                        from: self.env.current,
-                        to: latest,
-                    }
-                }
-                Err(e @ UpdateError::Blocked(_)) => {
-                    state.record_blocked(now, &latest, e.message());
-                    if mode != Mode::Background {
-                        state.take_pending();
-                    }
-                    Report::Failed(e)
-                }
-                Err(e) => {
-                    state.record_failure(now, e.message());
-                    Report::Failed(e)
-                }
+            Decision::Install => self.install_and_record(&release, mode, state, now),
+        }
+    }
+
+    fn policy(&self, mode: Mode) -> Policy {
+        Policy {
+            check: true,
+            auto: match mode {
+                Mode::Background => self.env.policy.auto,
+                Mode::Install => true,
+                Mode::Check => false,
             },
+        }
+    }
+
+    fn install_and_record(
+        &self,
+        release: &Release,
+        mode: Mode,
+        state: &mut UpdateState,
+        now: u64,
+    ) -> Report {
+        let latest = release.version;
+        match self.install(release) {
+            Ok(()) => {
+                state.record_checked(now, &latest);
+                state.record_updated(&self.env.current, &latest);
+                if mode != Mode::Background {
+                    // The user is reading the result right now.
+                    state.take_pending();
+                }
+                Report::Updated {
+                    from: self.env.current,
+                    to: latest,
+                }
+            }
+            Err(e @ UpdateError::Blocked(_)) => {
+                state.record_blocked(now, &latest, e.message());
+                if mode != Mode::Background {
+                    state.take_pending();
+                }
+                Report::Failed(e)
+            }
+            Err(e) => {
+                state.record_failure(now, e.message());
+                Report::Failed(e)
+            }
         }
     }
 

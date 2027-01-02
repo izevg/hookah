@@ -1,9 +1,11 @@
 //! `hookah setup`: wiring only. The merging lives in `hookah-setup`; this module picks the
 //! scope and the command, calls it, and prints.
 
+mod plugin;
 mod render;
 mod uninstall;
 
+pub(crate) use plugin::plugin;
 pub use uninstall::run as uninstall;
 
 use std::io::Write;
@@ -69,17 +71,25 @@ fn execute(args: &SetupArgs, env: &Env, exe: &str) -> Result<String, String> {
 }
 
 pub(super) fn target(kind: HarnessKind) -> Target {
-    match kind {
-        HarnessKind::Claude => Target::Claude,
-        HarnessKind::Codex => Target::Codex,
-        HarnessKind::Qoder => Target::Qoder,
-        HarnessKind::Zcode => Target::Zcode,
-        HarnessKind::Kimi => Target::Kimi,
-        HarnessKind::Antigravity => Target::Antigravity,
-        HarnessKind::Cursor => Target::Cursor,
-        HarnessKind::Opencode => Target::Opencode,
-        HarnessKind::Hermes => Target::Hermes,
-        HarnessKind::Pi => Target::Pi,
-        HarnessKind::Openclaw => Target::Openclaw,
+    Target::ALL[kind as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::ValueEnum;
+
+    #[test]
+    fn setup_targets_follow_cli_harness_order() {
+        let kinds = HarnessKind::value_variants();
+        assert_eq!(kinds.len(), Target::ALL.len());
+        for &kind in kinds {
+            let name = target(kind).name();
+            assert_eq!(HarnessKind::from_str(name, false), Ok(kind));
+            assert_eq!(
+                crate::hooks::adapter(kind).is_none(),
+                kind == HarnessKind::Antigravity
+            );
+        }
     }
 }

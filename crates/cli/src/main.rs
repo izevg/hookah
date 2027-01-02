@@ -7,6 +7,7 @@
 
 mod args;
 mod check;
+mod config;
 mod hooks;
 mod recommend;
 mod render;
@@ -21,88 +22,80 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, ValueEnum};
-use hookah_adapters::config::env::{Host, hints_enabled, resolve as resolve_env};
+use clap::Parser;
+use hookah_adapters::config::env::{Host, hints_enabled};
 use hookah_application::{
     CheckEdit, CheckSession, ComputeBaseline, Outcome, ReadStatus, StartSession,
 };
-use hookah_domain::path::{display_path, slashed};
 use hookah_domain::project::locate_project;
-use hookah_harness::antigravity;
-use hookah_harness::claude::Claude;
-use hookah_harness::codex::Codex;
-use hookah_harness::cursor::Cursor;
-use hookah_harness::kimi::Kimi;
-use hookah_harness::opencode::{Opencode, PLUGIN_SOURCE};
-use hookah_harness::orca::PLUGIN_FILES;
-use hookah_harness::plugins::hermes::{Hermes, PLUGIN_SOURCE as HERMES_PLUGIN_SOURCE};
-use hookah_harness::plugins::openclaw::{Openclaw, PLUGIN_SOURCE as OPENCLAW_PLUGIN_SOURCE};
-use hookah_harness::plugins::pi::{PLUGIN_SOURCE as PI_PLUGIN_SOURCE, Pi};
 use hookah_harness::protocol::{Harness, Invocation, Response, canonical_dir, merge_outcomes};
-use hookah_harness::qoder::Qoder;
-use hookah_harness::zcode::ZCode;
 
-use crate::args::{Cli, Command, HarnessKind, PluginKind};
+use crate::args::{Cli, Command, HarnessKind, MaintenanceCommand};
 use crate::render::Style;
 
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(e) => {
-            // A malformed hook command line must not block the agent (clap would exit 2).
-            let is_hook = std::env::args().nth(1).as_deref() == Some("hook");
-            let code = if is_hook { 0 } else { e.exit_code() };
-            let _ = if e.use_stderr() {
-                writeln!(std::io::stderr(), "{e}")
-            } else {
-                writeln!(std::io::stdout(), "{e}")
-            };
-            return exit(code);
-        }
+        Err(e) => return parse_error(e),
     };
+    exit(dispatch(cli))
+}
+
+fn parse_error(e: clap::Error) -> ExitCode {
+    // A malformed hook command line must not block the agent (clap would exit 2).
+    let is_hook = std::env::args().nth(1).as_deref() == Some("hook");
+    let code = if is_hook { 0 } else { e.exit_code() };
+    let _ = if e.use_stderr() {
+        writeln!(std::io::stderr(), "{e}")
+    } else {
+        writeln!(std::io::stdout(), "{e}")
+    };
+
+    exit(code)
+}
+
+fn dispatch(cli: Cli) -> i32 {
     let limit = cli.report_limit;
     match cli.command {
         Command::Check {
-            changed: true,
+            changed,
+            paths,
             root,
             json,
             strict,
             assist,
-            ..
-        } => exit(check::run_changed(
-            root.as_deref(),
-            limit,
-            json,
-            check::mode_override(strict, assist),
-        )),
-        Command::Check {
-            paths,
-            json,
-            strict,
-            assist,
-            ..
-        } => exit(check::run_files(
+        } => check::run(
             &paths,
+            root.as_deref(),
+            changed,
             limit,
             json,
             check::mode_override(strict, assist),
-        )),
-        Command::Slop(args) => exit(slop::run(args, limit)),
-        Command::Ui(args) => exit(ui::run(args, limit)),
-        Command::Status { root, json } => exit(status(root.as_deref(), json)),
-        Command::Config { path, model, hook } => exit(config(&path, model.as_deref(), hook)),
-        Command::Detect { path } => exit(detect(&path)),
-        Command::Recommend(args) => exit(recommend::run(&args)),
-        Command::Baseline {
+        ),
+        Command::Slop(args) => slop::run(args, limit),
+        Command::Ui(args) => ui::run(args, limit),
+        Command::Status { root, json } => status(root.as_deref(), json),
+        Command::Hook { harness } => guarded_hook(harness, limit),
+        Command::Plugin { harness, out } => setup::plugin(harness, out.as_deref()),
+        Command::Setup(args) => setup::run(&args),
+        Command::Uninstall(args) => setup::uninstall(&args),
+        Command::Maintenance(command) => maintenance(command),
+    }
+}
+
+fn maintenance(command: MaintenanceCommand) -> i32 {
+    match command {
+        MaintenanceCommand::Baseline {
             session,
             root,
             generation,
-        } => exit(baseline(&root, &session, generation.as_deref())),
-        Command::Update { check, background } => exit(update::run(check, background)),
-        Command::Hook { harness } => exit(guarded_hook(harness, limit)),
-        Command::Plugin { harness, out } => exit(plugin(harness, out.as_deref())),
-        Command::Setup(args) => exit(setup::run(&args)),
-        Command::Uninstall(args) => exit(setup::uninstall(&args)),
+        } => baseline(&root, &session, generation.as_deref()),
+        MaintenanceCommand::Update { check, background } => update::run(check, background),
+        MaintenanceCommand::Config { path, model, hook } => {
+            config::run(&path, model.as_deref(), hook)
+        }
+        MaintenanceCommand::Detect { path } => detect(&path),
+        MaintenanceCommand::Recommend(args) => recommend::run(&args),
     }
 }
 
@@ -140,343 +133,6 @@ fn status(root: Option<&Path>, json: bool) -> i32 {
 fn absolute_dir(root: Option<&Path>) -> PathBuf {
     let dir = root.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     std::path::absolute(&dir).unwrap_or(dir)
-}
-
-/// `hookah plugin <harness>`: print the embedded plugin source, or write the plugin's files.
-fn plugin(harness: PluginKind, out: Option<&Path>) -> i32 {
-    match (harness, out) {
-        (PluginKind::Opencode, None) => print_out(PLUGIN_SOURCE),
-        (PluginKind::Opencode, Some(_)) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the opencode plugin is one file: `hookah plugin opencode > .opencode/plugins/hookah.ts`"
-            );
-            return 1;
-        }
-        (PluginKind::Hermes, None) => print_out(HERMES_PLUGIN_SOURCE),
-        (PluginKind::Hermes, Some(_)) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the Hermes plugin is installed by `hookah setup hermes`"
-            );
-            return 1;
-        }
-        (PluginKind::Openclaw, None) => print_out(OPENCLAW_PLUGIN_SOURCE),
-        (PluginKind::Openclaw, Some(_)) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the OpenClaw plugin is installed by `hookah setup openclaw`"
-            );
-            return 1;
-        }
-        (PluginKind::Pi, None) => print_out(PI_PLUGIN_SOURCE),
-        (PluginKind::Pi, Some(_)) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the Pi extension is one file: `hookah plugin pi > .pi/extensions/hookah.ts`"
-            );
-            return 1;
-        }
-        (PluginKind::Orca, None) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the Orca plugin has several files: pass --out <dir>"
-            );
-            return 1;
-        }
-        (PluginKind::Orca, Some(dir)) => return install_orca_plugin(dir),
-        (PluginKind::Vscode, None) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "hookah: the VS Code extension has several files: pass --out <dir>"
-            );
-            return 1;
-        }
-        (PluginKind::Vscode, Some(dir)) => return ui::export_vscode(dir),
-    }
-    0
-}
-
-fn install_orca_plugin(dir: &Path) -> i32 {
-    match hookah_setup::write_plugin(dir, PLUGIN_FILES) {
-        Ok(done) => {
-            let shown = |p: &Path| display_path(p, &absolute_dir(None)).display().to_string();
-            for file in &done {
-                let verb = if file.wrote { "wrote" } else { "unchanged" };
-                print_out(&format!("{verb} {}\n", shown(&file.path)));
-            }
-            print_out(&format!(
-                "next: load it in Orca with `orca plugin dev load {}` (development) or `orca plugin install {}`; see docs/setup/plugins/orca.md\n",
-                shown(dir),
-                shown(dir)
-            ));
-            0
-        }
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "hookah: plugin: {e}");
-            1
-        }
-    }
-}
-
-/// `hookah config`: the config files and tool environment in effect for `path`, or with
-/// `--hook <harness>`, a dry-run explanation of how a hook payload's model is resolved and filtered.
-fn config(path: &Path, check_model: Option<&str>, hook: Option<HarnessKind>) -> i32 {
-    let target = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = if target.is_dir() {
-        target
-    } else {
-        target.parent().map(Path::to_path_buf).unwrap_or(target)
-    };
-    if let Some(harness) = hook {
-        return config_hook(harness, &dir);
-    }
-    let found = resolve_env(&dir, &Host::from_process());
-    print_out(&render::config(&found, check_model));
-    0
-}
-
-fn config_hook(harness: HarnessKind, fallback_dir: &Path) -> i32 {
-    let mut stdin = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut stdin) {
-        let _ = writeln!(std::io::stderr(), "hookah: config: cannot read stdin: {e}");
-        return 1;
-    }
-    let harness_name = harness
-        .to_possible_value()
-        .map_or_else(|| "hook".to_owned(), |v| v.get_name().to_owned());
-    enum DiagnosticScopes {
-        Evaluate(Vec<PathBuf>),
-        ShellAdvisory,
-        NoPendingFeedback,
-        FeedbackUnavailable(String),
-    }
-
-    let parsed = match harness {
-        HarnessKind::Antigravity => match antigravity::parse(&stdin) {
-            Ok(payload) => {
-                let (event, scopes) = match payload.event {
-                    antigravity::Event::Start => {
-                        let adapters = wiring::build();
-                        let ports = adapters.ports();
-                        (
-                            "start",
-                            DiagnosticScopes::Evaluate(discover_start_scopes(
-                                &ports,
-                                &payload.roots,
-                            )),
-                        )
-                    }
-                    antigravity::Event::Edit(req) => (
-                        "edit",
-                        DiagnosticScopes::Evaluate(vec![
-                            hooks::model::edit_dir(&req).to_path_buf(),
-                        ]),
-                    ),
-                    antigravity::Event::ShellCommand { .. } => {
-                        ("shell", DiagnosticScopes::ShellAdvisory)
-                    }
-                    antigravity::Event::BeforeModel => (
-                        "before-model",
-                        match hooks::antigravity::before_model_scopes(
-                            &payload.roots,
-                            &payload.session,
-                        ) {
-                            hooks::antigravity::BeforeModelScopes::Pending(scopes) => {
-                                DiagnosticScopes::Evaluate(scopes)
-                            }
-                            hooks::antigravity::BeforeModelScopes::Empty => {
-                                DiagnosticScopes::NoPendingFeedback
-                            }
-                            hooks::antigravity::BeforeModelScopes::Unavailable(msg) => {
-                                DiagnosticScopes::FeedbackUnavailable(msg)
-                            }
-                        },
-                    ),
-                    antigravity::Event::Stop { eligible: true, .. } => {
-                        let adapters = wiring::build();
-                        let ports = adapters.ports();
-                        (
-                            "stop",
-                            DiagnosticScopes::Evaluate(discover_stop_scopes(
-                                &ports,
-                                &payload.roots,
-                            )),
-                        )
-                    }
-                    antigravity::Event::Stop {
-                        eligible: false, ..
-                    } => (
-                        "stop (ineligible)",
-                        DiagnosticScopes::Evaluate(payload.roots),
-                    ),
-                    antigravity::Event::Ignore => {
-                        ("ignore", DiagnosticScopes::Evaluate(payload.roots))
-                    }
-                };
-                Ok((event, payload.model, scopes))
-            }
-            Err(e) => Err(e),
-        },
-        other => {
-            let adapter: &dyn Harness = match other {
-                HarnessKind::Claude => &Claude,
-                HarnessKind::Codex => &Codex,
-                HarnessKind::Qoder => &Qoder,
-                HarnessKind::Zcode => &ZCode,
-                HarnessKind::Kimi => &Kimi,
-                HarnessKind::Cursor => &Cursor,
-                HarnessKind::Opencode => &Opencode,
-                HarnessKind::Hermes => &Hermes,
-                HarnessKind::Pi => &Pi,
-                HarnessKind::Openclaw => &Openclaw,
-                HarnessKind::Antigravity => unreachable!(),
-            };
-            adapter.parse_event(&stdin).map(|parsed| {
-                let invocation = parsed.invocation.canonical();
-                let (event, scopes) = match &invocation {
-                    Invocation::Start(req) => {
-                        let adapters = wiring::build();
-                        let ports = adapters.ports();
-                        (
-                            "start",
-                            discover_start_scopes(&ports, std::slice::from_ref(&req.cwd)),
-                        )
-                    }
-                    Invocation::Edit(req) => {
-                        ("edit", vec![hooks::model::edit_dir(req).to_path_buf()])
-                    }
-                    Invocation::EditBatch(reqs) => {
-                        let mut dirs = Vec::new();
-                        for req in reqs {
-                            let dir = hooks::model::edit_dir(req).to_path_buf();
-                            if !dirs.contains(&dir) {
-                                dirs.push(dir);
-                            }
-                        }
-                        ("edit", dirs)
-                    }
-                    Invocation::Stop { request, .. } => {
-                        let adapters = wiring::build();
-                        let ports = adapters.ports();
-                        (
-                            "stop",
-                            discover_stop_scopes(&ports, std::slice::from_ref(&request.root)),
-                        )
-                    }
-                    Invocation::ShellCommand { .. } => {
-                        return ("shell", parsed.model, DiagnosticScopes::ShellAdvisory);
-                    }
-                    Invocation::Ignore if parsed.model.model_switch => (
-                        "model-switch",
-                        parsed.model.cwd.clone().into_iter().collect(),
-                    ),
-                    Invocation::Ignore => {
-                        ("ignore", parsed.model.cwd.clone().into_iter().collect())
-                    }
-                };
-                (event, parsed.model, DiagnosticScopes::Evaluate(scopes))
-            })
-        }
-    };
-    let (event, hint, scopes) = match parsed {
-        Ok(parts) => parts,
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "hookah: config: {e}");
-            return 1;
-        }
-    };
-    if matches!(scopes, DiagnosticScopes::ShellAdvisory) {
-        print_out(&format!(
-            "harness: {harness_name}\nevent: {event}\nmodels: bypassed for shell advisories\nShell advisories use [shell_guard] and HOOKAH_SHELL_GUARD.\n"
-        ));
-        return 0;
-    }
-    let resolved =
-        hooks::model::resolve_model_with_source(&harness_name, &hint).map(|(id, source)| {
-            let label = match source {
-                hooks::model::ModelSource::Payload => "payload".to_owned(),
-                hooks::model::ModelSource::SessionCache => "session cache".to_owned(),
-                hooks::model::ModelSource::Transcript(path) => {
-                    format!("transcript: {}", slashed(&path))
-                }
-            };
-            (id, label)
-        });
-    let model_ref = resolved
-        .as_ref()
-        .map(|(id, source)| (id.as_str(), source.as_str()));
-    match scopes {
-        DiagnosticScopes::ShellAdvisory => {}
-        DiagnosticScopes::NoPendingFeedback => {
-            print_out(&render::hook_model_check_note(
-                &harness_name,
-                event,
-                model_ref,
-                "no pending feedback",
-                None,
-            ));
-        }
-        DiagnosticScopes::FeedbackUnavailable(msg) => {
-            print_out(&render::hook_model_check_note(
-                &harness_name,
-                event,
-                model_ref,
-                "feedback unavailable",
-                Some(&msg),
-            ));
-        }
-        DiagnosticScopes::Evaluate(mut scopes) => {
-            if scopes.is_empty() {
-                scopes.push(fallback_dir.to_path_buf());
-            }
-            let host = Host::from_process();
-            let evaluated: Vec<(&Path, _)> = scopes
-                .iter()
-                .map(|scope| (scope.as_path(), resolve_env(scope, &host)))
-                .collect();
-            print_out(&render::hook_model_check(
-                &harness_name,
-                event,
-                model_ref,
-                &evaluated,
-            ));
-        }
-    }
-    0
-}
-
-fn discover_start_scopes(ports: &hookah_application::Ports<'_>, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let start = StartSession::new(*ports);
-    let mut scopes = Vec::new();
-    for root in roots {
-        let found = start.discover_roots(root);
-        if found.is_empty() {
-            if !scopes.contains(root) {
-                scopes.push(root.clone());
-            }
-        } else {
-            for dir in found {
-                if !scopes.contains(&dir) {
-                    scopes.push(dir);
-                }
-            }
-        }
-    }
-    scopes
-}
-
-fn discover_stop_scopes(ports: &hookah_application::Ports<'_>, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let stop = CheckSession::new(*ports, 1);
-    let mut scopes = Vec::new();
-    for root in roots {
-        for dir in stop.discover_scopes(root) {
-            if !scopes.contains(&dir) {
-                scopes.push(dir);
-            }
-        }
-    }
-    scopes
 }
 
 /// `hookah detect`: print what would run for `path`.
@@ -531,18 +187,10 @@ fn hook(harness: HarnessKind, limit: usize) -> Response {
     if let Err(e) = std::io::stdin().read_to_string(&mut stdin) {
         return warning(format!("cannot read hook payload: {e}"));
     }
-    match harness {
-        HarnessKind::Claude => run_harness("claude", &Claude, &stdin, limit),
-        HarnessKind::Codex => run_harness("codex", &Codex, &stdin, limit),
-        HarnessKind::Qoder => run_harness("qoder", &Qoder, &stdin, limit),
-        HarnessKind::Zcode => run_harness("zcode", &ZCode, &stdin, limit),
-        HarnessKind::Kimi => run_harness("kimi", &Kimi, &stdin, limit),
-        HarnessKind::Antigravity => hooks::antigravity::run(&stdin, limit),
-        HarnessKind::Cursor => run_harness("cursor", &Cursor, &stdin, limit),
-        HarnessKind::Opencode => run_harness("opencode", &Opencode, &stdin, limit),
-        HarnessKind::Hermes => run_harness("hermes", &Hermes, &stdin, limit),
-        HarnessKind::Pi => run_harness("pi", &Pi, &stdin, limit),
-        HarnessKind::Openclaw => run_harness("openclaw", &Openclaw, &stdin, limit),
+
+    match hooks::adapter(harness) {
+        Some(adapter) => run_harness(setup::target(harness).name(), adapter, &stdin, limit),
+        None => hooks::antigravity::run(&stdin, limit),
     }
 }
 

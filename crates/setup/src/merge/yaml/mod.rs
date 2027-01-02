@@ -11,10 +11,14 @@ use super::Unmerged;
 
 const PLUGIN: &str = "hookah";
 
+fn line_ending(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
 /// `existing` with `hookah` enabled as a Hermes plugin.
 pub fn merge(existing: Option<&str>) -> Result<String, String> {
     let text = existing.unwrap_or_default();
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = line_ending(text);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let Some(plugins) = lines.iter().position(|l| key_of(l, 0) == Some("plugins")) else {
         let sep = if lines.is_empty() { "" } else { eol };
@@ -62,11 +66,7 @@ pub fn merge(existing: Option<&str>) -> Result<String, String> {
 /// goes too when the list ends up empty and nothing else sits under it, and the `plugins` key
 /// when nothing else sits under that. A list written inline is refused when it names hookah.
 pub fn unmerge(existing: &str) -> Result<Unmerged, String> {
-    let eol = if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let eol = line_ending(existing);
     let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
     let Some(plugins) = lines.iter().position(|l| key_of(l, 0) == Some("plugins")) else {
         return Ok(Unmerged::Unchanged);

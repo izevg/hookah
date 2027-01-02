@@ -18,7 +18,8 @@ function saved(key, value) {
       return value === undefined ? settings[key] : vscodeApi.setState({ ...settings, [key]: value });
     }
     return value === undefined ? localStorage.getItem(key) : localStorage.setItem(key, value);
-  } catch {
+  } catch (error) {
+    console.debug('Dashboard storage unavailable. Using in-memory settings.', error?.name);
     return null;
   }
 }
@@ -88,12 +89,14 @@ function notify(text) {
   toastTimeout = setTimeout(() => { toast.hidden = true; }, 2200);
 }
 
-async function copy(text) {
-  try {
-    if (vscodeApi) vscodeApi.postMessage({ type: 'hookah:copy', text });
-    else await navigator.clipboard.writeText(text);
-    notify('Copied');
-  } catch {
+async function writeClipboard(text) {
+  if (vscodeApi) vscodeApi.postMessage({ type: 'hookah:copy', text });
+  else await navigator.clipboard.writeText(text);
+  notify('Copied');
+}
+
+function copy(text) {
+  return writeClipboard(text).catch(() => {
     const field = el('textarea', 'toast', text);
     field.readOnly = true;
     field.setAttribute('aria-label', 'Text to copy');
@@ -101,7 +104,7 @@ async function copy(text) {
     field.select();
     field.addEventListener('blur', () => field.remove(), { once: true });
     notify('Press your copy shortcut to copy the selected text');
-  }
+  });
 }
 
 const copyButton = text => button('Copy', () => copy(text));
@@ -293,20 +296,14 @@ const pending = new Map();
 let nextRequestId = 0;
 
 function webviewRequest(path, { method = 'GET', body } = {}) {
+  const id = ++nextRequestId;
   return new Promise((resolve, reject) => {
-    const id = ++nextRequestId;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error('The Hookah request timed out.'));
-    }, 25000);
+    const timer = setTimeout(() => reject(new Error('The Hookah request timed out.')), 25000);
     pending.set(id, { resolve, reject, timer });
-    try {
-      vscodeApi.postMessage({ type: 'hookah:api', id, method, path, body });
-    } catch (error) {
-      clearTimeout(timer);
-      pending.delete(id);
-      reject(error);
-    }
+    vscodeApi.postMessage({ type: 'hookah:api', id, method, path, body });
+  }).finally(() => {
+    clearTimeout(pending.get(id)?.timer);
+    pending.delete(id);
   });
 }
 
@@ -318,12 +315,11 @@ async function request(route, options) {
   return body;
 }
 
-async function requestResult(route, options) {
-  try {
-    return { ok: true, data: await request(route, options) };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+function requestResult(route, options) {
+  return request(route, options).then(
+    data => ({ ok: true, data }),
+    error => ({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+  );
 }
 
 function showError(error) {
@@ -414,8 +410,6 @@ if (vscodeApi) {
     if (data?.type !== 'hookah:api:response') return;
     const request = pending.get(data.id);
     if (!request) return;
-    clearTimeout(request.timer);
-    pending.delete(data.id);
     if (data.ok) request.resolve(data.data);
     else request.reject(new Error(data.error ?? 'Request failed'));
   });

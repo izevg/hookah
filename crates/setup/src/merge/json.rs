@@ -145,11 +145,13 @@ pub(super) fn upsert(
             .is_some_and(|h| h.len() == 1);
         let mut touched = false;
         if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-            for hook in hooks.iter_mut().filter(|hook| is_ours(hook)) {
-                if let Some(hook) = hook.as_object_mut() {
-                    configure(hook);
-                    touched = true;
-                }
+            for hook in hooks
+                .iter_mut()
+                .filter(|hook| is_ours(hook))
+                .filter_map(Value::as_object_mut)
+            {
+                configure(hook);
+                touched = true;
             }
         }
         if touched

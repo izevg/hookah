@@ -913,7 +913,7 @@ exclude paths under `.build/`, `DerivedData/`, `.swiftpm/`, `Pods/`, and `Cartha
 | Architecture | SwiftPM target boundaries, SwiftLint `custom_rules` | Builds enforce declared target dependencies. SwiftLint runs the custom rules from its config. |
 | Unused code | Periphery | At stop with `.periphery.yml` and an existing `.build/debug/index/store`. Hookah runs `periphery scan --format json --skip-build` against that index. |
 | Test | `swift test` | At stop when changes select a related XCTest or Swift Testing suite or target. |
-| Mutation | Muter 17 | At stop after related tests pass, when a changed test and at least one changed production source select files and `muter.conf.yml` or `muter.conf.json` is present. |
+| Mutation | Muter 17 | At stop with a changed test, at least one eligible changed production source, and `muter.conf.yml` or `muter.conf.json`. A failed test run blocks mutation. An empty test selection still permits it. |
 | Slop | Native Evidence Vector v2 | Structural metrics, clones, and review sites such as empty `catch` handlers are available without a Swift toolchain. See [Native sloppiness analysis](slop/index.md). |
 
 **Test selection.** A changed test file selects its owning test target. A changed production

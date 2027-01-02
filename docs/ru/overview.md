@@ -101,7 +101,7 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
   Подсвечивает проглоченные ошибки, `todo!()`/заглушки, `#[allow]`/`NOLINT`/`@SuppressWarnings` и комментарии-пересказы.
 - **Сравнение веток и внешние анализаторы** `hookah slop --base main · pyscn · polyscan`
   Сравнивает затронутые файлы ветки до/после (`Branch diff` в `hookah ui`, Orca, T3 Code и VS Code/Cursor) и отображает результаты локально установленных `pyscn` и `polyscan` рядом с нативными метриками.
-- **7 языков без внешних зависимостей** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
+- **8 языков без внешних зависимостей** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
   Поддерживает Rust, TypeScript/JavaScript (JSX/TSX), Python, Java, PHP, C/C++, C# и Swift.
 
 <!-- hookah:end slop -->

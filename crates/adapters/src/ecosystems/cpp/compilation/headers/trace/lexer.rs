@@ -164,6 +164,16 @@ const char *p = "\"/*"; char c = '\''; // /*
     }
 
     #[test]
+    fn directive_after_a_single_line_raw_string_is_visible() {
+        let stdout = r##"auto s = R"tag(body)tag";
+# 1 "next.h" 1"##;
+
+        let directives = extract_top_level_preprocessor_lines(stdout);
+
+        assert_eq!(directives, [r#"# 1 "next.h" 1"#]);
+    }
+
+    #[test]
     fn block_comment_closes_only_on_a_star_slash_pair() {
         let mut state = LexState::BlockComment;
         let bytes = b" / **/";

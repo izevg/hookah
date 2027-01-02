@@ -170,9 +170,9 @@ pub enum Command {
 /// Arguments of `hookah recommend`.
 #[derive(Debug, Args)]
 pub struct RecommendArgs {
-    /// Ecosystem to show (`node`, `python`, `rust`, `java`, `php`, `cpp`, or aliases like `ts`,
-    /// `py`, `rs`, `c++`). Defaults to the ecosystem detected at `--root`, or all ecosystems when
-    /// none is detected.
+    /// Ecosystem to show (`node`, `python`, `rust`, `java`, `php`, `cpp`, `csharp`, or aliases
+    /// like `ts`, `py`, `rs`, `c++`, `dotnet`). Defaults to the ecosystem detected at `--root`,
+    /// or all ecosystems when none is detected.
     #[arg(short, long, value_name = "ECOSYSTEM", conflicts_with = "all")]
     pub ecosystem: Option<String>,
 

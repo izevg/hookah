@@ -1,7 +1,7 @@
 //! External sloppiness analyzers (`pyscn` and `polyscan`).
 //!
-//! Detects locally installed `pyscn` (Python) and `polyscan` (Node, Rust, Java) binaries without
-//! ever installing or fetching packages from the network, builds their structured JSON analysis
+//! Detects locally installed `pyscn` (Python) and `polyscan` (C++, Node, Rust, Java) binaries
+//! without installing or fetching packages from the network, builds their structured JSON analysis
 //! commands, and parses their output into normalized [`Finding`] values alongside built-in
 //! `hookah-slop`.
 

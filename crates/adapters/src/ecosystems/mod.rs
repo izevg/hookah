@@ -2,18 +2,17 @@
 //!
 //! [`Ecosystems`] is the registry: it sends each [`ToolchainDetector`] call to the module of the
 //! project's ecosystem. Each module implements toolchain detection, tool-output parsing into
-//! findings, and related-test selection. Rust, Node, Python, Java, PHP, and C/C++ are registered.
+//! findings, and related-test selection.
 //!
 //! Rust toolchain detection goes through the detection [`cache`]: the result is kept between hook
 //! calls until one of the inputs that the Rust module declares changes.
 
 mod baseline;
-pub mod cache;
 pub mod cpp;
-pub mod external_slop;
+pub mod csharp;
 pub mod java;
 pub mod node;
-mod output;
+pub(crate) mod output;
 pub mod php;
 pub mod python;
 pub mod rust;
@@ -36,8 +35,11 @@ use hookah_domain::toolchain::{
 };
 
 use crate::config::env::{self, Host};
+pub use crate::slop::external as external_slop;
+pub use crate::store::detection_cache as cache;
 use cache::{CacheConfig, Origin, detect_cached};
 use cpp::CppEcosystem;
+use csharp::CSharpEcosystem;
 use java::JavaEcosystem;
 use node::NodeEcosystem;
 use php::PhpEcosystem;
@@ -47,6 +49,7 @@ use rust::RustEcosystem;
 /// Registry of all ecosystem detectors.
 pub struct Ecosystems {
     cpp: CppEcosystem,
+    csharp: CSharpEcosystem,
     java: JavaEcosystem,
     node: NodeEcosystem,
     python: PythonEcosystem,
@@ -80,6 +83,7 @@ impl Ecosystems {
         let host = Arc::new(host);
         Self {
             cpp: CppEcosystem::with_host(Arc::clone(&host)),
+            csharp: CSharpEcosystem,
             java: JavaEcosystem::new(),
             node: NodeEcosystem::new(),
             python: PythonEcosystem::new(),
@@ -141,6 +145,7 @@ impl Ecosystems {
     fn detector(&self, ecosystem: Ecosystem) -> &dyn ToolchainDetector {
         match ecosystem {
             Ecosystem::Cpp => &self.cpp,
+            Ecosystem::CSharp => &self.csharp,
             Ecosystem::Java => &self.java,
             Ecosystem::Rust => &self.rust,
             Ecosystem::Node => &self.node,

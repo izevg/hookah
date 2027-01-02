@@ -20,3 +20,7 @@ pnpm = "12"
 java = "temurin-21"
 maven = "3.9.16"
 gradle = "9.5.0"
+# C# / .NET samples and live tests: SDK, CSharpier, and Stryker.NET, all in ~/.local.
+dotnet = "10.0"
+"dotnet:csharpier" = "1.4.3"
+"dotnet:dotnet-stryker" = "5.3.0"

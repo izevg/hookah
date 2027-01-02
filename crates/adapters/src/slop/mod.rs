@@ -1,5 +1,7 @@
 //! Project-configured wrapper around the native sloppiness analyzer crate.
 
+pub mod external;
+
 use std::path::Path;
 
 use hookah_application::error::PortError;
@@ -80,7 +82,7 @@ impl SlopAnalyzer for ConfiguredSlopAnalyzer {
     }
 
     fn external_health_score(&self, tool: &Tool, output: &ProcessOutput) -> Option<u8> {
-        crate::ecosystems::external_slop::health_score(tool, output)
+        external::health_score(tool, output)
     }
 
     fn analyze_file_evidence(

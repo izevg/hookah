@@ -81,6 +81,7 @@ fn discovered_commands_use_the_timeout_for_their_check_kind() {
 
     let tools = commands::detect(&f.project.root, &f.host(), &runner);
 
+    assert_eq!(runner.calls.borrow()[0].timeout, Duration::from_secs(15));
     let timeout = |kind| tools.of_kind(kind).next().unwrap().command.timeout;
     assert_eq!(timeout(CheckKind::Format), Duration::from_secs(15));
     assert_eq!(timeout(CheckKind::Lint), Duration::from_secs(15));

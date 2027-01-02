@@ -46,6 +46,16 @@ fn catch_breadth_and_body_shape_are_independent() {
 }
 
 #[test]
+fn assigning_a_call_result_to_logger_is_not_log_only() {
+    let source = "void Run() { try { Work(); } catch (Exception ex) { logger = LogError(ex); } }";
+
+    let (_, obs) = measure(source);
+    let body = obs.handlers[0].body;
+
+    assert_eq!(body, Other);
+}
+
+#[test]
 fn filtered_catches_keep_binding_and_count_guards() {
     let source = "void Read() {
         try { Fetch(); }

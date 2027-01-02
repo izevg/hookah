@@ -1,3 +1,5 @@
+mod switch;
+
 use super::measure;
 use hookah_slop::evidence::DecisionKind::*;
 
@@ -41,6 +43,29 @@ fn member_headers_ignore_attributes_initializers_and_generic_commas() {
             ("Run", 0)
         ]
     );
+}
+
+#[test]
+fn conditional_object_creation_does_not_turn_a_call_into_a_constructor() {
+    let source = "void Run() { Box item = ready ? Create() : new() { Value = 1 }; }";
+
+    let (file, _) = measure(source);
+    let names = file
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["Run"]);
+}
+
+#[test]
+fn contextual_accessor_names_can_be_fields() {
+    let source = "class Counters { int get; int set; int init; }";
+
+    let (file, _) = measure(source);
+
+    assert!(file.functions.is_empty());
 }
 
 #[test]

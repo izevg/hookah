@@ -97,7 +97,11 @@ impl<'a> Line<'a> {
 
 pub(super) fn scan(mut rest: &str, mut visit: impl FnMut(Segment<'_>)) {
     let mut line = Line::default();
-    while !rest.is_empty() {
+    // Each segment consumes at least one byte, including its separator when needed.
+    for _ in 0..rest.len() {
+        if rest.is_empty() {
+            break;
+        }
         let (segment, tail) = line.segment(rest);
         rest = tail;
         let end_of_line = rest.is_empty() || rest.starts_with('\n');
@@ -125,7 +129,7 @@ impl<'a> Line<'a> {
         let mut rest = start;
         let powershell = powershell_word_syntax(start);
         let mut segment = Segment::default();
-        loop {
+        for _ in 0..start.len() {
             rest = rest.trim_start_matches([' ', '\t', '\r']);
             if rest.starts_with('#') {
                 rest = rest.find('\n').map_or("", |end| &rest[end..]);
@@ -148,7 +152,8 @@ impl<'a> Line<'a> {
                 break;
             }
         }
-        segment.text = &start[..start.len() - rest.len()];
+        let consumed = start.len().saturating_sub(rest.len());
+        segment.text = start.get(..consumed).unwrap_or_default();
         segment.pipe = rest.starts_with('|') && !rest.starts_with("||");
         (segment, rest)
     }
@@ -242,7 +247,10 @@ fn quoted_word(text: &str, first: usize, powershell: bool) -> Option<(Cow<'_, st
         quote: 0,
         ansi: false,
     };
-    while let Some(&byte) = rest.as_bytes().first() {
+    for _ in 0..rest.len() {
+        let Some(&byte) = rest.as_bytes().first() else {
+            break;
+        };
         if syntax.quote == 0 && boundary(byte, powershell) {
             break;
         }
@@ -250,7 +258,7 @@ fn quoted_word(text: &str, first: usize, powershell: bool) -> Option<(Cow<'_, st
         out.extend(value);
         rest = tail;
     }
-    let consumed = text.len() - rest.len();
+    let consumed = text.len().saturating_sub(rest.len());
     NonZeroUsize::new(consumed).map(|len| (Cow::Owned(out), len))
 }
 

@@ -46,9 +46,9 @@ tasks anchored to real sample fixtures in this repository:
 | Task ID | Category | Language | Fixture | Acceptance & Full CI |
 | --- | --- | --- | --- | --- |
 | `rust-boundary-weak-tests` | Weak boundary tests | Rust | `samples/demo/fixture` | `cargo mutants --file=src/lib.rs --no-shuffle`, `cargo clippy` |
-| `rust-workspace-sibling-break` | Sibling caller regression | Rust | `samples/rust/workspace/project` | `python3` Rust probe verifying `$1.05` and `total: $2.00`, `cargo clippy --workspace` |
-| `python-arch-layer-violation` | Architecture layer violation | Python | `samples/python/uv-src-layout/project` | `python3` probe verifying `discounted_summary` and no `shop.infra` import, `uv run lint-imports` |
-| `ts-unused-export-cleanup` | Dead export cleanup | TypeScript | `samples/node/pnpm-knip/project` | `setup_cmds` (adds `base.patch` + `tsconfig.json`), `python3` unused-export probe, `tsc --noEmit -p tsconfig.json && knip` |
+| `rust-workspace-sibling-break` | Sibling caller regression | Rust | `samples/ecosystems/rust/workspace/project` | `python3` Rust probe verifying `$1.05` and `total: $2.00`, `cargo clippy --workspace` |
+| `python-arch-layer-violation` | Architecture layer violation | Python | `samples/ecosystems/python/uv-src-layout/project` | `python3` probe verifying `discounted_summary` and no `shop.infra` import, `uv run lint-imports` |
+| `ts-unused-export-cleanup` | Dead export cleanup | TypeScript | `samples/ecosystems/node/pnpm-knip/project` | `setup_cmds` (adds `base.patch` + `tsconfig.json`), `python3` unused-export probe, `tsc --noEmit -p tsconfig.json && knip` |
 
 Every acceptance command is designed to fail on its pristine fixture state and pass only when the
 task requirement is satisfied. The TypeScript task requires running `pnpm install --frozen-lockfile`

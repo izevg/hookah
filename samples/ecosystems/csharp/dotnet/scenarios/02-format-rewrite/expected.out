@@ -1,0 +1,9 @@
+exit: 0
+--- stdout
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "additionalContext": "hookah reformatted App/Shipping.cs. Re-read before editing."
+  }
+}
+--- stderr

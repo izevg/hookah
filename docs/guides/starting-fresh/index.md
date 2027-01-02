@@ -114,5 +114,22 @@ Keep the Gradle daemon enabled (or front `mvn` with `mvnd`) to keep edit-phase l
 | Mutation | optional | *(planned)* | none | Not wired in Hookah 0.9.0 |
 | External slop | optional | **polyscan** | Built-in Hookah slop | Configure with `polyscan.toml` or `[slop.external].engines` |
 
+## C# / .NET
+
+| Layer | Requirement | Recommended | Alternatives | Notes |
+| --- | --- | --- | --- | --- |
+| Format | optional | **CSharpier** | none | Pin it in `.config/dotnet-tools.json` and run `dotnet csharpier format` |
+| Lint | **required** | **Roslyn SDK analyzers + Roslynator.Analyzers + Meziantou.Analyzer** | none | Set `AnalysisLevel` to `latest-all` and `EnforceCodeStyleInBuild` to `true`; configure rules in `.editorconfig` |
+| Typecheck | optional | **Roslyn `csc`** | none | Set `<Nullable>enable</Nullable>`; `dotnet build --no-restore` runs the compiler and analyzers together |
+| Architecture | optional | **NetArchTest.Rules + Microsoft.CodeAnalysis.BannedApiAnalyzers** | ArchUnitNET + BannedApiAnalyzers | Run dependency rules as tests and list forbidden APIs in `BannedSymbols.txt` |
+| Unused code | optional | **Roslyn + Roslynator** | none | Enable rules such as `IDE0005`, `IDE0051`, `CS0168`, and `RCS1163` |
+| Test | **required** | **xUnit.net (v2/v3)** | TUnit, NUnit, MSTest | Add a test project that references the production project |
+| Mutation | optional | **Stryker.NET** | none | Pin `dotnet-stryker` in `.config/dotnet-tools.json` |
+| Slop | optional | **Native Slop v2** | none | Set thresholds in `[slop.thresholds]`. The scanner runs without the .NET SDK |
+
+The recommended stack omits `ast-grep` because syntax patterns cannot resolve C# types or symbols.
+Roslyn analyzers cover rules that need that context, and native Slop v2 covers structural metrics,
+clones, and review sites without a separate tool.
+
 See [Ecosystems](../../ecosystems.md) for the exact commands, config files, and detection rules
 Hookah uses for each tool above.

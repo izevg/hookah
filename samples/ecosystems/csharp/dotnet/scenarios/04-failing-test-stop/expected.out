@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before finishing.
+App.Tests/ShippingTests.cs:12: Shop.Tests.ShippingTests.ChargesTheStandardFeeBelowTheThreshold failed: Assert.Equal() Failure: Values differ

@@ -70,9 +70,17 @@ jobs:
       - name: Live C/C++ integration tests
         if: matrix.os == 'ubuntu-latest'
         run: cargo test -p hookah-adapters --test cpp --no-fail-fast -- --ignored --test-threads=2
+      - name: Install .NET SDK and CSharpier for live integration tests
+        if: matrix.os == 'ubuntu-latest'
+        run: mise install dotnet dotnet:csharpier
+      - name: Live C# integration tests
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          MISE_EXEC_AUTO_INSTALL: "false"
+        run: mise exec -- cargo test -p hookah-adapters --test csharp --no-fail-fast -- --ignored --test-threads=1
 
   # The sample runner (samples/run.sh) is a bash script that applies patches and replays hook
-  # events against Rust, Node, Python, Java, and PHP projects. On Windows it runs under Git Bash (the
+  # events against the projects under samples/ecosystems/. On Windows it runs under Git Bash (the
   # runner translates paths with cygpath and sends native `C:\...` paths in the payloads) and
   # replays the Rust samples only: the Java ones need a JDK, Maven, and Gradle (a long install for
   # no new coverage of hookah's Windows paths), and Maven's Spotless file filter is a regular
@@ -97,7 +105,7 @@ jobs:
       # jdx/mise-action v5.2.9
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
         with:
-          install_args: ${{ matrix.os == 'windows-latest' && 'rust cargo:cargo-mutants' || 'rust node pnpm python uv java maven gradle cargo:cargo-mutants' }}
+          install_args: ${{ matrix.os == 'windows-latest' && 'rust cargo:cargo-mutants' || 'rust node pnpm python uv java maven gradle dotnet dotnet:csharpier cargo:cargo-mutants' }}
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Show the tools the runner uses
@@ -114,7 +122,7 @@ jobs:
       - name: Install Chromium for the Storybook sample
         if: matrix.os != 'windows-latest'
         run: mise exec -- npx --yes playwright@1.65.1 install --with-deps chromium
-      # PHP samples (samples/php/*): PHP 8.4 + Composer v2 + PCOV for Infection mutation scenarios.
+      # PHP samples (samples/ecosystems/php/*): PHP 8.4 + Composer v2 + PCOV for Infection mutation scenarios.
       # shivammathur/setup-php v2.40.0
       - name: Set up PHP and Composer for the PHP samples
         if: matrix.os != 'windows-latest'

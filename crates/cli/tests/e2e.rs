@@ -199,7 +199,10 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-const SLOP_SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/rust/slop");
+const SLOP_SAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../samples/ecosystems/rust/slop"
+);
 
 fn slop_fixture(name: &str) -> Fixture {
     let sample = Path::new(SLOP_SAMPLE).join("project/src");

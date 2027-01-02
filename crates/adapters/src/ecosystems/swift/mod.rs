@@ -14,7 +14,7 @@ pub struct SwiftEcosystem;
 
 impl ToolchainDetector for SwiftEcosystem {
     fn detect(&self, _project: &Project) -> Result<Toolchain, PortError> {
-        Ok(Toolchain::default())
+        Ok(Default::default())
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
@@ -82,20 +82,38 @@ mod tests {
         assert_eq!(detection, (Toolchain::default(), Origin::Off));
     }
 
-    #[test]
-    fn registry_classifies_swift_paths_relative_to_the_package() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Tests/Billing");
-        let files = [
-            project.root.join("Sources/Billing.swift"),
-            project.root.join("Tests/Helpers.swift"),
-            PathBuf::from("tests/Helpers.swift"),
-        ];
+    macro_rules! swift_classification_cases {
+        ($(($name:ident, $file:literal, $role:ident)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let registry = Ecosystems::from_env();
+                let project = project("/workspace/Tests/Billing");
+                let file = Path::new($file);
 
-        let roles = files.map(|file| registry.classify(&project, &file, &ChangedLines::All));
+                let role = registry.classify(&project, file, &ChangedLines::All);
 
-        assert_eq!(roles, [FileRole::Source, FileRole::Test, FileRole::Test]);
+                assert_eq!(role, FileRole::$role);
+            }
+        )+};
     }
+
+    swift_classification_cases!(
+        (
+            registry_ignores_test_directories_above_the_swift_package,
+            "/workspace/Tests/Billing/Sources/Billing.swift",
+            Source
+        ),
+        (
+            registry_classifies_swift_tests_with_absolute_paths,
+            "/workspace/Tests/Billing/Tests/Helpers.swift",
+            Test
+        ),
+        (
+            registry_classifies_swift_tests_with_relative_paths,
+            "tests/Helpers.swift",
+            Test
+        ),
+    );
 
     #[test]
     fn registry_selects_no_swift_tests() {

@@ -217,12 +217,30 @@ mod tests {
     }
 
     #[test]
-    fn swift_aliases_resolve_to_the_canonical_stack() {
-        let names = ["swift", " SwiftPM ", "spm"];
+    fn parses_swift_stack_name() {
+        let name = "swift";
 
-        let ids = names.map(StackId::from_name);
+        let id = StackId::from_name(name);
 
-        assert_eq!(ids, [Some(StackId::Swift); 3]);
+        assert_eq!(id, Some(StackId::Swift));
+    }
+
+    #[test]
+    fn parses_swiftpm_stack_alias() {
+        let name = " SwiftPM ";
+
+        let id = StackId::from_name(name);
+
+        assert_eq!(id, Some(StackId::Swift));
+    }
+
+    #[test]
+    fn parses_spm_stack_alias() {
+        let name = "spm";
+
+        let id = StackId::from_name(name);
+
+        assert_eq!(id, Some(StackId::Swift));
     }
 
     #[test]

@@ -130,27 +130,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extensionless_probe_keeps_existing_priority_in_a_swift_mixed_root() {
-        let probe = Path::new("/r/_");
-        let swift = m("/r/Package.swift");
-        let candidates = [
-            [swift.clone(), m("/r/Cargo.toml")],
-            [m("/r/package.json"), swift.clone()],
-            [swift, m("/r/zApp.csproj")],
-        ];
+    macro_rules! swift_mixed_root_cases {
+        ($(($name:ident, $manifest:literal, $ecosystem:ident)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let probe = Path::new("/r/_");
+                let candidates = [m("/r/Package.swift"), m($manifest)];
 
-        let ecosystems = candidates.map(|pair| locate_project(probe, &pair).map(|p| p.ecosystem));
+                let ecosystem = locate_project(probe, &candidates).map(|p| p.ecosystem);
 
-        assert_eq!(
-            ecosystems,
-            [
-                Some(Ecosystem::Rust),
-                Some(Ecosystem::Node),
-                Some(Ecosystem::CSharp)
-            ]
-        );
+                assert_eq!(ecosystem, Some(Ecosystem::$ecosystem));
+            }
+        )+};
     }
+
+    swift_mixed_root_cases!(
+        (
+            extensionless_probe_prefers_rust_to_swift,
+            "/r/Cargo.toml",
+            Rust
+        ),
+        (
+            extensionless_probe_prefers_node_to_swift,
+            "/r/package.json",
+            Node
+        ),
+        (
+            extensionless_probe_prefers_csharp_to_swift,
+            "/r/zApp.csproj",
+            CSharp
+        ),
+    );
 
     #[test]
     fn extensionless_probe_selects_swift_for_a_swift_only_root() {

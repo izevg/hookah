@@ -257,11 +257,26 @@ mod tests {
         let ecosystem = Ecosystem::Swift;
 
         let engine = ExternalSlopEngine::for_ecosystem(ecosystem);
-        let supported = [ExternalSlopEngine::Pyscn, ExternalSlopEngine::Polyscan]
-            .map(|engine| engine.supports(ecosystem));
 
         assert_eq!(engine, None);
-        assert_eq!(supported, [false, false]);
+    }
+
+    #[test]
+    fn pyscn_does_not_support_swift() {
+        let engine = ExternalSlopEngine::Pyscn;
+
+        let supported = engine.supports(Ecosystem::Swift);
+
+        assert!(!supported);
+    }
+
+    #[test]
+    fn polyscan_does_not_support_swift() {
+        let engine = ExternalSlopEngine::Polyscan;
+
+        let supported = engine.supports(Ecosystem::Swift);
+
+        assert!(!supported);
     }
 
     #[test]

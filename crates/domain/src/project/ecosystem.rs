@@ -197,48 +197,71 @@ mod tests {
         assert_eq!(checkable, [false; 7]);
     }
 
-    #[test]
-    fn swift_checks_lowercase_swift_files_outside_generated_directories() {
-        let paths = [
-            "Billing.swift",
-            "Package.swift",
+    macro_rules! swift_eligibility_cases {
+        ($(($name:ident, $path:literal, $expected:literal)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let path = Path::new($path);
+                let expected = $expected;
+
+                let checkable = Ecosystem::Swift.can_check(path);
+
+                assert_eq!(checkable, expected);
+            }
+        )+};
+    }
+
+    swift_eligibility_cases!(
+        (swift_checks_a_root_source_file, "Billing.swift", true),
+        (swift_checks_package_manifest, "Package.swift", true),
+        (
+            swift_checks_a_nested_source_file,
             "Sources/Billing.swift",
+            true
+        ),
+        (
+            swift_checks_similar_directory_names,
             "/workspace/Sources/PodsSupport/Billing.swift",
+            true
+        ),
+        (
+            swift_checks_a_filename_named_after_an_excluded_dir,
             "Sources/Pods.swift",
-        ];
-
-        let checkable = paths.map(|path| Ecosystem::Swift.can_check(Path::new(path)));
-
-        assert_eq!(checkable, [true; 5]);
-    }
-
-    #[test]
-    fn swift_skips_files_in_generated_and_dependency_directories() {
-        let paths = [
+            true
+        ),
+        (
+            swift_skips_build,
             ".build/checkouts/Library/Sources/Library.swift",
+            false
+        ),
+        (
+            swift_skips_derived_data,
             "/workspace/DerivedData/Build/Sources/Generated.swift",
-            ".swiftpm/Generated.swift",
+            false
+        ),
+        (swift_skips_swiftpm, ".swiftpm/Generated.swift", false),
+        (
+            swift_skips_pods,
             "App/Pods/Library/Sources/Library.swift",
+            false
+        ),
+        (
+            swift_skips_carthage,
             "Carthage/Checkouts/Library/Library.swift",
-        ];
-
-        let checkable = paths.map(|path| Ecosystem::Swift.can_check(Path::new(path)));
-
-        assert_eq!(checkable, [false; 5]);
-    }
-
-    #[test]
-    fn swift_skips_uppercase_and_other_extensions() {
-        let paths = [
+            false
+        ),
+        (
+            swift_skips_uppercase_extension,
             "Sources/Billing.SWIFT",
+            false
+        ),
+        (
+            swift_skips_interface_extension,
             "Sources/Billing.swiftinterface",
-            "Sources/Billing",
-        ];
-
-        let checkable = paths.map(|path| Ecosystem::Swift.can_check(Path::new(path)));
-
-        assert_eq!(checkable, [false; 3]);
-    }
+            false
+        ),
+        (swift_skips_extensionless_file, "Sources/Billing", false),
+    );
 
     #[test]
     fn cpp_matches_lowercase_c_and_cpp_extensions_case_sensitively() {

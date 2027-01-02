@@ -300,24 +300,79 @@ mod tests {
         );
     }
 
+    macro_rules! swift_mixed_root_cases {
+        ($(($name:ident, $manifest:literal, $contents:literal, $ecosystem:ident)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let fixture = Fixture::new();
+                let root = &fixture.0;
+                fs::write(root.join("Package.swift"), "").unwrap();
+                fs::write(root.join($manifest), $contents).unwrap();
+                let probe = root.join("_");
+                let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+                let candidates = locator.manifests_above(&probe).unwrap();
+                let ecosystem = locate_project(&probe, &candidates).map(|p| p.ecosystem);
+
+                assert_eq!(ecosystem, Some(Ecosystem::$ecosystem));
+            }
+        )+};
+    }
+
+    swift_mixed_root_cases!(
+        (
+            extensionless_probe_prefers_cargo_before_swift,
+            "Cargo.toml",
+            "",
+            Rust
+        ),
+        (
+            extensionless_probe_prefers_node_after_swift,
+            "package.json",
+            "{}",
+            Node
+        ),
+    );
+
+    macro_rules! swift_nested_discovery_cases {
+        ($(($name:ident, $directory:literal)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let fixture = Fixture::new();
+                let app = fixture.0.join("Packages/Billing");
+                let dependency = fixture.0.join($directory).join("Library");
+                fs::create_dir_all(&app).unwrap();
+                fs::create_dir_all(&dependency).unwrap();
+                fs::write(app.join("Package.swift"), "").unwrap();
+                fs::write(dependency.join("Package.swift"), "").unwrap();
+                let locator = FsLocator::with_home(None);
+
+                let found = locator.nested_roots(&fixture.0, 2).unwrap();
+
+                assert_eq!(found, [app]);
+            }
+        )+};
+    }
+
+    swift_nested_discovery_cases!(
+        (nested_roots_skip_swift_packages_in_pods, "Pods"),
+        (nested_roots_skip_swift_packages_in_carthage, "Carthage"),
+        (
+            nested_roots_skip_swift_packages_in_derived_data,
+            "DerivedData"
+        ),
+    );
+
     #[test]
-    fn extensionless_probe_preserves_mixed_root_priority_in_both_filename_orders() {
+    fn nested_roots_find_node_manifests_under_a_swift_dependency_directory() {
         let fixture = Fixture::new();
-        let roots = [fixture.0.join("rust"), fixture.0.join("node")];
-        fs::create_dir(&roots[0]).unwrap();
-        fs::create_dir(&roots[1]).unwrap();
-        fs::write(roots[0].join("Cargo.toml"), "").unwrap();
-        fs::write(roots[0].join("Package.swift"), "").unwrap();
-        fs::write(roots[1].join("Package.swift"), "").unwrap();
-        fs::write(roots[1].join("package.json"), "{}").unwrap();
-        let locator = FsLocator::with_home(fixture.0.parent().map(Path::to_path_buf));
+        let root = fixture.0.join("Pods/Tooling");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let locator = FsLocator::with_home(None);
 
-        let ecosystems = roots.map(|root| {
-            let probe = root.join("_");
-            let candidates = locator.manifests_above(&probe).unwrap();
-            locate_project(&probe, &candidates).map(|project| project.ecosystem)
-        });
+        let found = locator.nested_roots(&fixture.0, 2).unwrap();
 
-        assert_eq!(ecosystems, [Some(Ecosystem::Rust), Some(Ecosystem::Node)]);
+        assert_eq!(found, [root]);
     }
 }

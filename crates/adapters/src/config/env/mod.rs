@@ -476,9 +476,9 @@ fn text(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    use scan::directory::{same_path_entry, scan_one_dir};
+    use scan::directory::same_path_entry;
     use scan::parallel::{SharedQueues, run_parallel_scan, scan_stopped};
-    use scan::{RootQueue, ScanItem, Unpruned, has_model_filter_in_trees_with};
+    use scan::{RootQueue, ScanItem, has_model_filter_in_trees_with};
     use std::collections::VecDeque;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2032,6 +2032,7 @@ duplication = true
     #[cfg(unix)]
     #[test]
     fn symlink_config_and_git_markers_and_non_utf8_dir_frontier() {
+        use scan::{Unpruned, directory::scan_one_dir};
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::symlink;

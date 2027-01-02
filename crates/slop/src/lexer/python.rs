@@ -24,20 +24,7 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
             scanner.advance(1);
         } else {
             at_line_start = false;
-            if byte == b'#' {
-                scanner.comment(input.find('\n').unwrap_or(input.len()), false);
-            } else if let Some(string) = string_start(input) {
-                let (end, closed) = string_end(input, string, 0);
-                scanner.lexed.incomplete |= !closed;
-                scanner.token(end, TokenClass::LITERAL);
-            } else if byte.is_ascii_digit() {
-                scanner.token(number_len(input), TokenClass::LITERAL);
-            } else if let n @ 1.. = word_len(input) {
-                scanner.token(n, word_class(Language::Python, &input[..n]));
-            } else {
-                let text = symbol(input);
-                scanner.token(text.len(), symbol_class(text));
-            }
+            scan_token(&mut scanner, byte);
         }
         debug_assert!(scanner.rest().len() < input.len());
     }
@@ -45,6 +32,23 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
     scanner.finish()
 }
 
+fn scan_token(scanner: &mut Scanner<'_>, byte: u8) {
+    let input = scanner.rest();
+    if byte == b'#' {
+        scanner.comment(input.find('\n').unwrap_or(input.len()), false);
+    } else if let Some(string) = string_start(input) {
+        let (end, closed) = string_end(input, string, 0);
+        scanner.lexed.incomplete |= !closed;
+        scanner.token(end, TokenClass::LITERAL);
+    } else if byte.is_ascii_digit() {
+        scanner.token(number_len(input), TokenClass::LITERAL);
+    } else if let n @ 1.. = word_len(input) {
+        scanner.token(n, word_class(Language::Python, &input[..n]));
+    } else {
+        let text = symbol(input);
+        scanner.token(text.len(), symbol_class(text));
+    }
+}
 #[derive(Clone, Copy)]
 struct StringStart {
     prefix: usize,
@@ -84,6 +88,12 @@ fn string_end(input: &str, string: StringStart, depth: usize) -> (usize, bool) {
     if depth >= 128 {
         return (input.len(), false);
     }
+    formatted_end(input, string, depth)
+}
+
+fn formatted_end(input: &str, string: StringStart, depth: usize) -> (usize, bool) {
+    let rest = &input[string.prefix..];
+    let multiline = string.delimiter.len() == 3;
     let bytes = rest.as_bytes();
     let mut at = string.delimiter.len();
     while at < bytes.len() {
@@ -129,21 +139,18 @@ fn interpolation_end(input: &str, depth: usize) -> usize {
 
 fn separate_docstrings(lexed: &mut Lexed<'_>) {
     let mut suite = Some((0, 0));
-    let mut header = None;
-    let mut brackets = 0_u32;
+    let mut header = SuiteHeader::default();
     let mut previous_line = 0;
-    let mut index = 0;
+    let mut resume = 0;
     let mut retained = 0;
-    while index < lexed.tokens.len() {
-        let start = index;
-        let token_line = lexed.tokens[index].line;
-        let token_end_line = lexed.tokens[index].end_line;
-        let token_indent = lexed.tokens[index].indent;
-        let token_text = lexed.tokens[index].text;
-        let line_start = previous_line < token_line;
-        if let Some((line, indent)) = suite.take()
-            && (line == 0 || token_line == line || token_indent > indent)
-            && let Some(len) = docstring_len(&lexed.tokens[index..])
+    for index in 0..lexed.tokens.len() {
+        if index < resume {
+            continue;
+        }
+        let token = &lexed.tokens[index];
+        if let Some(len) = suite
+            .take()
+            .and_then(|suite| suite_docstring(&lexed.tokens[index..], suite))
         {
             let end = index + len;
             lexed
@@ -157,37 +164,60 @@ fn separate_docstrings(lexed: &mut Lexed<'_>) {
                     trailing: false,
                 }));
             previous_line = lexed.tokens[end - 1].end_line;
-            index = end;
-            debug_assert!(index > start);
+            resume = end;
             continue;
         }
-        if line_start
-            && brackets == 0
-            && matches!(token_text, "def" | "class" | "async")
-            && (token_text != "async" || lexed.tokens.get(index + 1).is_some_and(|t| t.is("def")))
-        {
-            header = Some(token_indent);
-        }
-        match token_text {
-            "(" | "[" | "{" => brackets += 1,
-            ")" | "]" | "}" => brackets = brackets.saturating_sub(1),
-            ":" if brackets == 0 => {
-                if let Some(indent) = header.take() {
-                    suite = Some((token_line, indent));
-                }
-            }
-            _ => {}
-        }
-        previous_line = token_end_line;
+        suite = header.observe(&lexed.tokens[index..], previous_line);
+        previous_line = token.end_line;
         if retained != index {
             lexed.tokens.swap(retained, index);
         }
         retained += 1;
-        index += 1;
-        debug_assert!(index > start);
     }
     lexed.tokens.truncate(retained);
     lexed.comments.sort_by_key(|comment| comment.line);
+}
+
+#[derive(Default)]
+struct SuiteHeader {
+    indent: Option<u32>,
+    brackets: u32,
+}
+
+impl SuiteHeader {
+    fn observe(&mut self, tokens: &[Token<'_>], previous_line: u32) -> Option<(u32, u32)> {
+        let token = &tokens[0];
+        if previous_line < token.line && self.brackets == 0 && is_suite_header(tokens) {
+            self.indent = Some(token.indent);
+        }
+        match token.text {
+            "(" | "[" | "{" => self.brackets += 1,
+            ")" | "]" | "}" => self.brackets = self.brackets.saturating_sub(1),
+            ":" if self.brackets == 0 => {
+                return self.indent.take().map(|indent| (token.line, indent));
+            }
+            _ => {}
+        }
+
+        None
+    }
+}
+
+fn suite_docstring(tokens: &[Token<'_>], (line, indent): (u32, u32)) -> Option<usize> {
+    let token = &tokens[0];
+    if line == 0 || token.line == line || token.indent > indent {
+        docstring_len(tokens)
+    } else {
+        None
+    }
+}
+
+fn is_suite_header(tokens: &[Token<'_>]) -> bool {
+    match tokens[0].text {
+        "def" | "class" => true,
+        "async" => tokens.get(1).is_some_and(|t| t.is("def")),
+        _ => false,
+    }
 }
 
 fn docstring_len(tokens: &[Token<'_>]) -> Option<usize> {
@@ -425,6 +455,46 @@ mod tests {
             assert!(result.comments.is_empty(), "{source:?}");
             assert!(result.tokens.iter().any(|t| t.literal()), "{source:?}");
         }
+    }
+
+    #[test]
+    fn docstring_suite_starts_after_the_header_colon_outside_parameter_groups() {
+        let source = concat!(
+            "async def run(\n",
+            "    x: dict[str, str] = {'key': 'value'},\n",
+            "):\n",
+            "    'one' 'two'; use(x)\n",
+            "    'ordinary'\n",
+            "async with lock:\n",
+            "    'also ordinary'\n",
+            "class Child:\n",
+            "'dedented'\n",
+        );
+
+        let result = lex(source);
+        let docs: Vec<_> = result
+            .comments
+            .iter()
+            .map(|c| (c.text, c.line, c.doc))
+            .collect();
+        let literals: Vec<_> = result
+            .tokens
+            .iter()
+            .filter(|t| t.literal())
+            .map(|t| t.text)
+            .collect();
+
+        assert_eq!(docs, [("'one'", 4, true), ("'two'", 4, true)]);
+        assert_eq!(
+            literals,
+            [
+                "'key'",
+                "'value'",
+                "'ordinary'",
+                "'also ordinary'",
+                "'dedented'"
+            ]
+        );
     }
 
     #[test]

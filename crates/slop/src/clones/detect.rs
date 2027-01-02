@@ -226,23 +226,20 @@ impl Matcher<'_, '_> {
         let known_end = self.ends.get(&diagonal).copied();
         // An overlapping suffix of a verified match still matches under its renaming.
         // Verify the seed and test left extension at every start even when reusing the suffix.
-        let mut length = self
+        let verified = self
             .width
             .max(known_end.unwrap_or(0).saturating_sub(start))
             .min(cap);
-        while length < cap {
+        let mut length = verified;
+        for offset in verified..cap {
             budget.extend()?;
-            if x.tag(start, length) != y.tag(other, length) {
+            if x.tag(start, offset) != y.tag(other, offset) {
                 break;
             }
-            length += 1;
+            length = offset + 1;
         }
         self.cache_diagonal(diagonal, known_end, start + length, length, budget)?;
-        if start > left.segment_start
-            && other > right.segment_start
-            && length < delta
-            && x.predecessor(start, length) == y.predecessor(other, length)
-        {
+        if self.can_extend_left(left, right, length, delta) {
             return Ok(None);
         }
         for occurrence in [a, b] {
@@ -270,6 +267,16 @@ impl Matcher<'_, '_> {
             class,
             periodic,
         }))
+    }
+
+    fn can_extend_left(&self, left: Window, right: Window, length: usize, delta: usize) -> bool {
+        let (a, b) = (left.occurrence, right.occurrence);
+        let (start, other) = (a.start_token, b.start_token);
+        let (x, y) = (&self.encoded[a.peer], &self.encoded[b.peer]);
+        start > left.segment_start
+            && other > right.segment_start
+            && length < delta
+            && x.predecessor(start, length) == y.predecessor(other, length)
     }
 
     fn cache_diagonal(

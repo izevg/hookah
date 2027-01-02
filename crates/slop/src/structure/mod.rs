@@ -166,15 +166,11 @@ fn parameter_count(
     let mut count = 0;
     while at <= end {
         if at == end || is(tokens, at, ",") {
-            let parameter = &tokens[part..at];
-            let marker = language == Language::Python
-                && matches!(parameter, [token] if matches!(token.text, "/" | "*"));
-            if !parameter.is_empty()
-                && !marker
-                && (part != start || !is_receiver(parameter, language))
-            {
-                count += 1;
-            }
+            count += u32::from(counts_as_parameter(
+                &tokens[part..at],
+                language,
+                part == start,
+            ));
             part = at + 1;
         } else if !matches!(language, Language::Python | Language::Php)
             && is(tokens, at, "<")
@@ -189,6 +185,12 @@ fn parameter_count(
         at = next;
     }
     count
+}
+
+fn counts_as_parameter(parameter: &[Token<'_>], language: Language, first: bool) -> bool {
+    let marker = language == Language::Python
+        && matches!(parameter, [token] if matches!(token.text, "/" | "*"));
+    !parameter.is_empty() && !marker && (!first || !is_receiver(parameter, language))
 }
 
 fn is_receiver(parameter: &[Token<'_>], language: Language) -> bool {

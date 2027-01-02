@@ -3,13 +3,13 @@
 use crate::project::Ecosystem;
 use crate::toolchain::CheckKind;
 
-use super::stacks_compiled::{CPP_ENTRIES, JAVA_ENTRIES, RUST_ENTRIES};
+use super::stacks_compiled::{CPP_ENTRIES, CSHARP_ENTRIES, JAVA_ENTRIES, RUST_ENTRIES};
 use super::stacks_script::{NODE_ENTRIES, PHP_ENTRIES, PYTHON_ENTRIES};
 
 /// Mandatory disclosure printed alongside recommendations.
 pub const DISCLAIMER: &str = "Note: Nothing listed here is sponsored or paid. The author of hookah simply considers these tools the highest quality in their ecosystems and believes in them.";
 
-/// Ecosystem identifier for stack recommendations, including C/C++.
+/// Ecosystem identifier for stack recommendations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StackId {
     Node,
@@ -18,6 +18,7 @@ pub enum StackId {
     Java,
     Php,
     Cpp,
+    CSharp,
 }
 
 impl StackId {
@@ -30,6 +31,7 @@ impl StackId {
             Self::Java => "java",
             Self::Php => "php",
             Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -42,6 +44,7 @@ impl StackId {
             Self::Java => "Java (Maven / Gradle)",
             Self::Php => "PHP",
             Self::Cpp => "C / C++",
+            Self::CSharp => "C# / .NET",
         }
     }
 
@@ -54,6 +57,7 @@ impl StackId {
             "java" | "maven" | "gradle" => Some(Self::Java),
             "php" => Some(Self::Php),
             "cpp" | "c++" | "c" | "cxx" => Some(Self::Cpp),
+            "csharp" | "cs" | "dotnet" | "c#" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -67,6 +71,7 @@ impl StackId {
             Ecosystem::Java => Self::Java,
             Ecosystem::Php => Self::Php,
             Ecosystem::Cpp => Self::Cpp,
+            Ecosystem::CSharp => Self::CSharp,
         }
     }
 }
@@ -149,6 +154,11 @@ const STACKS: &[StackRecommendation] = &[
         id: StackId::Cpp,
         summary: "clang-format + clang-tidy + compile_commands.json + CMake/Ninja/CTest + polyscan.",
         entries: CPP_ENTRIES,
+    },
+    StackRecommendation {
+        id: StackId::CSharp,
+        summary: "CSharpier + Roslyn analyzers + xUnit.net + Stryker.NET.",
+        entries: CSHARP_ENTRIES,
     },
 ];
 

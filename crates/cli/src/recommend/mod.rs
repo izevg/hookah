@@ -27,7 +27,7 @@ pub fn run(args: &RecommendArgs) -> i32 {
             None => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp)"
+                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp, csharp)"
                 );
                 return 2;
             }
@@ -173,14 +173,30 @@ mod tests {
     #[test]
     fn empty_detection_or_all_flag_returns_every_stack() {
         let empty = BTreeMap::new();
-        assert_eq!(select_stacks(None, false, &empty).len(), 6);
+        let detected = BTreeMap::from([(StackId::Node, BTreeSet::new())]);
 
-        let mut detected = BTreeMap::new();
-        detected.insert(StackId::Node, BTreeSet::new());
-        assert_eq!(select_stacks(None, true, &detected).len(), 6);
+        let fallback = select_stacks(None, false, &empty);
+        let all = select_stacks(None, true, &detected);
         let scoped = select_stacks(None, false, &detected);
+
+        assert_eq!(fallback.len(), 7);
+        assert_eq!(all.len(), 7);
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].id, StackId::Node);
+    }
+
+    #[test]
+    fn csharp_output_omits_ast_grep() {
+        let stack = recommendation_for(StackId::CSharp);
+        let detected = BTreeMap::new();
+
+        let text = render::text(&[stack], &detected);
+        let json = render::json(&[stack], &detected);
+
+        assert!(text.contains("Roslyn SDK analyzers"));
+        assert!(json.contains("Roslyn SDK analyzers"));
+        assert!(!text.to_ascii_lowercase().contains("ast-grep"));
+        assert!(!json.to_ascii_lowercase().contains("ast-grep"));
     }
 
     #[test]
@@ -188,30 +204,30 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("hookah-recommend-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("child")).unwrap();
-        std::fs::write(base.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(workspace.join("child")).unwrap();
+        std::fs::write(workspace.join("package.json"), r#"{"name":"root"}"#).unwrap();
         std::fs::write(
-            base.join("child/pyproject.toml"),
+            workspace.join("child/pyproject.toml"),
             "[project]\nname = \"c\"\n",
         )
         .unwrap();
-
-        let abs = resolve_root(Some(&base));
-        assert!(abs.is_absolute());
-        assert!(abs.ends_with(base.file_name().unwrap()));
-
-        // Parent empty workspace container is skipped while nested child is detected.
-        let detected = detect_stacks(&abs);
-        assert!(detected.contains_key(&StackId::Python));
-        assert!(!detected.contains_key(&StackId::Node));
-
-        // Standalone single project without nested children is detected directly.
         let solo = base.join("solo");
         std::fs::create_dir_all(&solo).unwrap();
         std::fs::write(solo.join("package.json"), r#"{"name":"solo"}"#).unwrap();
+        std::fs::write(solo.join("App.csproj"), "<Project />").unwrap();
+
+        let abs = resolve_root(Some(&workspace));
+        let detected = detect_stacks(&abs);
         let solo_detected = detect_stacks(&solo);
-        assert!(solo_detected.contains_key(&StackId::Node));
 
         let _ = std::fs::remove_dir_all(&base);
+
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with("workspace"));
+        assert!(detected.contains_key(&StackId::Python));
+        assert!(!detected.contains_key(&StackId::Node));
+        assert!(solo_detected.contains_key(&StackId::Node));
+        assert!(!solo_detected.contains_key(&StackId::CSharp));
     }
 }

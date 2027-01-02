@@ -3,6 +3,7 @@
 
 pub mod baseline;
 pub mod cache_dir;
+pub mod detection_cache;
 pub mod hook_feedback;
 pub mod session_model;
 pub mod status;

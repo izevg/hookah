@@ -30,9 +30,6 @@ pub fn classify_path(rel: &Path, ecosystem: Ecosystem) -> FileRole {
 /// Whether a project-relative path belongs to test code for `ecosystem`.
 pub fn is_test_path(rel: &Path, ecosystem: Ecosystem) -> bool {
     let dirs = rel.parent().unwrap_or_else(|| Path::new(""));
-    if has_dir(dirs, &["tests", "__tests__"]) {
-        return true;
-    }
     let name = rel
         .file_name()
         .and_then(|name| name.to_str())
@@ -42,6 +39,8 @@ pub fn is_test_path(rel: &Path, ecosystem: Ecosystem) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     match ecosystem {
+        Ecosystem::CSharp => is_csharp_test(dirs, stem),
+        _ if has_dir(dirs, &["tests", "__tests__"]) => true,
         Ecosystem::Cpp => is_cpp_test(dirs, name, stem),
         Ecosystem::Node => is_node_test(dirs, name),
         Ecosystem::Python => is_python_test(dirs, name, stem),
@@ -49,6 +48,17 @@ pub fn is_test_path(rel: &Path, ecosystem: Ecosystem) -> bool {
         Ecosystem::Java => is_java_test(dirs, stem),
         Ecosystem::Rust => is_rust_test(rel, stem),
     }
+}
+
+fn is_csharp_test(dirs: &Path, stem: &str) -> bool {
+    stem.ends_with("Tests")
+        || stem.ends_with("Test")
+        || has_dir(dirs, &["tests", "test"])
+        || dirs.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".Tests") || name.ends_with(".Test"))
+        })
 }
 
 fn is_cpp_test(dirs: &Path, name: &str, stem: &str) -> bool {
@@ -134,10 +144,11 @@ mod tests {
         ($ecosystem:ident; $(($name:ident, $path:expr, $expected:expr)),* $(,)?) => {$(
             #[test]
             fn $name() {
-                assert_eq!(
-                    classify_path(Path::new($path), Ecosystem::$ecosystem),
-                    $expected
-                );
+                let path = Path::new($path);
+
+                let role = classify_path(path, Ecosystem::$ecosystem);
+
+                assert_eq!(role, $expected);
             }
         )*};
     }
@@ -150,6 +161,19 @@ mod tests {
         (classifies_cpp_title_case_test_suffix, "src/MathTest.cpp", FileRole::Test),
         (classifies_cpp_title_case_tests_suffix, "src/MathTests.cpp", FileRole::Test),
         (classifies_cpp_production_source, "src/math.cpp", FileRole::Source),
+    );
+
+    role_cases!(CSharp;
+        (csharp_plural_test_suffix, "src/BillingTests.cs", FileRole::Test),
+        (csharp_singular_test_suffix, "src/BillingTest.cs", FileRole::Test),
+        (csharp_plural_test_directory, "tests/unit/Billing.cs", FileRole::Test),
+        (csharp_singular_test_directory, "src/test/Billing.cs", FileRole::Test),
+        (csharp_plural_test_project, "Acme.Core.Tests/unit/Billing.cs", FileRole::Test),
+        (csharp_singular_test_project, "Acme.Core.Test/Billing.cs", FileRole::Test),
+        (csharp_source, "Acme.Core/Billing.cs", FileRole::Source),
+        (csharp_test_substring, "Acme.Core.Tests.Support/BillingTestData.cs", FileRole::Source),
+        (csharp_test_names_are_case_sensitive, "src/Tests/Billingtests.cs", FileRole::Source),
+        (csharp_dunder_test_directory_is_not_a_test_project, "__tests__/Billing.cs", FileRole::Source),
     );
 
     role_cases!(Node;

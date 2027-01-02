@@ -6,13 +6,14 @@
 
 use std::path::Path;
 
-use super::{Manifest, Project};
+use super::{Ecosystem, Manifest, Project};
 
 /// Picks the project for `file` from candidate manifests.
 ///
 /// Only manifests whose directory is an ancestor of `file` count. The deepest directory wins.
-/// If several manifests share that directory, the ecosystem that can check `file` is preferred,
-/// then the first in ecosystem order. Returns `None` when no candidate applies.
+/// If several manifests share that directory, prefer an ecosystem that can check `file`.
+/// Otherwise, prefer the first non-C# manifest in path order, or the first C# manifest
+/// if the directory only contains C# manifests. Returns `None` when no candidate applies.
 pub fn locate_project(file: &Path, candidates: &[Manifest]) -> Option<Project> {
     let depth = |m: &Manifest| m.dir().components().count();
     let applicable: Vec<&Manifest> = candidates
@@ -29,6 +30,7 @@ pub fn locate_project(file: &Path, candidates: &[Manifest]) -> Option<Project> {
     let primary = manifests
         .iter()
         .find(|m| m.ecosystem.can_check(file))
+        .or_else(|| manifests.iter().find(|m| m.ecosystem != Ecosystem::CSharp))
         .or(manifests.first())?;
     Some(Project {
         root: primary.dir().to_path_buf(),
@@ -40,7 +42,6 @@ pub fn locate_project(file: &Path, candidates: &[Manifest]) -> Option<Project> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::super::Ecosystem;
     use super::*;
 
     fn m(p: &str) -> Manifest {
@@ -69,5 +70,39 @@ mod tests {
         assert_eq!(p.manifests.len(), 2);
         let p = locate_project(Path::new("/r/src/a.ts"), &c).unwrap();
         assert_eq!(p.ecosystem, Ecosystem::Node);
+    }
+
+    #[test]
+    fn csharp_manifest_wins_for_cs_in_a_mixed_project() {
+        let node = m("/r/package.json");
+        let csharp = m("/r/zApp.csproj");
+        let candidates = [node.clone(), csharp.clone()];
+        let file = Path::new("/r/src/Billing.cs");
+
+        let project = locate_project(file, &candidates).unwrap();
+
+        assert_eq!(project.ecosystem, Ecosystem::CSharp);
+        assert_eq!(project.manifests, [node, csharp]);
+    }
+
+    #[test]
+    fn extensionless_probe_prefers_node_in_either_manifest_filename_order() {
+        let probe = Path::new("/r/_");
+        let node = m("/r/package.json");
+        let candidates = [[m("/r/App.csproj"), node.clone()], [m("/r/z.csproj"), node]];
+
+        let ecosystems = candidates.map(|pair| locate_project(probe, &pair).unwrap().ecosystem);
+
+        assert_eq!(ecosystems, [Ecosystem::Node, Ecosystem::Node]);
+    }
+
+    #[test]
+    fn extensionless_probe_selects_csharp_for_a_csharp_only_root() {
+        let probe = Path::new("/r/_");
+        let candidates = [m("/r/App.csproj")];
+
+        let project = locate_project(probe, &candidates).unwrap();
+
+        assert_eq!(project.ecosystem, Ecosystem::CSharp);
     }
 }

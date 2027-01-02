@@ -148,9 +148,25 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use hookah_domain::project::{Ecosystem, Project, locate_project};
     use std::fs;
 
     struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "hookah-locator-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -160,14 +176,7 @@ mod tests {
 
     #[test]
     fn nested_roots_skip_build_dirs_configured_by_either_file() {
-        let root = Fixture(std::env::temp_dir().join(format!(
-            "hookah-locator-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+        let root = Fixture::new();
         let shared = root.0.join("shared");
         let local = root.0.join("local");
         let shared_output = shared.join("generated");
@@ -187,5 +196,77 @@ mod tests {
         let found = FsLocator::with_home(None).nested_roots(&root.0, 2).unwrap();
 
         assert_eq!(found, [shared]);
+    }
+
+    #[test]
+    fn csproj_is_located_inside_solution_context() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let app = root.join("App");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir(app.join("Decoy.csproj")).unwrap();
+        fs::write(root.join("Acme.sln"), "").unwrap();
+        fs::write(root.join("Acme.slnx"), "").unwrap();
+        fs::write(root.join("Directory.Build.props"), "<Project />").unwrap();
+        let manifest = app.join("Acme.App.csproj");
+        fs::write(&manifest, "<Project />").unwrap();
+        let file = app.join("src/Billing.cs");
+        let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+        let candidates = locator.manifests_above(&file).unwrap();
+        let project = locate_project(&file, &candidates);
+
+        assert_eq!(
+            candidates,
+            [Manifest {
+                path: manifest,
+                ecosystem: Ecosystem::CSharp
+            }]
+        );
+        assert_eq!(
+            project,
+            Some(Project {
+                root: app,
+                ecosystem: Ecosystem::CSharp,
+                manifests: candidates,
+            })
+        );
+    }
+
+    #[test]
+    fn nearest_manifest_wins_in_nested_csharp_and_node_projects() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let app = root.join("App");
+        let tests = app.join("App.Tests");
+        let frontend = tests.join("frontend");
+        fs::create_dir_all(&frontend).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(app.join("App.csproj"), "<Project />").unwrap();
+        fs::write(tests.join("App.Tests.csproj"), "<Project />").unwrap();
+        fs::write(frontend.join("package.json"), "{}").unwrap();
+        let files = [
+            app.join("App.cs"),
+            tests.join("AppTests.cs"),
+            frontend.join("index.js"),
+        ];
+        let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+        let projects = files.map(|file| {
+            let candidates = locator.manifests_above(&file).unwrap();
+            let project = locate_project(&file, &candidates).unwrap();
+            (project.root, project.ecosystem)
+        });
+        let nested_roots = locator.nested_roots(root, 3).unwrap();
+
+        assert_eq!(
+            projects,
+            [
+                (app.clone(), Ecosystem::CSharp),
+                (tests.clone(), Ecosystem::CSharp),
+                (frontend.clone(), Ecosystem::Node)
+            ]
+        );
+        assert_eq!(nested_roots, [app, tests, frontend]);
     }
 }

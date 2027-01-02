@@ -1,4 +1,4 @@
-//! `Ecosystem`: the language family of a project (`Cpp`, `Java`, `Node`, `Php`, `Python`, `Rust`).
+//! `Ecosystem`: the language family of a project.
 //!
 //! Decides which toolchain detector applies. Also maps a file extension to the ecosystems that
 //! can check it, so files the project cannot check are skipped early.
@@ -10,6 +10,8 @@ use std::path::Path;
 pub enum Ecosystem {
     /// C and C++.
     Cpp,
+    /// C# and .NET.
+    CSharp,
     /// Java, built with Maven or Gradle.
     Java,
     /// TypeScript and JavaScript.
@@ -26,6 +28,7 @@ impl Ecosystem {
     /// All supported ecosystems in deterministic order.
     pub const ALL: &'static [Ecosystem] = &[
         Ecosystem::Cpp,
+        Ecosystem::CSharp,
         Ecosystem::Java,
         Ecosystem::Node,
         Ecosystem::Php,
@@ -37,6 +40,7 @@ impl Ecosystem {
     pub fn name(self) -> &'static str {
         match self {
             Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
             Self::Java => "java",
             Self::Node => "node",
             Self::Python => "python",
@@ -45,7 +49,7 @@ impl Ecosystem {
         }
     }
 
-    /// Whether the file's extension marks it as a source file of this ecosystem.
+    /// Whether the file is eligible for source checks in this ecosystem.
     pub fn can_check(self, file: &Path) -> bool {
         let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
             return false;
@@ -54,6 +58,7 @@ impl Ecosystem {
             Self::Cpp => &[
                 "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "inl",
             ],
+            Self::CSharp => return ext == "cs" && !is_csharp_generated(file),
             Self::Java => &["java"],
             Self::Node => &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
             Self::Python => &["py", "pyi"],
@@ -64,18 +69,38 @@ impl Ecosystem {
     }
 }
 
+fn is_csharp_generated(file: &Path) -> bool {
+    file.file_name().is_some_and(|name| {
+        let name = name.as_encoded_bytes();
+        name.ends_with(b".g.cs") || name.ends_with(b".Designer.cs")
+    }) || file.parent().is_some_and(|dir| {
+        dir.components()
+            .any(|part| part.as_os_str() == "obj" || part.as_os_str() == "bin")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn names_are_stable() {
-        assert_eq!(Ecosystem::Cpp.name(), "cpp");
-        assert_eq!(Ecosystem::Java.name(), "java");
-        assert_eq!(Ecosystem::Node.name(), "node");
-        assert_eq!(Ecosystem::Php.name(), "php");
-        assert_eq!(Ecosystem::Python.name(), "python");
-        assert_eq!(Ecosystem::Rust.name(), "rust");
+        let ecosystems = [
+            Ecosystem::Cpp,
+            Ecosystem::CSharp,
+            Ecosystem::Java,
+            Ecosystem::Node,
+            Ecosystem::Php,
+            Ecosystem::Python,
+            Ecosystem::Rust,
+        ];
+
+        let names = ecosystems.map(Ecosystem::name);
+
+        assert_eq!(
+            names,
+            ["cpp", "csharp", "java", "node", "php", "python", "rust"]
+        );
     }
 
     #[test]
@@ -86,6 +111,7 @@ mod tests {
             all,
             &[
                 Ecosystem::Cpp,
+                Ecosystem::CSharp,
                 Ecosystem::Java,
                 Ecosystem::Node,
                 Ecosystem::Php,
@@ -107,6 +133,40 @@ mod tests {
         assert!(Ecosystem::Python.can_check(Path::new("x.py")));
         assert!(!Ecosystem::Python.can_check(Path::new("x.rs")));
         assert!(!Ecosystem::Rust.can_check(Path::new("Makefile")));
+    }
+
+    #[test]
+    fn csharp_checks_lowercase_cs_files_outside_generated_locations() {
+        let paths = [
+            "Billing.cs",
+            "src/bin.cs",
+            "src/obj.cs",
+            "src/objects/Billing.cs",
+            "src/Binary/Billing.cs",
+            "src/Obj/Billing.G.cs",
+            "src/Bin/Billing.designer.cs",
+        ];
+
+        let checkable = paths.map(|path| Ecosystem::CSharp.can_check(Path::new(path)));
+
+        assert_eq!(checkable, [true; 7]);
+    }
+
+    #[test]
+    fn csharp_skips_generated_and_non_cs_files() {
+        let paths = [
+            "src/obj/Debug/Billing.cs",
+            "bin/Debug/Billing.cs",
+            "src/Billing.g.cs",
+            "src/Billing.Designer.cs",
+            "src/Billing.CS",
+            "src/Billing.csproj",
+            "src/Billing",
+        ];
+
+        let checkable = paths.map(|path| Ecosystem::CSharp.can_check(Path::new(path)));
+
+        assert_eq!(checkable, [false; 7]);
     }
 
     #[test]

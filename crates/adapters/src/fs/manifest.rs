@@ -1,8 +1,9 @@
 //! Manifest recognition.
 //!
 //! Lists a directory and keeps the entries the domain's `Manifest::from_path` recognizes by
-//! file name, filtering `CMakeLists.txt` and `meson.build` fragments that lack a `project(...)`
-//! declaration and recognizing standalone `.hookah.toml` files that define a `[cpp]` section.
+//! file name or extension, filtering `CMakeLists.txt` and `meson.build` fragments that lack a
+//! `project(...)` declaration and recognizing standalone `.hookah.toml` files that define a
+//! `[cpp]` section.
 
 use std::path::Path;
 

@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn successful_build_without_diagnostics_returns_no_findings() {
+    let tree = Fixture::new();
+    let build = tool(CheckKind::Lint, &[]);
+    let log = output("Build succeeded.\n    0 Warning(s)\n    0 Error(s)");
+
+    let findings = CSharpEcosystem
+        .parse(&tree.project("Lib"), &build, &log)
+        .unwrap();
+
+    assert!(findings.is_empty());
+}
+
+#[test]
+fn failed_build_with_diagnostics_returns_compiler_findings() {
+    let tree = Fixture::new();
+    let build = tool(CheckKind::Lint, &[]);
+    let log = ProcessOutput {
+        exit_code: Some(1),
+        ..output("Foo.cs(4,7): error CS0103: Unknown name [Lib.csproj]")
+    };
+
+    let findings = CSharpEcosystem
+        .parse(&tree.project("Lib"), &build, &log)
+        .unwrap();
+
+    assert_eq!(
+        findings,
+        [Finding::new(
+            CheckKind::Lint,
+            Severity::Error,
+            Location::at("Foo.cs", 4, 7),
+            "Unknown name"
+        )
+        .with_rule("CS0103")]
+    );
+}
+
+#[test]
 fn malformed_escapes_are_preserved_alongside_valid_utf8_in_sarif() {
     let tree = Fixture::new();
     let project = tree.project("Lib");

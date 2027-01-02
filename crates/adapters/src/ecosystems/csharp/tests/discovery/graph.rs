@@ -67,6 +67,7 @@ fn source_scan_does_not_cross_into_a_nested_project() {
     let tree = Fixture::new();
     let own = tree.write("Lib/Sub/Own.cs", "");
     tree.write("Lib/Nested/Inner.csproj", "<Project/>");
+    tree.write("Lib/Nested/Second.csproj", "<Project/>");
     tree.write("Lib/Nested/Inner.cs", "");
     tree.write("Lib/Nested/Sub/Inner.cs", "");
     tree.write("Lib/.git/X.cs", "");

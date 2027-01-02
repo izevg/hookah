@@ -3,6 +3,7 @@ pub(super) mod mutation;
 mod runner;
 
 use super::graph::{CsProject, Graph, extension};
+use crate::ecosystems::output::relative;
 use hookah_domain::toolchain::{TestSelection, Tool};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,8 @@ fn source(path: &Path, project: &CsProject) -> bool {
 }
 
 fn heavy(path: &Path, root: &Path) -> bool {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    // A solution may list sibling projects. Ignore ancestors shared with the solution.
+    let rel = relative(root, &path.to_string_lossy());
     rel.to_string_lossy()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|part| {

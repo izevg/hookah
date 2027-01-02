@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn sibling_suite_ignores_heavy_ancestors_but_excludes_its_own_heavy_sources() {
+    let tree = Fixture::new();
+    tree.write("integration/repo/.git", "gitdir: worktree");
+    tree.write("integration/repo/Lib/Lib.csproj", "<Project/>");
+    let file = tree.write("integration/repo/Lib/Foo.cs", "class Foo {}");
+    tree.write(
+        "integration/repo/Lib/Lib.slnx",
+        r#"<Solution>
+        <Project Path="Lib.csproj"/>
+        <Project Path="../Spec/Spec.csproj"/>
+    </Solution>"#,
+    );
+    let spec = tree.write(
+        "integration/repo/Spec/Spec.csproj",
+        r#"<Project>
+        <ProjectReference Include="../Lib/Lib.csproj"/>
+        <IsTestProject>true</IsTestProject>
+    </Project>"#,
+    );
+    tree.write("integration/repo/Spec/FooTests.cs", "class FooTests {}");
+    tree.write(
+        "integration/repo/Spec/Functional/FooTest.cs",
+        "class FooTest {}",
+    );
+
+    let selection = CSharpEcosystem
+        .select_tests(&tree.project("integration/repo/Lib"), &[file])
+        .unwrap();
+
+    assert_eq!(
+        selection,
+        TestSelection::Targets(vec![format!("{}::FooTests", spec.display())])
+    );
+}
+
+#[test]
 fn identifier_underscores_survive_class_filtering() {
     let tree = Fixture::new();
     tree.tests("");

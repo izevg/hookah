@@ -60,6 +60,31 @@ pub(super) fn scoped(root: &Path, template: &Tool, targets: &[String]) -> Vec<To
     vec![tool]
 }
 
+// Muter matches paths inside its package copy and consumes one argument per flag.
+pub(super) fn mutate(root: &Path, template: &Tool, targets: &[String]) -> Option<Tool> {
+    let mut sources = targets
+        .iter()
+        .filter_map(|s| files::source(root, Path::new(s)))
+        .peekable();
+    sources.peek()?;
+    let mut tool = template.clone();
+    if let [.., Arg::Literal(flag), Arg::Literal(config)] = tool.command.args.as_mut_slice()
+        && flag == "--configuration"
+        && Path::new(config).ends_with("muter.conf.json")
+    {
+        *config = report::muter_config(root, Path::new(config))?
+            .to_string_lossy()
+            .into_owned();
+    }
+    for source in sources {
+        tool.command.args.extend([
+            literal("--files-to-mutate"),
+            literal(source.to_string_lossy()),
+        ]);
+    }
+    Some(tool)
+}
+
 pub(super) fn test(root: &Path, template: &Tool, filters: &[String]) -> Option<Tool> {
     if filters.is_empty() || filters.iter().any(String::is_empty) {
         return None;
@@ -71,7 +96,7 @@ pub(super) fn test(root: &Path, template: &Tool, filters: &[String]) -> Option<T
         literal("--skip"),
         literal("Integration|E2E|UITests|Performance"),
         literal("--xunit-output"),
-        literal(report::create(root)?.to_string_lossy()),
+        literal(report::create(root, "results.xml")?.to_string_lossy()),
     ]);
     Some(tool)
 }

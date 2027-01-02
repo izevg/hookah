@@ -85,7 +85,8 @@ fn invalid_dump_uses_literal_declarations_and_ignores_comments_and_products() {
     let f = Fixture::new();
     f.write(&["Package.swift"],r#"
         // .target(name: "Skip")
-        /* .target(name: "Skip") */
+        /* * a/b .target(name: "Skip") */
+        let note = "quote \" and a trailing backslash \\"
         .library(name: "Ignore", targets: ["A"]),
         .macro(name: "A"), .plugin(name: "Plug", capability: .buildTool()),
         .executableTarget(name: "Tool", dependencies: ["A", .product(name: "Other", package: "External")]),

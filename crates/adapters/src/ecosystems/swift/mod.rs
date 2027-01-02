@@ -100,8 +100,12 @@ impl ToolchainDetector for SwiftEcosystem {
                 commands::test(root, tool, targets).into_iter().collect()
             }
             (CheckKind::Format, "swiftformat" | "swift format")
-            | (CheckKind::Lint, "swiftlint" | "swift format lint")
-            | (CheckKind::Mutation, "muter") => commands::scoped(root, tool, targets),
+            | (CheckKind::Lint, "swiftlint" | "swift format lint") => {
+                commands::scoped(root, tool, targets)
+            }
+            (CheckKind::Mutation, "muter") => {
+                commands::mutate(root, tool, targets).into_iter().collect()
+            }
             _ => vec![tool.clone()],
         }
     }

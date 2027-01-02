@@ -28,22 +28,28 @@ const CODE: &str = "public func value()->Int{return 2}\n";
 const SOURCE: &[&str] = &["Sources", "MathKit", "Value.swift"];
 const TEST: &[&str] = &["Tests", "MathKitTests", "ValueTests.swift"];
 
-struct Package(Project);
+// Muter creates its working copy and logs beside the package.
+struct Package(Project, PathBuf);
 
 impl Package {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let scratch = std::env::temp_dir().join(format!(
             "hookah swift {} {}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        fs::create_dir(&scratch).unwrap();
+        let root = scratch.join("Package");
         fs::create_dir(&root).unwrap();
-        let package = Self(Project {
-            root: dunce::canonicalize(root).unwrap(),
-            ecosystem: Ecosystem::Swift,
-            manifests: vec![],
-        });
+        let package = Self(
+            Project {
+                root: dunce::canonicalize(root).unwrap(),
+                ecosystem: Ecosystem::Swift,
+                manifests: vec![],
+            },
+            scratch,
+        );
         package.write(&["Package.swift"], MANIFEST);
         package.write(SOURCE, CODE);
         package
@@ -84,9 +90,14 @@ impl Package {
         } else {
             vec![source.to_string_lossy().into_owned()]
         };
-        let tools = registry.specialize(&self.0, &self.tool(name), &targets);
+        self.run_targets(name, &targets)
+    }
+
+    fn run_targets(&self, name: &str, targets: &[String]) -> (ProcessOutput, Vec<Finding>) {
+        let registry = Ecosystems::from_env();
+        let tools = registry.specialize(&self.0, &self.tool(name), targets);
         let tool = tools.first().expect("no specialized command");
-        let out = ProcessRunner.run(&tool.command, &targets).unwrap();
+        let out = ProcessRunner.run(&tool.command, targets).unwrap();
         let parsed = registry.parse(&self.0, tool, &out);
         registry.cleanup_tool(&self.0, tool);
         let findings = parsed.unwrap_or_else(|e| panic!("{e:?} {out:?}"));
@@ -96,8 +107,34 @@ impl Package {
 
 impl Drop for Package {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0.root);
+        let _ = fs::remove_dir_all(&self.1);
     }
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires Muter 17, SwiftPM and XCTest"]
+fn muter_runs_only_the_two_selected_sources() {
+    let pkg = Package::new();
+    let first = &["Sources", "MathKit", "First.swift"];
+    let second = &["Sources", "MathKit", "Second.swift"];
+    pkg.write(first, "func first(_ x: Int) -> Bool { x > 0 }\n");
+    pkg.write(second, "func second(_ x: Int) -> Bool { x > 0 }\n");
+    pkg.write(
+        SOURCE,
+        "public func value() -> Int { 2 }\nfunc third(_ x: Int) -> Bool { x > 0 }\n",
+    );
+    pkg.write(TEST, &xctest(2));
+    pkg.write(&["muter.conf.json"],r#"{"executable":"/usr/bin/env","arguments":["swift","test","--jobs","2","--disable-automatic-resolution"]}"#);
+    let expected = [first, second].map(|parts| parts.iter().collect::<PathBuf>());
+    let targets = [first, second].map(|parts| pkg.path(parts).to_string_lossy().into_owned());
+
+    let (output, found) = pkg.run_targets("muter", &targets);
+
+    assert!(output.success(), "{output:?}");
+    let mut paths: Vec<_> = found.into_iter().map(|f| f.location.path).collect();
+    paths.sort();
+    assert_eq!(paths, expected, "{output:?}");
 }
 
 #[test]

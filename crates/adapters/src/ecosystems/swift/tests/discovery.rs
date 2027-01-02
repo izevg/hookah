@@ -172,6 +172,20 @@ fn nearest_repository_config_wins_and_parent_is_out_of_scope() {
 }
 
 #[test]
+fn package_config_overrides_repository_config() {
+    let f = Fixture::new();
+    f.exe("swiftlint");
+    let repo = f.project.root.parent().unwrap();
+    fs::create_dir(repo.join(".git")).unwrap();
+    fs::write(repo.join(".swiftlint.yml"), "").unwrap();
+    let local = f.write(&[".swiftlint.yaml"], "");
+
+    let tools = commands::detect(&f.project.root, &f.host(), &Runner::new(0, ""));
+
+    assert_eq!(argv(&tools, "swiftlint")[7], local.to_str().unwrap());
+}
+
+#[test]
 fn ignores_home_even_when_it_is_a_repository() {
     let f = Fixture::new();
     f.exe("swiftformat");
@@ -221,7 +235,7 @@ fn periphery_reuses_index_and_disables_the_update_check() {
 }
 
 #[test]
-fn muter_17_scopes_files_without_checking_for_updates() {
+fn muter_17_defers_file_selection_and_skips_update_checks() {
     let f = Fixture::new();
     f.exe("muter");
     let config = f.write(&["muter.conf.yml"], "");
@@ -237,9 +251,7 @@ fn muter_17_scopes_files_without_checking_for_updates() {
             "--skip-update-check",
             "--skip-coverage",
             "--configuration",
-            config.to_str().unwrap(),
-            "--files-to-mutate",
-            "X.swift"
+            config.to_str().unwrap()
         ]
     );
 }

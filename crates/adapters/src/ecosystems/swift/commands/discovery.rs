@@ -173,7 +173,7 @@ impl<'a> Discovery<'a> {
     }
 
     fn mutation(&self) -> Option<Tool> {
-        let config = self.config(&["muter.conf.json", "muter.conf.yml"])?;
+        let config = self.config(&["muter.conf.yml", "muter.conf.json"])?;
         let exe = program(self.host, "muter")?;
         let mut tool = self.tool(
             "muter",
@@ -188,11 +188,7 @@ impl<'a> Discovery<'a> {
                 "--configuration",
             ],
         );
-        tool.command.args.extend([
-            literal(config.to_string_lossy()),
-            literal("--files-to-mutate"),
-            Arg::Targets,
-        ]);
+        tool.command.args.push(literal(config.to_string_lossy()));
         Some(tool)
     }
 }

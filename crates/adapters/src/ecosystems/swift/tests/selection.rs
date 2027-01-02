@@ -1,3 +1,5 @@
+mod baseline;
+mod specialization;
 use super::*;
 use hookah_domain::toolchain::Arg;
 

@@ -214,6 +214,59 @@ fn report(f: &Fixture) -> (Tool, PathBuf) {
     (tool, path)
 }
 
+fn unrelated_tool(f: &Fixture, name: &str, kind: CheckKind) -> (Tool, Tool, PathBuf) {
+    let (owner, path) = report(f);
+    fs::write(&path, "keep").unwrap();
+    let mut unrelated = owner.clone();
+    unrelated.kind = kind;
+    unrelated.name = name.into();
+    (owner, unrelated, path)
+}
+
+#[test]
+fn a_different_test_runner_cannot_claim_the_report() {
+    let f = Fixture::new();
+    let (owner, other, _) = unrelated_tool(&f, "other", CheckKind::Test);
+
+    let path = report_path(&f.project.root, &other);
+
+    assert_eq!(path, None);
+    f.registry.cleanup_tool(&f.project, &owner);
+}
+
+#[test]
+fn a_linter_named_swift_test_cannot_claim_the_report() {
+    let f = Fixture::new();
+    let (owner, other, _) = unrelated_tool(&f, "swift test", CheckKind::Lint);
+
+    let path = report_path(&f.project.root, &other);
+
+    assert_eq!(path, None);
+    f.registry.cleanup_tool(&f.project, &owner);
+}
+
+#[test]
+fn cleanup_ignores_other_test_runners() {
+    let f = Fixture::new();
+    let (owner, other, path) = unrelated_tool(&f, "other", CheckKind::Test);
+
+    f.registry.cleanup_tool(&f.project, &other);
+
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    f.registry.cleanup_tool(&f.project, &owner);
+}
+
+#[test]
+fn cleanup_ignores_a_linter_named_swift_test() {
+    let f = Fixture::new();
+    let (owner, other, path) = unrelated_tool(&f, "swift test", CheckKind::Lint);
+
+    f.registry.cleanup_tool(&f.project, &other);
+
+    assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    f.registry.cleanup_tool(&f.project, &owner);
+}
+
 #[test]
 fn test_command_uses_a_private_report_and_filters() {
     let f = Fixture::new();
@@ -334,6 +387,37 @@ fn swift_testing_resolves_unique_basenames_only() {
             failure(Location::at("Y.swift", 5, 6), "two")
         ]
     );
+}
+
+#[test]
+fn console_recognizes_each_failure_marker_independently() {
+    let f = Fixture::new();
+    let tool = f.tool("swift test", CheckKind::Test);
+    let text = "X.swift:1: error: unexpected exception\nX.swift:2: XCTAssertTrue failed\nX.swift:3: Issue recorded: mismatch";
+
+    let found = parse(&f, &tool, text);
+
+    assert_eq!(
+        found,
+        [
+            failure(Location::line("X.swift", 1), "unexpected exception"),
+            failure(Location::line("X.swift", 2), "XCTAssertTrue failed"),
+            failure(Location::line("X.swift", 3), "Issue recorded: mismatch"),
+        ]
+    );
+}
+
+#[test]
+fn console_keeps_a_relative_path_when_a_longer_path_has_the_same_suffix() {
+    let f = Fixture::new();
+    let tool = f.tool("swift test", CheckKind::Test);
+    f.write(&["Nested", "Sub", "X.swift"], "");
+    let reported = native(&["Sub", "X.swift"]);
+    let text = format!("{}:4: error: thrown", reported.display());
+
+    let found = parse(&f, &tool, &text);
+
+    assert_eq!(found, [failure(Location::line(reported, 4), "thrown")]);
 }
 
 #[test]

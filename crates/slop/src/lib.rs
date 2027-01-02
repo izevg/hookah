@@ -470,6 +470,7 @@ fn language_for_path(path: &Path) -> Option<Language> {
     }
     use hookah_domain::project::Ecosystem;
     match Language::from_extension(path.extension()?.to_str()?)? {
+        Language::Swift => Ecosystem::Swift.can_check(path).then_some(Language::Swift),
         Language::CSharp => Ecosystem::CSharp
             .can_check(path)
             .then_some(Language::CSharp),
@@ -481,6 +482,7 @@ fn is_test(path: &Path, language: Language) -> bool {
     use hookah_domain::project::Ecosystem;
     let ecosystem = match language {
         Language::Cpp => Ecosystem::Cpp,
+        Language::Swift => Ecosystem::Swift,
         Language::CSharp => Ecosystem::CSharp,
         Language::Node => Ecosystem::Node,
         Language::Python => Ecosystem::Python,
@@ -1063,16 +1065,40 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_skips_swift_files_until_native_analysis_supports_them() {
-        let snapshot = SourceSnapshot::from([(
-            PathBuf::from("Sources/Billing.swift"),
-            Ok("struct Billing {}".to_owned()),
-        )]);
+    fn snapshot_projects_swift_evidence_and_test_roles() {
+        use hookah_domain::slop::EvidenceVector;
+        let source = "// swiftlint:disable all\nfunc pay() { do { try run() } catch {} }\nfunc total() { fatalError() }";
+        let snapshot = SourceSnapshot::from([
+            (
+                PathBuf::from("Sources/Billing.swift"),
+                Ok(source.to_owned()),
+            ),
+            (PathBuf::from("Tests/Checks.swift"), Ok(source.to_owned())),
+            (PathBuf::from("Pods/Library.swift"), Ok(source.to_owned())),
+        ]);
         let config = SlopConfig::default();
 
-        let (report, _) = analyze_snapshot(&snapshot, &config);
+        let (report, native) = analyze_snapshot(&snapshot, &config);
+        let vector = EvidenceVector::from_project(&report, &native, &config, None);
+        let roles: Vec<_> = report
+            .files
+            .iter()
+            .map(|file| (file.path.as_path(), file.is_test))
+            .collect();
 
-        assert!(report.files.is_empty());
+        assert_eq!(
+            roles,
+            [
+                (Path::new("Sources/Billing.swift"), false),
+                (Path::new("Tests/Checks.swift"), true)
+            ]
+        );
+        assert!(!vector.partial());
+        assert_eq!(vector.structural.functions, 2);
+        assert_eq!(vector.buckets[0].language, "swift");
+        assert_eq!(vector.review.counts.handlers, 1);
+        assert_eq!(vector.review.counts.placeholders, 1);
+        assert_eq!(vector.review.counts.suppressions, 1);
     }
 
     #[test]

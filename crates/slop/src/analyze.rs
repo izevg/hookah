@@ -98,7 +98,12 @@ fn measure(
     if config.rules.escapes {
         evidence.suppressions = suppressions(&lexed, language);
         let findings = match language {
-            Language::CSharp => escapes::csharp(path, &evidence.suppressions),
+            Language::CSharp => {
+                escapes::diagnostics(path, &evidence.suppressions, "Suppresses C# diagnostics")
+            }
+            Language::Swift => {
+                escapes::diagnostics(path, &evidence.suppressions, "Suppresses Swift diagnostics")
+            }
             _ => escapes::findings(path, &lexed, language, entry.is_test),
         };
         file.escape_count = findings.len() as u32;

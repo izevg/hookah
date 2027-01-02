@@ -1,5 +1,6 @@
 mod csharp;
 mod regions;
+mod swift;
 
 use regions::{ActiveDisable, close_region};
 
@@ -16,6 +17,7 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
         Language::Rust => rust_sites(&lexed.tokens),
         Language::Java => java_sites(&lexed.tokens),
         Language::CSharp => csharp::sites(lexed),
+        Language::Swift => swift::sites(lexed),
         Language::Cpp => {
             let mut sites = cpp_comment_sites(lexed);
             sites.extend(cpp_pragma_sites(lexed));

@@ -1,64 +1,19 @@
 pub(super) mod csharp;
+mod decisions;
+mod swift;
 
 use crate::lexer::{Language, Token};
 
-use hookah_domain::slop::{BodyShape, DecisionKind, DecisionProfile, HandlerBreadth};
+use hookah_domain::slop::{BodyShape, HandlerBreadth};
 
-pub(crate) trait TrackDecision {
-    fn new(function_index: usize) -> Self;
-    fn record(&mut self, depth: usize, text: &str);
-}
-
-impl TrackDecision for DecisionProfile {
-    fn new(function_index: usize) -> Self {
-        Self {
-            function_index,
-            histogram: Default::default(),
-            event_count: 0,
-            load: Some(0),
-            complete: true,
-        }
-    }
-
-    fn record(&mut self, depth: usize, text: &str) {
-        let Ok(depth) = u32::try_from(depth) else {
-            self.complete = false;
-            self.load = None;
-            return;
-        };
-        let kind = match text {
-            "if" | "elif" | "elseif" | "when" => DecisionKind::Conditional,
-            "for" | "foreach" | "while" | "loop" | "do" => DecisionKind::Loop,
-            "case" | "=>" => DecisionKind::Arm,
-            "catch" | "except" => DecisionKind::Handler,
-            "&&" | "||" | "&&=" | "||=" | "and" | "or" => DecisionKind::Logical,
-            "??" | "??=" => DecisionKind::Nullish,
-            "?." => DecisionKind::OptionalAccess,
-            "?" => DecisionKind::ConditionalExpression,
-            _ => {
-                self.complete = false;
-                return;
-            }
-        };
-        let count = self.histogram.entry((depth, kind)).or_default();
-        if let Some((events, bin)) = self.event_count.checked_add(1).zip(count.checked_add(1)) {
-            self.event_count = events;
-            *count = bin;
-            self.load = self
-                .load
-                .and_then(|load| load.checked_add(u64::from(depth) + 1));
-        } else {
-            self.load = None;
-        }
-        self.complete &= self.load.is_some();
-    }
-}
+pub(crate) use decisions::TrackDecision;
 
 pub(crate) fn brace_handler<'a>(
     head: &'a [Token<'_>],
     language: Language,
 ) -> (HandlerBreadth, Option<&'a str>) {
     let head = match language {
+        Language::Swift => return swift::handler(head),
         Language::CSharp => head.split(|t| t.is("when")).next().unwrap_or_default(),
         _ => head,
     };
@@ -345,6 +300,7 @@ pub(crate) fn body_shape(
     }
     let statement = trim_semicolons(body);
     if statement.is_empty()
+        || (language == Language::Swift && swift::noop(statement, binding))
         || matches!(statement, [token] if language == Language::Python && (token.is("pass") || token.is("...")))
     {
         return BodyShape::ExplicitNoop;
@@ -387,6 +343,7 @@ fn literal_fallback(tokens: &[Token<'_>]) -> bool {
 
 fn supported_log(callee: &[Token<'_>], language: Language) -> bool {
     match (language, callee) {
+        (Language::Swift, _) => swift::log(callee),
         (Language::Php, [name]) => word(name, "error_log", language),
         (Language::CSharp, [receiver, dot, method]) if dot.is(".") => {
             csharp::log(receiver.text, method.text)

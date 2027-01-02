@@ -3,6 +3,7 @@ mod cpp;
 mod csharp;
 mod php;
 mod python;
+mod swift;
 mod types;
 
 pub(crate) use cpp::unsplice_cpp;
@@ -19,6 +20,7 @@ pub(super) fn lex_jsx(source: &str, language: Language, jsx: bool) -> Lexed<'_> 
     match language {
         Language::Cpp => cpp::lex(source),
         Language::CSharp => csharp::lex(source),
+        Language::Swift => swift::lex(source),
         Language::Python => python::lex(source),
         Language::Php => php::lex(source),
         _ => brace::lex(source, language, jsx),

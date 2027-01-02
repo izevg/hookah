@@ -104,6 +104,7 @@ impl Lexed<'_> {
 pub enum Language {
     Cpp,
     CSharp,
+    Swift,
     Rust,
     Node,
     Python,
@@ -122,6 +123,7 @@ impl Language {
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             "cs" => Some(Self::CSharp),
+            "swift" => Some(Self::Swift),
             "java" => Some(Self::Java),
             "php" | "phtml" => Some(Self::Php),
             "css" | "html" => Some(Self::Ui),
@@ -363,6 +365,7 @@ pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
     let language_mask = match language {
         Language::Cpp => CPP,
         Language::CSharp => return super::csharp::word_class(word),
+        Language::Swift => return super::swift::word_class(word),
         Language::Node => NODE,
         Language::Python => PYTHON,
         Language::Rust => RUST,

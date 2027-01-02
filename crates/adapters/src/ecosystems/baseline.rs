@@ -20,6 +20,7 @@
 //! - C/C++: single-file TU tools (`clang-tidy`, `clang`) must never receive `.`; returns up to
 //!   32 project-owned TUs from a validated `compile_commands.json`, or empty when none/over limit.
 
+use hookah_application::ports::ToolchainDetector;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::toolchain::Tool;
 
@@ -43,6 +44,7 @@ pub fn targets_with_host(project: &Project, tool: &Tool, host: &Host) -> Vec<Str
             vec!["src".to_string()]
         }
         Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets_with_host(project, tool, host),
+        Ecosystem::CSharp => super::csharp::CSharpEcosystem.baseline_targets(project, tool),
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
         Ecosystem::Java | Ecosystem::Rust | Ecosystem::Node | Ecosystem::Python => whole,
     }

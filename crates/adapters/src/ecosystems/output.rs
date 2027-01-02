@@ -6,7 +6,7 @@ use hookah_domain::path::is_driveless_root;
 use serde_json::Value;
 
 /// Removes ANSI escape sequences (colors and cursor movement).
-pub(super) fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -46,7 +46,7 @@ pub(super) fn json_in(text: &str) -> Option<Value> {
 /// `file` as a path relative to the project root. Relative input is relative to the root already
 /// (every tool runs with the root as working directory). Absolute input is stripped of the root,
 /// also in its symlink-resolved form (Node reports real paths); a file elsewhere keeps `..`.
-pub(super) fn relative(root: &Path, file: &str) -> PathBuf {
+pub(crate) fn relative(root: &Path, file: &str) -> PathBuf {
     let path = Path::new(file);
     if is_driveless_root(path) {
         return path.to_path_buf();
@@ -104,7 +104,7 @@ pub(super) fn first_line(text: &str) -> String {
 }
 
 /// `text` with whitespace runs collapsed to single spaces, cut to `max` characters.
-pub(super) fn cap(text: &str, max: usize) -> String {
+pub(crate) fn cap(text: &str, max: usize) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= max {
         return one_line;

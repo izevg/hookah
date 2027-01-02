@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn catalog_covers_all_stacks_and_required_kinds() {
-        assert_eq!(all_stacks().len(), 6);
+        assert_eq!(all_stacks().len(), 7);
         assert!(DISCLAIMER.contains("sponsored"));
         for stack in all_stacks() {
             let has_lint = stack
@@ -217,5 +217,43 @@ mod tests {
         assert_eq!(StackId::Python.to_string(), "python");
         assert_eq!(recommendation_for(StackId::Python).id, StackId::Python);
         assert_eq!(recommendation_for(StackId::Cpp).id, StackId::Cpp);
+    }
+
+    #[test]
+    fn csharp_aliases_resolve_to_the_canonical_stack() {
+        let aliases = ["csharp", "cs", "dotnet", " C# "];
+
+        let parsed = aliases.map(StackId::from_name);
+
+        assert_eq!(parsed, [Some(StackId::CSharp); 4]);
+    }
+
+    #[test]
+    fn detected_csharp_projects_get_the_dotnet_stack() {
+        let ecosystem = Ecosystem::CSharp;
+
+        let stack = recommendation_for(StackId::from_ecosystem(ecosystem));
+        let name = stack.id.to_string();
+        let label = stack.id.label();
+        let entries: Vec<_> = stack
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.required))
+            .collect();
+
+        assert_eq!(name, "csharp");
+        assert_eq!(label, "C# / .NET");
+        assert_eq!(
+            entries,
+            [
+                (CheckKind::Format, false),
+                (CheckKind::Lint, true),
+                (CheckKind::Typecheck, false),
+                (CheckKind::Architecture, false),
+                (CheckKind::Unused, false),
+                (CheckKind::Test, true),
+                (CheckKind::Mutation, false),
+            ]
+        );
     }
 }

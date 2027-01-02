@@ -2,8 +2,8 @@
 //!
 //! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`,
 //! `build.gradle`, `composer.json`, `mago.toml`, `CMakeLists.txt`, `meson.build`,
-//! `compile_commands.json`): its path and the ecosystem it implies. It does not parse file
-//! contents; adapters do that.
+//! `compile_commands.json`, or a `*.csproj` file): its path and the ecosystem it implies. Adapters
+//! parse file contents.
 
 use std::path::{Path, PathBuf};
 
@@ -19,19 +19,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Recognizes a manifest by its file name. Returns `None` for any other file.
+    /// Recognizes a manifest by its name or, for C#, its `.csproj` extension.
+    ///
+    /// Enclosing `.sln`, `.slnx`, and `Directory.Build.props` files provide build context.
+    /// Each `.csproj` defines its own project root.
     pub fn from_path(path: &Path) -> Option<Self> {
-        let ecosystem = match path.file_name()?.to_str()? {
-            "CMakeLists.txt" | "meson.build" | "compile_commands.json" => Ecosystem::Cpp,
-            "package.json" => Ecosystem::Node,
-            "composer.json" | "mago.toml" => Ecosystem::Php,
-            "pyproject.toml" => Ecosystem::Python,
-            "Cargo.toml" => Ecosystem::Rust,
-            "pom.xml"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "settings.gradle"
-            | "settings.gradle.kts" => Ecosystem::Java,
+        let ecosystem = match path.file_name().and_then(|name| name.to_str()) {
+            Some("CMakeLists.txt" | "meson.build" | "compile_commands.json") => Ecosystem::Cpp,
+            Some("package.json") => Ecosystem::Node,
+            Some("composer.json" | "mago.toml") => Ecosystem::Php,
+            Some("pyproject.toml") => Ecosystem::Python,
+            Some("Cargo.toml") => Ecosystem::Rust,
+            Some(
+                "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts",
+            ) => Ecosystem::Java,
+            _ if path.extension().is_some_and(|ext| ext == "csproj") => Ecosystem::CSharp,
             _ => return None,
         };
         Some(Self {
@@ -86,6 +92,46 @@ mod tests {
         assert_eq!(cmake.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
         assert_eq!(meson.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
         assert_eq!(compdb.map(|m| m.ecosystem), Some(Ecosystem::Cpp));
+    }
+
+    #[test]
+    fn recognizes_csproj_by_extension_with_any_project_name() {
+        let first = Path::new("/p/Acme.Core.csproj");
+        let second = Path::new("/p/Acme Services.csproj");
+
+        let manifests = [first, second].map(Manifest::from_path);
+
+        assert_eq!(
+            manifests,
+            [
+                Some(Manifest {
+                    path: first.into(),
+                    ecosystem: Ecosystem::CSharp
+                }),
+                Some(Manifest {
+                    path: second.into(),
+                    ecosystem: Ecosystem::CSharp
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn csharp_context_and_similar_names_do_not_define_projects() {
+        let names = [
+            "/p/Acme.sln",
+            "/p/Acme.slnx",
+            "/p/Directory.Build.props",
+            "/p/Acme.CSPROJ",
+            "/p/Acme.csproj.user",
+            "/p/Acme.fsproj",
+            "/p/csproj",
+            "/",
+        ];
+
+        let manifests = names.map(|name| Manifest::from_path(Path::new(name)));
+
+        assert_eq!(manifests, [const { None }; 8]);
     }
 
     #[test]

@@ -1,8 +1,53 @@
-//! Curated harness entries for compiled ecosystems (Rust, Java, C/C++).
+//! Curated harness entries for compiled ecosystems (Rust, Java, C/C++, C#).
 
 use crate::toolchain::CheckKind;
 
 use super::catalog::{RecommendationEntry, opt, req};
+
+pub(super) const CSHARP_ENTRIES: &[RecommendationEntry] = &[
+    opt(
+        CheckKind::Format,
+        "CSharpier",
+        "none",
+        "Pin CSharpier in a .NET tool manifest and run `dotnet csharpier format`",
+    ),
+    req(
+        CheckKind::Lint,
+        "Roslyn SDK analyzers + Roslynator.Analyzers + Meziantou.Analyzer",
+        "none",
+        "Add the analyzer packages and set AnalysisLevel=latest-all and EnforceCodeStyleInBuild=true",
+    ),
+    opt(
+        CheckKind::Typecheck,
+        "Roslyn csc",
+        "none",
+        "Set <Nullable>enable</Nullable> in the project and run `dotnet build --no-restore`",
+    ),
+    opt(
+        CheckKind::Architecture,
+        "NetArchTest.Rules + Microsoft.CodeAnalysis.BannedApiAnalyzers",
+        "ArchUnitNET + Microsoft.CodeAnalysis.BannedApiAnalyzers",
+        "Add architecture tests and configure banned APIs in BannedSymbols.txt",
+    ),
+    opt(
+        CheckKind::Unused,
+        "Roslyn + Roslynator",
+        "none",
+        "Enable IDE0005, IDE0051, IDE0052, IDE0059, IDE0060, CS0162, CS0168, CS0219, RCS1213, and RCS1163",
+    ),
+    req(
+        CheckKind::Test,
+        "xUnit.net (v2/v3)",
+        "TUnit / NUnit / MSTest",
+        "Add a test project and run `dotnet test`",
+    ),
+    opt(
+        CheckKind::Mutation,
+        "Stryker.NET",
+        "none",
+        "Pin dotnet-stryker in a .NET tool manifest and run `dotnet stryker`",
+    ),
+];
 
 pub(super) const RUST_ENTRIES: &[RecommendationEntry] = &[
     opt(

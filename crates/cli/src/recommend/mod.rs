@@ -27,7 +27,7 @@ pub fn run(args: &RecommendArgs) -> i32 {
             None => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp)"
+                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp, csharp)"
                 );
                 return 2;
             }
@@ -173,11 +173,11 @@ mod tests {
     #[test]
     fn empty_detection_or_all_flag_returns_every_stack() {
         let empty = BTreeMap::new();
-        assert_eq!(select_stacks(None, false, &empty).len(), 6);
+        assert_eq!(select_stacks(None, false, &empty).len(), 7);
 
         let mut detected = BTreeMap::new();
         detected.insert(StackId::Node, BTreeSet::new());
-        assert_eq!(select_stacks(None, true, &detected).len(), 6);
+        assert_eq!(select_stacks(None, true, &detected).len(), 7);
         let scoped = select_stacks(None, false, &detected);
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].id, StackId::Node);

@@ -70,4 +70,17 @@ mod tests {
         let p = locate_project(Path::new("/r/src/a.ts"), &c).unwrap();
         assert_eq!(p.ecosystem, Ecosystem::Node);
     }
+
+    #[test]
+    fn csharp_manifest_wins_for_cs_in_a_mixed_project() {
+        let node = m("/r/package.json");
+        let csharp = m("/r/zApp.csproj");
+        let candidates = [node.clone(), csharp.clone()];
+        let file = Path::new("/r/src/Billing.cs");
+
+        let project = locate_project(file, &candidates).unwrap();
+
+        assert_eq!(project.ecosystem, Ecosystem::CSharp);
+        assert_eq!(project.manifests, [node, csharp]);
+    }
 }

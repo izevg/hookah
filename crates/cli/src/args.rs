@@ -170,9 +170,9 @@ pub enum Command {
 /// Arguments of `hookah recommend`.
 #[derive(Debug, Args)]
 pub struct RecommendArgs {
-    /// Ecosystem to show (`node`, `python`, `rust`, `java`, `php`, `cpp`, `csharp`, or aliases
-    /// like `ts`, `py`, `rs`, `c++`, `dotnet`). Defaults to the ecosystem detected at `--root`,
-    /// or all ecosystems when none is detected.
+    /// Ecosystem to show (`node`, `python`, `rust`, `java`, `php`, `cpp`, `csharp`, `swift`,
+    /// or aliases like `ts`, `py`, `rs`, `c++`, `dotnet`, `swiftpm`). Defaults to the ecosystem
+    /// detected at `--root`, or all ecosystems when none is detected.
     #[arg(short, long, value_name = "ECOSYSTEM", conflicts_with = "all")]
     pub ecosystem: Option<String>,
 
@@ -446,6 +446,18 @@ pub enum PluginKind {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recommend_help_advertises_swift_and_swiftpm() {
+        let args = ["hookah", "recommend", "--help"];
+
+        let help = Cli::try_parse_from(args).unwrap_err();
+        let text = help.to_string();
+
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert!(text.contains("`swift`"));
+        assert!(text.contains("`swiftpm`"));
+    }
 
     #[test]
     fn parses_ui_defaults_and_server_options() {

@@ -37,17 +37,24 @@ pub fn targets(project: &Project, tool: &Tool) -> Vec<String> {
 
 /// The targets that make `tool` cover all of `project`, resolving layered config via `host`.
 pub fn targets_with_host(project: &Project, tool: &Tool, host: &Host) -> Vec<String> {
-    let whole = vec![".".to_string()];
     match project.ecosystem {
         Ecosystem::Python if is_python_whole_project_tool(&tool.name) => vec![],
-        Ecosystem::Node if tool.name == DEPCRUISE && project.root.join("src").is_dir() => {
-            vec!["src".to_string()]
-        }
+        Ecosystem::Node => node_targets(project, tool),
         Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets_with_host(project, tool, host),
         Ecosystem::CSharp => super::csharp::CSharpEcosystem.baseline_targets(project, tool),
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
-        Ecosystem::Java | Ecosystem::Rust | Ecosystem::Node | Ecosystem::Python => whole,
+        Ecosystem::Swift => super::swift::SwiftEcosystem.baseline_targets(project, tool),
+        Ecosystem::Java | Ecosystem::Rust | Ecosystem::Python => vec![".".to_string()],
     }
+}
+
+fn node_targets(project: &Project, tool: &Tool) -> Vec<String> {
+    let target = if tool.name == DEPCRUISE && project.root.join("src").is_dir() {
+        "src"
+    } else {
+        "."
+    };
+    vec![target.to_string()]
 }
 
 fn is_python_whole_project_tool(name: &str) -> bool {

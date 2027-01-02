@@ -22,6 +22,8 @@ pub enum Ecosystem {
     Python,
     /// Rust.
     Rust,
+    /// Swift projects built with Swift Package Manager.
+    Swift,
 }
 
 impl Ecosystem {
@@ -34,6 +36,7 @@ impl Ecosystem {
         Ecosystem::Php,
         Ecosystem::Python,
         Ecosystem::Rust,
+        Ecosystem::Swift,
     ];
 
     /// Lowercase name, stable for use in output and configuration.
@@ -46,6 +49,7 @@ impl Ecosystem {
             Self::Python => "python",
             Self::Php => "php",
             Self::Rust => "rust",
+            Self::Swift => "swift",
         }
     }
 
@@ -54,18 +58,27 @@ impl Ecosystem {
         let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
             return false;
         };
-        let exts: &[&str] = match self {
+        self.extensions().contains(&ext)
+            && match self {
+                Self::CSharp => !is_csharp_generated(file),
+                Self::Swift => !is_swift_generated(file),
+                _ => true,
+            }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
             Self::Cpp => &[
                 "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "inl",
             ],
-            Self::CSharp => return ext == "cs" && !is_csharp_generated(file),
+            Self::CSharp => &["cs"],
             Self::Java => &["java"],
             Self::Node => &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"],
             Self::Python => &["py", "pyi"],
             Self::Php => &["php", "phtml"],
             Self::Rust => &["rs"],
-        };
-        exts.contains(&ext)
+            Self::Swift => &["swift"],
+        }
     }
 }
 
@@ -76,6 +89,17 @@ fn is_csharp_generated(file: &Path) -> bool {
     }) || file.parent().is_some_and(|dir| {
         dir.components()
             .any(|part| part.as_os_str() == "obj" || part.as_os_str() == "bin")
+    })
+}
+
+fn is_swift_generated(file: &Path) -> bool {
+    file.parent().is_some_and(|dir| {
+        dir.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some(".build" | "DerivedData" | ".swiftpm" | "Pods" | "Carthage")
+            )
+        })
     })
 }
 
@@ -93,13 +117,16 @@ mod tests {
             Ecosystem::Php,
             Ecosystem::Python,
             Ecosystem::Rust,
+            Ecosystem::Swift,
         ];
 
         let names = ecosystems.map(Ecosystem::name);
 
         assert_eq!(
             names,
-            ["cpp", "csharp", "java", "node", "php", "python", "rust"]
+            [
+                "cpp", "csharp", "java", "node", "php", "python", "rust", "swift"
+            ]
         );
     }
 
@@ -117,6 +144,7 @@ mod tests {
                 Ecosystem::Php,
                 Ecosystem::Python,
                 Ecosystem::Rust,
+                Ecosystem::Swift,
             ]
         );
     }
@@ -168,6 +196,72 @@ mod tests {
 
         assert_eq!(checkable, [false; 7]);
     }
+
+    macro_rules! swift_eligibility_cases {
+        ($(($name:ident, $path:literal, $expected:literal)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let path = Path::new($path);
+                let expected = $expected;
+
+                let checkable = Ecosystem::Swift.can_check(path);
+
+                assert_eq!(checkable, expected);
+            }
+        )+};
+    }
+
+    swift_eligibility_cases!(
+        (swift_checks_a_root_source_file, "Billing.swift", true),
+        (swift_checks_package_manifest, "Package.swift", true),
+        (
+            swift_checks_a_nested_source_file,
+            "Sources/Billing.swift",
+            true
+        ),
+        (
+            swift_checks_similar_directory_names,
+            "/workspace/Sources/PodsSupport/Billing.swift",
+            true
+        ),
+        (
+            swift_checks_a_filename_named_after_an_excluded_dir,
+            "Sources/Pods.swift",
+            true
+        ),
+        (
+            swift_skips_build,
+            ".build/checkouts/Library/Sources/Library.swift",
+            false
+        ),
+        (
+            swift_skips_derived_data,
+            "/workspace/DerivedData/Build/Sources/Generated.swift",
+            false
+        ),
+        (swift_skips_swiftpm, ".swiftpm/Generated.swift", false),
+        (
+            swift_skips_pods,
+            "App/Pods/Library/Sources/Library.swift",
+            false
+        ),
+        (
+            swift_skips_carthage,
+            "Carthage/Checkouts/Library/Library.swift",
+            false
+        ),
+        (
+            swift_skips_uppercase_extension,
+            "Sources/Billing.SWIFT",
+            false
+        ),
+        (
+            swift_skips_interface_extension,
+            "Sources/Billing.swiftinterface",
+            false
+        ),
+        (swift_skips_extensionless_file, "Sources/Billing", false),
+    );
 
     #[test]
     fn cpp_matches_lowercase_c_and_cpp_extensions_case_sensitively() {

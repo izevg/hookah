@@ -12,8 +12,8 @@ use super::{Ecosystem, Manifest, Project};
 ///
 /// Only manifests whose directory is an ancestor of `file` count. The deepest directory wins.
 /// If several manifests share that directory, prefer an ecosystem that can check `file`.
-/// Otherwise, prefer the first non-C# manifest in path order, or the first C# manifest
-/// if the directory only contains C# manifests. Returns `None` when no candidate applies.
+/// Otherwise, use path order with C# and Swift ranked after the other ecosystems, in that order.
+/// Returns `None` when no candidate applies.
 pub fn locate_project(file: &Path, candidates: &[Manifest]) -> Option<Project> {
     let depth = |m: &Manifest| m.dir().components().count();
     let applicable: Vec<&Manifest> = candidates
@@ -30,8 +30,13 @@ pub fn locate_project(file: &Path, candidates: &[Manifest]) -> Option<Project> {
     let primary = manifests
         .iter()
         .find(|m| m.ecosystem.can_check(file))
-        .or_else(|| manifests.iter().find(|m| m.ecosystem != Ecosystem::CSharp))
-        .or(manifests.first())?;
+        .or_else(|| {
+            manifests.iter().min_by_key(|m| match m.ecosystem {
+                Ecosystem::CSharp => 1,
+                Ecosystem::Swift => 2,
+                _ => 0,
+            })
+        })?;
     Some(Project {
         root: primary.dir().to_path_buf(),
         ecosystem: primary.ecosystem,
@@ -104,5 +109,66 @@ mod tests {
         let project = locate_project(probe, &candidates).unwrap();
 
         assert_eq!(project.ecosystem, Ecosystem::CSharp);
+    }
+
+    #[test]
+    fn swift_manifest_wins_for_swift_files_in_a_mixed_project() {
+        let swift = m("/r/Package.swift");
+        let cargo = m("/r/Cargo.toml");
+        let candidates = [swift.clone(), cargo.clone()];
+        let file = Path::new("/r/Sources/Billing.swift");
+
+        let project = locate_project(file, &candidates);
+
+        assert_eq!(
+            project,
+            Some(Project {
+                root: "/r".into(),
+                ecosystem: Ecosystem::Swift,
+                manifests: vec![cargo, swift],
+            })
+        );
+    }
+
+    macro_rules! swift_mixed_root_cases {
+        ($(($name:ident, $manifest:literal, $ecosystem:ident)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let probe = Path::new("/r/_");
+                let candidates = [m("/r/Package.swift"), m($manifest)];
+
+                let ecosystem = locate_project(probe, &candidates).map(|p| p.ecosystem);
+
+                assert_eq!(ecosystem, Some(Ecosystem::$ecosystem));
+            }
+        )+};
+    }
+
+    swift_mixed_root_cases!(
+        (
+            extensionless_probe_prefers_rust_to_swift,
+            "/r/Cargo.toml",
+            Rust
+        ),
+        (
+            extensionless_probe_prefers_node_to_swift,
+            "/r/package.json",
+            Node
+        ),
+        (
+            extensionless_probe_prefers_csharp_to_swift,
+            "/r/zApp.csproj",
+            CSharp
+        ),
+    );
+
+    #[test]
+    fn extensionless_probe_selects_swift_for_a_swift_only_root() {
+        let probe = Path::new("/r/_");
+        let candidates = [m("/r/Package.swift")];
+
+        let ecosystem = locate_project(probe, &candidates).map(|project| project.ecosystem);
+
+        assert_eq!(ecosystem, Some(Ecosystem::Swift));
     }
 }

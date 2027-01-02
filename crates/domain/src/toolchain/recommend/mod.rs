@@ -178,7 +178,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(required, [[true, true, false]; 7]);
+        assert_eq!(required, [[true, true, false]; 8]);
         assert!(DISCLAIMER.contains("sponsored"));
     }
 
@@ -214,6 +214,116 @@ mod tests {
         let parsed = aliases.map(StackId::from_name);
 
         assert_eq!(parsed, [Some(StackId::CSharp); 4]);
+    }
+
+    #[test]
+    fn parses_swift_stack_name() {
+        let name = "swift";
+
+        let id = StackId::from_name(name);
+
+        assert_eq!(id, Some(StackId::Swift));
+    }
+
+    #[test]
+    fn parses_swiftpm_stack_alias() {
+        let name = " SwiftPM ";
+
+        let id = StackId::from_name(name);
+
+        assert_eq!(id, Some(StackId::Swift));
+    }
+
+    #[test]
+    fn parses_spm_stack_alias() {
+        let name = "spm";
+
+        let id = StackId::from_name(name);
+
+        assert_eq!(id, Some(StackId::Swift));
+    }
+
+    #[test]
+    fn detected_swift_projects_get_the_swift_harness_matrix() {
+        let ecosystem = Ecosystem::Swift;
+
+        let stack = recommendation_for(StackId::from_ecosystem(ecosystem));
+        let identity = (stack.id.name(), stack.id.label());
+        let entries: Vec<_> = stack
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.required,
+                    entry.recommended,
+                    entry.alternatives,
+                )
+            })
+            .collect();
+
+        assert_eq!(identity, ("swift", "Swift"));
+        assert_eq!(
+            entries,
+            [
+                (
+                    CheckKind::Format,
+                    false,
+                    "Apple swift format (Swift 6+)",
+                    "SwiftFormat (Nick Lockwood)",
+                ),
+                (
+                    CheckKind::Lint,
+                    true,
+                    "SwiftLint",
+                    "Apple swift format lint --strict",
+                ),
+                (CheckKind::Typecheck, false, "SwiftPM", "none"),
+                (
+                    CheckKind::Architecture,
+                    false,
+                    "SwiftPM target boundaries + SwiftLint custom_rules",
+                    "none",
+                ),
+                (CheckKind::Unused, false, "Periphery", "none"),
+                (CheckKind::Test, true, "Swift Testing + XCTest", "none"),
+                (CheckKind::Mutation, false, "Muter", "none"),
+                (
+                    CheckKind::Slop,
+                    false,
+                    "Native hookah-slop (Evidence Vector v2)",
+                    "none",
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_setup_hints_include_commands_and_build_configuration() {
+        let expected = [
+            (CheckKind::Lint, "swiftlint lint --reporter json --quiet"),
+            (CheckKind::Typecheck, "swift build"),
+            (CheckKind::Typecheck, "Swift 6 language mode"),
+            (CheckKind::Typecheck, "strict concurrency and Sendable"),
+            (CheckKind::Architecture, "Package.swift"),
+            (CheckKind::Architecture, "custom_rules"),
+            (
+                CheckKind::Unused,
+                "periphery scan --format json --skip-build",
+            ),
+            (CheckKind::Test, "swift test"),
+            (CheckKind::Mutation, "muter run --files-to-mutate ..."),
+        ];
+
+        let stack = recommendation_for(StackId::Swift);
+        let hints = expected.map(|(kind, hint)| {
+            stack
+                .entries
+                .iter()
+                .any(|entry| entry.kind == kind && entry.setup_hint.contains(hint))
+        });
+
+        assert_eq!(hints, [true; 9]);
     }
 
     #[test]

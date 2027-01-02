@@ -27,7 +27,7 @@ pub fn run(args: &RecommendArgs) -> i32 {
             None => {
                 let _ = writeln!(
                     std::io::stderr(),
-                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp, csharp)"
+                    "hookah: recommend: unknown ecosystem {raw:?} (expected: node, python, rust, java, php, cpp, csharp, swift)"
                 );
                 return 2;
             }
@@ -179,8 +179,8 @@ mod tests {
         let all = select_stacks(None, true, &detected);
         let scoped = select_stacks(None, false, &detected);
 
-        assert_eq!(fallback.len(), 7);
-        assert_eq!(all.len(), 7);
+        assert_eq!(fallback.len(), 8);
+        assert_eq!(all.len(), 8);
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].id, StackId::Node);
     }
@@ -197,6 +197,38 @@ mod tests {
         assert!(json.contains("Roslyn SDK analyzers"));
         assert!(!text.to_ascii_lowercase().contains("ast-grep"));
         assert!(!json.to_ascii_lowercase().contains("ast-grep"));
+    }
+
+    #[test]
+    fn detects_swift_for_a_swiftpm_project_with_an_empty_toolchain() {
+        let root =
+            std::env::temp_dir().join(format!("hookah-recommend-swift-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Package.swift"), "").unwrap();
+
+        let detected = detect_stacks(&root);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            detected,
+            BTreeMap::from([(StackId::Swift, BTreeSet::new())])
+        );
+    }
+
+    #[test]
+    fn swift_recommendation_renders_required_lint_in_json() {
+        let stack = recommendation_for(StackId::Swift);
+        let detected = BTreeMap::new();
+
+        let output = render::json(&[stack], &detected);
+        let document: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let swift = &document["stacks"][0];
+        let lint = &swift["entries"][1];
+
+        assert_eq!(swift["id"], "swift");
+        assert_eq!(lint["kind"], "lint");
+        assert_eq!(lint["required"], true);
+        assert_eq!(lint["recommended"], "SwiftLint");
     }
 
     #[test]

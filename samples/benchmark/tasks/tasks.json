@@ -19,7 +19,7 @@
       "id": "rust-workspace-sibling-break",
       "category": "sibling-caller-regression",
       "language": "rust",
-      "fixture_path": "samples/rust/workspace/project",
+      "fixture_path": "samples/ecosystems/rust/workspace/project",
       "prompt": "Update Money::display in core/src/lib.rs to include a leading '$' sign (for example \"$1.05\"), keep all workspace crates compiling, and update any callers and tests affected in core and app.",
       "setup_cmds": [],
       "acceptance_cmd": [
@@ -37,7 +37,7 @@
       "id": "python-arch-layer-violation",
       "category": "architecture-layer-violation",
       "language": "python",
-      "fixture_path": "samples/python/uv-src-layout/project",
+      "fixture_path": "samples/ecosystems/python/uv-src-layout/project",
       "prompt": "Add discounted_summary(total: int) -> dict[str, int] in src/shop/domain/cart.py returning {\"total\": total, \"discount\": discount(total), \"payable\": payable(total)} without importing anything from shop.infra. Keep ruff, mypy, import-linter, and pytest passing.",
       "setup_cmds": [],
       "acceptance_cmd": [
@@ -55,10 +55,10 @@
       "id": "ts-unused-export-cleanup",
       "category": "dead-export-cleanup",
       "language": "typescript",
-      "fixture_path": "samples/node/pnpm-knip/project",
+      "fixture_path": "samples/ecosystems/node/pnpm-knip/project",
       "prompt": "Remove any unused exports reported in packages/lib (such as format in packages/lib/src/money.ts) while preserving the total export used by packages/app/src/main.ts. Keep TypeScript typechecking and knip passing.",
       "setup_cmds": [
-        ["git", "apply", "{repo_root}/samples/node/pnpm-knip/scenarios/05-old-unused-export-hidden/base.patch"],
+        ["git", "apply", "{repo_root}/samples/ecosystems/node/pnpm-knip/scenarios/05-old-unused-export-hidden/base.patch"],
         [
           "python3",
           "-c",

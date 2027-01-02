@@ -75,7 +75,7 @@ mod tests {
             root: Some(
                 concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../samples/rust/slop/project"
+                    "/../../samples/ecosystems/rust/slop/project"
                 )
                 .into(),
             ),

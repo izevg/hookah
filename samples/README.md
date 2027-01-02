@@ -27,17 +27,18 @@ paths, as Claude Code on Windows sends them, and every spelling of the project c
 ```
 samples/
   run.sh
-  <ecosystem>/                 rust, node, python, java, php
-    <config>/                  one project configuration
-      project/                 a self-contained project
-      scenarios/
-        setup.sh               optional, runs once per sample
-        <NN-name>/
-          change.patch         unified diff, applied with `git apply` at the project root
-          event                one event per line: `start`, `edit <project-relative path>`, `stop`, `clean`
-          base.patch           optional: the state the session starts from, committed first
-          expected.out         normalized output of the hook call
-          requires             optional, see below
+  ecosystems/
+    <ecosystem>/               cpp, csharp, java, node, php, python, rust
+      <config>/                one project configuration
+        project/               a self-contained project
+        scenarios/
+          setup.sh             optional, runs once per sample
+          <NN-name>/
+            change.patch       unified diff, applied with `git apply` at the project root
+            event              one event per line: `start`, `edit <project-relative path>`, `stop`, `clean`
+            base.patch         optional: the state the session starts from, committed first
+            expected.out       normalized output of the hook call
+            requires           optional, see below
 ```
 
 Everything obeys the rule of four from `AGENTS.md` (at most 4 files and 8 directories per
@@ -84,7 +85,7 @@ is installed on the machine.
 
 ## Adding a sample
 
-1. Create `samples/<eco>/<config>/project/` with a `.gitignore` for generated dirs. A Rust crate
+1. Create `samples/ecosystems/<eco>/<config>/project/` with a `.gitignore` for generated dirs. A Rust crate
    needs an empty `[workspace]` table so the repository workspace does not capture it.
 2. Make a scenario directory: edit a copy of the project, save `git diff` as `change.patch`, write
    the `event`, then run `samples/run.sh --update <eco>/<config>`.
@@ -172,6 +173,11 @@ is installed on the machine.
 | | `03-core-bug-stop` | stop | a `core` change: `MoneyTest` runs and fails; the dependents' tests do not run |
 | | `04-clean-app-edit` | edit | a clean edit in a reactor module is silent |
 | `java/gradle` | `01` to `07` | edit, stop | the same seven scenarios as `java/maven`, through Gradle (`--tests`, `spotlessApply -PspotlessIdeHook`, `pitest --targetTests`) |
+| `csharp/dotnet` | `01-clean-edit` | edit | a clean edit stays silent |
+| | `02-format-rewrite` | edit | CSharpier rewrites the file and Hookah asks the agent to re-read it |
+| | `03-roslyn-error` | edit | Roslyn reports a type mismatch from `dotnet build --no-restore` |
+| | `04-failing-test-stop` | stop | a shipping fee regression fails the selected xUnit test |
+| | `05-slop-empty-catch` | start, edit | native slop flags a new empty `catch` |
 
 `rust/crate/07-test-edit-mutation` records the answer for a machine without `cargo-mutants`, so
 its `requires` is `! cargo mutants --version`. `08-test-edit-mutation-survivor` is its sibling for
@@ -239,3 +245,10 @@ Hookah runs the installed tools from each project copy.
 - `php/mago` covers Mago formatting, lint, type analysis, and architecture guard findings.
 - `php/infection` covers an escaped mutant after a test-only edit. It uses PCOV or Xdebug
   for coverage and skips the mutation scenario when neither extension is enabled.
+
+## C# sample
+
+Run `samples/run.sh csharp/` with the .NET 10 SDK and CSharpier 1.4.3 from `.mise.toml`.
+Setup restores `Shop.slnx` once in the temporary copy, fetching xUnit packages from NuGet if
+needed. The hooks use `--no-restore` for builds and tests. Each scenario also checks that the
+hooks leave no unexpected changes to tracked or unignored files.

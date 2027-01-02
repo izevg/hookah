@@ -1,0 +1,19 @@
+diff --git a/App/Shipping.cs b/App/Shipping.cs
+--- a/App/Shipping.cs
++++ b/App/Shipping.cs
+@@ -7,4 +7,15 @@
+
+     public static int FeeFor(int subtotalCents) =>
+         subtotalCents >= FreeShippingThresholdCents ? 0 : StandardFeeCents;
++
++    public static int ParseSubtotal(string text)
++    {
++        try
++        {
++            return int.Parse(text, System.Globalization.CultureInfo.InvariantCulture);
++        }
++        catch (System.FormatException) { }
++
++        return 0;
++    }
+ }

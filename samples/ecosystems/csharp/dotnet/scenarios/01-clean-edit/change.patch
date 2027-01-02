@@ -1,0 +1,12 @@
+diff --git a/App/Shipping.cs b/App/Shipping.cs
+--- a/App/Shipping.cs
++++ b/App/Shipping.cs
+@@ -2,7 +2,7 @@
+
+ public static class Shipping
+ {
+-    private const int FreeShippingThresholdCents = 5000;
++    private const int FreeShippingThresholdCents = 5_000;
+     private const int StandardFeeCents = 499;
+
+     public static int FeeFor(int subtotalCents) =>

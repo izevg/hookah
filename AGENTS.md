@@ -74,7 +74,7 @@ Keeps the tree shallow enough to read and deep enough to mean something.
   It starts fast (every hook call is a cold start) and needs no runtime on the user's machine.
 - Keep dependencies few and justified. Add a crate only when writing the code yourself would be
   worse.
-- The tool *checks* TypeScript/JavaScript, Python, Rust, Java, PHP, and C/C++ projects. That target list
+- The tool *checks* TypeScript/JavaScript, Python, Rust, Java, PHP, C/C++, and C#/.NET projects. That target list
   is separate from the implementation language.
 
 ## Architecture: DDD + Clean + Hexagonal
@@ -112,7 +112,7 @@ cli ──► harness ──► application ──► domain
   `ProjectLocator`, `ToolchainDetector` (detect, classify, select tests and mutants, parse),
   `CommandRunner`, `BaselineStore`, `SessionStore`,
   `Clock`.
-- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`, `php`, `cpp`)
+- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`, `php`, `cpp`, `csharp`)
   is its own module behind `ToolchainDetector`.
 - **harness**: Claude Code, Codex CLI, Cursor, Qoder, ZCode, Kimi Code, Antigravity CLI, opencode,
   Hermes Agent, Pi, OpenClaw, Orca, and VS Code/Cursor. Each one translates

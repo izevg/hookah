@@ -1,7 +1,7 @@
 # Ecosystems
 
-For each ecosystem (Node, Python, Rust, Java, PHP, C/C++): how its manifests are recognized, which tools are detected and in what order
-of preference, how output is parsed, and how related tests are selected.
+How Hookah finds projects, runs tools, parses diagnostics, and selects related tests for Node,
+Python, Rust, Java, PHP, C/C++, and C#/.NET.
 
 Starting a new repository without checks yet? See [Starting fresh?](guides/starting-fresh/index.md)
 or run `hookah recommend` for curated stack-harness recommendations.
@@ -844,5 +844,53 @@ Otherwise Hookah classifies files under `tests/`, `test/`, or `__tests__/`, and 
   `clang-cl`, and MSVC driver profiles are follow-ups.
 - Automatic CMake File API test mapping, Meson test execution, and mutation testing (such as Mull)
   are not included in 0.9.0.
+
+## C# / .NET
+
+**Project discovery.** The nearest `.csproj` defines the project root. An enclosing `.sln` or
+`.slnx` that lists the project supplies the project graph. Without a matching solution, Hookah
+looks for projects under the repository or shared configuration root. It reads literal
+`ProjectReference` entries and metadata from the project and the nearest `Directory.Build.props`
+and `Directory.Packages.props`. `global.json` can pin the SDK and select Microsoft.Testing.Platform.
+Use `.config/dotnet-tools.json` to pin CSharpier or Stryker.NET. Run `dotnet restore` and, for local
+tools, `dotnet tool restore` before the hooks run.
+
+| Check | Tool | When it runs |
+| --- | --- | --- |
+| Format | CSharpier | On edit with a local tool registration or `.csharpierrc` (`.json`, `.yaml`, and `.yml` variants also work). Hookah uses the registered tool or the executable on `PATH`, formats the edited file in place, and asks the agent to re-read it if it changed. |
+| Lint and typecheck | Roslyn via `dotnet build --no-restore` | One build per affected project combines compiler diagnostics, nullable checks, code style, and configured analyzers. Hookah builds the owning project and up to four direct dependents. |
+| Architecture | BannedApiAnalyzers, NetArchTest.Rules, ArchUnitNET | Configured Roslyn rules run in the build. Recognized architecture test classes in related projects are included at stop even without a matching source filename. |
+| Tests | `dotnet test --no-restore` | At stop for related test projects. Hookah supports VSTest and Microsoft.Testing.Platform (MTP). |
+| Mutation | Stryker.NET | At stop after related tests pass, when a changed test selects production files and the tool is available. |
+| Slop | Native Evidence Vector v2 | Scans C# source without an SDK, including structural metrics, clones, and review sites. See [Native sloppiness analysis](slop/index.md). |
+
+**Roslyn diagnostics.** `dotnet build` requests SARIF 2.1 in Hookah's cache. Hookah reads source
+locations and rule IDs from the report and falls back to console diagnostics if needed. The
+same lint check reports both compiler and analyzer findings. MSBuild owns the project's nullable
+and analysis settings.
+
+**Test selection.** Hookah recognizes test projects by `IsTestProject`, test SDKs, and known test or
+architecture packages. For a changed source such as `Shipping.cs`, it follows project references
+to related test projects and looks for `ShippingTest` or `ShippingTests`. It also selects classes
+from changed test files. When it cannot match all changed files, it falls back to the related test
+project or its light classes if it contains mixed suites.
+
+VSTest uses class filters and excludes the categories `Integration`, `E2E`, `EndToEnd`,
+`Functional`, and `Acceptance`. It writes TRX results to the cache. MTP uses a tree-node filter
+when class names are known and reads failures from console output. For either runner, use those
+heavy-suite names in test project or source file paths, such as `App.IntegrationTests` or
+`CheckoutE2ETests.cs`, to keep those suites out of stop hooks. Keep MTP heavy tests in separately
+named files or projects so path-based exclusion can identify them.
+
+**Mutation scope.** Hookah uses `stryker-config.json` when present. It scopes Stryker.NET to the
+changed test's project, directly referenced production projects, and selected files via `--mutate`.
+For test-only edits, the `FooTest.cs` or `FooTests.cs` filename selects `Foo.cs`. Survivors are read
+from Stryker.NET's JSON report in the cache.
+
+**Limits.** The adapter targets SDK-style C# projects and selects checks for `.cs` files outside
+`bin/` and `obj/`, excluding `.g.cs` and `.designer.cs`. It reads the project graph without
+evaluating MSBuild conditions or imports, so dynamic references and nonstandard test layouts can
+reduce coverage. Builds and tests require an installed SDK and restored dependencies. Projects
+without a usable SDK still have native slop analysis.
 
 [php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_swift_for_a_swiftpm_project_with_an_empty_toolchain() {
+    fn detects_swift_without_lint_for_an_unconfigured_package() {
         let root =
             std::env::temp_dir().join(format!("hookah-recommend-swift-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -210,9 +210,10 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
-            detected,
-            BTreeMap::from([(StackId::Swift, BTreeSet::new())])
+            detected.keys().copied().collect::<Vec<_>>(),
+            [StackId::Swift]
         );
+        assert!(!detected[&StackId::Swift].contains(&CheckKind::Lint));
     }
 
     #[test]

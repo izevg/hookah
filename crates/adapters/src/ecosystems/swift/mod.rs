@@ -1,169 +1,121 @@
-//! Swift project adapter. Toolchain discovery will be added in a later stage.
+//! SwiftPM tools scoped to the package containing the edit.
+mod commands;
+mod files;
+mod graph;
+mod parse;
+mod select;
+#[cfg(test)]
+mod tests;
 
-use std::path::{Path, PathBuf};
-
+use crate::{config::env::Host, ecosystems::cache::CacheConfig, process::ProcessRunner};
+use graph::Graph;
 use hookah_application::error::PortError;
-use hookah_application::ports::{ProcessOutput, ToolchainDetector};
+use hookah_application::ports::{BaselineTargets, ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
-use hookah_domain::project::{Ecosystem, Project};
-use hookah_domain::session::{ChangedLines, FileRole, classify_path};
-use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+use hookah_domain::project::Project;
+use hookah_domain::session::{ChangedLines, FileRole};
+use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-/// Toolchain adapter for Swift projects.
-pub struct SwiftEcosystem;
+/// Toolchain adapter for Swift packages.
+pub struct SwiftEcosystem {
+    host: Arc<Host>,
+    cache: CacheConfig,
+}
+
+impl SwiftEcosystem {
+    pub(super) fn new(host: Arc<Host>, cache: CacheConfig) -> Self {
+        Self { host, cache }
+    }
+
+    fn graph(&self, root: &Path) -> Graph {
+        let swift = commands::program(&self.host, "swift");
+        Graph::load(root, swift.as_deref(), &self.cache, &ProcessRunner)
+    }
+
+    pub(super) fn baseline(root: &Path, tool: &Tool) -> BaselineTargets {
+        if matches!(
+            (tool.kind, tool.name.as_str()),
+            (CheckKind::Lint, "swiftlint" | "swift format lint")
+        ) {
+            return files::baseline(root);
+        }
+        let build = tool.kind == CheckKind::Typecheck && tool.name == "swift build";
+        BaselineTargets {
+            targets: build.then(|| ".".to_owned()).into_iter().collect(),
+            incomplete: false,
+        }
+    }
+}
 
 impl ToolchainDetector for SwiftEcosystem {
-    fn detect(&self, _project: &Project) -> Result<Toolchain, PortError> {
-        Ok(Default::default())
+    fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+        Ok(commands::detect(&project.root, &self.host, &ProcessRunner))
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
-        classify_path(
-            file.strip_prefix(&project.root).unwrap_or(file),
-            Ecosystem::Swift,
-        )
+        let rel = file.strip_prefix(&project.root).unwrap_or(file);
+        select::role(&self.graph(&project.root), rel)
     }
 
     fn select_tests(
         &self,
-        _project: &Project,
-        _changed: &[PathBuf],
+        project: &Project,
+        changed: &[PathBuf],
     ) -> Result<TestSelection, PortError> {
-        Ok(TestSelection::None)
+        Ok(select::tests(
+            &project.root,
+            &self.graph(&project.root),
+            changed,
+        ))
     }
 
-    fn baseline_targets(&self, _project: &Project, _tool: &Tool) -> Vec<String> {
-        vec![]
+    fn select_mutants(
+        &self,
+        project: &Project,
+        tests: &[PathBuf],
+        sources: &[PathBuf],
+    ) -> MutationSelection {
+        select::mutants(&project.root, &self.graph(&project.root), tests, sources)
+    }
+
+    fn baseline_targets(&self, project: &Project, tool: &Tool) -> Vec<String> {
+        Self::baseline(&project.root, tool).targets
+    }
+
+    fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        Self::baseline(&project.root, tool)
+    }
+
+    fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
+        let root = &project.root;
+        match (tool.kind, tool.name.as_str()) {
+            (CheckKind::Typecheck, "swift build") => {
+                commands::builds(root, &self.graph(root), tool, targets)
+            }
+            (CheckKind::Test, "swift test") => {
+                commands::test(root, tool, targets).into_iter().collect()
+            }
+            (CheckKind::Format, "swiftformat" | "swift format")
+            | (CheckKind::Lint, "swiftlint" | "swift format lint")
+            | (CheckKind::Mutation, "muter") => commands::scoped(root, tool, targets),
+            _ => vec![tool.clone()],
+        }
     }
 
     fn parse(
         &self,
-        _project: &Project,
-        _tool: &Tool,
-        _output: &ProcessOutput,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        Ok(vec![])
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::time::Duration;
-
-    use hookah_domain::toolchain::{CheckKind, CommandSpec, MutationSelection};
-
-    use super::*;
-    use crate::ecosystems::{Ecosystems, cache::Origin};
-
-    fn project(root: &str) -> Project {
-        Project {
-            root: root.into(),
-            ecosystem: Ecosystem::Swift,
-            manifests: vec![],
-        }
+        parse::parse(&project.root, tool, output)
     }
 
-    fn lint_tool(root: &Path) -> Tool {
-        Tool {
-            name: "swiftlint".into(),
-            kind: CheckKind::Lint,
-            command: CommandSpec::new("swiftlint", vec![], root, Duration::from_secs(1)),
-        }
-    }
-
-    #[test]
-    fn registry_detects_no_swift_tools_or_missing_tool_hints() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Billing");
-
-        let detection = registry.detect_traced(&project).unwrap();
-
-        assert_eq!(detection, (Toolchain::default(), Origin::Off));
-    }
-
-    macro_rules! swift_classification_cases {
-        ($(($name:ident, $file:literal, $role:ident)),+ $(,)?) => {$(
-            #[test]
-            fn $name() {
-                let registry = Ecosystems::from_env();
-                let project = project("/workspace/Tests/Billing");
-                let file = Path::new($file);
-
-                let role = registry.classify(&project, file, &ChangedLines::All);
-
-                assert_eq!(role, FileRole::$role);
-            }
-        )+};
-    }
-
-    swift_classification_cases!(
-        (
-            registry_ignores_test_directories_above_the_swift_package,
-            "/workspace/Tests/Billing/Sources/Billing.swift",
-            Source
-        ),
-        (
-            registry_classifies_swift_tests_with_absolute_paths,
-            "/workspace/Tests/Billing/Tests/Helpers.swift",
-            Test
-        ),
-        (
-            registry_classifies_swift_tests_with_relative_paths,
-            "tests/Helpers.swift",
-            Test
-        ),
-    );
-
-    #[test]
-    fn registry_selects_no_swift_tests() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Billing");
-        let changed = [project.root.join("Tests/BillingTests.swift")];
-
-        let selection = registry.select_tests(&project, &changed).unwrap();
-
-        assert_eq!(selection, TestSelection::None);
-    }
-
-    #[test]
-    fn registry_selects_no_swift_mutants() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Billing");
-        let tests = [project.root.join("Tests/BillingTests.swift")];
-        let sources = [project.root.join("Sources/Billing.swift")];
-
-        let selection = registry.select_mutants(&project, &tests, &sources);
-
-        assert_eq!(selection, MutationSelection::None);
-    }
-
-    #[test]
-    fn registry_supplies_no_swift_baseline_targets() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Billing");
-        let tool = lint_tool(&project.root);
-
-        let targets = registry.baseline_targets(&project, &tool);
-
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn registry_parses_no_swift_tool_findings() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Billing");
-        let tool = lint_tool(&project.root);
-        let output = ProcessOutput {
-            exit_code: Some(0),
-            stdout: "[]".into(),
-            stderr: String::new(),
-            timed_out: false,
-            output_incomplete: false,
-        };
-
-        let findings = registry.parse(&project, &tool, &output).unwrap();
-
-        assert!(findings.is_empty());
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        commands::cleanup(&project.root, tool);
     }
 }

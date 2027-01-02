@@ -20,7 +20,7 @@ Deterministic quality checks, architecture rules, and mutation testing inside ag
 
 A coding agent can report a task done after passing weak tests, skipping linters, or breaking layer boundaries, leaving broken call sites or unwanted imports until review or CI.
 
-Hookah runs your project's own checks from edit and stop hooks and returns compact, baseline-filtered findings. It complements agent runtimes and standalone analyzers without replacing them. A single static Rust binary covers Rust, Node (TypeScript/JavaScript), Python, Java (Maven and Gradle), PHP, C/C++, and C#/.NET across 11 harnesses and 3 companion dashboards.
+Hookah runs your project's own checks from edit and stop hooks and returns compact, baseline-filtered findings. It complements agent runtimes and standalone analyzers without replacing them. A single static Rust binary covers eight ecosystems across 11 harnesses and 3 companion dashboards.
 
 <!-- hookah:include workflow -->
 
@@ -95,6 +95,7 @@ Hookah runs only the tools your project already configures (or `.hookah.toml` na
 | PHP (Composer, Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCBF | Mago, PHPCS | PHPStan, Psalm, Mago | Mago Guard, Deptrac | Pest, PHPUnit | Infection |
 | C / C++ | `clang-format` | `clang-tidy` | `clang -fsyntax-only` (opt-in) | n/a (tidy include-cleaner) | CMake + CTest (mapped build barrier) | n/a |
 | C# / .NET | CSharpier | Roslyn analyzers | Roslyn `csc` (via build) | NetArchTest.Rules, ArchUnitNET (with tests); BannedApiAnalyzers (via build) | `dotnet test` (VSTest or Microsoft.Testing.Platform) | Stryker.NET |
+| Swift / SwiftPM | SwiftFormat or `swift format` | SwiftLint, `swift format lint --strict` | `swift build --target` | SwiftPM target boundaries, SwiftLint custom rules | `swift test` (Swift Testing and XCTest) | Muter |
 
 ### Starting fresh?
 
@@ -121,7 +122,7 @@ pointing to `hookah recommend`. Disable it with `HOOKAH_NO_HINTS=1` or `[hints] 
 | `edit` | after a file write or edit | format, lint, typecheck, and architecture checks for the edited file | about 1 to 3 s target |
 | `stop` | when the agent tries to finish | static and unused-code checks, related light tests, and eligible mutation tests | bounded by timeout and budgets |
 
-- [Native sloppiness analysis](docs/slop/index.md) runs in pure Rust with no compiler or runtime across Rust, TypeScript/JavaScript, Python, Java, PHP, C/C++, and C#. It reports **Evidence Vector v2** (structural hotspots, Type-2 clones, and review sites), supports **branch comparison** (`hookah slop --base <ref>` and Branch diff in `hookah ui`, [Orca](docs/setup/plugins/orca.md), [T3 Code](docs/setup/plugins/t3code.md), and [VS Code / Cursor](docs/setup/editors/vscode.md)), and renders optional external analyzers (`pyscn`, `polyscan`) alongside native metrics.
+- [Native sloppiness analysis](docs/slop/index.md) runs in pure Rust with no compiler or runtime across Rust, TypeScript/JavaScript, Python, Java, PHP, C/C++, C#, and Swift. It reports **Evidence Vector v2** (structural hotspots, Type-2 clones, and review sites), supports **branch comparison** (`hookah slop --base <ref>` and Branch diff in `hookah ui`, [Orca](docs/setup/plugins/orca.md), [T3 Code](docs/setup/plugins/t3code.md), and [VS Code / Cursor](docs/setup/editors/vscode.md)), and renders optional external analyzers (`pyscn`, `polyscan`) alongside native metrics.
 - [Shell guard](docs/shell-guard/index.md) inspects completed shell commands in pure Rust (`< 20 µs`, zero I/O) to flag source-file writes that bypass edit hooks with a non-blocking `hookah check` advisory; on by default, disable with `[shell_guard] enabled = false` or `HOOKAH_SHELL_GUARD=off`.
 - [Model filtering](docs/configuration.md#filtering-by-model-models) limits hooks to matching models via `models = ["claude-sonnet-*", "gpt-5*"]` in `.hookah.toml` while keeping manual `hookah check` available.
 - Hookah fails open on crash or timeout, announces formatter rewrites so the agent re-reads before its next edit, and writes nothing outside the project and cache except the opt-out [self-update](docs/setup/update.md).

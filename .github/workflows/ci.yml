@@ -78,6 +78,14 @@ jobs:
         env:
           MISE_EXEC_AUTO_INSTALL: "false"
         run: mise exec -- cargo test -p hookah-adapters --test csharp --no-fail-fast -- --ignored --test-threads=1
+      - name: Install Swift tools for live integration tests
+        if: matrix.os == 'macos-latest'
+        run: mise install swiftlint swiftformat periphery
+      - name: Live Swift integration tests
+        if: matrix.os == 'macos-latest'
+        env:
+          MISE_EXEC_AUTO_INSTALL: "false"
+        run: mise exec -- cargo test -p hookah-adapters --test swift --no-fail-fast -- --ignored --skip muter --test-threads=1
 
   # The sample runner (samples/run.sh) is a bash script that applies patches and replays hook
   # events against the projects under samples/ecosystems/. On Windows it runs under Git Bash (the
@@ -105,7 +113,10 @@ jobs:
       # jdx/mise-action v5.2.9
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d
         with:
-          install_args: ${{ matrix.os == 'windows-latest' && 'rust cargo:cargo-mutants' || 'rust node pnpm python uv java maven gradle dotnet dotnet:csharpier cargo:cargo-mutants' }}
+          install_args: >-
+            ${{ matrix.os == 'windows-latest' && 'rust cargo:cargo-mutants'
+                || format('rust node pnpm python uv java maven gradle dotnet dotnet:csharpier cargo:cargo-mutants{0}',
+                          matrix.os == 'macos-latest' && ' swiftlint swiftformat' || '') }}
       # Swatinem/rust-cache v2.9.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Show the tools the runner uses
@@ -131,6 +142,12 @@ jobs:
           php-version: "8.4"
           extensions: pcov
           tools: composer:v2
+      - name: Verify the Swift sample prerequisites
+        if: matrix.os == 'macos-latest'
+        run: |
+          mise exec -- swift --version
+          mise exec -- swiftlint version
+          mise exec -- swiftformat --version
       - name: Run the samples
         # run.sh looks for mise at ~/.local/bin/mise by default; on Windows the tools are already
         # on PATH, so it runs them directly.

@@ -131,5 +131,18 @@ The recommended stack omits `ast-grep` because syntax patterns cannot resolve C#
 Roslyn analyzers cover rules that need that context, and native Slop v2 covers structural metrics,
 clones, and review sites without a separate tool.
 
+## Swift / SwiftPM
+
+| Layer | Requirement | Recommended | Alternatives | Notes |
+| --- | --- | --- | --- | --- |
+| Format | optional | **Apple `swift format` (Swift 6+)** | SwiftFormat by Nick Lockwood | Commit `.swift-format` for Apple's tool or `.swiftformat` for SwiftFormat |
+| Lint | **required** | **SwiftLint** | `swift format lint --strict` | Commit `.swiftlint.yml` to configure SwiftLint rules |
+| Typecheck | optional | **SwiftPM** | none | Run `swift build` in Swift 6 language mode for strict concurrency and Sendable checks |
+| Architecture | optional | **SwiftPM target boundaries + SwiftLint custom rules** | none | Declare target dependencies in `Package.swift` and add `custom_rules` to `.swiftlint.yml` |
+| Unused code | optional | **Periphery** | none | Build the debug index first, then run `periphery scan --format json --skip-build` |
+| Test | **required** | **Swift Testing + XCTest** | none | Add a SwiftPM test target and run `swift test` |
+| Mutation | optional | **Muter 17** | none | Commit `muter.conf.yml` and pass a separate `--files-to-mutate` for each relevant source file |
+| Slop | optional | **Native Slop v2** | none | The scanner runs without Swift installed. Set structural limits in `[slop.thresholds]` |
+
 See [Ecosystems](../../ecosystems.md) for the exact commands, config files, and detection rules
 Hookah uses for each tool above.

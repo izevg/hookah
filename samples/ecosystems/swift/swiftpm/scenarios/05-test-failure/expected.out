@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before finishing.
+Tests/BillingTests/BillingTests.swift:8:9: Expectation failed: (fee → 500) == 600

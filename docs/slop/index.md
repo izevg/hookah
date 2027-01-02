@@ -1,9 +1,9 @@
 # Native sloppiness analysis
 
 Hookah's Rust scanner reports structural hotspots, duplication, and review sites in Rust,
-JavaScript and TypeScript, Python, Java, PHP, C# (`.cs`), and C/C++ (`.c`, `.h`, `.cc`, `.cpp`,
-`.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, `.inl`). Run `hookah slop` for an audit, or use
-`[slop]` to control its behavior in edit and stop hooks.
+JavaScript and TypeScript, Python, Java, PHP, C# (`.cs`), Swift (`.swift`), and C/C++
+(`.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, `.inl`).
+Run `hookah slop` for an audit, or use `[slop]` to control its behavior in edit and stop hooks.
 
 ## Evidence Vector v2
 
@@ -82,7 +82,8 @@ production evidence.
 - **Production placeholders.** The source scanner records Rust `todo!()` and
   `unimplemented!()` forms, Python functions whose sole body raises `NotImplementedError`,
   C# functions whose sole body throws `NotImplementedException`, and JavaScript/TypeScript,
-  Java, PHP, or C/C++ functions whose sole body throws `UnsupportedOperationException`.
+  Java, PHP, or C/C++ functions whose sole body throws `UnsupportedOperationException`. In Swift,
+  a body consisting only of a call such as `fatalError("TODO")` also counts as a placeholder.
   Test files contribute no placeholder sites.
 - **Handlers.** The scanner records breadth (bare, broad, specific, unknown) and body shape
   (empty, explicit no-op, sole literal fallback, rethrow, log only, other, unknown).
@@ -92,7 +93,8 @@ production evidence.
   (line, file, region, unknown). Examples include TypeScript and ESLint directives, Java
   `@SuppressWarnings`, C# `#pragma warning disable` and `SuppressMessage` attributes, and
   C/C++ `NOLINT`/`NOLINTNEXTLINE`/`NOLINTBEGIN` comments and
-  `#pragma clang|GCC diagnostic ignored` directives. Rust evidence records `#[allow(...)]` with
+  `#pragma clang|GCC diagnostic ignored` directives, and SwiftLint suppression comments.
+  Rust evidence records `#[allow(...)]` with
   region scope on identifiable items and unknown scope otherwise. It records `#![allow(...)]` with
   file or enclosing-brace scope. Rust escape advisories flag both attribute forms in production
   code regardless of lint name. An `unsafe` block or `.unwrap()` call alone does not trigger this

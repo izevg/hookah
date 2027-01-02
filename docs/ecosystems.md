@@ -1,7 +1,7 @@
 # Ecosystems
 
 How Hookah finds projects, runs tools, parses diagnostics, and selects related tests for Node,
-Python, Rust, Java, PHP, C/C++, and C#/.NET.
+Python, Rust, Java, PHP, C/C++, C#/.NET, and Swift.
 
 Starting a new repository without checks yet? See [Starting fresh?](guides/starting-fresh/index.md)
 or run `hookah recommend` for curated stack-harness recommendations.
@@ -895,5 +895,42 @@ so it also skips `.designer.cs` files.
 Hookah reads the project graph without evaluating MSBuild conditions or imports, so dynamic
 references and nonstandard test layouts can reduce coverage. Builds and tests require an installed
 SDK and restored dependencies. Projects without a usable SDK still have native slop analysis.
+
+## Swift / SwiftPM
+
+**Project discovery.** The nearest `Package.swift` defines the package root for an edited
+`.swift` file. Hookah reads target paths and local dependencies from `swift package dump-package`
+and caches the graph using the manifest and Swift executable as inputs. If Swift is unavailable
+or the command fails, Hookah reads literal target declarations and dependency names from the
+manifest. Computed declarations can reduce coverage in this fallback. Swift discovery and checks
+exclude paths under `.build/`, `DerivedData/`, `.swiftpm/`, `Pods/`, and `Carthage/`.
+
+| Check | Tool | When it runs |
+| --- | --- | --- |
+| Format | SwiftFormat or Apple `swift format` | Hookah formats the edited file with `swiftformat` if `.swiftformat` and the executable are present. Otherwise it uses `swift format format --in-place` when the Swift toolchain supports it and `.swift-format` or `.swift-format.json` exists. Hookah reports rewrites. |
+| Lint | SwiftLint, Apple `swift format lint --strict` | SwiftLint uses `.swiftlint.yml` or `.swiftlint.yaml`, JSON diagnostics, and `--cache-path` in Hookah's project cache. A configured Apple formatter also enables strict lint, including when SwiftFormat handles the rewrite. |
+| Typecheck | `swift build --target` | Hookah builds the owning target and up to four direct dependents. For a manifest edit it builds each discovered target. |
+| Architecture | SwiftPM target boundaries, SwiftLint `custom_rules` | Builds enforce declared target dependencies. SwiftLint runs the custom rules from its config. |
+| Unused code | Periphery | At stop with `.periphery.yml` and an existing `.build/debug/index/store`. Hookah runs `periphery scan --format json --skip-build` against that index. |
+| Test | `swift test` | At stop when changes select a related XCTest or Swift Testing suite or target. |
+| Mutation | Muter 17 | At stop with a changed test, at least one eligible changed production source, and `muter.conf.yml` or `muter.conf.json`. A failed test run blocks mutation. An empty test selection still permits it. |
+| Slop | Native Evidence Vector v2 | Structural metrics, clones, and review sites such as empty `catch` handlers are available without a Swift toolchain. See [Native sloppiness analysis](slop/index.md). |
+
+**Test selection.** A changed test file selects its owning test target. A changed production
+file selects test targets with a direct dependency on its target. Hookah narrows the run to
+matching suites when the changed file stems match names such as `BillingTests`, `BillingTest`,
+or `BillingSpec`. It uses `--filter` to pass suite or module patterns and
+`--skip 'Integration|E2E|UITests|Performance'` to omit heavy suites. Use those names in test
+targets, directories, files, or suites to keep heavy tests out of the stop hook. Hookah passes
+`--xunit-output` with a temporary report path in its cache and also parses console diagnostics.
+
+**Mutation scope.** Hookah passes each selected source to Muter as its own
+`--files-to-mutate <package-relative-path>` argument. Muter runs in a package copy. For a
+`muter.conf.json` config, Hookah provides a temporary YAML-compatible copy in its cache.
+
+**Limits.** Swift builds and tests use `--disable-automatic-resolution`. Resolve dependencies
+before running the hooks. The adapter uses SwiftPM targets and does not discover or run Xcode
+projects, workspaces, schemes, or `xcodebuild`. A Swift package opened in Xcode still uses
+its `Package.swift` and SwiftPM commands.
 
 [php-dead-code]: https://github.com/shipmonk-rnd/dead-code-detector

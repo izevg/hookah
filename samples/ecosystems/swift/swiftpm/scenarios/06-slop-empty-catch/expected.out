@@ -1,0 +1,9 @@
+exit: 0
+--- stdout
+{
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "additionalContext": "Sources/Billing/Billing.swift:9: [slop] warning: Catch body is empty [slop/swallowed-error]"
+  }
+}
+--- stderr

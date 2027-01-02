@@ -1,0 +1,14 @@
+diff --git a/Sources/Billing/Billing.swift b/Sources/Billing/Billing.swift
+--- a/Sources/Billing/Billing.swift
++++ b/Sources/Billing/Billing.swift
+@@ -2,4 +2,10 @@
+     public static func fee(for subtotal: Int) -> Int {
+         subtotal >= 5000 ? 0 : 500
+     }
++
++    public static func record(_ write: () throws -> Void) {
++        do {
++            try write()
++        } catch {}
++    }
+ }

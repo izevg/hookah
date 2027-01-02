@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+Sources/Billing/Billing.swift:3:26: [typecheck] cannot convert return expression of type 'String' to return type 'Int'

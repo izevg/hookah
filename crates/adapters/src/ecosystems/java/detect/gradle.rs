@@ -30,15 +30,6 @@ use crate::ecosystems::java::build::Build;
 pub fn tools(build: &Build) -> Vec<Tool> {
     let f = &build.features;
     let mut tools = Vec::new();
-    let args = |continue_: bool, tasks: Vec<String>, tail: Vec<Arg>| {
-        let mut a = vec![lit("--console=plain"), lit("--offline")];
-        if continue_ {
-            a.push(lit("--continue"));
-        }
-        a.extend(tasks.iter().map(|t| lit(t)));
-        a.extend(tail);
-        a
-    };
 
     if f.spotless {
         let hook = format!(
@@ -54,7 +45,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             SPOTLESS,
             CheckKind::Format,
             build,
-            args(false, vec![build.task("spotlessApply")], tail),
+            build_args(false, vec![build.task("spotlessApply")], tail),
             FORMAT_TIMEOUT,
         ));
     }
@@ -64,7 +55,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             CHECKSTYLE,
             CheckKind::Lint,
             build,
-            args(true, tasks, vec![]),
+            build_args(true, tasks, vec![]),
             LINT_TIMEOUT,
         ));
     }
@@ -74,7 +65,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             PMD,
             CheckKind::Lint,
             build,
-            args(true, tasks, vec![]),
+            build_args(true, tasks, vec![]),
             LINT_TIMEOUT,
         ));
     }
@@ -83,7 +74,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             SPOTBUGS,
             CheckKind::Lint,
             build,
-            args(true, vec![build.task("spotbugsMain")], vec![]),
+            build_args(true, vec![build.task("spotbugsMain")], vec![]),
             SPOTBUGS_TIMEOUT,
         ));
     }
@@ -98,14 +89,20 @@ pub fn tools(build: &Build) -> Vec<Tool> {
         JAVAC,
         CheckKind::Typecheck,
         build,
-        args(true, compile, vec![]),
+        build_args(true, compile, vec![]),
         COMPILE_TIMEOUT,
     ));
+    runtime_tools(build, &mut tools);
+    tools
+}
+
+fn runtime_tools(build: &Build, tools: &mut Vec<Tool>) {
+    let f = &build.features;
     tools.push(tool(
         GRADLE_TEST,
         CheckKind::Test,
         build,
-        args(true, vec![build.task("test")], vec![Arg::Targets]),
+        build_args(true, vec![build.task("test")], vec![Arg::Targets]),
         TEST_TIMEOUT,
     ));
     if f.pitest && f.pitest_xml {
@@ -113,11 +110,20 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             PITEST,
             CheckKind::Mutation,
             build,
-            args(false, vec![build.task("pitest")], vec![Arg::Targets]),
+            build_args(false, vec![build.task("pitest")], vec![Arg::Targets]),
             PIT_TIMEOUT,
         ));
     }
-    tools
+}
+
+fn build_args(continue_: bool, tasks: Vec<String>, tail: Vec<Arg>) -> Vec<Arg> {
+    let mut a = vec![lit("--console=plain"), lit("--offline")];
+    if continue_ {
+        a.push(lit("--continue"));
+    }
+    a.extend(tasks.iter().map(|t| lit(t)));
+    a.extend(tail);
+    a
 }
 
 #[cfg(test)]

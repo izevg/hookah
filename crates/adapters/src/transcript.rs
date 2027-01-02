@@ -69,113 +69,45 @@ pub fn latest_model_entry(path: &Path) -> Option<TranscriptModel> {
 /// Inspects `path` for its latest real model entry, preserving the distinction between a readable
 /// empty transcript and an unreadable/missing file.
 pub fn latest_model_state(path: &Path) -> TranscriptRead {
-    let Ok(mut file) = File::open(path) else {
-        return TranscriptRead::Unreadable;
-    };
-    let Ok(meta) = file.metadata() else {
-        return TranscriptRead::Unreadable;
-    };
-    let len = meta.len();
-    if len == 0 {
-        return TranscriptRead::Empty;
+    match scan_transcript(path) {
+        Ok(Some(entry)) => TranscriptRead::Found(entry),
+        Ok(None) => TranscriptRead::Empty,
+        Err(_) => TranscriptRead::Unreadable,
     }
+}
 
+fn scan_transcript(path: &Path) -> std::io::Result<Option<TranscriptModel>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
     let scan_start = len.saturating_sub(MAX_SCAN_BYTES);
-    let Ok(scan_len) = usize::try_from(len - scan_start) else {
-        return TranscriptRead::Unreadable;
-    };
-    let Ok(chunk_bytes) = usize::try_from(CHUNK_BYTES) else {
-        return TranscriptRead::Unreadable;
-    };
+    let chunk_bytes = usize::try_from(CHUNK_BYTES).map_err(std::io::Error::other)?;
     let mut pending = PendingLine::new();
 
-    for offset_from_end in (0..scan_len).step_by(chunk_bytes) {
-        let take_usize = (scan_len - offset_from_end).min(chunk_bytes);
-        let Ok(offset_from_end_u64) = u64::try_from(offset_from_end) else {
-            return TranscriptRead::Unreadable;
-        };
-        let Ok(take_u64) = u64::try_from(take_usize) else {
-            return TranscriptRead::Unreadable;
-        };
-        let chunk_end = len - offset_from_end_u64;
-        let pos = chunk_end - take_u64;
-
-        let mut chunk = vec![0u8; take_usize];
-        if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut chunk).is_err() {
-            return TranscriptRead::Unreadable;
+    for last in (scan_start..len).rev().step_by(chunk_bytes) {
+        let end = last.saturating_add(1);
+        let start = end.saturating_sub(CHUNK_BYTES).max(scan_start);
+        let take = usize::try_from(end - start).map_err(std::io::Error::other)?;
+        let mut chunk = vec![0u8; take];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut chunk)?;
+        if let Some(entry) = pending.scan_chunk(chunk, start, end)? {
+            return Ok(Some(entry));
         }
-
-        if let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') {
-            let complete_end = if !pending.is_empty() {
-                let last_nl = chunk.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
-                if let Some(entry) =
-                    pending.inspect_with_prefix(&chunk[last_nl.saturating_add(1)..])
-                {
-                    return TranscriptRead::Found(entry);
-                }
-                pending.clear();
-                last_nl
-            } else {
-                chunk.len()
-            };
-
-            if pos == 0 {
-                return match scan_lines_reverse(&chunk[..complete_end], 0) {
-                    Some(entry) => TranscriptRead::Found(entry),
-                    None => TranscriptRead::Empty,
-                };
-            }
-
-            let complete_start = first_nl.saturating_add(1);
-            if let Some(complete) = chunk.get(complete_start..complete_end) {
-                let Ok(offset_delta) = u64::try_from(complete_start) else {
-                    return TranscriptRead::Unreadable;
-                };
-                let slice_base = pos.saturating_add(offset_delta);
-                if let Some(entry) = scan_lines_reverse(complete, slice_base) {
-                    return TranscriptRead::Found(entry);
-                }
-            }
-
-            if first_nl != 0 {
-                let Ok(first_nl_u64) = u64::try_from(first_nl) else {
-                    return TranscriptRead::Unreadable;
-                };
-                chunk.truncate(first_nl);
-                pending.push(chunk, pos.saturating_add(first_nl_u64));
-            }
-        } else if pos == 0 {
-            let found = if pending.is_empty() {
-                inspect_line(&chunk, chunk_end)
-            } else {
-                pending.inspect_with_prefix(&chunk)
-            };
-            return match found {
-                Some(entry) => TranscriptRead::Found(entry),
-                None => TranscriptRead::Empty,
-            };
-        } else {
-            pending.push(chunk, chunk_end);
+        if start == 0 {
+            return Ok(None);
         }
     }
 
     if !pending.is_empty()
         && let Some(entry) = pending.inspect_with_prefix(&[])
     {
-        // `scan_start > 0` holds here (the `pos == 0` branch above returns early). Read the
-        // single preceding byte to confirm `pending` begins on a line boundary rather than
-        // mid-line; this 1-byte lookbehind validates the cutoff and is not searched for records.
+        // Validate that the cutoff starts a line. This byte is not searched for records.
         let mut prev = [0u8; 1];
-        if file.seek(SeekFrom::Start(scan_start - 1)).is_err()
-            || file.read_exact(&mut prev).is_err()
-        {
-            return TranscriptRead::Unreadable;
-        }
-        if prev[0] == b'\n' {
-            return TranscriptRead::Found(entry);
-        }
+        file.seek(SeekFrom::Start(scan_start - 1))?;
+        file.read_exact(&mut prev)?;
+        return Ok((prev[0] == b'\n').then_some(entry));
     }
-    TranscriptRead::Empty
+    Ok(None)
 }
 
 /// Accumulates suffix chunks of a single line crossing backward chunk boundaries without
@@ -207,6 +139,59 @@ impl PendingLine {
     fn clear(&mut self) {
         self.chunks.clear();
         self.end_offset = 0;
+    }
+
+    fn scan_chunk(
+        &mut self,
+        mut chunk: Vec<u8>,
+        start: u64,
+        end: u64,
+    ) -> std::io::Result<Option<TranscriptModel>> {
+        let Some(first_nl) = chunk.iter().position(|&b| b == b'\n') else {
+            return Ok(self.scan_without_newline(chunk, start, end));
+        };
+        let complete_end = if self.is_empty() {
+            chunk.len()
+        } else {
+            let last_nl = chunk.iter().rposition(|&b| b == b'\n').unwrap_or(first_nl);
+            if let Some(entry) = self.inspect_with_prefix(&chunk[last_nl.saturating_add(1)..]) {
+                return Ok(Some(entry));
+            }
+            self.clear();
+            last_nl
+        };
+        if start == 0 {
+            return Ok(scan_lines_reverse(&chunk[..complete_end], 0));
+        }
+        let complete_start = first_nl.saturating_add(1);
+        if let Some(complete) = chunk.get(complete_start..complete_end) {
+            let offset = u64::try_from(complete_start).map_err(std::io::Error::other)?;
+            if let Some(entry) = scan_lines_reverse(complete, start.saturating_add(offset)) {
+                return Ok(Some(entry));
+            }
+        }
+        if first_nl != 0 {
+            let offset = u64::try_from(first_nl).map_err(std::io::Error::other)?;
+            chunk.truncate(first_nl);
+            self.push(chunk, start.saturating_add(offset));
+        }
+        Ok(None)
+    }
+
+    fn scan_without_newline(
+        &mut self,
+        chunk: Vec<u8>,
+        start: u64,
+        end: u64,
+    ) -> Option<TranscriptModel> {
+        if start != 0 {
+            self.push(chunk, end);
+            None
+        } else if self.is_empty() {
+            inspect_line(&chunk, end)
+        } else {
+            self.inspect_with_prefix(&chunk)
+        }
     }
 
     fn inspect_with_prefix(&self, prefix: &[u8]) -> Option<TranscriptModel> {
@@ -289,12 +274,23 @@ fn model_from_line(line: &str) -> Option<(String, Option<u128>)> {
 /// milliseconds. Returns `None` for any unexpected format.
 fn parse_rfc3339_ms(raw: &str) -> Option<u128> {
     let bytes = raw.trim().as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
+    let (clock, suffix) = bytes.split_at_checked(19)?;
+    let seconds = timestamp_seconds(clock)?;
+    let (millis, zone) = timestamp_fraction(suffix)?;
+    let offset_secs = timestamp_offset(zone)?;
+    let total_ms = seconds
+        .checked_sub(offset_secs)?
+        .checked_mul(1_000)?
+        .checked_add(millis)?;
+    u128::try_from(total_ms).ok()
+}
+
+fn timestamp_seconds(bytes: &[u8]) -> Option<i64> {
+    let separators = [(4, b'-'), (7, b'-'), (13, b':'), (16, b':')];
+    if !separators
+        .into_iter()
+        .all(|(index, byte)| bytes[index] == byte)
         || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
     {
         return None;
     }
@@ -308,34 +304,33 @@ fn parse_rfc3339_ms(raw: &str) -> Option<u128> {
         return None;
     }
 
-    let mut idx = 19;
-    let mut millis: i64 = 0;
-    if bytes.get(idx) == Some(&b'.') {
-        let rest = &bytes[idx + 1..];
-        let frac_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac_len == 0 {
-            return None;
-        }
-        millis = rest[..frac_len]
-            .iter()
-            .take(3)
-            .zip([100i64, 10, 1])
-            .map(|(&digit, scale)| i64::from(digit - b'0') * scale)
-            .sum();
-        idx += 1 + frac_len;
-    }
+    let days = days_from_civil(year, month, day);
+    days.checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec))
+}
 
-    let offset_secs: i64 = match bytes.get(idx)? {
-        b'Z' | b'z' if idx + 1 == bytes.len() => 0,
-        sign @ (b'+' | b'-') if idx + 6 == bytes.len() && bytes[idx + 3] == b':' => {
-            let oh: i64 = std::str::from_utf8(&bytes[idx + 1..idx + 3])
-                .ok()?
-                .parse()
-                .ok()?;
-            let om: i64 = std::str::from_utf8(&bytes[idx + 4..idx + 6])
-                .ok()?
-                .parse()
-                .ok()?;
+fn timestamp_fraction(bytes: &[u8]) -> Option<(i64, &[u8])> {
+    let Some(rest) = bytes.strip_prefix(b".") else {
+        return Some((0, bytes));
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let millis = rest[..digits]
+        .iter()
+        .zip([100i64, 10, 1])
+        .map(|(&digit, scale)| i64::from(digit - b'0') * scale)
+        .sum();
+    Some((millis, &rest[digits..]))
+}
+
+fn timestamp_offset(bytes: &[u8]) -> Option<i64> {
+    let seconds = match bytes {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let oh: i64 = std::str::from_utf8(&bytes[1..3]).ok()?.parse().ok()?;
+            let om: i64 = std::str::from_utf8(&bytes[4..6]).ok()?.parse().ok()?;
             if oh > 23 || om > 59 {
                 return None;
             }
@@ -345,13 +340,7 @@ fn parse_rfc3339_ms(raw: &str) -> Option<u128> {
         _ => return None,
     };
 
-    let days = days_from_civil(year, month, day);
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(min) * 60 + i64::from(sec))?
-        .checked_sub(offset_secs)?;
-    let total_ms = secs.checked_mul(1_000)?.checked_add(millis)?;
-    u128::try_from(total_ms).ok()
+    Some(seconds)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -741,6 +730,31 @@ mod tests {
             })
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn finds_a_model_at_the_start_of_an_exact_chunk_or_scan_budget() {
+        let record = r#"{"type":"assistant","message":{"model":"boundary-model"}}"#;
+        let lengths = [CHUNK_BYTES, MAX_SCAN_BYTES];
+        let paths = lengths.map(|len| {
+            let padding = " ".repeat(len as usize - record.len());
+            let contents = format!("{record}{padding}");
+            temp_file(&format!("exact-scan-length-{len}"), &contents)
+        });
+
+        let states = paths.each_ref().map(|path| latest_model_state(path));
+
+        assert_eq!(
+            states,
+            lengths.map(|end_offset| TranscriptRead::Found(TranscriptModel {
+                model: "boundary-model".to_owned(),
+                end_offset,
+                timestamp_ms: None,
+            }))
+        );
+        paths.into_iter().for_each(|path| {
+            let _ = fs::remove_file(path);
+        });
     }
 
     #[test]

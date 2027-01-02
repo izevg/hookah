@@ -2,11 +2,44 @@ use std::borrow::Cow;
 
 use super::{Args, operands, option_values, short_flags, tokens, wrapper_args};
 
-pub(super) fn download(args: &Args<'_>, command: &str, found: &mut dyn FnMut(&str)) {
-    let (output, short, value_options): (&str, char, &[&str]) = if command == "curl" {
+pub(super) fn targets(
+    command: &str,
+    args: &Args<'_>,
+    segment: &tokens::Segment<'_>,
+    pipe: Option<&str>,
+    found: &mut dyn FnMut(&str),
+) -> bool {
+    match command {
+        "tee" | "sponge" => operands(args, &[], &[]).into_iter().for_each(found),
+        "cp" | "mv" | "install" | "rsync" => copy(command, args, found),
+        "dd" => args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("of="))
+            .for_each(found),
+        "curl" | "wget" => download(args, command, found),
+        "truncate" => operands(args, &["-s", "--size", "-r", "--reference"], &['s', 'r'])
+            .into_iter()
+            .for_each(found),
+        "patch" => patch(args, segment, pipe, found),
+        "git" => git_patch(args, segment, pipe, found),
+        _ => return false,
+    }
+    true
+}
+
+struct DownloadOptions {
+    output: &'static str,
+    short: char,
+    valueless_short: &'static [char],
+    takes_value: &'static [&'static str],
+}
+
+fn download_options(command: &str) -> DownloadOptions {
+    let (output, short, valueless_short, takes_value): (_, _, &[_], &[_]) = if command == "curl" {
         (
             "--output",
             'o',
+            &['s', 'S', 'L', 'f', 'k', 'v', 'g'],
             &[
                 "-H",
                 "--header",
@@ -43,6 +76,7 @@ pub(super) fn download(args: &Args<'_>, command: &str, found: &mut dyn FnMut(&st
         (
             "--output-document",
             'O',
+            &['q', 'v', 'c', 'N'],
             &[
                 "-o",
                 "--output-file",
@@ -64,48 +98,92 @@ pub(super) fn download(args: &Args<'_>, command: &str, found: &mut dyn FnMut(&st
             ],
         )
     };
+    DownloadOptions {
+        output,
+        short,
+        valueless_short,
+        takes_value,
+    }
+}
+
+fn download(args: &Args<'_>, command: &str, found: &mut dyn FnMut(&str)) {
+    let options = download_options(command);
     let mut args = args.iter().map(Cow::as_ref);
     while let Some(arg) = args.next() {
         if arg == "--" {
             break;
         }
-        if value_options.contains(&arg) {
+        if options.takes_value.contains(&arg) {
             args.next();
-        } else if arg == output {
-            args.next().into_iter().for_each(&mut *found);
-        } else if let Some(path) = arg
-            .strip_prefix(output)
-            .and_then(|text| text.strip_prefix('='))
-        {
-            found(path);
-        } else if let Some(flags) = short_flags(arg) {
-            // Only skip known valueless options before a combined output flag.
-            let flags = flags.trim_start_matches(if command == "curl" {
-                &['s', 'S', 'L', 'f', 'k', 'v', 'g'][..]
-            } else {
-                &['q', 'v', 'c', 'N'][..]
-            });
-            if let Some(path) = flags.strip_prefix(short) {
-                if path.is_empty() {
-                    args.next().into_iter().for_each(&mut *found);
-                } else {
-                    found(path);
-                }
-            }
+        } else if let Some(path) = download_output(arg, &options) {
+            path.or_else(|| args.next())
+                .into_iter()
+                .for_each(&mut *found);
         }
     }
 }
 
-pub(super) fn copy(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&str)) {
-    if command == "rsync"
-        && args.iter().any(|arg| {
-            arg == "--dry-run" || short_flags(arg).is_some_and(|flags| flags.contains('n'))
-        })
+fn download_output<'a>(arg: &'a str, options: &DownloadOptions) -> Option<Option<&'a str>> {
+    if arg == options.output {
+        return Some(None);
+    }
+    if let Some(value) = arg
+        .strip_prefix(options.output)
+        .and_then(|text| text.strip_prefix('='))
+    {
+        return Some(Some(value));
+    }
+    // Skip only known valueless options before a combined output flag.
+    let value = short_flags(arg)?
+        .trim_start_matches(options.valueless_short)
+        .strip_prefix(options.short)?;
+    Some((!value.is_empty()).then_some(value))
+}
+
+fn copy(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&str)) {
+    if command == "rsync" && rsync_dry_run(args) {
+        return;
+    }
+    let (explicit_dir, paths) = copy_operands(command, args);
+    let destination = explicit_dir
+        .map(|dir| (dir, paths.as_slice()))
+        .or_else(|| paths.split_last().map(|(&dest, sources)| (dest, sources)));
+    let Some((destination, sources)) = destination else {
+        return;
+    };
+    if sources.is_empty()
+        || destination.contains("://")
+        || command == "rsync" && rsync_remote(destination)
     {
         return;
     }
+    if explicit_dir.is_some() || copy_directory(destination, sources.len()) {
+        let directory = destination.trim_end_matches(['/', '\\']);
+        for base in sources.iter().filter_map(|source| {
+            source
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|base| !base.is_empty())
+        }) {
+            found(&format!("{directory}/{base}"));
+        }
+    } else {
+        found(destination);
+    }
+}
+
+fn rsync_dry_run(args: &Args<'_>) -> bool {
+    args.iter()
+        .any(|arg| arg == "--dry-run" || short_flags(arg).is_some_and(|flags| flags.contains('n')))
+}
+
+fn copy_directory(destination: &str, sources: usize) -> bool {
+    destination.ends_with(['/', '\\']) || matches!(destination, "." | "..") || sources > 1
+}
+
+fn copy_operands<'a>(command: &str, args: &'a Args<'_>) -> (Option<&'a str>, Vec<&'a str>) {
+    let value_options = copy_value_options(command);
     let mut explicit_dir = None;
-    // Keep the borrowed directory value by parsing the options and operands together.
     let mut paths = Vec::new();
     let mut args = args.iter().map(Cow::as_ref);
     while let Some(arg) = args.next() {
@@ -115,59 +193,38 @@ pub(super) fn copy(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&str)) 
                 break;
             }
             "-t" | "--target-directory" => explicit_dir = args.next(),
-            "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group" if command == "install" => {
+            _ if value_options.contains(&arg) => {
                 args.next();
             }
-            "-e" | "--rsh" | "--exclude" | "--include" | "--filter" | "--files-from"
-                if command == "rsync" =>
-            {
-                args.next();
-            }
-            _ if arg.starts_with("--target-directory=") => {
-                explicit_dir = arg.split_once('=').map(|(_, dir)| dir)
-            }
-            _ if command != "rsync"
-                && short_flags(arg).is_some_and(|flags| flags.starts_with('t')) =>
-            {
-                explicit_dir = arg.get(2..);
-            }
+            _ if let Some(dir) = target_directory(command, arg) => explicit_dir = Some(dir),
             _ if !arg.starts_with('-') => paths.push(arg),
             _ => {}
         }
     }
-    let (destination, sources) = match explicit_dir {
-        Some(dir) => (dir, paths.as_slice()),
-        None => {
-            let Some((&dest, sources)) = paths.split_last() else {
-                return;
-            };
-            (dest, sources)
-        }
-    };
-    if sources.is_empty()
-        || destination.contains("://")
-        || command == "rsync" && rsync_remote(destination)
-    {
-        return;
+    (explicit_dir, paths)
+}
+
+fn copy_value_options(command: &str) -> &'static [&'static str] {
+    match command {
+        "install" => &["-m", "--mode", "-o", "--owner", "-g", "--group"],
+        "rsync" => &[
+            "-e",
+            "--rsh",
+            "--exclude",
+            "--include",
+            "--filter",
+            "--files-from",
+        ],
+        _ => &[],
     }
-    if explicit_dir.is_some()
-        || destination.ends_with(['/', '\\'])
-        || matches!(destination, "." | "..")
-        || sources.len() > 1
-    {
-        for source in sources {
-            if let Some(base) = source
-                .rsplit(['/', '\\'])
-                .next()
-                .filter(|base| !base.is_empty())
-            {
-                let destination = destination.trim_end_matches(['/', '\\']);
-                found(&format!("{destination}/{base}"));
-            }
-        }
-    } else {
-        found(destination);
+}
+
+fn target_directory<'a>(command: &str, arg: &'a str) -> Option<&'a str> {
+    if let Some(dir) = arg.strip_prefix("--target-directory=") {
+        return Some(dir);
     }
+    (command != "rsync").then_some(())?;
+    short_flags(arg)?.strip_prefix('t')
 }
 
 fn rsync_remote(path: &str) -> bool {

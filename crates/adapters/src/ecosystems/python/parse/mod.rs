@@ -20,16 +20,15 @@ mod unused;
 
 pub use typecheck::{mypy, ty};
 
-use std::path::{Path, PathBuf};
-
 use hookah_application::error::PortError;
 use hookah_application::ports::ProcessOutput;
 use hookah_domain::finding::Finding;
-use hookah_domain::path::is_driveless_root;
 use hookah_domain::project::Project;
 use hookah_domain::toolchain::Tool;
 
 use super::detect;
+pub use crate::ecosystems::output::tail;
+use crate::ecosystems::output::{exit_status, report_root};
 
 /// Parses the output of `tool`, run in `project`.
 pub fn parse(
@@ -38,78 +37,29 @@ pub fn parse(
     out: &ProcessOutput,
 ) -> Result<Vec<Finding>, PortError> {
     let root = Root::new(&project.root);
-    match tool.name.as_str() {
-        detect::RUFF_FORMAT => style::ruff_format(&root, out),
-        detect::BLACK => style::black(&root, out),
-        detect::RUFF => style::ruff_check(&root, out),
-        detect::TY => typecheck::ty::parse(&root, out),
-        detect::MYPY => typecheck::mypy::parse(&root, out),
-        detect::IMPORT_LINTER => imports::parse(&root, out),
-        detect::UNREF => unused::unref::parse(&root, out),
-        detect::VULTURE => unused::parse(&root, out),
-        detect::PYTEST => dynamic::pytest(&root, out),
-        detect::MUTMUT => dynamic::mutmut(&root, out),
-        other => Err(PortError::new(format!("unknown Python tool `{other}`"))),
-    }
+    type Parser = fn(&Root, &ProcessOutput) -> Result<Vec<Finding>, PortError>;
+    let parsers: &[(&str, Parser)] = &[
+        (detect::RUFF_FORMAT, style::ruff_format),
+        (detect::BLACK, style::black),
+        (detect::RUFF, style::ruff_check),
+        (detect::TY, typecheck::ty::parse),
+        (detect::MYPY, typecheck::mypy::parse),
+        (detect::IMPORT_LINTER, imports::parse),
+        (detect::UNREF, unused::unref::parse),
+        (detect::VULTURE, unused::parse),
+        (detect::PYTEST, dynamic::pytest),
+        (detect::MUTMUT, dynamic::mutmut),
+    ];
+    let name = tool.name.as_str();
+    let Some((_, parser)) = parsers.iter().find(|(candidate, _)| *candidate == name) else {
+        return Err(PortError::new(format!("unknown Python tool `{name}`")));
+    };
+    parser(&root, out)
 }
 
-/// The project root, in the two spellings tools may report paths in.
-#[derive(Debug, Clone)]
-pub struct Root {
-    path: PathBuf,
-    canonical: PathBuf,
-}
-
-impl Root {
-    /// Wraps a project root.
-    pub fn new(path: &Path) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            canonical: dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        }
-    }
-
-    /// The root as given.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Makes a tool-reported `file` project-relative. Relative input is already relative to the
-    /// project root (tools run there). An absolute path outside the project stays absolute.
-    pub fn relative(&self, file: &str) -> PathBuf {
-        let path = Path::new(file);
-        if is_driveless_root(path) {
-            return path.to_path_buf();
-        }
-        if !path.is_absolute() {
-            return path.strip_prefix(".").unwrap_or(path).to_path_buf();
-        }
-        let canon = dunce::canonicalize(path).ok();
-        for candidate in [Some(path.to_path_buf()), canon].into_iter().flatten() {
-            for root in [&self.path, &self.canonical] {
-                if let Ok(rel) = candidate.strip_prefix(root) {
-                    return rel.to_path_buf();
-                }
-            }
-        }
-        path.to_path_buf()
-    }
-}
-
-/// The last few non-empty lines of `text`, joined for a one-line error message.
-pub fn tail(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(3);
-    let joined = lines[start..].join(" | ");
-    if joined.is_empty() {
-        "no output".into()
-    } else {
-        joined.chars().take(300).collect()
-    }
+report_root! {
+    /// The project root, in the two spellings tools may report paths in.
+    Root
 }
 
 /// The error for a tool that failed without a result we can use: the exit status plus the tail of
@@ -120,9 +70,7 @@ pub fn failure(tool: &str, out: &ProcessOutput) -> PortError {
     } else {
         &out.stderr
     };
-    let status = out
-        .exit_code
-        .map_or_else(|| "was killed".to_string(), |c| format!("exited with {c}"));
+    let status = exit_status(out.exit_code);
     PortError::new(format!("{tool} {status}: {}", tail(text)))
 }
 
@@ -174,6 +122,8 @@ pub mod testing {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::ecosystems::testing::abs;
 

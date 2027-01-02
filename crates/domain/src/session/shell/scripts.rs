@@ -53,13 +53,7 @@ pub(super) fn writes(language: &str, body: &str, found: &mut dyn FnMut(&str)) {
 fn destination(language: &str, name: &str) -> Option<Destination> {
     use Destination::*;
     match language {
-        "python" | "python2" | "python3" => match name {
-            "open" | "builtins.open" | "io.open" => Some(WriteMode),
-            "Path" | "pathlib.Path" => Some(PathReceiver),
-            "shutil.copy" | "shutil.copy2" | "shutil.copyfile" | "shutil.move" | "os.replace"
-            | "os.rename" => Some(Second),
-            _ => None,
-        },
+        "python" | "python2" | "python3" => python_destination(name),
         "php" => match name {
             "file_put_contents" | "fwrite" => Some(First),
             "fopen" => Some(WriteMode),
@@ -70,23 +64,39 @@ fn destination(language: &str, name: &str) -> Option<Destination> {
             "File.open" => Some(WriteMode),
             _ => None,
         },
-        "powershell" => {
-            let (class, method) = name.split_once("::")?;
-            (["[IO.File]", "[System.IO.File]"]
-                .iter()
-                .any(|ty| class.eq_ignore_ascii_case(ty))
-                && ["WriteAllText", "AppendAllText"]
-                    .iter()
-                    .any(|m| method.eq_ignore_ascii_case(m)))
-            .then_some(First)
-        }
-        _ => match name.rsplit('.').next()? {
-            "writeFileSync" | "writeFile" | "appendFileSync" | "appendFile"
-            | "createWriteStream" | "writeTextFile" | "writeTextFileSync" => Some(First),
-            _ if name == "Bun.write" => Some(First),
-            _ => None,
-        },
+        "powershell" => powershell_destination(name),
+        _ => javascript_destination(name),
     }
+}
+
+fn javascript_destination(name: &str) -> Option<Destination> {
+    match name.rsplit('.').next()? {
+        "writeFileSync" | "writeFile" | "appendFileSync" | "appendFile" | "createWriteStream"
+        | "writeTextFile" | "writeTextFileSync" => Some(Destination::First),
+        _ if name == "Bun.write" => Some(Destination::First),
+        _ => None,
+    }
+}
+
+fn python_destination(name: &str) -> Option<Destination> {
+    match name {
+        "open" | "builtins.open" | "io.open" => Some(Destination::WriteMode),
+        "Path" | "pathlib.Path" => Some(Destination::PathReceiver),
+        "shutil.copy" | "shutil.copy2" | "shutil.copyfile" | "shutil.move" | "os.replace"
+        | "os.rename" => Some(Destination::Second),
+        _ => None,
+    }
+}
+
+fn powershell_destination(name: &str) -> Option<Destination> {
+    let (class, method) = name.split_once("::")?;
+    (["[IO.File]", "[System.IO.File]"]
+        .iter()
+        .any(|ty| class.eq_ignore_ascii_case(ty))
+        && ["WriteAllText", "AppendAllText"]
+            .iter()
+            .any(|m| method.eq_ignore_ascii_case(m)))
+    .then_some(Destination::First)
 }
 
 #[derive(Default)]
@@ -224,8 +234,13 @@ fn literal(body: &str, quote: u8, powershell: bool, raw: bool) -> (Option<&str>,
     let delim = &bytes[..width];
     let mut rest = &bytes[width..];
     let mut escaped = false;
+    let escape = match (powershell, quote) {
+        (false, _) => Some(b'\\'),
+        (true, b'"') => Some(b'`'),
+        (true, _) => None,
+    };
     while let Some(&byte) = rest.first() {
-        if (!powershell && byte == b'\\') || (powershell && quote == b'"' && byte == b'`') {
+        if Some(byte) == escape {
             escaped |= !raw;
             rest = rest.get(2..).unwrap_or_default();
         } else if let Some(after) = rest.strip_prefix(delim) {

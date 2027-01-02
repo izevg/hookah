@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter::Peekable,
+    num::NonZeroUsize,
 };
 
 #[derive(Default)]
@@ -17,35 +18,34 @@ impl Symbols {
         let mut tokens = Words { text, php: false }.take(text.len()).peekable();
         let mut previous = "";
         while let Some(word) = tokens.next() {
-            let normalized = word.trim_start_matches('\\').to_ascii_lowercase();
-            match normalized.as_str() {
-                "namespace" => {
-                    if let Some(namespace) = tokens.next_if(|name| name_word(name)) {
-                        result.namespace = namespace.to_ascii_lowercase();
-                    }
-                }
-                "use"
-                    if tokens.peek().is_some_and(|token| {
-                        name_word(token) && !matches!(*token, "function" | "const")
-                    }) =>
-                {
-                    result.import(&mut tokens)
-                }
-                "class" | "interface" | "trait" | "enum" if previous != "::" => {
-                    if let Some(name) = tokens.next_if(|name| {
-                        name_word(name) && !matches!(*name, "extends" | "implements")
-                    }) {
-                        result.declarations.insert(name.to_ascii_lowercase());
-                    }
-                }
-                _ if name_word(word) && !word.ends_with('\\') => {
-                    result.names.insert(normalized);
-                }
-                _ => {}
-            }
+            result.record(word, previous, &mut tokens);
             previous = word;
         }
         result
+    }
+
+    fn record<'a>(
+        &mut self,
+        word: &'a str,
+        previous: &str,
+        tokens: &mut Peekable<impl Iterator<Item = &'a str>>,
+    ) {
+        let normalized = word.trim_start_matches('\\').to_ascii_lowercase();
+        match normalized.as_str() {
+            "namespace" => {
+                if let Some(namespace) = tokens.next_if(|name| name_word(name)) {
+                    self.namespace = namespace.to_ascii_lowercase();
+                }
+            }
+            "use" if tokens.peek().is_some_and(|token| import_name(token)) => self.import(tokens),
+            "class" | "interface" | "trait" | "enum" if previous != "::" => {
+                self.declare(tokens);
+            }
+            _ if name_word(word) && !word.ends_with('\\') => {
+                self.names.insert(normalized);
+            }
+            _ => {}
+        }
     }
 
     pub fn references(&self, source: &Self, fallback: &str) -> bool {
@@ -66,6 +66,14 @@ impl Symbols {
                         .is_none_or(|import| import == &qualified))
         })
     }
+    fn declare<'a>(&mut self, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) {
+        if let Some(name) =
+            tokens.next_if(|name| name_word(name) && !matches!(*name, "extends" | "implements"))
+        {
+            self.declarations.insert(name.to_ascii_lowercase());
+        }
+    }
+
     fn import<'a>(&mut self, tokens: &mut Peekable<impl Iterator<Item = &'a str>>) {
         let mut prefix = "";
         while let Some(word) = tokens.next_if(|word| name_word(word)) {
@@ -97,6 +105,10 @@ impl Symbols {
     }
 }
 
+fn import_name(word: &str) -> bool {
+    name_word(word) && !matches!(word, "function" | "const")
+}
+
 fn name_word(word: &str) -> bool {
     word.trim_start_matches('\\')
         .as_bytes()
@@ -113,71 +125,94 @@ impl<'a> Iterator for Words<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
+        // Each step consumes at least one byte. Bound each search for the next token.
+        for _ in 0..self.text.len() {
             let text = self.text;
             let b = *text.as_bytes().first()?;
             if !self.php {
-                let at = text.find("<?")?;
-                let tag = &text[at..];
-                let len = if tag
-                    .get(..5)
-                    .is_some_and(|tag| tag.eq_ignore_ascii_case("<?php"))
-                    && tag.as_bytes().get(5).is_none_or(u8::is_ascii_whitespace)
-                {
-                    5
-                } else if tag.starts_with("<?=") {
-                    3
-                } else {
-                    0
-                };
-                self.php = len > 0;
-                self.text = &tag[len.max(2)..];
+                self.open()?;
             } else if let Some(rest) = text.strip_prefix("?>") {
                 self.php = false;
                 self.text = rest;
-            } else if text.starts_with("//") || (b == b'#' && !text.starts_with("#[")) {
-                let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
-                let end = text[..line_end]
-                    .find("?>")
-                    .unwrap_or(line_end)
-                    .max(text.chars().next()?.len_utf8());
-                self.text = &text[end..];
+            } else if let Some(rest) = after_line_comment(text) {
+                self.text = rest;
             } else if let Some(rest) = text.strip_prefix("/*") {
                 self.text = rest.find("*/").map_or("", |at| &rest[at + 2..]);
             } else if matches!(b, b'\'' | b'"' | b'\x60') {
-                let rest = &text[1..];
-                let mut escaped = false;
-                let end = rest.as_bytes().iter().enumerate().find_map(|(at, &ch)| {
-                    let end = !escaped && ch == b;
-                    escaped = !escaped && ch == b'\\';
-                    end.then_some(at + 1)
-                });
-                self.text = end.map_or("", |at| &rest[at..]);
+                self.text = after_quote(text, b);
             } else if let Some(rest) = text.strip_prefix("<<<") {
                 self.text = after_heredoc(rest);
             } else {
-                let len = if name_word(text) || b == b'$' {
-                    text.as_bytes()
-                        .iter()
-                        .take_while(|&&ch| {
-                            ch.is_ascii_alphanumeric()
-                                || matches!(ch, b'_' | b'\\' | b'$')
-                                || ch >= 0x80
-                        })
-                        .count()
-                        .max(text.chars().next()?.len_utf8())
-                } else if text.starts_with("::") {
-                    2
-                } else {
-                    text.chars().next()?.len_utf8()
-                };
-                self.text = &text[len..];
+                let len = token_length(text, b)?;
+                let (word, rest) = text.split_at_checked(len.get())?;
+                self.text = rest;
                 if !b.is_ascii_whitespace() {
-                    return Some(&text[..len]);
+                    return Some(word);
                 }
             }
         }
+        None
     }
+}
+
+impl Words<'_> {
+    fn open(&mut self) -> Option<()> {
+        let at = self.text.find("<?")?;
+        let tag = &self.text[at..];
+        let len = if tag
+            .get(..5)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("<?php"))
+            && tag.as_bytes().get(5).is_none_or(u8::is_ascii_whitespace)
+        {
+            5
+        } else if tag.starts_with("<?=") {
+            3
+        } else {
+            0
+        };
+        self.php = len > 0;
+        self.text = &tag[len.max(2)..];
+        Some(())
+    }
+}
+
+fn after_line_comment(text: &str) -> Option<&str> {
+    if !(text.starts_with("//") || text.starts_with('#') && !text.starts_with("#[")) {
+        return None;
+    }
+    let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
+    let end = text[..line_end]
+        .find("?>")
+        .unwrap_or(line_end)
+        .max(text.chars().next()?.len_utf8());
+    Some(&text[end..])
+}
+
+fn after_quote(text: &str, quote: u8) -> &str {
+    let rest = &text[1..];
+    let mut escaped = false;
+    let end = rest.as_bytes().iter().enumerate().find_map(|(at, &ch)| {
+        let end = !escaped && ch == quote;
+        escaped = !escaped && ch == b'\\';
+        end.then_some(at + 1)
+    });
+    end.map_or("", |at| &rest[at..])
+}
+
+fn token_length(text: &str, first: u8) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(if name_word(text) || first == b'$' {
+        text.as_bytes()
+            .iter()
+            .take_while(|&&ch| {
+                ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'\\' | b'$') || ch >= 0x80
+            })
+            .count()
+            .max(text.chars().next()?.len_utf8())
+    } else if text.starts_with("::") {
+        2
+    } else {
+        text.chars().next()?.len_utf8()
+    })
 }
 
 fn after_heredoc(text: &str) -> &str {
@@ -272,6 +307,24 @@ mod tests {
             words(r"<?php $a = 'it\'s Fake'; $b = 'end\\'; $c = 'x'; Real;"),
             vec!["$a", "=", ";", "$b", "=", ";", "$c", "=", ";", "Real", ";"]
         );
+    }
+
+    #[test]
+    fn words_advance_past_malformed_tags_blank_lines_and_line_comments() {
+        let text = "<?phpFake No;<?php\n\n// comment?>outside<?php\r\n#[Route]\n# comment\nReal;";
+
+        let tokens = words(text);
+
+        assert_eq!(tokens, ["#", "[", "Route", "]", "Real", ";"]);
+    }
+
+    #[test]
+    fn words_keep_unicode_identifier_bytes_together() {
+        let text = "<?php A\u{c0};";
+
+        let tokens = words(text);
+
+        assert_eq!(tokens, ["A\u{c0}", ";"]);
     }
 
     #[test]

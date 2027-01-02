@@ -93,11 +93,7 @@ pub fn parse(text: &str) -> Result<Node, String> {
                 push_text(&mut stack, &text);
             }
             Event::GeneralRef(r) => {
-                let name = r.decode().map_err(|e| e.to_string())?;
-                let resolved = match r.resolve_char_ref().map_err(|e| e.to_string())? {
-                    Some(c) => c.to_string(),
-                    None => predefined(&name).unwrap_or_default().to_string(),
-                };
+                let resolved = reference_text(&r)?;
                 push_text(&mut stack, &resolved);
             }
             _ => {}
@@ -107,6 +103,15 @@ pub fn parse(text: &str) -> Result<Node, String> {
         return Err("unclosed element".into());
     }
     root.ok_or_else(|| "no root element".into())
+}
+
+fn reference_text(reference: &quick_xml::events::BytesRef<'_>) -> Result<String, String> {
+    let name = reference.decode().map_err(|e| e.to_string())?;
+    let resolved = match reference.resolve_char_ref().map_err(|e| e.to_string())? {
+        Some(c) => c.to_string(),
+        None => predefined(&name).unwrap_or_default().to_string(),
+    };
+    Ok(resolved)
 }
 
 fn element(start: &BytesStart<'_>) -> Result<Node, String> {

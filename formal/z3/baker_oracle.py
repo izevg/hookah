@@ -76,6 +76,11 @@ def check_encoding():
                     assert signatures_match == ((q,) + right in orbit((p,) + left))
                     extensions += 1
 
+    clamps, slides = check_rolling_windows()
+    return pairs, extensions, clamps, slides
+
+
+def check_rolling_windows():
     clamps = slides = 0
     for word in product(ALPHABET, repeat=6):
         raw = prev(word)
@@ -100,7 +105,7 @@ def check_encoding():
         )
         slides += 1
 
-    return pairs, extensions, clamps, slides
+    return clamps, slides
 
 
 def brute_maximal(a, b, i, j, cap, width):
@@ -224,6 +229,12 @@ def check_search():
             count += 1
     assert rejected > 0
 
+    periodic = check_search_boundaries(source)
+    orders = check_search_scopes(source, periodic)
+    return count, rejected, orders, 4
+
+
+def check_search_boundaries(source):
     # A one-token seed alone gives the wrong answer for this left extension.
     full_window = (source("a", (0, 1, 0)), source("b", (0, 2, 1)))
     assert ("a", 1, "b", 1, 2, "renamed") in search(full_window, 1, 100)[0]
@@ -238,7 +249,10 @@ def check_search():
     assert all(length == 2 for _, _, _, _, length, _ in cut_matches)
     uncut = (source("a", (0, 3, 0, 3)), cut[-1])
     assert ("a", 0, "b", 0, 4, "renamed") in search(uncut, 2, 100)[0]
+    return periodic
 
+
+def check_search_scopes(source, periodic):
     # Source and test, and Rust and Python, run in disjoint peer universes.
     mixed = periodic + (
         source("b", (1, 1, 1)),
@@ -256,6 +270,10 @@ def check_search():
     source_only = tuple(segment for segment in mixed if segment.role == "Source")
     source_pairs, _, source_work, _ = search(source_only, 2, 100)
     assert search(mixed, 2, source_work)[:3] == (source_pairs, True, source_work)
+    return check_search_order(mixed, complete)
+
+
+def check_search_order(mixed, complete):
     orders = 0
     for order, budget in product(permutations(mixed), (0, 1, complete[2] - 1, complete[2])):
         result = search(order, 2, budget)
@@ -264,7 +282,7 @@ def check_search():
         assert result[0] <= complete[0]
         orders += 1
 
-    return count, rejected, orders, 4
+    return orders
 
 
 def check_cross_tier_vectors():

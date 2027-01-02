@@ -243,6 +243,47 @@ fn test_tool(
 /// wants to keep state there; without it the tools run without incremental state.
 pub fn toolchain(info: &PackageInfo, cache: impl Fn() -> Option<PathBuf>) -> Toolchain {
     let root = info.root.as_path();
+    let mut tools = style_tools(info);
+    detect_project_tools(info, &cache, &mut tools);
+
+    let runner = find_runner(info);
+    if let Some((runner, bin)) = &runner {
+        tools.push(test_tool(*runner, bin, root, &cache));
+    }
+    // The tests of the workspace packages that depend on this one, each from its own directory.
+    for dependent in &info.dependents {
+        if let Some((runner, bin)) = find_runner(dependent) {
+            tools.push(test_tool(runner, &bin, &dependent.root, &cache));
+        }
+    }
+
+    let mut missing = Vec::new();
+    if let Some((runner, _)) = runner {
+        match installed(info, "@stryker-mutator/core", STRYKER) {
+            Some(s) => tools.push(tool(
+                STRYKER,
+                CheckKind::Mutation,
+                &s,
+                ["run", "--incremental", "--reporters", "json", "--mutate"]
+                    .iter()
+                    .map(|a| lit(a))
+                    .chain([Arg::Targets])
+                    .collect(),
+                root,
+                STRYKER_TIMEOUT,
+            )),
+            None => missing.push(MissingTool::new(
+                STRYKER,
+                CheckKind::Mutation,
+                stryker_hint(info, runner),
+            )),
+        }
+    }
+    Toolchain::new(tools).with_missing(missing)
+}
+
+fn style_tools(info: &PackageInfo) -> Vec<Tool> {
+    let root = info.root.as_path();
     let mut tools = Vec::new();
 
     let biome = installed(info, "@biomejs/biome", BIOME)
@@ -308,9 +349,17 @@ pub fn toolchain(info: &PackageInfo, cache: impl Fn() -> Option<PathBuf>) -> Too
             LINT_TIMEOUT,
         ));
     }
+    tools
+}
 
+fn detect_project_tools(
+    info: &PackageInfo,
+    cache: &impl Fn() -> Option<PathBuf>,
+    tools: &mut Vec<Tool>,
+) {
+    let root = info.root.as_path();
     if let Some(t) = installed(info, "typescript", TSC) {
-        tools.extend(typecheck::tools(info, &t, &cache));
+        tools.extend(typecheck::tools(info, &t, cache));
     }
 
     if let Some(d) = installed(info, "dependency-cruiser", DEPCRUISE)
@@ -335,41 +384,6 @@ pub fn toolchain(info: &PackageInfo, cache: impl Fn() -> Option<PathBuf>) -> Too
     if let Some(k) = installed(info, "knip", KNIP) {
         tools.push(knip_tool(info, &k));
     }
-
-    let runner = find_runner(info);
-    if let Some((runner, bin)) = &runner {
-        tools.push(test_tool(*runner, bin, root, &cache));
-    }
-    // The tests of the workspace packages that depend on this one, each from its own directory.
-    for dependent in &info.dependents {
-        if let Some((runner, bin)) = find_runner(dependent) {
-            tools.push(test_tool(runner, &bin, &dependent.root, &cache));
-        }
-    }
-
-    let mut missing = Vec::new();
-    if let Some((runner, _)) = runner {
-        match installed(info, "@stryker-mutator/core", STRYKER) {
-            Some(s) => tools.push(tool(
-                STRYKER,
-                CheckKind::Mutation,
-                &s,
-                ["run", "--incremental", "--reporters", "json", "--mutate"]
-                    .iter()
-                    .map(|a| lit(a))
-                    .chain([Arg::Targets])
-                    .collect(),
-                root,
-                STRYKER_TIMEOUT,
-            )),
-            None => missing.push(MissingTool::new(
-                STRYKER,
-                CheckKind::Mutation,
-                stryker_hint(info, runner),
-            )),
-        }
-    }
-    Toolchain::new(tools).with_missing(missing)
 }
 
 /// The knip command: from the workspace root, narrowed to the package with `--workspace` when the

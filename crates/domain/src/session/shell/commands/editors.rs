@@ -4,8 +4,7 @@ use super::{Args, assignment, operands, option_values, short_flags};
 
 pub(super) fn in_place(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&str)) {
     let awk = matches!(command, "awk" | "gawk");
-    let mut inplace = false;
-    let mut has_program = false;
+    let mut edit = InPlace::default();
     let mut positionals = Vec::new();
     let mut args = args.iter().map(Cow::as_ref).peekable();
     while let Some(arg) = args.next() {
@@ -13,52 +12,116 @@ pub(super) fn in_place(command: &str, args: &Args<'_>, found: &mut dyn FnMut(&st
             positionals.extend(args);
             break;
         }
-        if matches!(arg, "--expression" | "--file" | "-e" | "-f" | "-E")
-            && (arg != "-E" || command == "perl")
-        {
-            has_program = true;
-            args.next();
-        } else if arg.starts_with("--expression=") || arg.starts_with("--file=") {
-            has_program = true;
-        } else if (command == "sed" && (arg == "--in-place" || arg.starts_with("--in-place=")))
-            || (awk && matches!(arg, "-iinplace" | "--include=inplace"))
-        {
-            inplace = true;
-        } else if awk && matches!(arg, "-i" | "--include" | "-l" | "--load" | "-v") {
-            let value = args.next();
-            inplace |= matches!(arg, "-i" | "--include") && value == Some("inplace");
-        } else if let Some(flags) = short_flags(arg) {
-            for (index, flag) in flags.char_indices() {
-                if flag == 'i' && !awk {
-                    inplace = true;
-                    if command == "sed"
-                        && index + 1 == flags.len()
-                        && args
-                            .peek()
-                            .is_some_and(|value| value.is_empty() || value.starts_with('.'))
-                    {
-                        args.next();
-                    }
-                    break;
-                }
-                if matches!(flag, 'e' | 'f') {
-                    has_program = true;
-                    if index + 1 == flags.len() {
-                        args.next();
-                    }
-                    break;
+        match long_edit_option(command, awk, arg) {
+            EditOption::Program { inline } => {
+                edit.has_program = true;
+                if !inline {
+                    args.next();
                 }
             }
-        } else if !arg.starts_with("--") {
-            positionals.push(arg);
+            EditOption::InPlace => edit.inplace = true,
+            EditOption::Include => edit.inplace |= args.next() == Some("inplace"),
+            EditOption::Value => {
+                args.next();
+            }
+            EditOption::Other => {
+                if let Some(flags) = short_flags(arg) {
+                    edit.short_options(command, awk, flags, &mut args);
+                } else {
+                    positionals.extend(Some(arg).filter(|arg| !arg.starts_with("--")));
+                }
+            }
         }
     }
-    if inplace {
-        positionals
-            .into_iter()
-            .skip(usize::from(!has_program))
-            .filter(|arg| !awk || !assignment(arg))
-            .for_each(found);
+    edit.targets(positionals, awk, found);
+}
+
+enum EditOption {
+    Program { inline: bool },
+    InPlace,
+    Include,
+    Value,
+    Other,
+}
+
+fn long_edit_option(command: &str, awk: bool, arg: &str) -> EditOption {
+    match arg.split_once('=').map_or(arg, |(name, _)| name) {
+        "--expression" | "--file" if arg.contains('=') => {
+            return EditOption::Program { inline: true };
+        }
+        "--in-place" if command == "sed" => return EditOption::InPlace,
+        _ => {}
+    }
+    if awk {
+        awk_option(arg)
+    } else {
+        program_option(command, arg)
+    }
+}
+
+fn awk_option(arg: &str) -> EditOption {
+    match arg {
+        "-iinplace" | "--include=inplace" => EditOption::InPlace,
+        "-i" | "--include" => EditOption::Include,
+        "-l" | "--load" | "-v" => EditOption::Value,
+        _ => program_option("awk", arg),
+    }
+}
+
+fn program_option(command: &str, arg: &str) -> EditOption {
+    match arg {
+        "--expression" | "--file" | "-e" | "-f" => EditOption::Program { inline: false },
+        "-E" if command == "perl" => EditOption::Program { inline: false },
+        _ => EditOption::Other,
+    }
+}
+
+#[derive(Default)]
+struct InPlace {
+    inplace: bool,
+    has_program: bool,
+}
+
+impl InPlace {
+    fn targets(&self, positionals: Vec<&str>, awk: bool, found: &mut dyn FnMut(&str)) {
+        if self.inplace {
+            positionals
+                .into_iter()
+                .skip(usize::from(!self.has_program))
+                .filter(|arg| !awk || !assignment(arg))
+                .for_each(found);
+        }
+    }
+
+    fn short_options<'a>(
+        &mut self,
+        command: &str,
+        awk: bool,
+        flags: &str,
+        args: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+    ) {
+        for (index, flag) in flags.char_indices() {
+            let trailing = index + 1 == flags.len();
+            if flag == 'i' && !awk {
+                self.inplace = true;
+                if command == "sed"
+                    && trailing
+                    && args
+                        .peek()
+                        .is_some_and(|value| value.is_empty() || value.starts_with('.'))
+                {
+                    args.next();
+                }
+                break;
+            }
+            if matches!(flag, 'e' | 'f') {
+                self.has_program = true;
+                if trailing {
+                    args.next();
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -176,6 +239,24 @@ mod tests {
             run_in_place("gawk", &["-i", "inplace", "{print}", "x=1", "a.rs"]),
             ["a.rs"]
         );
+    }
+
+    #[test]
+    fn perl_does_not_recognize_the_sed_long_in_place_option() {
+        let args = ["--in-place", "p", "a.rs"];
+
+        let targets = run_in_place("perl", &args);
+
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn awk_in_place_skips_variable_option_values() {
+        let args = ["-i", "inplace", "-v", "x=1", "{print}", "a.rs"];
+
+        let targets = run_in_place("gawk", &args);
+
+        assert_eq!(targets, ["a.rs"]);
     }
 
     #[test]

@@ -8,18 +8,7 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
         let text = scanner.rest();
         if !php {
             let Some(open) = text.find("<?") else { break };
-            let tag = &text[open..];
-            let width = if tag.starts_with("<?=") {
-                3
-            } else if tag
-                .get(..5)
-                .is_some_and(|start| start.eq_ignore_ascii_case("<?php"))
-                && tag.as_bytes().get(5).is_none_or(u8::is_ascii_whitespace)
-            {
-                5
-            } else {
-                0
-            };
+            let width = tag_width(&text[open..]);
             php = width != 0;
             if php && !scanner.lexed.tokens.is_empty() {
                 scanner.lexed.clone_cuts.push(scanner.lexed.tokens.len());
@@ -28,50 +17,77 @@ pub(super) fn lex(source: &str) -> Lexed<'_> {
         } else if text.starts_with("?>") {
             scanner.advance(2);
             php = false;
-        } else if first.is_ascii_whitespace() {
-            scanner.advance(1);
-        } else if text.starts_with("//") || (first == b'#' && !text.starts_with("#[")) {
-            let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
-            let end = text[..line_end].find("?>").unwrap_or(line_end);
-            scanner.comment(end, false);
-        } else if let Some(body) = text.strip_prefix("/*") {
-            let end = body.find("*/").map(|at| at + 4);
-            scanner.lexed.incomplete |= end.is_none();
-            scanner.comment(end.unwrap_or(text.len()), text.starts_with("/**"));
-        } else if matches!(first, b'\'' | b'"' | b'\x60') {
-            let (len, closed) = quoted(text, first);
-            scanner.lexed.incomplete |= !closed;
-            scanner.token(len, TokenClass::LITERAL);
-        } else if text.starts_with("<<<") {
-            if let Some((len, closed)) = heredoc(text) {
-                scanner.lexed.incomplete |= !closed;
-                scanner.token(len, TokenClass::LITERAL);
-            } else {
-                scanner.token(1, symbol_class("<"));
-            }
-        } else if first.is_ascii_digit() {
-            scanner.token(number_len(text), TokenClass::LITERAL);
-        } else if first == b'$' || label_byte(first) {
-            let end = text
-                .as_bytes()
-                .iter()
-                .enumerate()
-                .skip(1)
-                .find(|&(_, &b)| !label_byte(b))
-                .map_or(text.len(), |(at, _)| at);
-            scanner.token(end, word_class(&text[..end]));
         } else {
-            let op = ["?->", "<=>"]
-                .into_iter()
-                .find(|op| text.starts_with(op))
-                .unwrap_or_else(|| symbol(text));
-            scanner.token(op.len(), symbol_class(op));
+            scan_token(&mut scanner, first);
         }
         debug_assert!(scanner.at > start);
     }
     scanner.finish()
 }
 
+fn tag_width(tag: &str) -> usize {
+    if tag.starts_with("<?=") {
+        3
+    } else if tag
+        .get(..5)
+        .is_some_and(|start| start.eq_ignore_ascii_case("<?php"))
+        && tag.as_bytes().get(5).is_none_or(u8::is_ascii_whitespace)
+    {
+        5
+    } else {
+        0
+    }
+}
+
+fn scan_token(scanner: &mut Scanner<'_>, first: u8) {
+    let text = scanner.rest();
+    if first.is_ascii_whitespace() {
+        scanner.advance(1);
+    } else if text.starts_with("//") || (first == b'#' && !text.starts_with("#[")) {
+        let line_end = text.find(['\n', '\r']).unwrap_or(text.len());
+        let end = text[..line_end].find("?>").unwrap_or(line_end);
+        scanner.comment(end, false);
+    } else if let Some(body) = text.strip_prefix("/*") {
+        let end = body.find("*/").map(|at| at + 4);
+        scanner.lexed.incomplete |= end.is_none();
+        scanner.comment(end.unwrap_or(text.len()), text.starts_with("/**"));
+    } else {
+        scan_value(scanner, first);
+    }
+}
+
+fn scan_value(scanner: &mut Scanner<'_>, first: u8) {
+    let text = scanner.rest();
+    if matches!(first, b'\'' | b'"' | b'\x60') {
+        let (len, closed) = quoted(text, first);
+        scanner.lexed.incomplete |= !closed;
+        scanner.token(len, TokenClass::LITERAL);
+    } else if text.starts_with("<<<") {
+        if let Some((len, closed)) = heredoc(text) {
+            scanner.lexed.incomplete |= !closed;
+            scanner.token(len, TokenClass::LITERAL);
+        } else {
+            scanner.token(1, symbol_class("<"));
+        }
+    } else if first.is_ascii_digit() {
+        scanner.token(number_len(text), TokenClass::LITERAL);
+    } else if first == b'$' || label_byte(first) {
+        let end = text
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(_, &b)| !label_byte(b))
+            .map_or(text.len(), |(at, _)| at);
+        scanner.token(end, word_class(&text[..end]));
+    } else {
+        let op = ["?->", "<=>"]
+            .into_iter()
+            .find(|op| text.starts_with(op))
+            .unwrap_or_else(|| symbol(text));
+        scanner.token(op.len(), symbol_class(op));
+    }
+}
 const KEYWORDS: &[&str] = &[
     "__halt_compiler",
     "abstract",
@@ -158,13 +174,37 @@ fn word_class(word: &str) -> TokenClass {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Frame {
+    String(u8),
+    Interpolation,
+}
+
+impl Frame {
+    fn starts_interpolation(
+        byte: u8,
+        bytes: &mut std::iter::Peekable<impl Iterator<Item = (usize, u8)>>,
+    ) -> bool {
+        match byte {
+            b'{' => bytes.peek().is_some_and(|&(_, b)| b == b'$'),
+            b'$' => bytes.next_if(|&(_, b)| b == b'{').is_some(),
+            _ => false,
+        }
+    }
+
+    fn interpolate(frames: &mut Vec<Self>, byte: u8) {
+        match byte {
+            b'{' => frames.push(Frame::Interpolation),
+            b'}' => {
+                frames.pop();
+            }
+            b'\'' | b'"' | b'`' => frames.push(Frame::String(byte)),
+            _ => {}
+        }
+    }
+}
 // Braced interpolation can contain another quoted string using the outer delimiter.
 fn quoted(text: &str, delimiter: u8) -> (usize, bool) {
-    #[derive(Clone, Copy)]
-    enum Frame {
-        String(u8),
-        Interpolation,
-    }
     let mut frames = vec![Frame::String(delimiter)];
     let mut bytes = text
         .as_bytes()
@@ -184,24 +224,10 @@ fn quoted(text: &str, delimiter: u8) -> (usize, bool) {
                     return (index + 1, true);
                 }
             }
-            Some(Frame::String(b'"' | b'`'))
-                if byte == b'{' && bytes.peek().is_some_and(|&(_, b)| b == b'$') =>
-            {
-                frames.push(Frame::Interpolation);
+            Some(Frame::String(b'"' | b'`')) if Frame::starts_interpolation(byte, &mut bytes) => {
+                frames.push(Frame::Interpolation)
             }
-            Some(Frame::String(b'"' | b'`'))
-                if byte == b'$' && bytes.next_if(|&(_, b)| b == b'{').is_some() =>
-            {
-                frames.push(Frame::Interpolation);
-            }
-            Some(Frame::Interpolation) => match byte {
-                b'{' => frames.push(Frame::Interpolation),
-                b'}' => {
-                    frames.pop();
-                }
-                b'\'' | b'"' | b'`' => frames.push(Frame::String(byte)),
-                _ => {}
-            },
+            Some(Frame::Interpolation) => Frame::interpolate(&mut frames, byte),
             _ => {}
         }
     }

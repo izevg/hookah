@@ -27,6 +27,42 @@ fn malformed_list_items_and_trailing_flow_text_invalidate_the_dump() {
 }
 
 #[test]
+fn quoted_scalars_keep_escapes_and_reject_trailing_noncomments() {
+    let dump = r#"HeaderFilterRegex: "a\nb\rc\td\/\\\q" # value
+ExtraArgs: ['-Dname=''x,y''', "a'b]c", 'a"b,c']"#;
+
+    let config = parse_dumped_tidy_config(dump).unwrap();
+
+    assert_eq!(
+        config.header_filter,
+        EffectiveHeaderFilter::Custom("a\nb\rc\td/\\q".into())
+    );
+    assert_eq!(config.extra_args, ["-Dname='x,y'", "a'b]c", "a\"b,c"]);
+    for value in [
+        r#""a" text"#,
+        "'a' text",
+        r#""\x0""#,
+        r#""\uD800""#,
+        "'open",
+    ] {
+        assert!(
+            parse_dumped_tidy_config(&format!("HeaderFilterRegex: {value}")).is_none(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_non_list_field_ends_a_block_list_and_null_is_closed() {
+    let dump = "HeaderFilterRegex: src\nExtraArgsBefore: null\n  - ignored\nExtraArgs:\n  - first\nOther:\n  - ignored";
+
+    let config = parse_dumped_tidy_config(dump).unwrap();
+
+    assert!(config.extra_args_before.is_empty());
+    assert_eq!(config.extra_args, ["first"]);
+}
+
+#[test]
 fn closed_flow_sequences_do_not_accept_nested_items() {
     let config = parse_dumped_tidy_config(
         r#"HeaderFilterRegex: # empty
@@ -62,6 +98,41 @@ fn fallback_block_lists_use_minimum_content_indent_and_ignore_unrelated_lines() 
     assert_eq!(meta.header_filter.as_deref(), Some("src#1"));
     assert_eq!(meta.extra_args_before, ["-Werror", "-Iinc"]);
     assert_eq!(meta.extra_args, ["-O2", "-g"]);
+}
+
+#[test]
+fn fallback_combines_parent_arguments_before_child_arguments() {
+    let dir = Dir::new("fallback-args");
+    let file = dir.write("src/a.cc", "");
+    dir.write(
+        ".clang-tidy",
+        "ExtraArgsBefore: [-DROOT]\nExtraArgs: [-Wextra]\nHeaderFilterRegex: root",
+    );
+    dir.write(
+        "src/_clang-tidy",
+        "InheritParentConfig: true\nExtraArgsBefore: [-DSRC]\nExtraArgs: [-g]",
+    );
+    let tool = dir.tool(CLANG_TIDY, CheckKind::Lint);
+    let host = dir.host_with_bin();
+    let lookup = TidyConfigLookup {
+        project_root: &dir.0,
+        tool: &tool,
+        host: &host,
+        path_dirs: &[],
+        tidy_configs: None,
+        request_failures: None,
+        budget: None,
+    };
+
+    let config = resolve_effective_tidy_config(&file, &lookup).unwrap();
+
+    assert_eq!(config.extra_args_before, ["-DROOT", "-DSRC"]);
+    assert_eq!(config.extra_args, ["-Wextra", "-g"]);
+    assert_eq!(
+        config.header_filter,
+        EffectiveHeaderFilter::Custom("root".into())
+    );
+    assert_eq!(config.raw_fingerprint, None);
 }
 
 #[test]
@@ -134,6 +205,78 @@ fn empty_stub_is_not_a_real_program() {
     assert_eq!(
         resolve_nonempty_tidy_program(stub.to_str().unwrap(), &[]),
         None
+    );
+}
+
+#[test]
+fn exhausted_budget_is_cached_as_a_request_failure_only() {
+    use crate::ecosystems::cpp::compilation::headers::HeaderProbeContext;
+
+    let dir = Dir::new("budget-cache");
+    let file = dir.write("src/a.cc", "");
+    let mut tool = dir.tool(CLANG_TIDY, CheckKind::Lint);
+    tool.command.program = dir.write("tool", "stub").to_string_lossy().into_owned();
+    let host = dir.host_with_bin();
+    let probe = HeaderProbeContext::new(&dir.0, &host, &[], &[], Duration::ZERO, None);
+    let budget = probe.budget();
+    let failures = RequestTidyFailureCache::default();
+    let successes = TidyConfigCache::default();
+    let mut lookup = TidyConfigLookup {
+        project_root: &dir.0,
+        tool: &tool,
+        host: &host,
+        path_dirs: &[],
+        tidy_configs: Some(&successes),
+        request_failures: Some(&failures),
+        budget: Some(&budget),
+    };
+
+    let failed = resolve_effective_tidy_config(&file, &lookup);
+    fs::remove_file(&tool.command.program).unwrap();
+    lookup.budget = None;
+    let repeated = resolve_effective_tidy_config(&file, &lookup);
+    failures.clear();
+    let retried = resolve_effective_tidy_config(&file, &lookup);
+
+    assert_eq!(failed, repeated);
+    assert!(failed.is_err_and(|reason| reason.contains("budget exhausted")));
+    assert_eq!(retried.unwrap().header_filter, EffectiveHeaderFilter::Empty);
+}
+
+#[cfg(unix)]
+#[test]
+fn successful_dump_is_reused_until_config_changes() {
+    let dir = Dir::new("dump-cache");
+    let file = dir.write("src/a.cc", "");
+    let program = dir.bin(CLANG_TIDY);
+    fs::write(&program, "#!/bin/sh\necho 'HeaderFilterRegex: first'\n").unwrap();
+    let tool = dir.tool(CLANG_TIDY, CheckKind::Lint);
+    let host = dir.host_with_bin();
+    let successes = TidyConfigCache::default();
+    let lookup = TidyConfigLookup {
+        project_root: &dir.0,
+        tool: &tool,
+        host: &host,
+        path_dirs: &[dir.0.join("bin")],
+        tidy_configs: Some(&successes),
+        request_failures: None,
+        budget: None,
+    };
+
+    let first = resolve_effective_tidy_config(&file, &lookup).unwrap();
+    fs::write(program, "#!/bin/sh\necho 'HeaderFilterRegex: second'\n").unwrap();
+    let cached = resolve_effective_tidy_config(&file, &lookup).unwrap();
+    dir.write("src/.clang-tidy", "Checks: '*'");
+    let refreshed = resolve_effective_tidy_config(&file, &lookup).unwrap();
+
+    assert_eq!(
+        first.header_filter,
+        EffectiveHeaderFilter::Custom("first".into())
+    );
+    assert_eq!(cached, first);
+    assert_eq!(
+        refreshed.header_filter,
+        EffectiveHeaderFilter::Custom("second".into())
     );
 }
 

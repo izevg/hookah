@@ -104,15 +104,8 @@ pub(crate) fn parse_clang_diagnostics_with_coverage(
     {
         incomplete_reasons.push(format!("clang-tidy: {skip_msg}"));
     }
-    if output.exit_code != Some(0) {
-        let has_retained_error = extracted
-            .findings
-            .iter()
-            .any(|f| f.severity == Severity::Error);
-        let exit_explained = has_retained_error || extracted.excluded_promoted_errors > 0;
-        if !exit_explained {
-            incomplete_reasons.push(compact_tool_error(&tool.name, output));
-        }
+    if output.exit_code != Some(0) && !extracted.explains_failure() {
+        incomplete_reasons.push(compact_tool_error(&tool.name, output));
     }
     if !run_ctx.uncertified_targets.is_empty() {
         incomplete_reasons.push(format!(
@@ -182,6 +175,13 @@ fn tidy_skipped_command_line(output: &ProcessOutput) -> Option<String> {
 struct ExtractedDiagnostics {
     findings: Vec<Finding>,
     excluded_promoted_errors: usize,
+}
+
+impl ExtractedDiagnostics {
+    fn explains_failure(&self) -> bool {
+        self.excluded_promoted_errors > 0
+            || self.findings.iter().any(|f| f.severity == Severity::Error)
+    }
 }
 
 enum ParsedDiagnostic {

@@ -12,6 +12,30 @@ fn argv(chain: &Toolchain, name: &str) -> Vec<String> {
 }
 
 #[test]
+fn detector_returns_swiftpm_commands_from_the_injected_path() {
+    let f = Fixture::new();
+    f.exe("swift");
+    let detector = SwiftEcosystem::new(Arc::new(f.host()), CacheConfig::disabled());
+
+    let chain = ToolchainDetector::detect(&detector, &f.project).unwrap();
+
+    assert_eq!(
+        chain
+            .of_kind(CheckKind::Typecheck)
+            .next()
+            .map(|t| t.name.as_str()),
+        Some("swift build")
+    );
+    assert_eq!(
+        chain
+            .of_kind(CheckKind::Test)
+            .next()
+            .map(|t| t.name.as_str()),
+        Some("swift test")
+    );
+}
+
+#[test]
 fn empty_path_and_missing_manifest_never_probe_swift() {
     let f = Fixture::new();
     f.exe("swift");

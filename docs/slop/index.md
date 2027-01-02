@@ -1,8 +1,8 @@
 # Native sloppiness analysis
 
 Hookah's Rust scanner reports structural hotspots, duplication, and review sites in Rust,
-JavaScript and TypeScript, Python, Java, PHP, and C/C++ (`.c`, `.h`, `.cc`, `.cpp`, `.cxx`,
-`.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, `.inl`). Run `hookah slop` for an audit, or use
+JavaScript and TypeScript, Python, Java, PHP, C# (`.cs`), and C/C++ (`.c`, `.h`, `.cc`, `.cpp`,
+`.cxx`, `.hh`, `.hpp`, `.hxx`, `.ipp`, `.tpp`, `.inl`). Run `hookah slop` for an audit, or use
 `[slop]` to control its behavior in edit and stop hooks.
 
 ## Evidence Vector v2
@@ -30,7 +30,7 @@ mark the evidence partial.
 For example, run this from the Hookah repository root.
 
 ```sh
-hookah slop --root samples/rust/slop/project src/calc.rs
+hookah slop --root samples/ecosystems/rust/slop/project src/calc.rs
 ```
 
 ```text
@@ -81,15 +81,17 @@ production evidence.
   complete profiles. Raw CC is measured separately.
 - **Production placeholders.** The source scanner records Rust `todo!()` and
   `unimplemented!()` forms, Python functions whose sole body raises `NotImplementedError`,
-  and JavaScript/TypeScript, Java, PHP, or C/C++ functions whose sole body throws an
-  `UnsupportedOperationException`. Test files contribute no placeholder sites.
+  C# functions whose sole body throws `NotImplementedException`, and JavaScript/TypeScript,
+  Java, PHP, or C/C++ functions whose sole body throws `UnsupportedOperationException`.
+  Test files contribute no placeholder sites.
 - **Handlers.** The scanner records breadth (bare, broad, specific, unknown) and body shape
   (empty, explicit no-op, sole literal fallback, rethrow, log only, other, unknown).
   Only `catch` (including C++ `catch (...)`) and `except` handlers enter this matrix. A `finally`
   block, including an empty one, contributes no swallowed-handler site.
 - **Suppressions.** The scanner records breadth (named, blanket, unknown) and scope
   (line, file, region, unknown). Examples include TypeScript and ESLint directives, Java
-  `@SuppressWarnings`, and C/C++ `NOLINT`/`NOLINTNEXTLINE`/`NOLINTBEGIN` comments and
+  `@SuppressWarnings`, C# `#pragma warning disable` and `SuppressMessage` attributes, and
+  C/C++ `NOLINT`/`NOLINTNEXTLINE`/`NOLINTBEGIN` comments and
   `#pragma clang|GCC diagnostic ignored` directives. Rust evidence records `#[allow(...)]` with
   region scope on identifiable items and unknown scope otherwise. It records `#![allow(...)]` with
   file or enclosing-brace scope. Rust escape advisories flag both attribute forms in production

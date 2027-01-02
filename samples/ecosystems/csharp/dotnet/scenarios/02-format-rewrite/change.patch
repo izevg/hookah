@@ -1,0 +1,11 @@
+diff --git a/App/Shipping.cs b/App/Shipping.cs
+--- a/App/Shipping.cs
++++ b/App/Shipping.cs
+@@ -5,6 +5,5 @@
+     private const int FreeShippingThresholdCents = 5000;
+     private const int StandardFeeCents = 499;
+
+-    public static int FeeFor(int subtotalCents) =>
+-        subtotalCents >= FreeShippingThresholdCents ? 0 : StandardFeeCents;
++    public static int FeeFor(int subtotalCents)=>subtotalCents>=FreeShippingThresholdCents?0:StandardFeeCents;
+ }

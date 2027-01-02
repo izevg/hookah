@@ -101,8 +101,8 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
   Подсвечивает проглоченные ошибки, `todo!()`/заглушки, `#[allow]`/`NOLINT`/`@SuppressWarnings` и комментарии-пересказы.
 - **Сравнение веток и внешние анализаторы** `hookah slop --base main · pyscn · polyscan`
   Сравнивает затронутые файлы ветки до/после (`Branch diff` в `hookah ui`, Orca, T3 Code и VS Code/Cursor) и отображает результаты локально установленных `pyscn` и `polyscan` рядом с нативными метриками.
-- **6 языков без внешних зависимостей** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
-  Поддерживает Rust, TypeScript/JavaScript (JSX/TSX), Python, Java, PHP и C/C++.
+- **7 языков без внешних зависимостей** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
+  Поддерживает Rust, TypeScript/JavaScript (JSX/TSX), Python, Java, PHP, C/C++ и C#.
 
 <!-- hookah:end slop -->
 
@@ -149,6 +149,7 @@ Hookah определяет инструменты по манифестам и 
 | Java (Maven и Gradle) | Spotless, Checkstyle, PMD, SpotBugs, `javac`, ArchUnit | JUnit | PIT |
 | PHP (Composer и Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCS/PHPCBF, PHPStan, Psalm, Mago Guard, Deptrac | Pest, PHPUnit | Infection |
 | C и C++ (CMake, Meson) | `clang-format`, `clang-tidy`, `clang -fsyntax-only` (opt-in) | CMake + CTest (build barrier) | — |
+| C# / .NET | CSharpier, компилятор и анализаторы Roslyn, BannedApiAnalyzers | `dotnet test` (VSTest или Microsoft.Testing.Platform), NetArchTest.Rules, ArchUnitNET | Stryker.NET |
 
 [Описание инструментов и условий их запуска](../ecosystems.md).
 Если проект только начинается и в нём ещё нет линтеров или тестов, запустите `hookah recommend`

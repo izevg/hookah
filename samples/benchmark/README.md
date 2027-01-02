@@ -10,8 +10,8 @@ Because this directory does not contain `project/` and `scenarios/`, `samples/ru
 - `tasks/schema.json`: JSON Schema (draft 2020-12) for experiment manifests and per-trial JSONL
   results.
 - `tasks/tasks.json`: four benchmark tasks grounded in real sample fixtures in this repository
-  (`samples/demo/fixture`, `samples/rust/workspace/project`, `samples/python/uv-src-layout/project`,
-  and `samples/node/pnpm-knip/project`), each with a task-specific acceptance command that fails on
+  (`samples/demo/fixture`, `samples/ecosystems/rust/workspace/project`, `samples/ecosystems/python/uv-src-layout/project`,
+  and `samples/ecosystems/node/pnpm-knip/project`), each with a task-specific acceptance command that fails on
   the pristine state and optional `setup_cmds` (used by the TypeScript task to write `tsconfig.json`
   and apply the unused-export patch).
 - `validate.py`: validates manifest and trial JSONL records against the constraints in

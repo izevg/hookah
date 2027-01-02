@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+App/Shipping.cs:9:55: Cannot implicitly convert type 'string' to 'int' [CS0029]

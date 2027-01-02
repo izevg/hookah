@@ -42,6 +42,8 @@ native_json() { # <path>
 with_tools() {
   if [ -x "$mise" ]; then
     local here_dir=$PWD
+    # Expand the positional parameters in the child shell.
+    # shellcheck disable=SC2016
     (cd "$repo" && "$mise" exec -- sh -c 'cd "$0" && exec "$@"' "$here_dir" "$@")
   else
     "$@"
@@ -125,7 +127,7 @@ run_hook() { # <copy> <event-line> <out-file> <session>
       ;;
   esac
   printf '%s' "$payload" |
-    with_tools sh -c 'cd "$1" && exec "$2" hook claude' sh "$copy" "$HOOKAH_BIN" \
+    (cd "$copy" && with_tools "$HOOKAH_BIN" hook claude) \
       >"$work/stdout" 2>"$work/stderr"
   code=$?
   # Pretty-print JSON stdout when jq is available; jq output is deterministic.
@@ -141,10 +143,10 @@ run_hook() { # <copy> <event-line> <out-file> <session>
   } | normalize "$copy" >"$3"
 }
 
-for sample in "$here"/*/*/; do
+for sample in "$here"/ecosystems/*/*/; do
   sample=${sample%/}
   [ -d "$sample/project" ] && [ -d "$sample/scenarios" ] || continue
-  config=${sample#"$here"/}
+  config=${sample#"$here"/ecosystems/}
 
   scenarios=""
   for s in "$sample"/scenarios/*/; do
@@ -160,7 +162,7 @@ for sample in "$here"/*/*/; do
   cp -R "$sample/project/." "$copy/"
   if [ -f "$sample/scenarios/setup.sh" ]; then
     echo "setup $config" >&2
-    with_tools sh -c 'cd "$1" && sh "$2"' sh "$copy" "$sample/scenarios/setup.sh" >"$work/setup.log" 2>&1 || {
+    (cd "$copy" && with_tools sh "$sample/scenarios/setup.sh") >"$work/setup.log" 2>&1 || {
       cat "$work/setup.log" >&2
       echo "FAIL  $config (setup)"
       fail=$((fail + 1))
@@ -174,7 +176,7 @@ for sample in "$here"/*/*/; do
   for s in $scenarios; do
     name=$config/${s##*/}
 
-    if [ -f "$s/requires" ] && ! with_tools sh -c 'cd "$1" && sh "$2"' sh "$copy" "$s/requires" >/dev/null 2>&1; then
+    if [ -f "$s/requires" ] && ! (cd "$copy" && with_tools sh "$s/requires") >/dev/null 2>&1; then
       echo "SKIP  $name (requires not met)"
       skip=$((skip + 1))
       continue

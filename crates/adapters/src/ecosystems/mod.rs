@@ -155,6 +155,9 @@ impl Ecosystems {
     }
 
     fn detect_uncached(&self, project: &Project) -> Result<Toolchain, PortError> {
+        if project.ecosystem == Ecosystem::CSharp {
+            return Ok(CSharpEcosystem::detect_with_host(project, &self.host));
+        }
         self.detector(project.ecosystem).detect(project)
     }
 }

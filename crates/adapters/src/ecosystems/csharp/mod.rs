@@ -1,141 +1,91 @@
-//! C# project adapter. Toolchain discovery will be added in a later stage.
+//! SDK-style C# projects. MSBuild owns compiler, analyzer and code-style policy.
+mod commands;
+mod graph;
+mod parse;
+mod select;
+#[cfg(test)]
+mod tests;
 
-use std::path::{Path, PathBuf};
-
+use crate::config::env::Host;
+use graph::{CsProject, Graph};
 use hookah_application::error::PortError;
 use hookah_application::ports::{ProcessOutput, ToolchainDetector};
 use hookah_domain::finding::Finding;
 use hookah_domain::project::{Ecosystem, Project};
 use hookah_domain::session::{ChangedLines, FileRole, classify_path};
-use hookah_domain::toolchain::{TestSelection, Tool, Toolchain};
+use hookah_domain::toolchain::{CheckKind, MutationSelection, TestSelection, Tool, Toolchain};
+use std::path::{Path, PathBuf};
 
 /// Toolchain adapter for C# projects.
 pub struct CSharpEcosystem;
 
+impl CSharpEcosystem {
+    pub(super) fn detect_with_host(project: &Project, host: &Host) -> Toolchain {
+        commands::detect(project, host)
+    }
+}
+
 impl ToolchainDetector for CSharpEcosystem {
-    fn detect(&self, _project: &Project) -> Result<Toolchain, PortError> {
-        Ok(Default::default())
+    fn detect(&self, project: &Project) -> Result<Toolchain, PortError> {
+        Ok(Self::detect_with_host(project, &Host::from_process()))
     }
 
     fn classify(&self, project: &Project, file: &Path, _changed: &ChangedLines) -> FileRole {
-        // Keep the project directory in the path so Acme.Core.Tests is recognized.
+        if file.starts_with(&project.root) && CsProject::owner(project).is_some_and(|p| p.test()) {
+            return FileRole::Test;
+        }
         let parent = project.root.parent().unwrap_or(&project.root);
         classify_path(file.strip_prefix(parent).unwrap_or(file), Ecosystem::CSharp)
     }
 
     fn select_tests(
         &self,
-        _project: &Project,
-        _changed: &[PathBuf],
+        project: &Project,
+        changed: &[PathBuf],
     ) -> Result<TestSelection, PortError> {
-        Ok(TestSelection::None)
+        Ok(
+            Graph::load(project)
+                .map_or(TestSelection::None, |graph| select::tests(&graph, changed)),
+        )
+    }
+
+    fn select_mutants(
+        &self,
+        project: &Project,
+        tests: &[PathBuf],
+        sources: &[PathBuf],
+    ) -> MutationSelection {
+        Graph::load(project).map_or(MutationSelection::None, |graph| {
+            select::mutation::select(&graph, tests, sources)
+        })
     }
 
     fn baseline_targets(&self, _project: &Project, _tool: &Tool) -> Vec<String> {
         vec![]
     }
 
+    fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
+        match tool.kind {
+            CheckKind::Lint => commands::builds(project, tool),
+            CheckKind::Test => Graph::load(project)
+                .map_or_else(Vec::new, |graph| select::commands(&graph, tool, targets)),
+            CheckKind::Mutation => Graph::load(project).map_or_else(Vec::new, |graph| {
+                select::mutation::commands(&graph, tool, targets)
+            }),
+            _ => vec![tool.clone()],
+        }
+    }
+
     fn parse(
         &self,
-        _project: &Project,
-        _tool: &Tool,
-        _output: &ProcessOutput,
+        project: &Project,
+        tool: &Tool,
+        output: &ProcessOutput,
     ) -> Result<Vec<Finding>, PortError> {
-        Ok(vec![])
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use std::time::Duration;
-
-    use hookah_domain::toolchain::{CheckKind, CommandSpec, MutationSelection};
-
-    use super::*;
-    use crate::ecosystems::{Ecosystems, cache::Origin};
-
-    fn project(root: &str) -> Project {
-        Project {
-            root: root.into(),
-            ecosystem: Ecosystem::CSharp,
-            manifests: vec![],
-        }
+        parse::parse(&project.root, tool, output)
     }
 
-    fn lint_tool(root: &Path) -> Tool {
-        Tool {
-            name: "dotnet".into(),
-            kind: CheckKind::Lint,
-            command: CommandSpec::new("dotnet", vec![], root, Duration::from_secs(1)),
-        }
-    }
-
-    #[test]
-    fn registry_detects_no_csharp_tools_or_missing_tool_hints() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Acme.Core");
-
-        let (toolchain, origin) = registry.detect_traced(&project).unwrap();
-
-        assert_eq!(toolchain, Toolchain::default());
-        assert_eq!(origin, Origin::Off);
-    }
-
-    #[test]
-    fn registry_classifies_files_using_the_csharp_project_directory() {
-        let registry = Ecosystems::from_env();
-        let tests = project("/workspace/Acme.Core.Tests");
-        let source = project("/tests/workspace/Acme.Core");
-
-        let roles = [
-            registry.classify(&tests, &tests.root.join("Billing.cs"), &ChangedLines::All),
-            registry.classify(&source, &source.root.join("Billing.cs"), &ChangedLines::All),
-        ];
-
-        assert_eq!(roles, [FileRole::Test, FileRole::Source]);
-    }
-
-    #[test]
-    fn registry_selects_no_test_or_mutation_commands_for_csharp_changes() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Acme.Core");
-        let tests = [project.root.join("BillingTests.cs")];
-        let sources = [project.root.join("Billing.cs")];
-
-        let selected_tests = registry.select_tests(&project, &tests).unwrap();
-        let selected_mutants = registry.select_mutants(&project, &tests, &sources);
-
-        assert_eq!(selected_tests, TestSelection::None);
-        assert_eq!(selected_mutants, MutationSelection::None);
-    }
-
-    #[test]
-    fn registry_passes_no_file_arguments_to_csharp_baseline_tools() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Acme.Core");
-        let tool = lint_tool(&project.root);
-
-        let targets = registry.baseline_targets(&project, &tool);
-
-        assert!(targets.is_empty());
-    }
-
-    #[test]
-    fn registry_parses_no_findings_from_csharp_tool_output() {
-        let registry = Ecosystems::from_env();
-        let project = project("/workspace/Acme.Core");
-        let tool = lint_tool(&project.root);
-        let output = ProcessOutput {
-            exit_code: Some(0),
-            stdout: "Build succeeded.".into(),
-            stderr: String::new(),
-            timed_out: false,
-            output_incomplete: false,
-        };
-
-        let findings = registry.parse(&project, &tool, &output).unwrap();
-
-        assert!(findings.is_empty());
+    fn cleanup_tool(&self, project: &Project, tool: &Tool) {
+        commands::cleanup(&project.root, tool);
     }
 }

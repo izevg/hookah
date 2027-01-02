@@ -25,7 +25,7 @@ pub(super) fn control(text: &str, language: Language) -> Option<Control> {
         "elseif" if language == Language::Php => Some(Control::Conditional),
         "else" => Some(Control::Else),
         "while" | "for" | "loop" => Some(Control::Loop),
-        "foreach" if language == Language::Php => Some(Control::Loop),
+        "foreach" if matches!(language, Language::Php | Language::CSharp) => Some(Control::Loop),
         "do" if language != Language::Rust => Some(Control::Do),
         "switch" if language != Language::Rust => Some(Control::Match),
         "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
@@ -96,6 +96,15 @@ fn control_body_start(
         (Language::Rust, Control::Conditional | Control::Loop | Control::Match) => {
             rust_control_body_start(tokens, pairs, next)
         }
+        (Language::CSharp, Control::Match) if is(tokens, next, "{") => Some(next),
+        (Language::CSharp, Control::Catch) => {
+            let head = super::csharp::catch_head(tokens, pairs, next);
+            if is(tokens, head, "when") {
+                super::csharp::after_parens(tokens, pairs, head + 1)
+            } else {
+                Some(head)
+            }
+        }
         (_, Control::Conditional | Control::Loop | Control::Match) => {
             paren_control_body_start(tokens, pairs, next, kind, language)
         }
@@ -151,7 +160,7 @@ pub(super) fn unbraced_body_end(
             return Some((body, end));
         }
         if token.is("}")
-            || (language != Language::Php
+            || (!matches!(language, Language::Php | Language::CSharp)
                 && end > body
                 && token.line > tokens[end - 1].end_line
                 && !unbraced_line_continues(tokens, pairs, end, language))
@@ -302,9 +311,25 @@ pub(super) fn decision(
             text,
             "if" | "for" | "while" | "do" | "case" | "catch" | "&&" | "||" | "and" | "or" | "?"
         ),
+        Language::CSharp => csharp_decision(&tokens[..at], text, arm),
         Language::Php => php_decision(text, arm, previous),
         // A do-while loop contributes one decision, at its 'do' token.
         Language::Node | Language::Java => node_java_decision(tokens, at, text, language),
+        _ => false,
+    }
+}
+
+fn csharp_decision(before: &[Token<'_>], text: &str, marked: bool) -> bool {
+    match text {
+        // Only a standalone discard is unconditional. A typed discard still tests the type.
+        "=>" => {
+            marked
+                && !matches!(before, [.., boundary, name]
+            if name.is("_") && matches!(boundary.text, "{" | ","))
+        }
+        "when" | "?" => marked,
+        "if" | "for" | "foreach" | "while" | "do" | "case" | "catch" | "&&" | "||" | "??"
+        | "??=" => true,
         _ => false,
     }
 }

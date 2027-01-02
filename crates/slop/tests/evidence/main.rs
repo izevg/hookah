@@ -10,6 +10,7 @@ use hookah_domain::slop::{AnalysisState, SlopConfig, SlopThresholds};
 use hookah_slop::evidence::{CloneBucketStatus, CloneTruncation, Language};
 
 mod cpp;
+mod csharp;
 mod placeholders;
 mod review;
 mod suppressions;

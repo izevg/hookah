@@ -96,7 +96,11 @@ fn measure(
         evidence.comments = comments::scan(&lexed, &structure, &config.thresholds);
     }
     if config.rules.escapes {
-        let findings = escapes::findings(path, &lexed, language, entry.is_test);
+        evidence.suppressions = suppressions(&lexed, language);
+        let findings = match language {
+            Language::CSharp => escapes::csharp(path, &evidence.suppressions),
+            _ => escapes::findings(path, &lexed, language, entry.is_test),
+        };
         file.escape_count = findings.len() as u32;
         file.findings.extend(findings);
         file.swallowed_error_count = structure.swallowed.len() as u32;
@@ -112,7 +116,6 @@ fn measure(
         if !entry.is_test {
             evidence.placeholders = structure.placeholders;
         }
-        evidence.suppressions = suppressions(&lexed, language);
     }
     if config.rules.ui_a11y && jsx {
         file.findings.extend(escapes::ui_findings(path, text));

@@ -14,7 +14,9 @@ pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<Plac
             }
             PlaceholderKind::PythonNotImplemented
         }
-        Language::Node | Language::Java | Language::Php if word(head, "throw", language) => {
+        Language::Node | Language::Java | Language::Php | Language::CSharp
+            if word(head, "throw", language) =>
+        {
             let (new, expression) = expression.split_first()?;
             let (callee, _) = call(expression)?;
             if !word(new, "new", language) || !unsupported_operation(callee, language) {
@@ -40,6 +42,9 @@ pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<Plac
 }
 
 fn unsupported_operation(name: &[Token<'_>], language: Language) -> bool {
+    if language == Language::CSharp {
+        return super::review::csharp::system_type(name, "NotImplementedException");
+    }
     let spelling = "UnsupportedOperationException";
     match name {
         [name] => word(name, spelling, language),

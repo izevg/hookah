@@ -1,3 +1,5 @@
+pub(super) mod csharp;
+
 use crate::lexer::{Language, Token};
 
 use hookah_domain::slop::{BodyShape, DecisionKind, DecisionProfile, HandlerBreadth};
@@ -25,7 +27,7 @@ impl TrackDecision for DecisionProfile {
             return;
         };
         let kind = match text {
-            "if" | "elif" | "elseif" => DecisionKind::Conditional,
+            "if" | "elif" | "elseif" | "when" => DecisionKind::Conditional,
             "for" | "foreach" | "while" | "loop" | "do" => DecisionKind::Loop,
             "case" | "=>" => DecisionKind::Arm,
             "catch" | "except" => DecisionKind::Handler,
@@ -56,9 +58,13 @@ pub(crate) fn brace_handler<'a>(
     head: &'a [Token<'_>],
     language: Language,
 ) -> (HandlerBreadth, Option<&'a str>) {
+    let head = match language {
+        Language::CSharp => head.split(|t| t.is("when")).next().unwrap_or_default(),
+        _ => head,
+    };
     let [open, inner @ .., close] = head else {
         return (
-            if head.is_empty() && language == Language::Node {
+            if head.is_empty() && matches!(language, Language::Node | Language::CSharp) {
                 HandlerBreadth::Bare
             } else {
                 HandlerBreadth::Unknown
@@ -94,6 +100,7 @@ pub(crate) fn brace_handler<'a>(
         }
         (Language::Php, _) => (typed_breadth(inner, language), None),
         (Language::Cpp, _) => cpp_handler(inner),
+        (Language::CSharp, _) => csharp::handler(inner),
         _ => (HandlerBreadth::Unknown, None),
     }
 }
@@ -349,7 +356,7 @@ pub(crate) fn body_shape(
         return BodyShape::SoleLiteralFallback;
     }
     if matches!(statement, [keyword] if language == Language::Python && keyword.is("raise"))
-        || matches!(statement, [keyword] if language == Language::Cpp && keyword.is("throw"))
+        || matches!(statement, [keyword] if matches!(language, Language::Cpp | Language::CSharp) && keyword.is("throw"))
         || matches!(statement, [keyword, name] if word(keyword, if language == Language::Python { "raise" } else { "throw" }, language)
             && name.ident() && Some(name.spelling()) == binding)
     {
@@ -381,6 +388,9 @@ fn literal_fallback(tokens: &[Token<'_>]) -> bool {
 fn supported_log(callee: &[Token<'_>], language: Language) -> bool {
     match (language, callee) {
         (Language::Php, [name]) => word(name, "error_log", language),
+        (Language::CSharp, [receiver, dot, method]) if dot.is(".") => {
+            csharp::log(receiver.text, method.text)
+        }
         (Language::Node | Language::Python | Language::Java, [receiver, dot, method])
             if dot.is(".") =>
         {

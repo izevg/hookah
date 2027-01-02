@@ -103,6 +103,7 @@ impl Lexed<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Language {
     Cpp,
+    CSharp,
     Rust,
     Node,
     Python,
@@ -120,6 +121,7 @@ impl Language {
             "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => Some(Self::Node),
             "py" => Some(Self::Python),
             "rs" => Some(Self::Rust),
+            "cs" => Some(Self::CSharp),
             "java" => Some(Self::Java),
             "php" | "phtml" => Some(Self::Php),
             "css" | "html" => Some(Self::Ui),
@@ -360,6 +362,7 @@ const KEYWORDS: &[(&str, u8)] = &[
 pub(super) fn word_class(language: Language, word: &str) -> TokenClass {
     let language_mask = match language {
         Language::Cpp => CPP,
+        Language::CSharp => return super::csharp::word_class(word),
         Language::Node => NODE,
         Language::Python => PYTHON,
         Language::Rust => RUST,

@@ -1,3 +1,8 @@
+mod csharp;
+mod regions;
+
+use regions::{ActiveDisable, close_region};
+
 use crate::comments::content;
 use crate::lexer::{Comment, Language, Lexed, Token};
 use crate::structure::{Delimiters, rust};
@@ -10,6 +15,7 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
     let mut sites = match language {
         Language::Rust => rust_sites(&lexed.tokens),
         Language::Java => java_sites(&lexed.tokens),
+        Language::CSharp => csharp::sites(lexed),
         Language::Cpp => {
             let mut sites = cpp_comment_sites(lexed);
             sites.extend(cpp_pragma_sites(lexed));
@@ -48,7 +54,7 @@ pub(crate) fn scan(lexed: &Lexed<'_>, language: Language) -> SuppressionReport {
 
 fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> {
     let mut sites = Vec::<SuppressionSite>::new();
-    let mut disables = Vec::<EslintDisable>::new();
+    let mut disables = Vec::<ActiveDisable>::new();
     let last_line = lexed.code_lines.last().copied().unwrap_or(0);
     for (line, text, comment) in lexed
         .comments
@@ -103,7 +109,7 @@ fn comment_sites(lexed: &Lexed<'_>, language: Language) -> Vec<SuppressionSite> 
                             scope
                         };
                         if prefix == "eslint-disable" {
-                            disables.push(EslintDisable {
+                            disables.push(ActiveDisable {
                                 site: sites.len(),
                                 remaining: breadth.clone(),
                             });
@@ -168,35 +174,6 @@ fn directive_lines<'a>(
             comment,
         )
     })
-}
-
-fn close_region(site: &mut SuppressionSite, line: u32, last_line: u32, code_before_enable: bool) {
-    if line <= site.line {
-        site.scope = SuppressionScope::Line(site.line);
-    } else if line <= last_line {
-        site.scope = SuppressionScope::Region {
-            start_line: site.line,
-            end_line: line - u32::from(!code_before_enable),
-        };
-    }
-}
-
-struct EslintDisable {
-    site: usize,
-    remaining: SuppressionBreadth,
-}
-
-impl EslintDisable {
-    fn enable(&mut self, rules: &SuppressionBreadth) -> bool {
-        match (&mut self.remaining, rules) {
-            (_, SuppressionBreadth::Blanket) => true,
-            (SuppressionBreadth::Named(active), SuppressionBreadth::Named(enabled)) => {
-                active.retain(|name| !enabled.contains(name));
-                active.is_empty()
-            }
-            _ => false,
-        }
-    }
 }
 
 fn python(

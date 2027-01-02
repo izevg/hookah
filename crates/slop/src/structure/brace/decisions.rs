@@ -23,18 +23,25 @@ pub(super) fn control(text: &str, language: Language) -> Option<Control> {
     if language == Language::Swift {
         return super::swift::control(text);
     }
+    match (text, language) {
+        ("if", _) | ("elseif", Language::Php) => Some(Control::Conditional),
+        ("else", _) => Some(Control::Else),
+        ("while" | "for" | "loop", _) | ("foreach", Language::Php | Language::CSharp) => {
+            Some(Control::Loop)
+        }
+        ("match", Language::Rust | Language::Php) => Some(Control::Match),
+        ("try", _) => Some(Control::Try),
+        (_, Language::Rust) => None,
+        _ => statement_control(text),
+    }
+}
+
+fn statement_control(text: &str) -> Option<Control> {
     match text {
-        "if" => Some(Control::Conditional),
-        "elseif" if language == Language::Php => Some(Control::Conditional),
-        "else" => Some(Control::Else),
-        "while" | "for" | "loop" => Some(Control::Loop),
-        "foreach" if matches!(language, Language::Php | Language::CSharp) => Some(Control::Loop),
-        "do" if language != Language::Rust => Some(Control::Do),
-        "switch" if language != Language::Rust => Some(Control::Match),
-        "match" if matches!(language, Language::Rust | Language::Php) => Some(Control::Match),
-        "try" => Some(Control::Try),
-        "catch" if language != Language::Rust => Some(Control::Catch),
-        "finally" if language != Language::Rust => Some(Control::Finally),
+        "do" => Some(Control::Do),
+        "switch" => Some(Control::Match),
+        "catch" => Some(Control::Catch),
+        "finally" => Some(Control::Finally),
         _ => None,
     }
 }
@@ -101,21 +108,35 @@ fn control_body_start(
             brace_body_start(tokens, pairs, next)
         }
         (Language::CSharp, Control::Match) if is(tokens, next, "{") => Some(next),
-        (Language::CSharp, Control::Catch) => {
-            let head = super::csharp::catch_head(tokens, pairs, next);
-            if is(tokens, head, "when") {
-                super::csharp::after_parens(tokens, pairs, head + 1)
-            } else {
-                Some(head)
-            }
-        }
+        (Language::CSharp, Control::Catch) => csharp_catch_body(tokens, pairs, next),
         (_, Control::Conditional | Control::Loop | Control::Match) => {
             paren_control_body_start(tokens, pairs, next, kind, language)
         }
-        (_, Control::Try | Control::Catch) if is(tokens, next, "(") => {
-            Some(pairs.partner(next)? + 1)
+        (_, Control::Try | Control::Catch | Control::Finally) => {
+            handler_body_start(tokens, pairs, next, kind)
         }
-        (_, Control::Try | Control::Catch | Control::Finally) => Some(next),
+    }
+}
+
+fn csharp_catch_body(tokens: &[Token<'_>], pairs: &Delimiters, next: usize) -> Option<usize> {
+    let head = super::csharp::catch_head(tokens, pairs, next);
+    if is(tokens, head, "when") {
+        super::csharp::after_parens(tokens, pairs, head + 1)
+    } else {
+        Some(head)
+    }
+}
+
+fn handler_body_start(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    next: usize,
+    kind: Control,
+) -> Option<usize> {
+    if matches!(kind, Control::Try | Control::Catch) && is(tokens, next, "(") {
+        Some(pairs.partner(next)? + 1)
+    } else {
+        Some(next)
     }
 }
 
@@ -302,11 +323,7 @@ pub(super) fn decision(
         return false;
     }
     match language {
-        // Rust's try operator propagates errors and is excluded from CC.
-        Language::Rust => {
-            matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
-                || (arm && previous.is_some_and(|token| !token.is("_")))
-        }
+        Language::Rust => rust_decision(text, arm, previous),
         Language::Cpp => matches!(
             text,
             "if" | "for" | "while" | "do" | "case" | "catch" | "&&" | "||" | "and" | "or" | "?"
@@ -318,6 +335,12 @@ pub(super) fn decision(
         Language::Node | Language::Java => node_java_decision(tokens, at, text, language),
         _ => false,
     }
+}
+
+fn rust_decision(text: &str, arm: bool, previous: Option<&Token<'_>>) -> bool {
+    // Rust's try operator propagates errors and is excluded from CC.
+    matches!(text, "if" | "for" | "while" | "loop" | "&&" | "||")
+        || (arm && previous.is_some_and(|token| !token.is("_")))
 }
 
 fn csharp_decision(before: &[Token<'_>], text: &str, marked: bool) -> bool {

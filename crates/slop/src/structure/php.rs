@@ -28,6 +28,26 @@ pub(super) fn function<'a>(
         return None;
     }
     let close = pairs.partner(open)?;
+    let body = after_signature(tokens, pairs, close)?;
+    let (body, end) = if arrow && is(tokens, body, "=>") {
+        let body = body + 1;
+        (body, expression_ends.get(body)?.checked_sub(1)?)
+    } else if !arrow && is(tokens, body, "{") {
+        (body, pairs.partner(body)?)
+    } else {
+        return None;
+    };
+    (end >= body).then(|| Span {
+        start,
+        body,
+        end,
+        name,
+        params: parameter_count(tokens, pairs, open + 1, close, Language::Php),
+        try_body: false,
+    })
+}
+
+fn after_signature(tokens: &[Token<'_>], pairs: &Delimiters, close: usize) -> Option<usize> {
     let mut body = close + 1;
     if tokens
         .get(body)
@@ -55,22 +75,7 @@ pub(super) fn function<'a>(
             })
             .count();
     }
-    let (body, end) = if arrow && is(tokens, body, "=>") {
-        let body = body + 1;
-        (body, expression_ends.get(body)?.checked_sub(1)?)
-    } else if !arrow && is(tokens, body, "{") {
-        (body, pairs.partner(body)?)
-    } else {
-        return None;
-    };
-    (end >= body).then(|| Span {
-        start,
-        body,
-        end,
-        name,
-        params: parameter_count(tokens, pairs, open + 1, close, Language::Php),
-        try_body: false,
-    })
+    Some(body)
 }
 
 /// Index the separators for non-default match arms, skipping nested groups and arrow heads.
@@ -88,54 +93,65 @@ pub(super) fn match_arms(
         }
     }
     let mut arms = vec![false; tokens.len()];
-    for (index, token) in tokens.iter().enumerate() {
-        if token.literal()
-            || !token.text.eq_ignore_ascii_case("match")
-            || !is(tokens, index + 1, "(")
-            || index
-                .checked_sub(1)
-                .is_some_and(|prev| matches!(tokens[prev].text, "->" | "?->" | "::" | "\\"))
-        {
-            continue;
-        }
-        let Some(body) = pairs
-            .partner(index + 1)
-            .map(|end| end + 1)
-            .filter(|&body| is(tokens, body, "{"))
-        else {
-            continue;
-        };
-        let Some(end) = pairs.partner(body) else {
-            continue;
-        };
-        let mut at = body + 1;
-        let mut pattern = true;
-        let mut default = false;
-        while let Some(token) = tokens[..end].get(at) {
-            if !token.literal() {
-                match token.text {
-                    "=>" if pattern && !arrows[at] => {
-                        arms[at] = !default;
-                        pattern = false;
-                    }
-                    "," if !pattern => {
-                        pattern = true;
-                        default = false;
-                    }
-                    keyword
-                        if pattern
-                            && keyword.eq_ignore_ascii_case("default")
-                            && (at == body + 1 || is(tokens, at - 1, ",")) =>
-                    {
-                        default = true
-                    }
-                    _ => {}
-                }
-            }
-            at = pairs.after_group(at);
+    for index in 0..tokens.len() {
+        if let Some((body, end)) = match_body(tokens, pairs, index) {
+            mark_separators(tokens, pairs, &arrows, &mut arms, body, end);
         }
     }
     arms
+}
+
+fn match_body(tokens: &[Token<'_>], pairs: &Delimiters, index: usize) -> Option<(usize, usize)> {
+    let token = &tokens[index];
+    if token.literal()
+        || !token.text.eq_ignore_ascii_case("match")
+        || !is(tokens, index + 1, "(")
+        || index
+            .checked_sub(1)
+            .is_some_and(|prev| matches!(tokens[prev].text, "->" | "?->" | "::" | "\\"))
+    {
+        return None;
+    }
+
+    let body = pairs
+        .partner(index + 1)
+        .map(|end| end + 1)
+        .filter(|&body| is(tokens, body, "{"))?;
+    Some((body, pairs.partner(body)?))
+}
+
+fn mark_separators(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    arrows: &[bool],
+    arms: &mut [bool],
+    body: usize,
+    end: usize,
+) {
+    let mut at = body + 1;
+    let mut pattern = true;
+    let mut default = false;
+    while let Some(token) = tokens[..end].get(at) {
+        if !token.literal() {
+            match (token.text, pattern) {
+                ("=>", true) if !arrows[at] => {
+                    arms[at] = !default;
+                    pattern = false;
+                }
+                (",", false) => {
+                    pattern = true;
+                    default = false;
+                }
+                (keyword, true) if is_default_pattern(tokens, keyword, at, body) => default = true,
+                _ => {}
+            }
+        }
+        at = pairs.after_group(at);
+    }
+}
+
+fn is_default_pattern(tokens: &[Token<'_>], keyword: &str, at: usize, body: usize) -> bool {
+    keyword.eq_ignore_ascii_case("default") && (at == body + 1 || is(tokens, at - 1, ","))
 }
 
 #[cfg(test)]

@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn php_tag_boundaries_exclude_markup_and_end_line_comments_at_close_tags() {
+    let source = "<?phpx skip ?><?=1 // end ?>markup<?PhP\n# stop ?><?php";
+
+    let result = lex(source);
+    let tokens: Vec<_> = result.tokens.iter().map(|token| token.text).collect();
+    let comments: Vec<_> = result
+        .comments
+        .iter()
+        .map(|comment| (comment.text, comment.line))
+        .collect();
+
+    assert_eq!(tokens, ["1"]);
+    assert_eq!(result.clone_cuts, [1, 1]);
+    assert_eq!(comments, [("// end ", 1), ("# stop ", 2)]);
+    assert!(!result.incomplete);
+}
+
+#[test]
 fn clone_cuts_mark_only_transitions_between_actual_php_token_runs() {
     let source = "<?php run(); ?> <?opaque ?> <?php finish(); ?>";
 

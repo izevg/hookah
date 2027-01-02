@@ -9,6 +9,22 @@ fn cpp_handler_classifies_builtin_types_and_exception_bindings() {
         ("(unsigned long long int value)", (Specific, Some("value"))),
         ("(unsigned long long long int)", (Unknown, None)),
         ("(const int* const)", (Specific, None)),
+        ("(long double value)", (Specific, Some("value"))),
+        ("(short unsigned)", (Specific, None)),
+        ("(int error)", (Specific, Some("error"))),
+        (
+            "(const volatile class ::std::exception&& ex)",
+            (Broad, Some("ex")),
+        ),
+        ("(const volatile)", (Unknown, None)),
+        ("(::)", (Unknown, None)),
+        ("(::exception)", (Broad, None)),
+        ("(other::exception)", (Specific, None)),
+        ("(std::logic_error)", (Specific, None)),
+        ("(outer::inner::Error * ex)", (Specific, Some("ex"))),
+        ("(outer + Error)", (Unknown, None)),
+        ("(outer::42)", (Unknown, None)),
+        ("(Error<T> ex)", (Unknown, Some("ex"))),
         ("(std::exception)", (Broad, None)),
         ("(exception &err)", (Broad, Some("err"))),
         ("(42 err)", (Unknown, None)),
@@ -39,6 +55,12 @@ fn cpp_review_only_counts_complete_ignored_diagnostic_pragmas() {
             "#define clang diagnostic ignored \"-Wextra\"\n",
             "#pragma clang warning ignored \"-Wextra\"\n",
             "#pragma clang diagnostic warning \"-Wextra\"\n",
+            "#pragma clang diagnostic ignored FLAG\n",
+            "#pragma clang diagnostic ignored \"\"\n",
+            "#pragma GCC diagnostic ignored \"-Wextra\"\n",
+            "#pragma clang diagnostic ignored \"-Weverything\"\n",
+            "#pragma GCC diagnostic ignored \"-w\"\n",
+            "#pragma clang diagnostic ignored \"-Wconversion\" ;\n",
         ),
         Language::Cpp,
     );
@@ -54,6 +76,11 @@ fn cpp_review_only_counts_complete_ignored_diagnostic_pragmas() {
         [
             (1, SuppressionBreadth::Named(vec!["-Wpadded".into()])),
             (2, SuppressionBreadth::Blanket),
+            (9, SuppressionBreadth::Blanket),
+            (10, SuppressionBreadth::Blanket),
+            (11, SuppressionBreadth::Blanket),
+            (12, SuppressionBreadth::Blanket),
+            (13, SuppressionBreadth::Named(vec!["-Wconversion".into()])),
         ]
     );
 }
@@ -260,6 +287,41 @@ fn qualified_java_suppression_reads_rules_after_the_full_annotation_name() {
     assert!(matches!(&report.sites[..], [site] if site.line == 2
         && site.scope == SuppressionScope::Unknown
         && site.breadth == SuppressionBreadth::Named(vec!["deprecation".into(), "unchecked".into()])));
+}
+
+#[test]
+fn java_suppressions_reject_incomplete_or_similarly_named_annotations() {
+    let source = lex(
+        concat!(
+            "@vendor.lang.SuppressWarnings(\"wrong root\")\n",
+            "@java.util.SuppressWarnings(\"wrong package\")\n",
+            "@java.lang.SuppressWarningsExtra(\"suffix\")\n",
+            "@java:lang.SuppressWarnings(\"first separator\")\n",
+            "@java.lang:SuppressWarnings(\"second separator\")\n",
+            "@SuppressWarnings\n",
+            "@SuppressWarnings(\"unchecked\")\n",
+            "@java.lang.SuppressWarnings(KEY)\n",
+        ),
+        Language::Java,
+    );
+
+    let report = super::suppressions(&source, Language::Java);
+    let sites: Vec<_> = report
+        .sites
+        .into_iter()
+        .map(|site| (site.line, site.breadth))
+        .collect();
+
+    assert_eq!(
+        sites,
+        [
+            (
+                7,
+                super::SuppressionBreadth::Named(vec!["unchecked".into()])
+            ),
+            (8, super::SuppressionBreadth::Unknown)
+        ]
+    );
 }
 
 #[test]

@@ -1,8 +1,12 @@
 //! Rust test items are stripped from the production token stream before analysis.
 
+mod items;
+
 use std::ops::Range;
 
 use super::{Delimiters, Lexed, Token, is};
+pub(crate) use items::after_item;
+use items::scope_item_start;
 
 /// Leaves source coordinates intact and returns the token offsets where a removed
 /// item separates two retained runs.
@@ -112,22 +116,17 @@ fn test_item_ranges(tokens: &[Token<'_>]) -> Option<Vec<Range<usize>>> {
     let pairs = Delimiters::new(tokens);
     let mut ranges = Vec::new();
     let mut braces = Vec::new();
-    let mut at = 0;
-    while at < tokens.len() {
-        if let Some(mut attr) = attribute(tokens, &pairs, at) {
+    let mut resume = 0;
+    for (at, token) in tokens.iter().enumerate() {
+        if at < resume {
+            continue;
+        }
+        if let Some(attr) = attribute(tokens, &pairs, at) {
             let first = at;
             let inner = attr.inner;
-            let mut test_only = false;
-            loop {
-                test_only |= attr.test_only(&pairs, tokens);
-                debug_assert!(attr.end > at);
-                at = attr.end;
-                match attribute(tokens, &pairs, at).filter(|next| next.inner == inner) {
-                    Some(next) => attr = next,
-                    None => break,
-                }
-            }
+            let (mut at, test_only) = attr.sequence(tokens, &pairs);
             if !test_only {
+                resume = at;
                 continue;
             }
             if !inner {
@@ -146,15 +145,19 @@ fn test_item_ranges(tokens: &[Token<'_>]) -> Option<Vec<Range<usize>>> {
                 }
             }
             debug_assert!(at > first);
+            resume = at;
             continue;
         }
-        if tokens[at].is("{") {
+        if token.is("{") {
             braces.push(at);
-        } else if tokens[at].is("}") {
+        } else if token.is("}") {
             braces.pop();
         }
-        at = at.saturating_add(1);
     }
+    Some(merge_ranges(ranges))
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     ranges.sort_unstable_by_key(|range| range.start);
     let mut merged: Vec<Range<usize>> = Vec::new();
     for range in ranges {
@@ -164,7 +167,7 @@ fn test_item_ranges(tokens: &[Token<'_>]) -> Option<Vec<Range<usize>>> {
             merged.push(range);
         }
     }
-    Some(merged)
+    merged
 }
 
 struct Attribute {
@@ -191,6 +194,20 @@ fn attribute(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> Option<A
 }
 
 impl Attribute {
+    fn sequence(mut self, tokens: &[Token<'_>], pairs: &Delimiters) -> (usize, bool) {
+        let mut test_only = false;
+        loop {
+            test_only |= self.test_only(pairs, tokens);
+            let Some(next) =
+                attribute(tokens, pairs, self.end).filter(|next| next.inner == self.inner)
+            else {
+                return (self.end, test_only);
+            };
+            debug_assert!(next.end > self.end);
+            self = next;
+        }
+    }
+
     fn test_only(&self, pairs: &Delimiters, tokens: &[Token<'_>]) -> bool {
         let start = self.body.start;
         let end = self.body.end;
@@ -239,154 +256,55 @@ fn predicate_value(
         return Value::Unknown;
     }
 
-    let all = head.is("all");
-    let any = head.is("any");
-    let negate = head.is("not");
-    if !(all || any || negate) {
-        return Value::Unknown;
-    }
+    let op = match head.spelling() {
+        "all" | "any" | "not" if !head.literal() => head.spelling(),
+        _ => return Value::Unknown,
+    };
+    evaluate_children(tokens, pairs, range.start + 2..range.end - 1, depth + 1, op)
+}
 
-    let mut at = range.start + 2;
-    let end = range.end - 1;
-    let mut value = if all { Value::True } else { Value::False };
+fn evaluate_children(
+    tokens: &[Token<'_>],
+    pairs: &Delimiters,
+    children: Range<usize>,
+    depth: usize,
+    op: &str,
+) -> Value {
+    let mut at = children.start;
+    let end = children.end;
+    let mut value = match op {
+        "all" => Value::True,
+        "any" => Value::False,
+        _ => Value::Unknown,
+    };
     while at < end {
         let start = at;
-        while at < end && !tokens[at].is(",") {
-            let next = pairs.after_group(at);
-            debug_assert!(next > at && next <= end);
-            at = next;
-        }
-        let child = predicate_value(tokens, pairs, start..at, depth + 1);
-        at += usize::from(at < end);
+        let stop = predicate_end(tokens, pairs, start, end);
+        let child = predicate_value(tokens, pairs, start..stop, depth);
+        at = stop + usize::from(stop < end);
         debug_assert!(at > start && at <= end);
-        if negate {
-            return match (child, at == end) {
-                (Value::True, true) => Value::False,
-                (Value::False, true) => Value::True,
-                _ => Value::Unknown,
-            };
-        }
-        if (all && child == Value::False) || (any && child == Value::True) {
-            return child;
-        }
-        if child == Value::Unknown {
-            value = Value::Unknown;
+        match (op, child) {
+            ("not", _) => return negate(child, at == end),
+            ("all", Value::False) | ("any", Value::True) => return child,
+            (_, Value::Unknown) => value = Value::Unknown,
+            _ => {}
         }
     }
-    if negate { Value::Unknown } else { value }
+    value
 }
 
-fn scope_item_start(tokens: &[Token<'_>], pairs: &Delimiters, open: usize) -> Option<usize> {
-    let mut at = open;
-    let mut angles = 0_usize;
-    let mut item = None;
-    while let Some(prior) = at.checked_sub(1) {
-        let token = &tokens[prior];
-        if token.literal() {
-            at = prior;
-            continue;
-        }
-        let next = match token.text {
-            ")" | "]" => pairs.partner(prior)?,
-            "}" if angles > 0 => pairs.partner(prior)?,
-            "{" | "}" | ";" => break,
-            "=" | "=>" if angles == 0 => break,
-            ">" | ">>" | ">>>" => {
-                angles += token.text.len();
-                prior
-            }
-            "<" => {
-                angles = angles.saturating_sub(1);
-                prior
-            }
-            "mod" | "trait" if angles == 0 => {
-                item = Some(prior);
-                break;
-            }
-            "fn" if angles == 0 && !is(tokens, prior + 1, "(") => {
-                item = Some(prior);
-                break;
-            }
-            "impl" | "extern" if angles == 0 => {
-                // These can also appear in a function signature.
-                item = Some(prior);
-                prior
-            }
-            _ => prior,
-        };
-        debug_assert!(next < at);
-        at = next;
+fn negate(child: Value, only_child: bool) -> Value {
+    match (child, only_child) {
+        (Value::True, true) => Value::False,
+        (Value::False, true) => Value::True,
+        _ => Value::Unknown,
     }
-    let mut start = item?;
-
-    while let Some(prior) = start.checked_sub(1) {
-        let token = &tokens[prior];
-        let next = if token.literal()
-            && let Some(head) = prior
-                .checked_sub(1)
-                .filter(|&head| is(tokens, head, "extern"))
-        {
-            head
-        } else if !token.literal()
-            && matches!(
-                token.text,
-                "pub" | "unsafe" | "async" | "const" | "extern" | "default" | "auto"
-            )
-        {
-            prior
-        } else if token.is(")")
-            && let Some(head) = pairs.partner(prior).and_then(|open| open.checked_sub(1))
-            && is(tokens, head, "pub")
-        {
-            head
-        } else if token.is("]")
-            && let Some(head) = pairs.partner(prior).and_then(|open| open.checked_sub(1))
-            && is(tokens, head, "#")
-        {
-            head
-        } else {
-            break;
-        };
-        debug_assert!(next < start);
-        start = next;
-    }
-    Some(start)
 }
 
-pub(crate) fn after_item(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> usize {
-    let mut angles = 0_usize;
-    let head = if is(tokens, start, "pub") && is(tokens, start + 1, "(") {
-        pairs.after_group(start + 1)
-    } else {
-        start + usize::from(is(tokens, start, "pub"))
-    };
-    let mut semicolon_item = is(tokens, head, "use");
-    let mut declaration = false;
-    let mut at = start;
-    while let Some(token) = tokens.get(at) {
-        if !token.literal() {
-            match token.text {
-                "}" | ")" | "]" => return at,
-                ";" => return at + 1,
-                "=" if angles == 0 => semicolon_item = true,
-                "fn" | "mod" | "impl" | "trait" | "struct" | "enum" | "union" | "static"
-                | "const" | "type" | "use" | "extern" | "let" | "macro_rules"
-                    if angles == 0 =>
-                {
-                    declaration = true
-                }
-                "<" => angles += 1,
-                ">" | ">>" | ">>>" => angles = angles.saturating_sub(token.text.len()),
-                "{" if angles == 0 && !semicolon_item => {
-                    let end = pairs.after_group(at);
-                    return end + usize::from(is(tokens, end, ";") || is(tokens, end, ","));
-                }
-                "," if angles == 0 && !semicolon_item && !declaration => return at + 1,
-                _ => {}
-            }
-        }
+fn predicate_end(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize, end: usize) -> usize {
+    while at < end && !tokens[at].is(",") {
         let next = pairs.after_group(at);
-        debug_assert!(next > at);
+        debug_assert!(next > at && next <= end);
         at = next;
     }
     at
@@ -398,6 +316,15 @@ mod tests {
     use crate::lexer::{Language, lex};
 
     #[test]
+    fn overlapping_and_adjacent_test_ranges_merge_without_absorbing_code_gaps() {
+        let ranges = vec![12..14, 3..6, 5..8, 8..11, 4..5, 12..13];
+
+        let merged = merge_ranges(ranges);
+
+        assert_eq!(merged, [3..11, 12..14]);
+    }
+
+    #[test]
     fn cfg_predicates_prove_test_only_using_three_valued_logic() {
         for (source, expected) in [
             ("", Value::Unknown),
@@ -405,6 +332,11 @@ mod tests {
             ("test = \"yes\"", Value::Unknown),
             ("unix", Value::Unknown),
             ("all()", Value::True),
+            ("all(not(test), not(test))", Value::True),
+            ("any(test, test)", Value::False),
+            ("not(all(test, unix),)", Value::True),
+            ("not(all(test, unix), test)", Value::Unknown),
+            ("all(,not(test))", Value::Unknown),
             ("any()", Value::False),
             ("not()", Value::Unknown),
             ("not(test)", Value::True),
@@ -607,6 +539,8 @@ mod tests {
             "impl Fixture<r#trait> for Target { #![cfg(test)] }",
             "impl Fixture<trait> for Target { #![cfg(test)] }",
             "pub(in crate::parent) unsafe mod fixtures { #![cfg(test)] }",
+            "#[inline] pub(crate) default unsafe extern \"system\" fn bridge() { #![cfg(test)] }",
+            "pub(in crate::tests) trait Example<T: Bound<Vec<u8>>> { #![cfg(test)] }",
             "pub const unsafe extern \"C\" fn fixture() { #![cfg(test)] }",
             "pub async fn fixture() -> fn() { #![cfg(test)] panic!() }",
             "pub auto trait Fixture { #![cfg(test)] }",

@@ -53,24 +53,33 @@ fn number_len(input: &str) -> usize {
 }
 
 fn symbol(input: &str) -> &str {
-    let candidates: &[&str] = match input.as_bytes().first() {
-        Some(b'!') => &["!==", "!="],
-        Some(b'%') => &["%="],
-        Some(b'&') => &["&&=", "&&", "&="],
-        Some(b'*') => &["**=", "*=", "**"],
-        Some(b'+') => &["++", "+="],
-        Some(b'-') => &["->", "--", "-="],
-        Some(b'.') => &["...", "..=", ".."],
-        Some(b'/') => &["/=", "//"],
-        Some(b':') => &["::", ":="],
-        Some(b'<') => &["<<=", "<=", "<<"],
-        Some(b'=') => &["===", "=>", "=="],
-        Some(b'>') => &[">>>=", ">>=", ">>>", ">=", ">>"],
-        Some(b'?') => &["??=", "?.", "??"],
-        Some(b'^') => &["^="],
-        Some(b'|') => &["||=", "||", "|="],
-        _ => &[],
+    // Each prefix lists its longest spellings first.
+    const OPERATORS: [&[&str]; 128] = {
+        let mut ops: [&[&str]; 128] = [&[]; 128];
+        ops[b'!' as usize] = &["!==", "!="];
+        ops[b'%' as usize] = &["%="];
+        ops[b'&' as usize] = &["&&=", "&&", "&="];
+        ops[b'*' as usize] = &["**=", "*=", "**"];
+        ops[b'+' as usize] = &["++", "+="];
+        ops[b'-' as usize] = &["->", "--", "-="];
+        ops[b'.' as usize] = &["...", "..=", ".."];
+        ops[b'/' as usize] = &["/=", "//"];
+        ops[b':' as usize] = &["::", ":="];
+        ops[b'<' as usize] = &["<<=", "<=", "<<"];
+        ops[b'=' as usize] = &["===", "=>", "=="];
+        ops[b'>' as usize] = &[">>>=", ">>=", ">>>", ">=", ">>"];
+        ops[b'?' as usize] = &["??=", "?.", "??"];
+        ops[b'^' as usize] = &["^="];
+        ops[b'|' as usize] = &["||=", "||", "|="];
+
+        ops
     };
+    let candidates = input
+        .as_bytes()
+        .first()
+        .and_then(|&b| OPERATORS.get(usize::from(b)))
+        .copied()
+        .unwrap_or_default();
     candidates
         .iter()
         .copied()

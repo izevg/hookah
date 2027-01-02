@@ -28,9 +28,7 @@ pub(super) fn measure_bucket<T: AsRef<str>>(
     let head = entries.first()?;
     let enabled = config.rules.duplication && head.language != Language::Ui;
     let first_file = files.len();
-    let mut interner = Interner::default();
-    let mut sources = Vec::new();
-    let mut unavailable = Vec::new();
+    let mut peers = ClonePeers::default();
     let reserve_failure = enabled
         .then(|| {
             budget
@@ -38,42 +36,61 @@ pub(super) fn measure_bucket<T: AsRef<str>>(
                 .err()
         })
         .flatten();
-    let mut failure = reserve_failure;
+    peers.failure = reserve_failure;
     for (index, entry) in entries.iter().enumerate() {
-        let collect = enabled && failure.is_none();
+        let collect = enabled && peers.failure.is_none();
         let (file, local, source) = match read(&entry.path) {
             Ok(text) => measure(
                 entry,
                 text.as_ref(),
                 config,
-                collect.then_some((&mut interner, &mut *budget)),
+                collect.then_some((&mut peers.interner, &mut *budget)),
             ),
             Err(error) => unreadable(entry, error),
         };
-        match source {
-            Some(Ok(source)) => sources.push((index, source)),
-            Some(Err(reason)) => failure = Some(reason),
-            None if collect => unavailable.push(index),
-            None => {}
-        }
+        peers.record(index, collect, source);
         evidence.files.insert(entry.path.clone(), local);
         files.push(file);
     }
     if head.language == Language::Ui {
         return None;
     }
-    let mut bucket = init_bucket(head, entries, reserve_failure.is_some(), unavailable);
+    let mut bucket = init_bucket(head, entries, reserve_failure.is_some(), peers.unavailable);
     if enabled {
-        let result = match failure {
-            Some(reason) => Err(reason),
-            None => run_bucket_clones(entries, &sources, &config.thresholds, budget),
-        };
-        match result {
-            Ok(result) => bucket.publish(result, &sources, &mut files[first_file..]),
-            Err(reason) => bucket.truncate(reason),
-        }
+        bucket.search(
+            entries,
+            &peers.sources,
+            peers.failure,
+            config,
+            budget,
+            &mut files[first_file..],
+        );
     }
     Some(bucket)
+}
+
+#[derive(Default)]
+struct ClonePeers {
+    interner: Interner,
+    sources: Vec<(usize, Source)>,
+    unavailable: Vec<usize>,
+    failure: Option<CloneTruncation>,
+}
+
+impl ClonePeers {
+    fn record(
+        &mut self,
+        index: usize,
+        collect: bool,
+        source: Option<Result<Source, CloneTruncation>>,
+    ) {
+        match source {
+            Some(Ok(source)) => self.sources.push((index, source)),
+            Some(Err(reason)) => self.failure = Some(reason),
+            None if collect => self.unavailable.push(index),
+            None => {}
+        }
+    }
 }
 
 fn init_bucket(
@@ -147,6 +164,25 @@ fn unreadable(entry: &SourceFile, error: PortError) -> FileMeasurement {
 }
 
 impl Bucket {
+    fn search(
+        &mut self,
+        entries: &[SourceFile],
+        sources: &[(usize, Source)],
+        failure: Option<CloneTruncation>,
+        config: &SlopConfig,
+        budget: &mut Budget<'_>,
+        files: &mut [FileSlop],
+    ) {
+        let result = match failure {
+            Some(reason) => Err(reason),
+            None => run_bucket_clones(entries, sources, &config.thresholds, budget),
+        };
+        match result {
+            Ok(result) => self.publish(result, sources, files),
+            Err(reason) => self.truncate(reason),
+        }
+    }
+
     fn truncate(&mut self, reason: CloneTruncation) {
         self.report.status = CloneBucketStatus::Truncated(reason);
         self.report.clone_search_truncated = true;

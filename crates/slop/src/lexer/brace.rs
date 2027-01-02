@@ -1,7 +1,10 @@
+mod jsx;
+
 use super::{
     Language, Lexed, Scanner, TokenClass, number_len, quoted, symbol, symbol_class, word_class,
     word_len,
 };
+use jsx::jsx_open;
 
 pub(super) fn lex(source: &str, language: Language, jsx: bool) -> Lexed<'_> {
     let mut lexer = BraceLexer {
@@ -23,6 +26,16 @@ struct BraceLexer<'a> {
     parens: Vec<bool>,
 }
 
+fn closes_interpolation(text: &str, braces: &mut usize) -> bool {
+    match text {
+        "{" => *braces += 1,
+        "}" if *braces == 0 => return true,
+        "}" => *braces -= 1,
+        _ => {}
+    }
+    false
+}
+
 impl BraceLexer<'_> {
     fn code(&mut self, interpolation: bool, depth: usize) {
         let mut braces = 0;
@@ -32,40 +45,15 @@ impl BraceLexer<'_> {
                 self.scanner.advance(1);
             } else if let Some((end, closed, doc)) = comment(input, self.language) {
                 self.emit_comment(end, closed, doc);
-            } else if self.language == Language::Node && byte == b'`' {
-                self.template(depth);
-                self.expression_start = false;
-            } else if byte == b'<' && self.jsx && self.expression_start && jsx_open(input) {
-                self.jsx_element(depth);
-                self.expression_start = false;
-            } else if let Some((end, closed)) = literal(input, self.language) {
-                self.emit_literal(end, closed);
-                self.expression_start = false;
-            } else if byte == b'/'
-                && self.language == Language::Node
-                && self.expression_start
-                && let Some(end) = regex_len(input)
-            {
-                self.scanner.token(end, TokenClass::LITERAL);
-                self.expression_start = false;
-            } else if byte.is_ascii_digit() {
-                self.scanner.token(number_len(input), TokenClass::LITERAL);
-                self.expression_start = false;
-            } else if let Some(end) = rust_identifier(input, self.language) {
-                self.scanner.token(end, TokenClass::IDENT);
+            } else if self.compound_expression(byte, depth) || self.atom(byte) {
                 self.expression_start = false;
             } else if let n @ 1.. = word_len(input) {
                 self.word(&input[..n]);
             } else {
                 let text = symbol(input);
-                match (interpolation, text) {
-                    (true, "{") => braces += 1,
-                    (true, "}") if braces == 0 => {
-                        self.scanner.token(1, symbol_class("}"));
-                        return;
-                    }
-                    (true, "}") => braces -= 1,
-                    _ => {}
+                if interpolation && closes_interpolation(text, &mut braces) {
+                    self.scanner.token(1, symbol_class("}"));
+                    return;
                 }
                 self.punctuation(text);
             }
@@ -74,6 +62,38 @@ impl BraceLexer<'_> {
         if interpolation {
             self.scanner.lexed.incomplete = true;
         }
+    }
+
+    fn compound_expression(&mut self, byte: u8, depth: usize) -> bool {
+        let input = self.scanner.rest();
+        if self.language == Language::Node && byte == b'`' {
+            self.template(depth);
+        } else if byte == b'<' && self.jsx && self.expression_start && jsx_open(input) {
+            self.jsx_element(depth);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn atom(&mut self, byte: u8) -> bool {
+        let input = self.scanner.rest();
+        if let Some((end, closed)) = literal(input, self.language) {
+            self.emit_literal(end, closed);
+        } else if byte == b'/'
+            && self.language == Language::Node
+            && self.expression_start
+            && let Some(end) = regex_len(input)
+        {
+            self.scanner.token(end, TokenClass::LITERAL);
+        } else if byte.is_ascii_digit() {
+            self.scanner.token(number_len(input), TokenClass::LITERAL);
+        } else if let Some(end) = rust_identifier(input, self.language) {
+            self.scanner.token(end, TokenClass::IDENT);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn emit_comment(&mut self, end: usize, closed: bool, doc: bool) {
@@ -170,185 +190,6 @@ impl BraceLexer<'_> {
         self.scanner.lexed.incomplete = true;
         true
     }
-
-    fn jsx_element(&mut self, depth: usize) {
-        if self.depth_limit(depth) {
-            return;
-        }
-        self.scanner.token(1, symbol_class("<"));
-        let name = self.scanner.rest();
-        let name = &name[..jsx_name_len(name)];
-        if !name.is_empty() {
-            self.scanner.token(name.len(), TokenClass::IDENT);
-            if self.language == Language::Node && self.scanner.first() == Some(b'<') {
-                self.jsx_type_args(depth);
-            }
-        }
-        while let Some(byte) = self.scanner.first() {
-            let input = self.scanner.rest();
-            if input.starts_with("/>") {
-                self.scanner.token(2, symbol_class("/>"));
-                return;
-            }
-            match byte {
-                b'>' => {
-                    self.scanner.token(1, symbol_class(">"));
-                    self.jsx_children(name, depth);
-                    return;
-                }
-                b'{' => self.jsx_expression(depth),
-                b'"' | b'\'' => {
-                    let quote = &input[..1];
-                    let end = input[1..].find(quote).map(|offset| offset + 2);
-                    self.scanner
-                        .token(end.unwrap_or(input.len()), TokenClass::LITERAL);
-                }
-                _ if byte.is_ascii_whitespace() => self.scanner.advance(1),
-                _ => {
-                    let len = jsx_name_len(input);
-                    if len > 0 {
-                        self.scanner.token(len, TokenClass::IDENT);
-                    } else {
-                        let text = symbol(input);
-                        self.scanner.token(text.len(), symbol_class(text));
-                    }
-                }
-            }
-            debug_assert!(self.scanner.rest().len() < input.len());
-        }
-        self.scanner.lexed.incomplete = true;
-    }
-
-    fn jsx_type_args(&mut self, depth: usize) {
-        let mut delimiters = Vec::new();
-        while let Some(byte) = self.scanner.first() {
-            let input = self.scanner.rest();
-            if byte.is_ascii_whitespace() {
-                self.scanner.advance(1);
-            } else if let Some((end, closed, doc)) = comment(input, self.language) {
-                self.emit_comment(end, closed, doc);
-            } else if byte == b'`' {
-                self.template(depth);
-            } else if let Some((end, closed)) = literal(input, self.language) {
-                self.emit_literal(end, closed);
-            } else if byte.is_ascii_digit() {
-                self.scanner.token(number_len(input), TokenClass::LITERAL);
-            } else if let n @ 1.. = word_len(input) {
-                let word = &input[..n];
-                self.scanner.token(n, word_class(self.language, word));
-            } else {
-                let text = match byte {
-                    b'<' => {
-                        delimiters.push(b'>');
-                        "<"
-                    }
-                    b'(' | b'{' | b'[' => {
-                        delimiters.push(match byte {
-                            b'(' => b')',
-                            b'{' => b'}',
-                            _ => b']',
-                        });
-                        &input[..1]
-                    }
-                    b'>' | b')' | b'}' | b']' if delimiters.last() == Some(&byte) => {
-                        delimiters.pop();
-                        &input[..1]
-                    }
-                    // The arrow is one token, so its '>' cannot close the type arguments.
-                    _ => symbol(input),
-                };
-                self.scanner.token(text.len(), symbol_class(text));
-            }
-            debug_assert!(self.scanner.rest().len() < input.len());
-            if delimiters.is_empty() {
-                return;
-            }
-        }
-        self.scanner.lexed.incomplete = true;
-    }
-
-    fn jsx_children(&mut self, name: &str, depth: usize) {
-        while let Some(byte) = self.scanner.first() {
-            let input = self.scanner.rest();
-            if let Some(closing) = input.strip_prefix("</") {
-                let len = jsx_name_len(closing);
-                self.scanner.lexed.incomplete |= &closing[..len] != name;
-                self.scanner.token(2, symbol_class("</"));
-                if len > 0 {
-                    self.scanner.token(len, TokenClass::IDENT);
-                }
-                let end = self.scanner.rest();
-                let tail = end.trim_start_matches(char::is_whitespace);
-                self.scanner.advance(end.len() - tail.len());
-                if tail.starts_with('>') {
-                    self.scanner.token(1, symbol_class(">"));
-                } else {
-                    self.scanner.lexed.incomplete = true;
-                }
-                return;
-            }
-            match byte {
-                b'{' => self.jsx_expression(depth),
-                b'<' if jsx_open(input) => self.jsx_element(depth + 1),
-                _ => {
-                    let first = input.chars().next().map_or(1, char::len_utf8);
-                    let len = input[first..]
-                        .find(['{', '<'])
-                        .map_or(input.len(), |end| end + first);
-                    if input[..len].chars().all(char::is_whitespace) {
-                        self.scanner.advance(len);
-                    } else {
-                        self.scanner.token(len, TokenClass::LITERAL);
-                    }
-                }
-            }
-            debug_assert!(self.scanner.rest().len() < input.len());
-        }
-        self.scanner.lexed.incomplete = true;
-    }
-
-    fn jsx_expression(&mut self, depth: usize) {
-        if !self.depth_limit(depth) {
-            self.scanner.token(1, symbol_class("{"));
-            self.expression_start = true;
-            self.code(true, depth + 1);
-        }
-    }
-}
-
-fn jsx_open(input: &str) -> bool {
-    let rest = &input[1..];
-    if rest.starts_with('>') {
-        return true;
-    }
-    if rest
-        .as_bytes()
-        .first()
-        .is_none_or(|byte| !byte.is_ascii_alphabetic())
-    {
-        return false;
-    }
-    let len = jsx_name_len(rest);
-    let tail = rest[len..].trim_start();
-    if tail.starts_with("extends ") || tail.starts_with("const ") {
-        return false;
-    }
-    if let Some(next) = tail.strip_prefix('>') {
-        return !rest[..len].chars().next().is_some_and(char::is_uppercase)
-            || !next.trim_start().starts_with('(');
-    }
-    rest[len..].starts_with('<')
-        || rest[len..].starts_with(char::is_whitespace)
-        || tail.starts_with("/>")
-}
-
-fn jsx_name_len(input: &str) -> usize {
-    input
-        .bytes()
-        .take_while(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'-' | b'.' | b':')
-        })
-        .count()
 }
 
 fn template_chunk(input: &str) -> (usize, Option<u8>) {
@@ -413,19 +254,10 @@ fn literal(input: &str, language: Language) -> Option<(usize, bool)> {
             .or_else(|| input.strip_prefix('c'))
             .unwrap_or(input);
         let prefix = input.len() - rest.len();
-        if let Some(raw) = rest.strip_prefix('r') {
-            let hashes = raw.bytes().take_while(|&byte| byte == b'#').count();
-            if raw.as_bytes().get(hashes) == Some(&b'"') {
-                let content = &raw[hashes + 1..];
-                for (offset, _) in content.match_indices('"') {
-                    if content.as_bytes().get(offset + 1..offset + 1 + hashes)
-                        == Some(&raw.as_bytes()[..hashes])
-                    {
-                        return Some((prefix + hashes + 2 + offset + hashes + 1, true));
-                    }
-                }
-                return Some((input.len(), false));
-            }
+        if let Some(raw) = rest.strip_prefix('r')
+            && let Some(literal) = raw_literal(raw, prefix, input.len())
+        {
+            return Some(literal);
         }
         if rest.starts_with('\'') && !rust_char(rest) {
             return None;
@@ -433,6 +265,23 @@ fn literal(input: &str, language: Language) -> Option<(usize, bool)> {
         return ordinary_literal(rest, language).map(|(end, closed)| (prefix + end, closed));
     }
     ordinary_literal(input, language)
+}
+
+fn raw_literal(raw: &str, prefix: usize, input_len: usize) -> Option<(usize, bool)> {
+    let hashes = raw.bytes().take_while(|&byte| byte == b'#').count();
+    if raw.as_bytes().get(hashes) == Some(&b'"') {
+        let content = &raw[hashes + 1..];
+        for (offset, _) in content.match_indices('"') {
+            if content.as_bytes().get(offset + 1..offset + 1 + hashes)
+                == Some(&raw.as_bytes()[..hashes])
+            {
+                return Some((prefix + hashes + 2 + offset + hashes + 1, true));
+            }
+        }
+        return Some((input_len, false));
+    }
+
+    None
 }
 
 fn ordinary_literal(input: &str, language: Language) -> Option<(usize, bool)> {
@@ -499,6 +348,23 @@ mod tests {
 
     fn tokens<'a>(lexed: &Lexed<'a>) -> Vec<(&'a str, bool)> {
         lexed.tokens.iter().map(|t| (t.text, t.literal())).collect()
+    }
+
+    #[test]
+    fn interpolation_closes_after_nested_object_literals_and_resumes_template_text() {
+        let source = "`start ${{field: {value: /x/}}.field.value} end` / 2";
+
+        let result = lex(source, Language::Node, false);
+        let texts: Vec<_> = result.tokens.iter().map(|t| t.text).collect();
+
+        assert_eq!(
+            texts,
+            [
+                "`start ", "${", "{", "field", ":", "{", "value", ":", "/x/", "}", "}", ".",
+                "field", ".", "value", "}", " end`", "/", "2"
+            ]
+        );
+        assert!(!result.incomplete);
     }
 
     #[test]

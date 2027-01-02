@@ -1,3 +1,4 @@
+mod cpp;
 pub(super) mod csharp;
 mod decisions;
 mod swift;
@@ -30,11 +31,26 @@ pub(crate) fn brace_handler<'a>(
     if !open.is("(") || !close.is(")") {
         return (HandlerBreadth::Unknown, None);
     }
-    match (language, inner) {
-        (Language::Node, [binding]) if binding.ident() => {
-            (HandlerBreadth::Broad, Some(binding.spelling()))
-        }
-        (Language::Node, [binding, colon, annotation]) if binding.ident() && colon.is(":") => (
+    classify_handler(inner, language)
+}
+
+fn classify_handler<'a>(
+    inner: &'a [Token<'_>],
+    language: Language,
+) -> (HandlerBreadth, Option<&'a str>) {
+    match language {
+        Language::Node => node_handler(inner),
+        Language::Java | Language::Php => typed_handler(inner, language),
+        Language::Cpp => cpp::handler(inner),
+        Language::CSharp => csharp::handler(inner),
+        _ => (HandlerBreadth::Unknown, None),
+    }
+}
+
+fn node_handler<'a>(inner: &'a [Token<'_>]) -> (HandlerBreadth, Option<&'a str>) {
+    match inner {
+        [binding] if binding.ident() => (HandlerBreadth::Broad, Some(binding.spelling())),
+        [binding, colon, annotation] if binding.ident() && colon.is(":") => (
             if annotation.is("any") || annotation.is("unknown") {
                 HandlerBreadth::Broad
             } else {
@@ -42,155 +58,28 @@ pub(crate) fn brace_handler<'a>(
             },
             Some(binding.spelling()),
         ),
-        (Language::Java | Language::Php, [.., binding])
+        _ => (HandlerBreadth::Unknown, None),
+    }
+}
+
+fn typed_handler<'a>(
+    inner: &'a [Token<'_>],
+    language: Language,
+) -> (HandlerBreadth, Option<&'a str>) {
+    match inner {
+        [types @ .., binding]
             if binding.ident()
                 && (language != Language::Php || binding.spelling().starts_with('$')) =>
         {
-            let types = &inner[..inner.len() - 1];
             let types = match types {
                 [modifier, rest @ ..] if language == Language::Java && modifier.is("final") => rest,
                 _ => types,
             };
             (typed_breadth(types, language), Some(binding.spelling()))
         }
-        (Language::Php, _) => (typed_breadth(inner, language), None),
-        (Language::Cpp, _) => cpp_handler(inner),
-        (Language::CSharp, _) => csharp::handler(inner),
+        _ if language == Language::Php => (typed_breadth(inner, language), None),
         _ => (HandlerBreadth::Unknown, None),
     }
-}
-
-fn is_cpp_builtin_type_token(tok: &Token<'_>) -> bool {
-    !tok.literal()
-        && matches!(
-            tok.spelling(),
-            "bool"
-                | "char"
-                | "char8_t"
-                | "char16_t"
-                | "char32_t"
-                | "wchar_t"
-                | "short"
-                | "int"
-                | "long"
-                | "signed"
-                | "unsigned"
-                | "float"
-                | "double"
-                | "void"
-                | "_Bool"
-        )
-}
-
-fn is_valid_cpp_builtin_type(parts: &[Token<'_>]) -> bool {
-    if parts.is_empty() || parts.len() > 4 || !parts.iter().all(is_cpp_builtin_type_token) {
-        return false;
-    }
-    let mut words: [&str; 4] = [""; 4];
-    for (slot, tok) in words.iter_mut().zip(parts) {
-        *slot = tok.spelling();
-    }
-    let slice = &mut words[..parts.len()];
-    slice.sort_unstable();
-    matches!(
-        &*slice,
-        ["bool"
-            | "_Bool"
-            | "char"
-            | "char8_t"
-            | "char16_t"
-            | "char32_t"
-            | "wchar_t"
-            | "short"
-            | "int"
-            | "long"
-            | "signed"
-            | "unsigned"
-            | "float"
-            | "double"
-            | "void"]
-            | ["char", "signed" | "unsigned"]
-            | ["int", "long" | "short" | "signed" | "unsigned"]
-            | ["long", "long" | "signed" | "unsigned"]
-            | ["short", "signed" | "unsigned"]
-            | ["double", "long"]
-            | ["int", "long", "long" | "signed" | "unsigned"]
-            | ["int", "short", "signed" | "unsigned"]
-            | ["long", "long", "signed" | "unsigned"]
-            | ["int", "long", "long", "signed" | "unsigned"]
-    )
-}
-
-fn cpp_handler<'a>(inner: &'a [Token<'_>]) -> (HandlerBreadth, Option<&'a str>) {
-    if matches!(inner, [ellipsis] if ellipsis.is("...")) {
-        return (HandlerBreadth::Broad, None);
-    }
-    let mut parts = inner;
-    while parts.first().is_some_and(|t| {
-        matches!(
-            t.spelling(),
-            "const" | "volatile" | "struct" | "class" | "enum"
-        )
-    }) {
-        parts = &parts[1..];
-    }
-    let mut binding = None;
-    if parts.len() >= 2 && parts.last().is_some_and(Token::ident) {
-        let before = &parts[..parts.len() - 1];
-        if before.last().is_some_and(|t| {
-            t.ident()
-                || is_cpp_builtin_type_token(t)
-                || matches!(t.spelling(), "&" | "&&" | "*" | "const" | "volatile" | ">")
-        }) {
-            binding = parts.last().map(Token::spelling);
-            parts = before;
-        }
-    }
-    let type_end = parts
-        .iter()
-        .rposition(|t| !matches!(t.spelling(), "&" | "&&" | "*" | "const" | "volatile"))
-        .map_or(0, |last| last + 1);
-    parts = &parts[..type_end];
-    while parts
-        .first()
-        .is_some_and(|t| matches!(t.spelling(), "const" | "volatile"))
-    {
-        parts = &parts[1..];
-    }
-    if parts.is_empty() {
-        return (HandlerBreadth::Unknown, binding);
-    }
-    if is_valid_cpp_builtin_type(parts) {
-        return (HandlerBreadth::Specific, binding);
-    }
-    if parts.first().is_some_and(|t| t.is("::")) {
-        parts = &parts[1..];
-    }
-    if parts.is_empty() {
-        return (HandlerBreadth::Unknown, binding);
-    }
-    let is_valid_path = parts.len() % 2 == 1
-        && parts.iter().enumerate().all(|(idx, tok)| {
-            if idx % 2 == 0 {
-                tok.ident()
-            } else {
-                tok.is("::")
-            }
-        });
-    if !is_valid_path {
-        return (HandlerBreadth::Unknown, binding);
-    }
-    let is_broad = match parts {
-        [kind] => kind.spelling() == "exception",
-        [ns, sep, kind] => ns.spelling() == "std" && sep.is("::") && kind.spelling() == "exception",
-        _ => false,
-    };
-    let breadth = if is_broad {
-        HandlerBreadth::Broad
-    } else {
-        HandlerBreadth::Specific
-    };
-    (breadth, binding)
 }
 
 fn typed_breadth(types: &[Token<'_>], language: Language) -> HandlerBreadth {
@@ -299,10 +188,7 @@ pub(crate) fn body_shape(
         };
     }
     let statement = trim_semicolons(body);
-    if statement.is_empty()
-        || (language == Language::Swift && swift::noop(statement, binding))
-        || matches!(statement, [token] if language == Language::Python && (token.is("pass") || token.is("...")))
-    {
+    if explicit_noop(statement, language, binding) {
         return BodyShape::ExplicitNoop;
     }
     if let Some((keyword, value)) = statement.split_first()
@@ -311,11 +197,7 @@ pub(crate) fn body_shape(
     {
         return BodyShape::SoleLiteralFallback;
     }
-    if matches!(statement, [keyword] if language == Language::Python && keyword.is("raise"))
-        || matches!(statement, [keyword] if matches!(language, Language::Cpp | Language::CSharp) && keyword.is("throw"))
-        || matches!(statement, [keyword, name] if word(keyword, if language == Language::Python { "raise" } else { "throw" }, language)
-            && name.ident() && Some(name.spelling()) == binding)
-    {
+    if rethrows(statement, language, binding) {
         return BodyShape::Rethrow;
     }
     if let Some((callee, _)) = call(statement)
@@ -324,6 +206,31 @@ pub(crate) fn body_shape(
         return BodyShape::LogOnly;
     }
     BodyShape::Other
+}
+
+fn explicit_noop(statement: &[Token<'_>], language: Language, binding: Option<&str>) -> bool {
+    statement.is_empty()
+        || (language == Language::Swift && swift::noop(statement, binding))
+        || matches!(statement, [token] if language == Language::Python && (token.is("pass") || token.is("...")))
+}
+
+fn rethrows(statement: &[Token<'_>], language: Language, binding: Option<&str>) -> bool {
+    match statement {
+        [keyword] => match language {
+            Language::Python => keyword.is("raise"),
+            Language::Cpp | Language::CSharp => keyword.is("throw"),
+            _ => false,
+        },
+        [keyword, name] => {
+            let expected = if language == Language::Python {
+                "raise"
+            } else {
+                "throw"
+            };
+            word(keyword, expected, language) && name.ident() && Some(name.spelling()) == binding
+        }
+        _ => false,
+    }
 }
 
 fn literal_fallback(tokens: &[Token<'_>]) -> bool {

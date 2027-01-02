@@ -68,6 +68,80 @@ fn separates_members_from_protocol_requirements_calls_and_type_bodies() {
 }
 
 #[test]
+fn a_local_variable_cannot_claim_the_next_calls_trailing_closure() {
+    let source = "func sum() {
+        var total: Int
+        items.forEach { total += $0 ?? 0 }
+    }";
+
+    let (file, evidence) = measure(source);
+    let functions = members(&file);
+    let events: Vec<_> = evidence.decisions.iter().map(|d| d.event_count).collect();
+
+    assert_eq!(functions, [("sum", 0, 1), ("<anonymous:3>", 0, 2)]);
+    assert_eq!(events, [0, 1]);
+}
+
+#[test]
+fn a_pattern_binding_does_not_hide_the_case_body_closure_stub() {
+    let source = "func transform() {
+        switch opt {
+        case .some(var item): items.map { fatalError() }
+        default: break
+        }
+    }";
+
+    let (file, evidence) = measure(source);
+    let functions = members(&file);
+    let stubs: Vec<_> = evidence.placeholders.iter().map(|p| p.line).collect();
+
+    assert_eq!(functions, [("transform", 0, 2), ("<anonymous:3>", 0, 1)]);
+    assert_eq!(stubs, [3]);
+}
+
+#[test]
+fn stored_closures_and_case_bodies_are_not_computed_properties() {
+    let source = "var transform = { value in value ?? 0 }
+        switch opt {
+        case var item: items.map { $0 + item }
+        }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(
+        functions,
+        [("<anonymous:1>", 1, 2), ("<anonymous:3>", 0, 1)]
+    );
+}
+
+#[test]
+fn a_global_computed_property_can_start_the_file() {
+    let source = "var task: @Sendable (Int) async throws -> Module.Value? { get { return work } }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(functions, [("get", 0, 1)]);
+}
+
+#[test]
+fn multiline_property_types_and_getter_braces_stay_together() {
+    let source = "struct Box {
+        var values:
+            Dictionary<String, [Int]>
+        { get { return [:] } }
+        var action: @convention(c) (Int, Int) -> Bool
+        { get { return compare } }
+    }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(functions, [("get", 0, 1), ("get", 0, 1)]);
+}
+
+#[test]
 fn initialized_properties_with_observers_are_not_closures() {
     let source = "struct Item { var count = 0 { didSet { changed() } } }";
 
@@ -168,6 +242,45 @@ fn counts_filtered_arms_loops_and_handlers_at_their_header_depth() {
 }
 
 #[test]
+fn local_type_constraints_are_not_filters_in_loop_or_switch_bodies() {
+    let source = "func run() {
+        for x in xs { struct Box<T> where T: Sendable {} }
+        switch n {
+        case 1: struct A<T> where T: Hashable {}
+        default: break
+        }
+        struct B<T> where T: Hashable {};
+        struct C<T> where T: Equatable {}
+    }";
+
+    let (file, evidence) = measure(source);
+    let functions = members(&file);
+    let profile = &evidence.decisions[0];
+
+    assert_eq!(functions, [("run", 0, 3)]);
+    assert_eq!(profile.event_count, 2);
+    assert_eq!(profile.load, Some(3));
+}
+
+#[test]
+fn guard_for_and_while_patterns_count_only_the_introducing_decision() {
+    let source = "func read() {
+        guard case .some(let item) = value else { return }
+        for case .some(let x) in items { use(x) }
+        while case .some(let next) = iterator.next() { use(next) }
+    }";
+
+    let (file, evidence) = measure(source);
+    let functions = members(&file);
+    let profile = &evidence.decisions[0];
+
+    assert_eq!(functions, [("read", 0, 4)]);
+    assert_eq!(profile.histogram[&(0, DecisionKind::Conditional)], 1);
+    assert_eq!(profile.histogram[&(0, DecisionKind::Loop)], 2);
+    assert_eq!(profile.event_count, 3);
+}
+
+#[test]
 fn excludes_optionals_member_names_and_pattern_introducers_from_decisions() {
     let source = r#"func read(_ item: Item?) {
         if case .some(let value) = item { use(value) }
@@ -232,6 +345,56 @@ fn accessor_names_in_calls_cannot_claim_later_control_bodies() {
     let functions = members(&file);
 
     assert_eq!(functions, [("load", 0, 2), ("<anonymous:3>", 1, 1)]);
+}
+
+#[test]
+fn an_ordinary_call_before_get_is_not_an_accessor_attribute() {
+    let source = "func run() { prepare()\n get { value in use(value) } }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(functions, [("run", 0, 1), ("<anonymous:2>", 1, 1)]);
+}
+
+#[test]
+fn attributed_accessors_keep_their_names_and_parameter_counts() {
+    let source = "struct Feature {
+        var ready: Bool {
+            @available(iOS 17, *) get { return true }
+            @available(*, deprecated, message: \"old\") set(value) { save(value) }
+        }
+    }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(functions, [("get", 0, 1), ("set", 1, 1)]);
+}
+
+#[test]
+fn closure_parameter_lists_are_distinct_from_attribute_arguments() {
+    let source = "let a = { @convention(c) (x: Int, y: Int) in x + y }
+        let b = { @isolated(any) [weak self] (x: Int, y: Int) in x }
+        let c = { @Sendable (x: Int, y: Bool) in x }
+        let d = { @isolated(any) @Sendable (x: Int, y: Int) in y }
+        let e = { @isolated(any) x, y in x }
+        let f = { @Sendable (x: Int, y: Int) async -> Int in x }";
+
+    let (file, _) = measure(source);
+    let functions = members(&file);
+
+    assert_eq!(
+        functions,
+        [
+            ("<anonymous:1>", 2, 1),
+            ("<anonymous:2>", 2, 1),
+            ("<anonymous:3>", 2, 1),
+            ("<anonymous:4>", 2, 1),
+            ("<anonymous:5>", 2, 1),
+            ("<anonymous:6>", 2, 1),
+        ]
+    );
 }
 
 #[test]

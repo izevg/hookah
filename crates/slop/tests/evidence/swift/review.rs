@@ -4,6 +4,18 @@ use hookah_slop::evidence::{
 };
 
 #[test]
+fn decorative_block_comments_reach_banner_review() {
+    let source = "/*** SECTION ***/\n/** API */\nfunc run() {}";
+
+    let (_, evidence) = measure(source);
+    let spans = evidence.comments.spans;
+
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].line, 1);
+    assert_eq!(spans[0].tags, [hookah_slop::evidence::CommentTag::Banner]);
+}
+
+#[test]
 fn empty_broad_catches_are_swallowed_even_with_a_binding() {
     let source = "do {} catch let error {}\ndo {} catch _ {}\ndo {} catch let _ {}";
 

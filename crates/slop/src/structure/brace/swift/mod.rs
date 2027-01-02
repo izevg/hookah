@@ -78,8 +78,7 @@ fn accessor(
     start: usize,
     next: usize,
 ) -> Option<(usize, u32)> {
-    let prior = tokens[..start].last()?.text;
-    if !matches!(prior, "{" | "}" | "mutating" | "nonmutating") && !prior.starts_with('@') {
+    if !accessor_position(tokens, pairs, start) {
         return None;
     }
     let (after, count) = if !tokens[start].is("get") && is(tokens, next, "(") {
@@ -88,6 +87,36 @@ fn accessor(
         (next, 0)
     };
     matches!(tokens.get(after)?.text, "{" | "async" | "throws").then_some((after, count))
+}
+
+fn accessor_position(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> bool {
+    match tokens[..start].last().map(|t| t.text) {
+        Some("{" | "}" | "mutating" | "nonmutating") => true,
+        Some(")") => pairs
+            .partner(start - 1)
+            .and_then(|open| tokens[..open].last())
+            .is_some_and(|t| t.text.starts_with('@')),
+        Some(prior) => prior.starts_with('@'),
+        None => false,
+    }
+}
+
+// Skip attribute arguments only when another signature component follows.
+// In @Sendable (x, y) in ... the group itself is the parameter list.
+fn after_attributes(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> usize {
+    while tokens.get(at).is_some_and(|t| t.text.starts_with('@')) {
+        at = pairs.after_group(at);
+        if is(tokens, at, "(") {
+            let after = pairs.after_group(at);
+            if tokens
+                .get(after)
+                .is_some_and(|t| t.ident() || matches!(t.text, "(" | "[" | "_"))
+            {
+                at = after;
+            }
+        }
+    }
+    at
 }
 
 fn parameters(tokens: &[Token<'_>], pairs: &Delimiters, mut open: usize) -> Option<(usize, u32)> {
@@ -108,8 +137,8 @@ fn body_after(tokens: &[Token<'_>], pairs: &Delimiters, mut at: usize) -> Option
     while let Some(token) = tokens.get(at) {
         match token.text {
             "{" => return Some(at),
-            "}" | ";" | "=" | "func" | "init" | "deinit" | "subscript" | "var" | "let"
-            | "class" | "struct" | "enum" | "extension" | "protocol" => break,
+            ")" | "]" | "}" | ";" | "=" | "func" | "init" | "deinit" | "subscript" | "var"
+            | "let" | "class" | "struct" | "enum" | "extension" | "protocol" => break,
             _ => at = pairs.after_group(at),
         }
     }

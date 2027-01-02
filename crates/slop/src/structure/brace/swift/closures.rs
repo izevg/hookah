@@ -6,10 +6,7 @@ pub(super) fn span<'a>(
     open: usize,
     end: usize,
 ) -> Span<'a> {
-    let mut start = open + 1;
-    while tokens.get(start).is_some_and(|t| t.text.starts_with('@')) {
-        start = pairs.after_group(start);
-    }
+    let mut start = super::after_attributes(tokens, pairs, open + 1);
     if is(tokens, start, "[") {
         start = pairs.after_group(start);
     }

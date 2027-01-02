@@ -45,6 +45,28 @@ fn nested_unicode_comments_preserve_lines_and_doc_status() {
 }
 
 #[test]
+fn consecutive_unclosed_identifiers_keep_the_scan_incomplete() {
+    let source = "`first\n`second\n`valid`";
+
+    let result = lex(source);
+    let names = spellings(&result);
+
+    assert!(result.incomplete);
+    assert_eq!(names, ["`first", "`second", "`valid`"]);
+}
+
+#[test]
+fn only_documentation_blocks_set_the_doc_flag() {
+    let source = "/**/ /*** SECTION ***/ /****/ /* plain */ /** API */";
+
+    let result = lex(source);
+    let flags: Vec<_> = result.comments.iter().map(|c| c.doc).collect();
+
+    assert_eq!(flags, [false, false, false, false, true]);
+    assert!(!result.incomplete);
+}
+
+#[test]
 fn nested_comments_fail_closed_at_the_depth_limit() {
     let source = format!("{} body {} next", "/*".repeat(255), "*/".repeat(255));
     let excessive = format!("/*{source}*/ next");

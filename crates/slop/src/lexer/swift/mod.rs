@@ -44,15 +44,23 @@ fn token(scanner: &mut Scanner<'_>, byte: u8, depth: usize) {
         b'"' | b'#' if strings::scan(scanner, depth) => {}
         b'#' => pound(scanner),
         b'@' => scanner.token(1 + word_len(&input[1..]), TokenClass::IDENT),
-        b'`' => {
-            let line = input.lines().next().unwrap_or(input);
-            let end = line[1..].find('`');
-            scanner.lexed.incomplete |= end.is_none();
-            scanner.token(end.map_or(line.len(), |at| at + 2), TokenClass::IDENT);
-        }
+        b'`' => escaped_identifier(scanner),
         b'0'..=b'9' => scanner.token(number_len(input), TokenClass::LITERAL),
         _ => word_or_symbol(scanner, input),
     }
+}
+
+fn escaped_identifier(scanner: &mut Scanner<'_>) {
+    let input = scanner.rest();
+    let line = input.lines().next().unwrap_or(input);
+    let len = match line[1..].find('`') {
+        Some(at) => at + 2,
+        None => {
+            scanner.lexed.incomplete = true;
+            line.len()
+        }
+    };
+    scanner.token(len, TokenClass::IDENT);
 }
 
 fn word_or_symbol(scanner: &mut Scanner<'_>, input: &str) {
@@ -93,7 +101,9 @@ fn block_comment(scanner: &mut Scanner<'_>) {
     let input = scanner.rest();
     let mut rest = &input[2..];
     let mut depth = 1u8;
-    let doc = input.starts_with("/**");
+    let doc = input
+        .strip_prefix("/**")
+        .is_some_and(|after| !after.starts_with(['*', '/']));
     while let Some(ch) = rest.chars().next() {
         if let Some(next) = rest.strip_prefix("/*") {
             let Some(nested) = depth.checked_add(1) else {

@@ -1,5 +1,5 @@
 use super::super::{Control, control_body};
-use super::{Delimiters, Language, Token, body_after, is};
+use super::{Delimiters, Language, Token, angle_end, body_after, is};
 
 pub(in crate::structure::brace) fn control(text: &str) -> Option<Control> {
     match text {
@@ -16,14 +16,42 @@ pub(in crate::structure::brace) fn control(text: &str) -> Option<Control> {
 
 pub(super) fn block(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> Option<usize> {
     match tokens[at].text {
-        "class" | "struct" | "enum" | "extension" | "actor" | "protocol" | "defer" | "var" => {
+        "class" | "struct" | "enum" | "extension" | "actor" | "protocol" | "defer" => {
             body_after(tokens, pairs, at + 1)
+        }
+        "var"
+            if is(tokens, at + 2, ":")
+                && !matches!(tokens[..at].last().map(|t| t.text), Some("case" | "catch")) =>
+        {
+            property_body(tokens, pairs, at + 3)
         }
         "while" if follows_repeat(tokens, pairs, at) => None,
         word => {
             control_body(tokens, pairs, at, control(word)?, Language::Swift).map(|(body, _)| body)
         }
     }
+}
+
+// A computed property requires a type annotation. Stop as soon as the type
+// ends so a following statement can own its trailing closure.
+fn property_body(tokens: &[Token<'_>], pairs: &Delimiters, start: usize) -> Option<usize> {
+    let mut cursor = super::after_attributes(tokens, pairs, start);
+    let mut needs_type = true;
+    while let Some(token) = tokens.get(cursor) {
+        match token.text {
+            "{" => return Some(cursor),
+            "." | "&" | "->" | "some" | "any" => needs_type = true,
+            "?" | "!" | "async" | "throws" => {}
+            "<" => {
+                cursor = angle_end(tokens, pairs, cursor)?;
+                continue;
+            }
+            _ if needs_type => needs_type = false,
+            _ => break,
+        }
+        cursor = pairs.after_group(cursor);
+    }
+    None
 }
 
 fn follows_repeat(tokens: &[Token<'_>], pairs: &Delimiters, at: usize) -> bool {

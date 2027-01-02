@@ -38,8 +38,8 @@ type Reply = { v?: number; block?: boolean; model_text?: string; user_text?: str
 
 type Host = {
   directory: string
-  log: (level: "info" | "warn", message: string) => Promise<void>
-  warnUser: (text: string) => Promise<void>
+  log: (level: "info" | "warn", message: string) => void | Promise<void>
+  warnUser: (text: string) => void | Promise<void>
   promptSession: (sessionID: string, text: string) => Promise<void>
 }
 
@@ -48,24 +48,47 @@ const FILE_TOOLS = new Set(["write", "edit", "multiedit"])
 
 const SHELL_TOOLS = new Set(["bash", "terminal", "exec", "shell", "exec_command"])
 
-function shellCommand(tool: string, args: any): string | undefined {
-  if (!SHELL_TOOLS.has(tool)) return
-  const command = args?.command ?? args?.cmd
-  return typeof command === "string" && command.trim() ? command : undefined
+type Args = Record<string, unknown>
+type ToolResult = { content?: unknown; output?: unknown }
+type Model = { providerID?: string; id?: string; modelID?: string }
+type Session = { sessionID?: string; parentID?: string; model?: Model }
+type Tool = { sessionID?: string; tool: string; callID: string; args?: unknown }
+type Chat = { sessionID?: string; model?: Model | string; provider?: { id?: string } }
+type EventV1 = { type: string; properties?: { sessionID?: string; info?: Session & Model } }
+type EventV2 = { type: string; data?: Session }
+type Client = {
+  app: { log(request: { body: Args }): Promise<unknown> }
+  tui: { showToast(request: { body: Args }): Promise<unknown> }
+  session: { promptAsync(request: Args): Promise<unknown> }
+}
+type ToolEvent = Tool & { status: string; input?: unknown; result?: ToolResult }
+type Context = {
+  location?: { directory?: string }
+  session: { prompt(request: { sessionID: string; text: string }): Promise<unknown> }
+  event: { subscribe(filter: { signal: AbortSignal; types: string[] }): AsyncIterable<EventV2> }
+  tool: { hook(name: string, handler: (event: ToolEvent) => Promise<void>): Promise<{ dispose?(): void }> }
 }
 
-/** The files a tool call leaves behind, as the model passed them (possibly relative). */
-function editedFiles(tool: string, args: any): string[] {
+function fields(args: unknown): Args {
+  return args && typeof args === "object" ? args as Args : {}
+}
+
+function shellCommand(tool: string, args: unknown): string | undefined {
+  if (!SHELL_TOOLS.has(tool)) return
+  const input = fields(args)
+  const text = input.command ?? input.cmd
+  return typeof text === "string" && text.trim() ? text : undefined
+}
+
+function editedFiles(tool: string, args: unknown): string[] {
   if (tool === "apply_patch" || tool === "patch") {
-    const text = typeof args === "string" ? args : args?.patchText
+    const text = typeof args === "string" ? args : fields(args).patchText
     return typeof text === "string" ? patchedFiles(text) : []
   }
-  if (!args || typeof args !== "object") return []
-  if (FILE_TOOLS.has(tool)) {
-    const file = args.filePath ?? args.path
-    return typeof file === "string" && file ? [file] : []
-  }
-  return []
+  if (!FILE_TOOLS.has(tool)) return []
+  const input = fields(args)
+  const file = input.filePath ?? input.path
+  return typeof file === "string" && file ? [file] : []
 }
 
 /** Added, updated, and moved-to files of an `apply_patch` text; deletions are skipped. */
@@ -89,16 +112,14 @@ function formatModel(provider: unknown, model: unknown): string | undefined {
 }
 
 /** Appends hookah's model report to an OpenCode v2 `execute.after` result object. */
-function appendV2ToolResult(result: any, modelText: string): any {
+function appendV2ToolResult(result: ToolResult, modelText: string): ToolResult {
   if (!result || typeof result !== "object") return result
   if (typeof result.content === "string") {
     return { ...result, content: `${result.content}\n\n${modelText}` }
   }
   if (Array.isArray(result.content) && result.content.length > 0) {
-    return {
-      ...result,
-      content: [...result.content, { type: "text", text: `\n\n${modelText}` }],
-    }
+    const part = { type: "text", text: `\n\n${modelText}` }
+    return { ...result, content: [...result.content, part] }
   }
   if (typeof result.output === "string") {
     return { ...result, output: `${result.output}\n\n${modelText}` }
@@ -106,7 +127,59 @@ function appendV2ToolResult(result: any, modelText: string): any {
   return { ...result, content: modelText }
 }
 
-function createHookahCore(host: Host) {
+type Run = { code: number | null; signal: string | null; out: string; err: string }
+
+function run(host: Host, payload: Args, timeout: number, bin: string) {
+  return new Promise<Run>((finish, reject) => {
+    const child = spawn(bin, ["hook", "opencode"], { cwd: host.directory, timeout })
+    let out = ""
+    let err = ""
+    child.on("error", reject)
+    child.on("close", (code, signal) => finish({ code, signal, out, err }))
+    child.stdout.on("data", (d) => (out += d))
+    child.stderr.on("data", (d) => (err += d))
+    child.stdin.on("error", () => undefined)
+    child.stdin.end(JSON.stringify({ v: CONTRACT, cwd: host.directory, ...payload }))
+  })
+}
+
+function spawnError(bin: string, e: NodeJS.ErrnoException) {
+  return e.code === "ENOENT" ? "`" + bin + "` not found; install hookah or set HOOKAH_BIN" : "cannot run " + bin + ": " + e.message
+}
+
+async function callHookah(host: Host, payload: Args, timeout: number) {
+  const bin = process.env.HOOKAH_BIN || "hookah"
+  function warn(message: string) {
+    void host.warnUser("hookah: " + message + "; skipping checks")
+    return undefined
+  }
+  const result = await run(host, payload, timeout, bin).catch((e) => warn(spawnError(bin, e)))
+  if (!result) return
+  const { code, signal, out, err } = result
+  if (signal) return warn(bin + " timed out after " + timeout / 1000 + "s")
+  if (code !== 0 || !out.trim()) return reportExit(payload, result, bin, warn)
+  return readReply(out, err.trim(), warn)
+}
+
+function reportExit(payload: Args, { code, err }: Run, bin: string, warn: (message: string) => undefined) {
+  if (code !== 0 || payload.event !== "shell") return warn(err.trim() || bin + " exited " + code)
+  if (err.trim()) warn(err.trim())
+}
+
+function readReply(out: string, warning: string, warn: (message: string) => undefined) {
+  let reply: Reply | null
+  try {
+    reply = JSON.parse(out)
+  } catch {
+    return warn("unreadable reply")
+  }
+  if (reply === null) return warn("unreadable reply")
+  if (reply.v !== CONTRACT) return warn("unknown reply version")
+  if (warning) warn(warning)
+  return reply
+}
+
+function createSessions(host: Host) {
   /** Latest model seen per session. */
   const models = new Map<string, string>()
   /** Top-level sessions started before a model was known; retried non-blockingly once learned. */
@@ -118,121 +191,37 @@ function createHookahCore(host: Host) {
   /** Sessions with a stop check in flight. */
   const checking = new Set<string>()
 
-  const isActive = (sessionID: string) =>
-    dirty.has(sessionID) ||
-    continuing.has(sessionID) ||
-    checking.has(sessionID) ||
-    needsModelStart.has(sessionID)
-
-  const evictOldestModel = () => {
+  function remember(sessionID: string, model: string) {
+    models.delete(sessionID)
+    models.set(sessionID, model)
     while (models.size > MAX_SESSIONS) {
-      let victim: string | undefined
-      for (const key of models.keys()) {
-        if (!isActive(key)) {
-          victim = key
-          break
-        }
-      }
-      victim ??= models.keys().next().value
+      const inactive = [...models.keys()].find((key) =>
+        !dirty.has(key) && !continuing.has(key) && !checking.has(key) && !needsModelStart.has(key))
+      const victim = inactive ?? models.keys().next().value
       if (victim === undefined) break
       models.delete(victim)
     }
   }
 
-  const getModel = (sessionID: string): string | undefined => {
+  function getModel(sessionID: string) {
     const model = models.get(sessionID)
-    if (model !== undefined) {
-      models.delete(sessionID)
-      models.set(sessionID, model)
-    }
+    if (model !== undefined) remember(sessionID, model)
     return model
   }
 
-  /** Runs `hookah hook opencode`. Never throws; a failure becomes a user-facing warning. */
-  const callHookah = (
-    payload: Record<string, unknown>,
-    timeoutMs: number,
-  ): Promise<Reply | undefined> =>
-    new Promise((finish) => {
-      let settled = false
-      const done = (reply?: Reply, warning?: string) => {
-        if (settled) return
-        settled = true
-        if (warning) void host.warnUser(`hookah: ${warning}; skipping checks`)
-        finish(reply)
-      }
-      try {
-        const bin = process.env.HOOKAH_BIN || "hookah"
-        const child = spawn(bin, ["hook", "opencode"], {
-          cwd: host.directory,
-          env: process.env,
-          stdio: ["pipe", "pipe", "pipe"],
-          timeout: timeoutMs,
-        })
-        let out = ""
-        let err = ""
-        child.stdout.on("data", (d) => (out += d))
-        child.stderr.on("data", (d) => (err += d))
-        child.stdin.on("error", () => undefined)
-        child.on("error", (e: NodeJS.ErrnoException) =>
-          done(
-            undefined,
-            e.code === "ENOENT"
-              ? `\`${bin}\` not found; install hookah or set HOOKAH_BIN`
-              : `cannot run ${bin}: ${e.message}`,
-          ),
-        )
-        child.on("close", (code, signal) => {
-          if (signal) return done(undefined, `${bin} timed out after ${timeoutMs / 1000}s`)
-          // hookah's own warnings (malformed payload, internal error) arrive on stderr.
-          const warning = err.trim() || undefined
-          if (code === 0 && payload.event === "shell" && !out.trim()) return done(undefined, warning)
-          if (code !== 0 || !out.trim()) return done(undefined, warning ?? `${bin} exited ${code}`)
-          try {
-            const reply = JSON.parse(out) as Reply
-            done(
-              reply.v === CONTRACT ? reply : undefined,
-              reply.v === CONTRACT ? warning : "unknown reply version",
-            )
-          } catch {
-            done(undefined, "unreadable reply")
-          }
-        })
-        child.stdin.end(JSON.stringify({ v: CONTRACT, cwd: host.directory, ...payload }))
-      } catch (e) {
-        done(undefined, `cannot run hookah: ${e}`)
-      }
-    })
-
-  const startBaseline = async (sessionID: string, model?: string) => {
-    try {
-      const reply = await callHookah(
-        {
-          event: "start",
-          session_id: sessionID,
-          already_continuing: false,
-          ...(model ? { model } : {}),
-        },
-        START_TIMEOUT_MS,
-      )
+  function startBaseline(sessionID: string, model?: string) {
+    const payload = { event: "start", session_id: sessionID, already_continuing: false, model }
+    return callHookah(host, payload, START_TIMEOUT_MS).then(async (reply) => {
       if (reply?.user_text) await host.warnUser(reply.user_text)
-    } catch (e) {
-      await host.log("warn", `hookah session start failed: ${e}`)
-    }
+    }).catch((e) => host.log("warn", "hookah session start failed: " + e))
   }
 
   const rememberModel = (sessionID: unknown, provider: unknown, model: unknown) => {
     const name = formatModel(provider, model)
-    if (typeof sessionID === "string" && sessionID && name) {
-      models.delete(sessionID)
-      models.set(sessionID, name)
-      evictOldestModel()
-      if (needsModelStart.delete(sessionID)) {
-        // Non-blocking: StartSession is idempotent when unfiltered, and starts the baseline when
-        // a model filter skipped the model-less session.created call.
-        void startBaseline(sessionID, name)
-      }
-    }
+    if (typeof sessionID !== "string" || !sessionID || !name) return
+    remember(sessionID, name)
+    // Retry an idempotent start when the initial event had no model for the filter.
+    if (needsModelStart.delete(sessionID)) void startBaseline(sessionID, name)
   }
 
   const forgetSession = (sessionID: unknown) => {
@@ -244,46 +233,52 @@ function createHookahCore(host: Host) {
     checking.delete(sessionID)
   }
 
-  const onToolAfter = async (
-    tool: string,
-    args: any,
-    sessionID: unknown,
-  ): Promise<Reply | undefined> => {
+  async function onSessionCreated(sessionID: unknown, parentID: unknown) {
+    // Subagent sessions work on the parent's project: they get a baseline lazily if needed.
+    if (typeof sessionID !== "string" || !sessionID || parentID) return
+    const model = getModel(sessionID)
+    if (!model && needsModelStart.size >= MAX_SESSIONS) {
+      const oldest = needsModelStart.values().next().value
+      if (oldest !== undefined) needsModelStart.delete(oldest)
+    }
+    if (!model) needsModelStart.add(sessionID)
+    await startBaseline(sessionID, model)
+  }
+
+  return { dirty, checking, continuing, getModel, rememberModel, forgetSession, onSessionCreated }
+}
+
+function createHookahCore(host: Host) {
+  const sessions = createSessions(host)
+  const { dirty, checking, continuing, getModel } = sessions
+
+  function onToolAfter(tool: string, args: unknown, sessionID: unknown) {
     if (typeof sessionID !== "string" || !sessionID) return
     const files = editedFiles(tool, args)
     const command = shellCommand(tool, args)
     if (!command && files.length === 0) return
     if (!command) dirty.add(sessionID)
-    const workdir =
-      typeof args?.workdir === "string" ? resolve(host.directory, args.workdir) : host.directory
-    const model = getModel(sessionID)
-    return callHookah(
-      {
-        ...(command ? { event: "shell", command, cwd: workdir } : { event: "edit", files }),
-        session_id: sessionID,
-        already_continuing: false,
-        ...(model ? { model } : {}),
-      },
-      EDIT_TIMEOUT_MS,
-    )
+    const dir = fields(args).workdir
+    const cwd = typeof dir === "string" ? resolve(host.directory, dir) : host.directory
+    return callHookah(host, {
+      ...(command ? { event: "shell", command, cwd } : { event: "edit", files }),
+      session_id: sessionID, already_continuing: false, model: getModel(sessionID),
+    }, EDIT_TIMEOUT_MS)
   }
 
-  const onSessionCreated = async (sessionID: unknown, parentID: unknown) => {
-    try {
-      // Subagent sessions work on the parent's project: they get a baseline lazily if needed.
-      if (typeof sessionID !== "string" || !sessionID || parentID) return
-      const model = getModel(sessionID)
-      if (!model) {
-        if (needsModelStart.size >= MAX_SESSIONS) {
-          const oldest = needsModelStart.values().next().value
-          if (oldest !== undefined) needsModelStart.delete(oldest)
-        }
-        needsModelStart.add(sessionID)
-      }
-      await startBaseline(sessionID, model)
-    } catch (e) {
-      await host.log("warn", `hookah session start failed: ${e}`)
-    }
+  async function stop(sessionID: string, injected: boolean) {
+    dirty.delete(sessionID)
+    continuing.delete(sessionID)
+    const reply = await callHookah(host, {
+      event: "stop", session_id: sessionID, already_continuing: injected, model: getModel(sessionID),
+    }, STOP_TIMEOUT_MS)
+    if (reply?.user_text) await host.warnUser(reply.user_text)
+    if (!reply?.block || !reply.model_text) return
+    continuing.add(sessionID)
+    await host.promptSession(sessionID, reply.model_text).catch((e) => {
+      continuing.delete(sessionID)
+      throw e
+    })
   }
 
   const onSessionIdle = async (sessionID: unknown) => {
@@ -291,65 +286,84 @@ function createHookahCore(host: Host) {
     const injected = continuing.has(sessionID)
     if (checking.has(sessionID) || (!dirty.has(sessionID) && !injected)) return
     checking.add(sessionID)
+    await stop(sessionID, injected)
+      .catch((e) => host.log("warn", "hookah stop check failed: " + e))
+      .finally(() => checking.delete(sessionID))
+  }
+
+  return { ...host, ...sessions, onToolAfter, onSessionIdle }
+}
+
+type Core = ReturnType<typeof createHookahCore>
+
+async function onEvent(core: Core, event: EventV1) {
+  const info = event.properties?.info
+  switch (event.type) {
+    case "message.updated":
+      core.rememberModel(info?.sessionID, info?.providerID ?? info?.model?.providerID, info?.modelID ?? info?.model?.modelID)
+      break
+    case "session.deleted":
+      core.forgetSession(info?.id ?? event.properties?.sessionID)
+      break
+    case "session.created":
+      await core.onSessionCreated(info?.id, info?.parentID)
+      break
+    case "session.idle":
+      await core.onSessionIdle(event.properties?.sessionID)
+  }
+}
+
+function toolHooks(core: Core) {
+  const pendingArgs = new Map<string, unknown>()
+  const failed = (e: unknown) => core.log("warn", "hookah edit check failed: " + e)
+
+  async function before(input: Tool, output: { args: unknown }) {
     try {
-      dirty.delete(sessionID)
-      continuing.delete(sessionID)
-      const model = getModel(sessionID)
-      const reply = await callHookah(
-        {
-          event: "stop",
-          session_id: sessionID,
-          already_continuing: injected,
-          ...(model ? { model } : {}),
-        },
-        STOP_TIMEOUT_MS,
-      )
-      if (!reply) return
-      if (reply.user_text) await host.warnUser(reply.user_text)
-      if (reply.block && reply.model_text) {
-        // Remember the injection first: the turn it starts ends in another idle event.
-        continuing.add(sessionID)
-        try {
-          await host.promptSession(sessionID, reply.model_text)
-        } catch (e) {
-          continuing.delete(sessionID)
-          throw e
-        }
-      }
-    } catch (e) {
-      await host.log("warn", `hookah stop check failed: ${e}`)
-    } finally {
-      checking.delete(sessionID)
+      if (!shellCommand(input.tool, output.args) && !editedFiles(input.tool, output.args).length) return
+      if (pendingArgs.size > 64) pendingArgs.clear()
+      pendingArgs.set(input.callID, output.args)
+    } catch (error) {
+      await failed(error)
     }
   }
 
+  async function after(input: Tool, output: ToolResult) {
+    const args = input.args ?? pendingArgs.get(input.callID)
+    pendingArgs.delete(input.callID)
+    const reply = await core.onToolAfter(input.tool, args, input.sessionID)
+    if (!reply) return
+    if (reply.model_text && typeof output.output === "string") {
+      output.output = `${output.output}\n\n${reply.model_text}`
+    }
+    if (reply.user_text) await core.warnUser(reply.user_text)
+  }
+
   return {
-    log: host.log,
-    warnUser: host.warnUser,
-    rememberModel,
-    forgetSession,
-    onToolAfter,
-    onSessionCreated,
-    onSessionIdle,
+    "tool.execute.before": before,
+    "tool.execute.after": (input: Tool, output: ToolResult) => after(input, output).catch(failed),
   }
 }
 
 /** OpenCode v1 plugin entrypoint. */
-export const HookahPlugin = async ({ client, directory }: any) => {
-  /** Arguments seen in `tool.execute.before`, used when `after` does not carry them. */
-  const pendingArgs = new Map<string, unknown>()
+export const HookahPlugin = ({ client, directory }: { client: Client; directory: string }) => {
+  // Host services may be unavailable during startup or shutdown, even for diagnostics.
+  async function notify(send: () => Promise<unknown>) {
+    try {
+      await send()
+    } catch (error) {
+      console.warn("[hookah] notification failed", error)
+    }
+  }
 
-  const log = (level: "info" | "warn", message: string) =>
-    client.app
-      .log({ body: { service: "hookah", level, message } })
-      .catch(() => undefined)
+  async function log(level: "info" | "warn", message: string) {
+    await notify(() => client.app.log({ body: { service: "hookah", level, message } }))
+  }
 
   /** Tells the user only (never the model): a toast, plus a log line for the record. */
   const warnUser = async (text: string) => {
     const message = text.length > MAX_TOAST ? `${text.slice(0, MAX_TOAST)}...` : text
-    await client.tui
-      .showToast({ body: { title: "hookah", message, variant: "warning", duration: 8000 } })
-      .catch(() => undefined)
+    const body = { title: "hookah", message, variant: "warning", duration: 8000 }
+    await notify(() => client.tui.showToast({ body }))
     await log("warn", text)
   }
 
@@ -365,90 +379,73 @@ export const HookahPlugin = async ({ client, directory }: any) => {
     },
   })
 
-  return {
-    "chat.params": async (input: any) => {
-      try {
-        const modelId = typeof input?.model === "string" ? input.model : input?.model?.id
-        const providerId =
-          (typeof input?.model === "object" ? input?.model?.providerID : undefined) ??
-          input?.provider?.id
-        core.rememberModel(input?.sessionID, providerId, modelId)
-      } catch {}
-    },
-
-    "tool.execute.before": async (input: any, output: any) => {
-      try {
-        if (!shellCommand(input.tool, output.args) && !editedFiles(input.tool, output.args).length) {
-          return
-        }
-        if (pendingArgs.size > 64) pendingArgs.clear()
-        pendingArgs.set(input.callID, output.args)
-      } catch {}
-    },
-
-    "tool.execute.after": async (input: any, output: any) => {
-      try {
-        const args = input.args ?? pendingArgs.get(input.callID)
-        pendingArgs.delete(input.callID)
-        const reply = await core.onToolAfter(input.tool, args, input.sessionID)
-        if (!reply) return
-        if (reply.model_text && typeof output.output === "string") {
-          output.output = `${output.output}\n\n${reply.model_text}`
-        }
-        if (reply.user_text) await warnUser(reply.user_text)
-      } catch (e) {
-        await log("warn", `hookah edit check failed: ${e}`)
-      }
-    },
-
-    event: async ({ event }: any) => {
-      if (event.type === "message.updated") {
-        try {
-          const info = event.properties?.info
-          core.rememberModel(
-            info?.sessionID,
-            info?.providerID ?? info?.model?.providerID,
-            info?.modelID ?? info?.model?.modelID,
-          )
-        } catch {}
-        return
-      }
-      if (event.type === "session.deleted") {
-        const props = event.properties
-        core.forgetSession(props?.info?.id ?? props?.sessionID)
-        return
-      }
-      if (event.type === "session.created") {
-        const info = event.properties?.info
-        await core.onSessionCreated(info?.id, info?.parentID)
-        return
-      }
-      if (event.type === "session.idle") {
-        await core.onSessionIdle(event.properties?.sessionID)
-      }
-    },
+  const failed = (e: unknown) => log("warn", "hookah session event failed: " + e)
+  async function chat(input: Chat) {
+    try {
+      if (!input) return
+      const model = input.model
+      const provider = typeof model === "object" ? model?.providerID : undefined
+      core.rememberModel(input.sessionID, provider ?? input.provider?.id, typeof model === "string" ? model : model?.id)
+    } catch (error) {
+      await failed(error)
+    }
   }
+
+  return Promise.resolve({
+    ...toolHooks(core),
+    "chat.params": chat,
+    event: ({ event }: { event: EventV1 }) => onEvent(core, event).catch(failed),
+  })
+}
+
+async function onV2Event(core: Core, item: EventV2) {
+  const { sessionID, parentID, model } = item?.data ?? {}
+  function remember() {
+    core.rememberModel(sessionID, model?.providerID, model?.id ?? model?.modelID)
+  }
+  switch (item?.type) {
+    case "session.model.selected":
+      remember()
+      break
+    case "session.created":
+      if (model) remember()
+      await core.onSessionCreated(sessionID, parentID)
+      break
+    case "session.deleted":
+      core.forgetSession(sessionID)
+      break
+    case "session.execution.succeeded":
+      await core.onSessionIdle(sessionID)
+  }
+}
+
+async function afterV2(core: Core, event: ToolEvent) {
+  if (event?.status !== "completed") return
+  const reply = await core.onToolAfter(event.tool, event.input, event.sessionID)
+  if (!reply) return
+  if (reply.model_text && event.result) {
+    event.result = appendV2ToolResult(event.result, reply.model_text)
+  }
+  if (reply.user_text) await core.warnUser(reply.user_text)
 }
 
 /** OpenCode v2 plugin definition (`{ id, setup }`). */
 export default {
   id: "hookah",
-  async setup(ctx: any) {
-    const noop = async () => {}
+  async setup(ctx: Context) {
+    const noop = () => undefined
     if (!ctx || typeof ctx.tool?.hook !== "function" || typeof ctx.event?.subscribe !== "function") {
       return noop
     }
-    const directory =
-      typeof ctx.location?.directory === "string" && ctx.location.directory
-        ? ctx.location.directory
-        : process.cwd()
+    const dir = ctx.location?.directory
+    const directory = typeof dir === "string" && dir ? dir : process.cwd()
 
     const core = createHookahCore({
       directory,
-      log: async (level, message) => {
+      log: (level, message) => {
         if (level === "warn") console.warn(`[hookah] ${message}`)
       },
-      warnUser: async (text) => {
+      warnUser: (text) => {
         console.warn(`[hookah] ${text}`)
       },
       promptSession: async (sessionID, text) => {
@@ -456,45 +453,19 @@ export default {
       },
     })
 
-    const toolAfter = await ctx.tool.hook("execute.after", async (event: any) => {
-      if (event?.status !== "completed") return
-      try {
-        const reply = await core.onToolAfter(event.tool, event.input, event.sessionID)
-        if (!reply) return
-        if (reply.model_text && event.result) {
-          event.result = appendV2ToolResult(event.result, reply.model_text)
-        }
-        if (reply.user_text) await core.warnUser(reply.user_text)
-      } catch (e) {
-        await core.log("warn", `hookah edit check failed: ${e}`)
-      }
-    })
+    const toolAfter = await ctx.tool.hook("execute.after", (event) =>
+      afterV2(core, event).catch((e) => core.log("warn", "hookah edit check failed: " + e)))
 
     const controller = new AbortController()
     const consume = async () => {
       for await (const item of ctx.event.subscribe({
         signal: controller.signal,
         types: [
-          "session.created",
-          "session.deleted",
-          "session.model.selected",
-          "session.execution.succeeded",
+          "session.created", "session.deleted", "session.model.selected", "session.execution.succeeded",
         ],
       })) {
         if (controller.signal.aborted) break
-        const data = item?.data ?? {}
-        if (item?.type === "session.model.selected") {
-          const m = data.model
-          core.rememberModel(data.sessionID, m?.providerID, m?.id ?? m?.modelID)
-        } else if (item?.type === "session.deleted") {
-          core.forgetSession(data.sessionID)
-        } else if (item?.type === "session.created") {
-          const m = data.model
-          if (m) core.rememberModel(data.sessionID, m.providerID, m.id ?? m.modelID)
-          await core.onSessionCreated(data.sessionID, data.parentID)
-        } else if (item?.type === "session.execution.succeeded") {
-          await core.onSessionIdle(data.sessionID)
-        }
+        await onV2Event(core, item)
       }
     }
     const consuming = consume().catch((e) => {
@@ -508,7 +479,7 @@ export default {
       try {
         await toolAfter?.dispose?.()
       } finally {
-        await consuming.catch(() => undefined)
+        await consuming
       }
     }
   },

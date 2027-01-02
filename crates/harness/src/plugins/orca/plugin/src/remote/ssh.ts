@@ -101,17 +101,26 @@ function isOwnedPrivateDir(stat: FsStat, uid: number): boolean {
 export async function ensurePrivateControlDir(dir: string, uid: number | null = processUid()): Promise<boolean> {
   if (uid === null || cleanPosixDir(dir) === null) return false
   try {
-    const specifier = 'node:fs'
-    const { promises: fs } = (await import(specifier)) as { promises: FsPromises }
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 })
-    const first = await fs.lstat(dir)
-    if (first.isSymbolicLink() || !first.isDirectory() || first.uid !== uid) return false
-    if ((first.mode & 0o777) === 0o700) return true
-    await fs.chmod(dir, 0o700)
-    return isOwnedPrivateDir(await fs.lstat(dir), uid)
-  } catch {
+    return await verifyControlDir(dir, uid)
+  } catch (error) {
+    // An inaccessible or read-only directory simply disables connection sharing.
+    const code = (error as { code?: string } | null)?.code
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') {
+      console.warn('hookah: cannot verify SSH control directory:', code ?? String(error))
+    }
     return false
   }
+}
+
+async function verifyControlDir(dir: string, uid: number): Promise<boolean> {
+  const specifier = 'node:fs'
+  const { promises: fs } = (await import(specifier)) as { promises: FsPromises }
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  const first = await fs.lstat(dir)
+  if (first.isSymbolicLink() || !first.isDirectory() || first.uid !== uid) return false
+  if ((first.mode & 0o777) === 0o700) return true
+  await fs.chmod(dir, 0o700)
+  return isOwnedPrivateDir(await fs.lstat(dir), uid)
 }
 
 /** Caps concurrent async operations in FIFO order and always releases its slot. */

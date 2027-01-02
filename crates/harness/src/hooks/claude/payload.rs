@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hookah_application::{EditRequest, StopRequest};
+use hookah_application::EditRequest;
 use serde::Deserialize;
 
 use crate::protocol::{
@@ -88,14 +88,7 @@ pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
         Some("PostToolUse") => edit(&p)?,
         Some("SessionStart") => start_invocation(p.cwd, p.session_id),
         Some("Stop" | "SubagentStop") => {
-            let root = p
-                .cwd
-                .filter(|c| c.is_absolute())
-                .ok_or_else(|| PayloadError("stop event without an absolute cwd".into()))?;
-            Invocation::Stop {
-                request: StopRequest::new(root).with_session(p.session_id),
-                already_continuing: p.stop_hook_active.unwrap_or(false),
-            }
+            crate::hooks::json_hook::stop(p.cwd, p.session_id, p.stop_hook_active)?
         }
         _ => Invocation::Ignore,
     };
@@ -167,7 +160,7 @@ mod tests {
     fn parse(json: &str) -> Result<Invocation, PayloadError> {
         super::parse(&os_json(json))
     }
-    use hookah_application::StartRequest;
+    use hookah_application::{StartRequest, StopRequest};
 
     const WRITE: &str = r#"{
       "session_id": "abc123",

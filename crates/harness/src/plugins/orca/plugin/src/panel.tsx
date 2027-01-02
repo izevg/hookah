@@ -111,46 +111,52 @@ function shouldClearSelection(previous: WorktreeList | null, answer: WorktreeLis
 async function inspect(workspaceId: string): Promise<void> {
   const id = ++latestInspection
   if (read(selected)?.workspaceId !== workspaceId) set(selected, { workspaceId, worktree: null, error: null })
-  try {
-    const answer = await plugin.request('hookah.inspect', { workspaceId })
-    if (id !== latestInspection) return
-    set(selected, { workspaceId, ...answer })
-    syncLoadedBranch()
-  } catch (e) {
+  await requestInspection(workspaceId, id).catch((e) => {
     if (id === latestInspection) set(selected, { workspaceId, worktree: null, error: errorMessage(e) })
-  }
+  })
+}
+
+async function requestInspection(workspaceId: string, id: number) {
+  const answer = await plugin.request('hookah.inspect', { workspaceId })
+  if (id !== latestInspection) return
+  set(selected, { workspaceId, ...answer })
+  syncLoadedBranch()
 }
 
 async function refresh(force = false): Promise<void> {
   const id = ++latestRefresh
-  try {
-    const answer = force
-      ? await plugin.request('hookah.list', { refresh: true })
-      : await plugin.request('hookah.list')
-    if (id !== latestRefresh) return
-    const pick = read(selected)
-    if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
-    set(snapshot, answer)
-    set(requestError, null)
-    if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
-    else syncLoadedBranch()
-  } catch (e) {
+  await requestList(id, force).catch((e) => {
     if (id === latestRefresh) set(requestError, errorMessage(e))
-  }
+  })
+}
+
+async function requestList(id: number, force: boolean) {
+  const answer = force
+    ? await plugin.request('hookah.list', { refresh: true })
+    : await plugin.request('hookah.list')
+  if (id !== latestRefresh) return
+  const pick = read(selected)
+  if (pick !== null && shouldClearSelection(read(snapshot), answer, pick)) resetSelection()
+  set(snapshot, answer)
+  set(requestError, null)
+  if (answer.error === null && read(selected) !== null && pick !== null) await inspect(pick.workspaceId)
+  else syncLoadedBranch()
 }
 
 async function check(workspaceId: string): Promise<void> {
   set(startingCheck, workspaceId)
   set(checkRequestError, null)
-  try {
-    const answer = await plugin.request('hookah.check', { workspaceId })
-    if (answer.error !== null) set(checkRequestError, { workspaceId, message: answer.error })
-  } catch (e) {
+  await requestCheck(workspaceId).catch((e) => {
     set(checkRequestError, { workspaceId, message: errorMessage(e) })
-  } finally {
+  }).finally(() => {
     set(startingCheck, null)
     void refresh()
-  }
+  })
+}
+
+async function requestCheck(workspaceId: string) {
+  const answer = await plugin.request('hookah.check', { workspaceId })
+  if (answer.error !== null) set(checkRequestError, { workspaceId, message: answer.error })
 }
 
 export function setup(ctx: PanelContext): void {
@@ -292,6 +298,26 @@ function activeCheckError(current: WorktreeRow | null, failure: ActionReport | n
   return failure?.workspaceId === current.workspaceId ? failure.message : current.checkError
 }
 
+function dashboard(data: WorktreeList | null, pick: Selection | null) {
+  const { focusedWorkspaceId: focusId, worktrees, unsupportedWorkspace: unsupported } =
+    data ?? { focusedWorkspaceId: null, worktrees: [], unsupportedWorkspace: null }
+  const current = pick === null ? focusedWorktree(data) : pick.worktree
+  const header = current ?? worktrees.find((w) => w.workspaceId === pick?.workspaceId) ?? null
+  return { focusId, worktrees, unsupported, current, header, selectedId: pick?.workspaceId ?? focusId }
+}
+
+function DashboardHeader({ header, focusId, unavailable, pick }: {
+  header: WorktreeRow | null; focusId: string | null; unavailable: boolean; pick: Selection | null
+}) {
+  if (header !== null) return <DashboardBar worktree={header} focusId={focusId} unavailable={unavailable} />
+  return (
+    <Row gap="xs">
+      {pick !== null && <Button variant="ghost" size="sm" onPress={clearSelection}>Back to focused</Button>}
+      <RefreshButton />
+    </Row>
+  )
+}
+
 export default function Panel() {
   const data = read(snapshot)
   const pick = read(selected)
@@ -299,12 +325,13 @@ export default function Panel() {
   const unavailable = read(requestError) ?? data?.error ?? null
   if (data === null && unavailable === null) return <Spinner label="Reading Hookah status" />
 
-  const focusId = data?.focusedWorkspaceId ?? null
-  const worktrees = data?.worktrees ?? []
-  const unsupported = data?.unsupportedWorkspace ?? null
-  const focus = worktrees.find((w) => w.workspaceId === focusId) ?? null
-  const current = pick === null ? focus : pick.worktree
-  const header = current ?? worktrees.find((w) => w.workspaceId === pick?.workspaceId) ?? null
+  return <Dashboard data={data} pick={pick} tab={tab} unavailable={unavailable} />
+}
+
+function Dashboard({ data, pick, tab, unavailable }: {
+  data: WorktreeList | null; pick: Selection | null; tab: TabId; unavailable: string | null
+}) {
+  const { focusId, worktrees, unsupported, current, header, selectedId } = dashboard(data, pick)
   const checkError = activeCheckError(current, read(checkRequestError))
 
   function selectWorktree(id: string): void {
@@ -315,12 +342,7 @@ export default function Panel() {
 
   return (
     <Stack gap="sm">
-      {header !== null ? <DashboardBar worktree={header} focusId={focusId} unavailable={unavailable !== null || current === null} /> : (
-        <Row gap="xs">
-          {pick !== null && <Button variant="ghost" size="sm" onPress={clearSelection}>Back to focused</Button>}
-          <RefreshButton />
-        </Row>
-      )}
+      <DashboardHeader header={header} focusId={focusId} pick={pick} unavailable={unavailable !== null || current === null} />
       {unavailable !== null && <Callout tone="warning" title="Hookah status unavailable">{unavailable}</Callout>}
       {pick?.error && <Callout tone="warning" title="Could not inspect worktree">{pick.error}</Callout>}
       <Tabs label="Sections" value={tab} onChange={openTab}>
@@ -335,7 +357,7 @@ export default function Panel() {
         </Tab>
         <Tab label="Worktrees" value="worktrees">
           {tab === 'worktrees' && (
-            <WorktreesTab worktrees={worktrees} focusId={focusId} selectedId={pick?.workspaceId ?? focusId}
+            <WorktreesTab worktrees={worktrees} focusId={focusId} selectedId={selectedId}
               unavailable={unavailable !== null} unsupported={unsupported} onSelect={selectWorktree} />
           )}
         </Tab>

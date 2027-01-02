@@ -36,6 +36,21 @@ pub fn resolve_policy(dir: &Path, override_mode: Option<PolicyMode>) -> CheckPol
     policy
 }
 
+pub(super) fn run(
+    paths: &[PathBuf],
+    root: Option<&Path>,
+    changed: bool,
+    limit: usize,
+    json: bool,
+    mode: Option<PolicyMode>,
+) -> i32 {
+    if changed {
+        run_changed(root, limit, json, mode)
+    } else {
+        run_files(paths, limit, json, mode)
+    }
+}
+
 /// Runs `hookah check <paths>...` in the edit phase and returns exit code 0 or 1.
 pub fn run_files(
     paths: &[PathBuf],

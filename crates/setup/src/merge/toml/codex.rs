@@ -106,16 +106,10 @@ fn upsert(groups: &mut ArrayOfTables, spec: &HookSpec, name: &str, command: &str
             .and_then(Item::as_array_of_tables_mut)
         {
             count = hooks.len();
-            for hook in hooks.iter_mut() {
-                let ours = hook
-                    .get("command")
-                    .and_then(Item::as_str)
-                    .is_some_and(|c| mentions_hookah(c, name));
-                if ours {
-                    set_str(hook, "command", command);
-                    set_int(hook, "timeout", spec.timeout);
-                    touched = true;
-                }
+            for hook in hooks.iter_mut().filter(|hook| ours(hook, name)) {
+                set_str(hook, "command", command);
+                set_int(hook, "timeout", spec.timeout);
+                touched = true;
             }
         }
         if touched
@@ -142,13 +136,14 @@ fn upsert(groups: &mut ArrayOfTables, spec: &HookSpec, name: &str, command: &str
     }
 }
 
+fn ours(hook: &Table, name: &str) -> bool {
+    hook.get("command")
+        .and_then(Item::as_str)
+        .is_some_and(|c| mentions_hookah(c, name))
+}
+
 fn move_shared_hooks(groups: &mut ArrayOfTables, matcher: &str, name: &str) {
     let mut moved = ArrayOfTables::new();
-    let ours = |hook: &Table| {
-        hook.get("command")
-            .and_then(Item::as_str)
-            .is_some_and(|c| mentions_hookah(c, name))
-    };
     for group in groups.iter_mut() {
         if group
             .get("matcher")
@@ -163,11 +158,11 @@ fn move_shared_hooks(groups: &mut ArrayOfTables, matcher: &str, name: &str) {
         else {
             continue;
         };
-        if hooks.iter().any(|hook| !ours(hook)) {
-            for hook in hooks.iter().filter(|hook| ours(hook)) {
+        if hooks.iter().any(|hook| !ours(hook, name)) {
+            for hook in hooks.iter().filter(|hook| ours(hook, name)) {
                 moved.push(hook.clone());
             }
-            hooks.retain(|hook| !ours(hook));
+            hooks.retain(|hook| !ours(hook, name));
         }
     }
     if !moved.is_empty() {

@@ -1,5 +1,7 @@
 //! The supported harnesses and the hooks each one gets, exactly as documented in `docs/setup/`.
 
+mod details;
+
 use std::borrow::Cow;
 
 /// A harness `hookah setup` can configure.
@@ -118,21 +120,17 @@ impl Target {
         Self::Openclaw,
     ];
 
+    fn details(self) -> &'static details::Details {
+        &details::TARGETS[self as usize]
+    }
+
+    pub(crate) fn directory(self) -> &'static str {
+        self.details().directory
+    }
+
     /// The name used on the command line and in `hookah hook <name>`.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Qoder => "qoder",
-            Self::Zcode => "zcode",
-            Self::Kimi => "kimi",
-            Self::Antigravity => "antigravity",
-            Self::Cursor => "cursor",
-            Self::Opencode => "opencode",
-            Self::Hermes => "hermes",
-            Self::Pi => "pi",
-            Self::Openclaw => "openclaw",
-        }
+        self.details().name
     }
 
     /// The hooks hookah registers. Empty for the plugin harnesses (opencode, Hermes, Pi,
@@ -152,71 +150,17 @@ impl Target {
 
     /// Executable names that mean the harness is installed.
     pub fn binaries(self) -> &'static [&'static str] {
-        match self {
-            Self::Claude => &["claude"],
-            Self::Codex => &["codex"],
-            Self::Qoder => &["qodercli", "qoder"],
-            Self::Zcode => &["zcode"],
-            Self::Kimi => &["kimi", "kimi-code"],
-            Self::Antigravity => &["agy"],
-            Self::Cursor => &["cursor-agent", "cursor"],
-            Self::Opencode => &["opencode"],
-            Self::Hermes => &["hermes"],
-            Self::Pi => &["pi"],
-            Self::Openclaw => &["openclaw"],
-        }
+        self.details().binaries
     }
 
     /// The harness as its users call it, for messages.
     pub fn title(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Qoder => "Qoder",
-            Self::Zcode => "ZCode",
-            Self::Kimi => "Kimi Code",
-            Self::Antigravity => "Antigravity CLI",
-            Self::Cursor => "Cursor",
-            Self::Opencode => "opencode",
-            Self::Hermes => "Hermes",
-            Self::Pi => "Pi",
-            Self::Openclaw => "OpenClaw",
-        }
+        self.details().title
     }
 
     /// What the user must do after the config is written.
     pub fn restart_hint(self) -> &'static str {
-        match self {
-            Self::Claude => {
-                "Restart Claude Code, or run /hooks in it to review and approve the new hooks."
-            }
-            Self::Codex => {
-                "Restart Codex, then run /hooks in it to review and trust the new hooks."
-            }
-            Self::Qoder => "Restart Qoder so it loads the new hooks.",
-            Self::Zcode => {
-                "Enable Hookah in ZCode Settings → Hooks and trust workspace hooks if prompted. Restart ZCode or run /reload."
-            }
-            Self::Kimi => "Restart Kimi Code so it loads the new hooks.",
-            Self::Antigravity => "Restart Antigravity CLI and run /hooks to check the new hooks.",
-            Self::Cursor => {
-                "Restart Cursor (or the cursor-agent session), then check the Hooks tab in Cursor Settings."
-            }
-            Self::Opencode => {
-                "Restart opencode. The plugin runs `hookah` from PATH, or from HOOKAH_BIN if set."
-            }
-            Self::Hermes => {
-                "Restart Hermes so it loads the plugin. The plugin runs `hookah` from PATH, or from HOOKAH_BIN if set."
-            }
-            Self::Pi => {
-                "Restart Pi, or run /reload in it. The extension runs `hookah` from PATH, or from HOOKAH_BIN if set."
-            }
-            Self::Openclaw => {
-                "Run `openclaw plugins enable hookah` and `openclaw config set \
-                 plugins.entries.hookah.hooks.allowConversationAccess true`, then restart the \
-                 OpenClaw Gateway. The plugin runs `hookah` from PATH, or from HOOKAH_BIN if set."
-            }
-        }
+        self.details().restart_hint
     }
 }
 

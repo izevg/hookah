@@ -135,14 +135,18 @@ impl Env {
 
     /// The harness's user-level config directory, for detection. `None` without a home.
     pub fn user_dir(&self, target: Target) -> Option<PathBuf> {
+        self.user_root(target).ok()
+    }
+
+    fn user_root(&self, target: Target) -> Result<PathBuf, SetupError> {
         match target {
-            Target::Antigravity => self.home().ok().map(|h| h.join(".gemini").join("config")),
-            Target::Opencode => self.opencode_dir().ok(),
-            Target::Hermes => self.hermes_dir().ok(),
-            Target::Pi => self.pi_dir().ok(),
-            Target::Openclaw => self.openclaw_dir().ok(),
-            Target::Zcode => self.home().ok().map(|h| h.join(".zcode/cli")),
-            _ => self.home().ok().map(|h| h.join(dir_name(target))),
+            Target::Antigravity => Ok(self.home()?.join(".gemini").join("config")),
+            Target::Opencode => self.opencode_dir(),
+            Target::Hermes => self.hermes_dir(),
+            Target::Pi => self.pi_dir(),
+            Target::Openclaw => self.openclaw_dir(),
+            Target::Zcode => Ok(self.home()?.join(".zcode/cli")),
+            _ => Ok(self.home()?.join(target.directory())),
         }
     }
 
@@ -150,7 +154,7 @@ impl Env {
     /// `~/.codex`, `~/.config/opencode`. Uninstall removes it when it ends up empty.
     pub fn harness_root(&self, target: Target, scope: Scope) -> Option<PathBuf> {
         match scope {
-            Scope::Project => Some(self.cwd.join(dir_name(target))),
+            Scope::Project => Some(self.cwd.join(target.directory())),
             Scope::User => self.user_dir(target),
         }
     }
@@ -182,19 +186,8 @@ impl Env {
                 hint: "OpenClaw loads project plugins only from its agent workspace; use --scope user (~/.openclaw)",
             }),
             (Target::Zcode, Scope::User) => Ok(self.home()?.join(".zcode/cli/config.json")),
-            (Target::Openclaw, Scope::User) => Ok(self.openclaw_dir()?.join(OPENCLAW_PLUGIN_PATH)),
-            (Target::Hermes, Scope::User) => Ok(self.hermes_dir()?.join("config.yaml")),
-            (Target::Opencode, Scope::Project) => Ok(self.cwd.join(".opencode").join(PLUGIN_PATH)),
-            (Target::Opencode, Scope::User) => Ok(self.opencode_dir()?.join(PLUGIN_PATH)),
-            (Target::Pi, Scope::Project) => Ok(self.cwd.join(".pi").join(PI_EXTENSION_PATH)),
-            (Target::Pi, Scope::User) => Ok(self.pi_dir()?.join(PI_EXTENSION_PATH)),
-            (Target::Antigravity, Scope::User) => Ok(self
-                .home()?
-                .join(".gemini")
-                .join("config")
-                .join("hooks.json")),
-            (_, Scope::Project) => Ok(self.cwd.join(dir_name(target)).join(file_name(target))),
-            (_, Scope::User) => Ok(self.home()?.join(dir_name(target)).join(file_name(target))),
+            (_, Scope::Project) => Ok(self.cwd.join(target.directory()).join(file_name(target))),
+            (_, Scope::User) => Ok(self.user_root(target)?.join(file_name(target))),
         }
     }
 }
@@ -218,29 +211,13 @@ const PI_EXTENSION_PATH: &str = "extensions/hookah.ts";
 /// OpenClaw loads plugin directories from `extensions/`; its manifest sits next to this file.
 const OPENCLAW_PLUGIN_PATH: &str = "extensions/hookah/index.js";
 
-fn dir_name(target: Target) -> &'static str {
-    match target {
-        Target::Claude => ".claude",
-        Target::Codex => ".codex",
-        Target::Qoder => ".qoder",
-        Target::Zcode => ".zcode",
-        Target::Kimi => ".kimi-code",
-        Target::Antigravity => ".agents",
-        Target::Cursor => ".cursor",
-        Target::Opencode => ".opencode",
-        Target::Hermes => ".hermes",
-        Target::Pi => ".pi",
-        Target::Openclaw => ".openclaw",
-    }
-}
-
 fn file_name(target: Target) -> &'static str {
     match target {
         Target::Claude | Target::Qoder => "settings.json",
         Target::Codex | Target::Kimi => "config.toml",
         Target::Zcode => "config.json",
         Target::Cursor | Target::Antigravity => "hooks.json",
-        Target::Opencode => "plugins/hookah.ts",
+        Target::Opencode => PLUGIN_PATH,
         Target::Hermes => "config.yaml",
         Target::Pi => PI_EXTENSION_PATH,
         Target::Openclaw => OPENCLAW_PLUGIN_PATH,

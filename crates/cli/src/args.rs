@@ -115,6 +115,13 @@ pub enum Command {
     /// leaves only while it still has the content hookah wrote, and the `.hookah.bak` backups are
     /// left alone. Running it again changes nothing.
     Uninstall(UninstallArgs),
+    #[command(flatten)]
+    Maintenance(MaintenanceCommand),
+}
+
+/// Background jobs, updates, and project diagnostics.
+#[derive(Debug, Subcommand)]
+pub enum MaintenanceCommand {
     /// Compute the finding baseline of a project for an agent session. Spawned by `hookah hook`
     /// on a session start; not meant to be run by hand.
     #[command(hide = true)]
@@ -370,20 +377,8 @@ pub enum UninstallKind {
 impl UninstallKind {
     /// The setup harness this names, `None` for Orca.
     pub fn harness(self) -> Option<HarnessKind> {
-        Some(match self {
-            Self::Claude => HarnessKind::Claude,
-            Self::Codex => HarnessKind::Codex,
-            Self::Qoder => HarnessKind::Qoder,
-            Self::Zcode => HarnessKind::Zcode,
-            Self::Kimi => HarnessKind::Kimi,
-            Self::Antigravity => HarnessKind::Antigravity,
-            Self::Cursor => HarnessKind::Cursor,
-            Self::Opencode => HarnessKind::Opencode,
-            Self::Hermes => HarnessKind::Hermes,
-            Self::Pi => HarnessKind::Pi,
-            Self::Openclaw => HarnessKind::Openclaw,
-            Self::Orca => return None,
-        })
+        let value = self.to_possible_value()?;
+        HarnessKind::from_str(value.get_name(), false).ok()
     }
 }
 
@@ -634,15 +629,45 @@ mod tests {
     }
 
     #[test]
+    fn maintenance_commands_keep_their_top_level_names_and_help_order() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+
+        let visible: Vec<_> = command
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name())
+            .collect();
+
+        assert_eq!(
+            visible,
+            [
+                "check",
+                "slop",
+                "ui",
+                "status",
+                "hook",
+                "plugin",
+                "setup",
+                "uninstall",
+                "update",
+                "config",
+                "detect",
+                "recommend"
+            ]
+        );
+    }
+
+    #[test]
     fn parses_the_hidden_baseline_job() {
         let cli = Cli::try_parse_from(["hookah", "baseline", "--session=-odd id", "--root", "/p"])
             .unwrap();
         match cli.command {
-            Command::Baseline {
+            Command::Maintenance(MaintenanceCommand::Baseline {
                 session,
                 root,
                 generation,
-            } => {
+            }) => {
                 assert_eq!(session, "-odd id");
                 assert_eq!(root, PathBuf::from("/p"));
                 assert_eq!(generation, None);
@@ -842,20 +867,20 @@ mod tests {
         let cli = Cli::try_parse_from(["hookah", "config", "sub", "--model", "gpt-5"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Config {
+            Command::Maintenance(MaintenanceCommand::Config {
                 ref path,
                 model: Some(ref m),
                 hook: None
-            } if path == std::path::Path::new("sub") && m == "gpt-5"
+            }) if path == std::path::Path::new("sub") && m == "gpt-5"
         ));
         let cli = Cli::try_parse_from(["hookah", "config", "--hook", "antigravity"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Config {
+            Command::Maintenance(MaintenanceCommand::Config {
                 model: None,
                 hook: Some(HarnessKind::Antigravity),
                 ..
-            }
+            })
         ));
         assert!(
             Cli::try_parse_from(["hookah", "config", "--model", "gpt-5", "--hook", "claude"])

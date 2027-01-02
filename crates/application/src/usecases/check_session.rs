@@ -18,7 +18,7 @@
 //! lacks become non-blocking `MissingTool` notices. Finding paths are rendered relative to the
 //! request's display root, so projects in a monorepo stay distinguishable.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use hookah_domain::finding::Severity;
@@ -33,18 +33,14 @@ use hookah_domain::verdict::{Notice, Verdict};
 use super::baseline::probe;
 use super::request::{CheckRun, Outcome, RunLog, StopRequest};
 use super::status::{project_roots, record};
-use super::stop::policy::{evaluate_manifestless, is_supported_source, merge_policy};
+use super::stop::policy::{evaluate_manifestless, merge_policy};
 use super::stop::preparation::run_prepared_test_tool;
 use super::stop::slop::{StopSlopInput, run_slop};
 use super::stop::{MutantPlan, prepare_project, select_mutation_targets, select_test_targets};
 use crate::ports::Ports;
 
-struct LocatedChanges {
-    located: Vec<(Project, PathBuf)>,
-    manifestless: Vec<PathBuf>,
-    errors: Vec<String>,
-}
-
+mod changes;
+use changes::{LocatedChanges, groups_by_root};
 /// Runs the static checks, related tests, and mutation testing for everything changed in the
 /// session.
 pub struct CheckSession<'a> {
@@ -83,58 +79,6 @@ impl<'a> CheckSession<'a> {
         self.allow_dir.is_none_or(|allow| allow(dir))
     }
 
-    /// Read-only discovery of the changed-file config directories `run` evaluates for `root`
-    /// (before filtering). Falls back to `[root]` when there are no changed checkable files.
-    pub fn discover_scopes(&self, root: &Path) -> Vec<PathBuf> {
-        let Ok(found) = self.collect_changed_files(root) else {
-            return vec![root.to_path_buf()];
-        };
-        let mut scopes = Vec::new();
-        let dirs = found
-            .located
-            .iter()
-            .map(|(project, file)| file.parent().unwrap_or(&project.root))
-            .chain(
-                found
-                    .manifestless
-                    .iter()
-                    .map(|file| file.parent().unwrap_or(root)),
-            );
-        for dir in dirs {
-            let dir = dir.to_path_buf();
-            if !scopes.contains(&dir) {
-                scopes.push(dir);
-            }
-        }
-        if scopes.is_empty() {
-            scopes.push(root.to_path_buf());
-        }
-        scopes
-    }
-
-    fn collect_changed_files(&self, root: &Path) -> Result<LocatedChanges, crate::PortError> {
-        let files = self.ports.changes.changed_files(root)?;
-        let mut located = Vec::new();
-        let mut manifestless = Vec::new();
-        let mut errors = Vec::new();
-        for file in files {
-            match self.ports.locator.manifests_above(&file) {
-                Err(e) => errors.push(format!("locating project: {e}")),
-                Ok(manifests) => match locate_project(&file, &manifests) {
-                    Some(p) if p.ecosystem.can_check(&file) => located.push((p, file)),
-                    Some(_) => {}
-                    None if is_supported_source(&file) => manifestless.push(file),
-                    None => {}
-                },
-            }
-        }
-        Ok(LocatedChanges {
-            located,
-            manifestless,
-            errors,
-        })
-    }
-
     /// Runs the stop phase in default Assist mode. Never panics and never fails on a port error.
     pub fn run(&self, request: &StopRequest) -> Outcome {
         self.run_detailed(request, &CheckPolicy::assist()).outcome
@@ -162,7 +106,7 @@ impl<'a> CheckSession<'a> {
         };
         let (mut total, has_root_errors) = self.root_locate_log(request, &found, &root_policy);
         let (set, mut scope) = self.build_change_set(&found.located, &request.display_root);
-        let groups: Vec<_> = set.groups().collect();
+        let by_root = groups_by_root(&set);
         let manifestless = evaluate_manifestless(
             &found.manifestless,
             request,
@@ -170,18 +114,11 @@ impl<'a> CheckSession<'a> {
             policy_for,
         );
         let mut combined_policy =
-            if (groups.is_empty() && !manifestless.evaluated) || has_root_errors {
+            if (by_root.is_empty() && !manifestless.evaluated) || has_root_errors {
                 root_policy
             } else {
                 CheckPolicy::assist()
             };
-        let mut by_root: BTreeMap<&Path, Vec<&ProjectChanges>> = BTreeMap::new();
-        for group in &groups {
-            by_root
-                .entry(group.project.root.as_path())
-                .or_default()
-                .push(*group);
-        }
         for (root, root_groups) in by_root {
             let project_policy = policy_for(root);
             let root_log = self.run_root_groups(root, &root_groups, request, &project_policy);

@@ -20,12 +20,10 @@ mod expand;
 pub(crate) mod file;
 mod policy;
 mod runner;
+mod scan;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::Instant;
 
 use hookah_domain::model::ModelFilter;
 use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
@@ -33,10 +31,12 @@ use hookah_domain::slop::{SlopConfig, SlopMode, SlopProfile};
 use crate::config::cpp::{CppSection, CppSetting};
 pub use policy::{POLICY_MODE_VAR, PolicySetting};
 pub use runner::ProjectEnvRunner;
-
-use expand::{
-    CompiledPattern, Context, expand, matches, matches_against_segs, may_match_tree, normalize_cow,
+pub use scan::{
+    TreeFilterScan, has_global_model_filter, has_model_filter_in_tree,
+    has_model_filter_in_trees_until,
 };
+
+use expand::{Context, expand, matches};
 
 /// Project config file shared with the team.
 pub const PROJECT_FILE: &str = ".hookah.toml";
@@ -215,9 +215,19 @@ pub fn shell_guard_enabled(dir: Option<&Path>, host: &Host) -> bool {
             _ => {}
         }
     }
+
+    configured_switch(dir, host, |config| config.shell_guard.enabled)
+}
+
+fn configured_switch(
+    dir: Option<&Path>,
+    host: &Host,
+    select: impl Fn(file::ConfigFile) -> Option<bool>,
+) -> bool {
     let enabled = |path: &Path| {
         let text = std::fs::read_to_string(path).ok()?;
-        file::parse(&text).ok()?.shell_guard.enabled
+
+        select(file::parse(&text).ok()?)
     };
     let root = dir.map(|dir| roots(dir).0);
     root.and_then(|root| {
@@ -246,16 +256,8 @@ pub fn hints_enabled(dir: Option<&Path>, host: &Host) -> bool {
             return matches!(trimmed.as_str(), "0" | "false" | "no" | "off");
         }
     }
-    let enabled = |path: &Path| {
-        let text = std::fs::read_to_string(path).ok()?;
-        file::parse(&text).ok()?.hints.enabled
-    };
-    let root = dir.map(|dir| roots(dir).0);
-    root.and_then(|root| {
-        enabled(&root.join(LOCAL_FILE)).or_else(|| enabled(&root.join(PROJECT_FILE)))
-    })
-    .or_else(|| host.user_config().as_deref().and_then(enabled))
-    .unwrap_or(true)
+
+    configured_switch(dir, host, |config| config.hints.enabled)
 }
 
 /// Resolves the environment for tools that run in `dir`.
@@ -382,20 +384,25 @@ fn apply_env_overrides(out: &mut ProjectEnv, host: &Host, resolved_models: Optio
         }
     }
     out.models = resolved_models.unwrap_or_default();
-    if let Some(raw) = (host.var)(MODELS_VAR) {
-        let parts: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !parts.is_empty() {
-            out.models = ModelSetting {
-                filter: ModelFilter::from_patterns(parts),
-                source: Some(MODELS_VAR.to_owned()),
-            };
-        }
+
+    if let Some(filter) = model_override(host) {
+        out.models = ModelSetting {
+            filter,
+            source: Some(MODELS_VAR.to_owned()),
+        };
     }
+}
+
+fn model_override(host: &Host) -> Option<ModelFilter> {
+    let raw = (host.var)(MODELS_VAR)?;
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    (!parts.is_empty()).then(|| ModelFilter::from_patterns(parts))
 }
 
 fn merge_env_entries(
@@ -414,854 +421,6 @@ fn merge_env_entries(
         }
     }
     merged.into_values().collect()
-}
-
-/// True if global configuration (`HOOKAH_MODELS` or the user config file) currently defines any
-/// model restriction, without needing a workspace directory.
-///
-/// Used when a model-switch event omits `cwd` so a fresh session still caches the switched model
-/// when global filtering is active, while leaving default unfiltered installations untouched.
-pub fn has_global_model_filter(host: &Host) -> bool {
-    if let Some(raw) = (host.var)(MODELS_VAR) {
-        let parts: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !parts.is_empty() {
-            return !ModelFilter::from_patterns(parts).is_all();
-        }
-    }
-    let Some(user_path) = host.user_config() else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(user_path) else {
-        return false;
-    };
-    let Ok(parsed) = file::parse(&content) else {
-        return false;
-    };
-    let top_restricted = parsed
-        .models
-        .as_ref()
-        .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all());
-    let any_section_restricted = parsed.project.iter().any(|section| {
-        section
-            .models
-            .as_ref()
-            .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all())
-    });
-    top_restricted || any_section_restricted
-}
-
-/// Outcome of scanning one or more workspace trees for an effective model restriction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TreeFilterScan {
-    /// Found an effective model restriction.
-    Found,
-    /// Completed scanning every workspace tree and found no effective model restriction.
-    None,
-    /// Stopped early because the caller's deadline expired before scanning finished.
-    TimedOut,
-}
-
-/// True if `dir` itself, a matching `[[project]]` section of the user config, `HOOKAH_MODELS`, or
-/// any nested `.hookah.toml` / `.hookah.local.toml` below `dir` currently restricts models (i.e.
-/// resolves to something other than [`ModelFilter::All`]).
-///
-/// When `HOOKAH_MODELS` is set in the environment it overrides every config file, so
-/// `HOOKAH_MODELS="*"` immediately returns `false` without walking the tree.
-pub fn has_model_filter_in_tree(dir: &Path, host: &Host) -> bool {
-    matches!(
-        has_model_filter_in_trees_until(std::slice::from_ref(&dir.to_path_buf()), host, None),
-        TreeFilterScan::Found
-    )
-}
-
-/// Scans all `roots` for an effective model restriction, checking every root directly first and
-/// then walking nested directories round-robin in breadth-first order so a large unrestricted
-/// workspace cannot starve a smaller filtered workspace.
-///
-/// Stops early and returns [`TreeFilterScan::TimedOut`] once `deadline` passes (if set),
-/// distinguishing an incomplete scan from a completed [`TreeFilterScan::None`] result.
-///
-/// The deadline is checked cooperatively before filesystem preflight, before each direct root,
-/// and between directory scans; an in-progress filesystem read or directory enumeration is not
-/// preempted.
-pub fn has_model_filter_in_trees_until(
-    roots: &[PathBuf],
-    host: &Host,
-    deadline: Option<Instant>,
-) -> TreeFilterScan {
-    has_model_filter_in_trees_with(
-        roots,
-        host,
-        deadline,
-        || {
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-                .clamp(1, 8)
-        },
-        Instant::now,
-    )
-}
-
-fn has_model_filter_in_trees_with(
-    roots: &[PathBuf],
-    host: &Host,
-    deadline: Option<Instant>,
-    worker_count: impl FnOnce() -> usize,
-    now: impl Fn() -> Instant + Sync,
-) -> TreeFilterScan {
-    if let Some(raw) = (host.var)(MODELS_VAR) {
-        let parts: Vec<String> = raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !parts.is_empty() {
-            return if ModelFilter::from_patterns(parts).is_all() {
-                TreeFilterScan::None
-            } else {
-                TreeFilterScan::Found
-            };
-        }
-    }
-    if roots.is_empty() {
-        return TreeFilterScan::None;
-    }
-    if let Some(limit) = deadline
-        && now() >= limit
-    {
-        return TreeFilterScan::TimedOut;
-    }
-    let user_config = host.user_config();
-    let user_text = user_config.as_deref().map(text);
-    let user_parsed = user_config
-        .as_deref()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|content| file::parse(&content).ok());
-    let home = host.home();
-    let mut queues = Vec::with_capacity(roots.len());
-    let mut unpruned_list = Vec::with_capacity(roots.len());
-    for (root_idx, root) in roots.iter().enumerate() {
-        if let Some(limit) = deadline
-            && now() >= limit
-        {
-            return TreeFilterScan::TimedOut;
-        }
-        let dir = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        let resolved = resolve(&dir, host);
-        if !resolved.models.filter.is_all() {
-            return TreeFilterScan::Found;
-        }
-        let mut check_unmarked = false;
-        let mut unpruned = Unpruned::default();
-        if let Some(parsed) = &user_parsed {
-            let dir_text = text(&dir);
-            let (root_text, git_text) = (text(&resolved.root), text(&resolved.git_root));
-            let ctx = Context {
-                home: home.as_deref(),
-                root: &root_text,
-                git_root: &git_text,
-                var: &*host.var,
-            };
-            let any_dynamic = parsed
-                .project
-                .iter()
-                .any(|s| s.path.contains("{root}") || s.path.contains("{git_root}"));
-            for section in &parsed.project {
-                let restricted = section
-                    .models
-                    .as_ref()
-                    .is_some_and(|list| !ModelFilter::from_patterns(list.iter().cloned()).is_all());
-                if !restricted {
-                    continue;
-                }
-                if let Some(user_text) = &user_text {
-                    unpruned
-                        .rule_sources
-                        .push(format!("{user_text} [[project]] path = {:?}", section.path));
-                }
-                if section.path.contains("{root}") || section.path.contains("{git_root}") {
-                    unpruned.has_dynamic = true;
-                    unpruned.dynamic_patterns.push(section.path.clone());
-                    continue;
-                }
-                let expanded = expand(&section.path, &ctx);
-                // Ignore static sections that cannot match `dir` or any descendant of `dir`, and
-                // static sections that already matched `resolved.root` (since `resolved` stayed
-                // `All`, a later static section matching `resolved.root` overrode them for the
-                // whole subtree).
-                if !may_match_tree(&expanded, &dir_text, host.windows) {
-                    continue;
-                }
-                let already_overridden_at_root =
-                    !any_dynamic && matches(&expanded, &root_text, host.windows);
-                if !already_overridden_at_root {
-                    unpruned
-                        .static_patterns
-                        .push(CompiledPattern::new(&expanded, host.windows));
-                }
-            }
-            // Without an enclosing config or Git root, unmarked directories can match user project
-            // rules under their own paths when at least one relevant static or dynamic
-            // rule can actually match inside `dir`. Once a root is established, only a new root
-            // can change the filter.
-            check_unmarked = resolved.root == dir
-                && (!unpruned.static_patterns.is_empty() || unpruned.has_dynamic);
-        }
-        queues.push(RootQueue {
-            queue: VecDeque::from([ScanItem {
-                root_idx,
-                dir,
-                nested: false,
-                check_unmarked,
-                rule_only: false,
-            }]),
-            deferred: VecDeque::new(),
-        });
-        unpruned_list.push(unpruned);
-    }
-    scan_nested_model_filters(
-        queues,
-        &unpruned_list,
-        home.as_deref(),
-        host,
-        deadline,
-        worker_count,
-        now,
-    )
-}
-
-struct ScanItem {
-    root_idx: usize,
-    dir: PathBuf,
-    nested: bool,
-    check_unmarked: bool,
-    rule_only: bool,
-}
-
-struct RootQueue {
-    queue: VecDeque<ScanItem>,
-    deferred: VecDeque<ScanItem>,
-}
-
-#[derive(Default)]
-struct Unpruned {
-    static_patterns: Vec<CompiledPattern>,
-    dynamic_patterns: Vec<String>,
-    has_dynamic: bool,
-    rule_sources: Vec<String>,
-}
-
-impl Unpruned {
-    fn allows_static(&self, sub: &Path, windows: bool) -> bool {
-        if self.static_patterns.is_empty() {
-            return false;
-        }
-        let sub_text = sub.to_string_lossy();
-        let norm = normalize_cow(&sub_text, windows);
-        let segs: Vec<&str> = norm.split('/').collect();
-        self.static_patterns
-            .iter()
-            .any(|p| p.may_match_tree_segs(&segs))
-    }
-
-    fn matches_unmarked(&self, dir: &Path, home: Option<&str>, host: &Host) -> bool {
-        if self.static_patterns.is_empty() && self.dynamic_patterns.is_empty() {
-            return false;
-        }
-        let dir_text = dir.to_string_lossy();
-        let norm = normalize_cow(&dir_text, host.windows);
-        let segs: Vec<&str> = norm.split('/').collect();
-        if self.static_patterns.iter().any(|p| p.matches_segs(&segs)) {
-            return true;
-        }
-        if self.dynamic_patterns.is_empty() {
-            return false;
-        }
-        let ctx = Context {
-            home,
-            root: &dir_text,
-            git_root: &dir_text,
-            var: &*host.var,
-        };
-        self.dynamic_patterns
-            .iter()
-            .any(|raw| matches_against_segs(&expand(raw, &ctx), &segs, host.windows))
-    }
-
-    fn matches_rule_source(&self, source: Option<&str>) -> bool {
-        source.is_some_and(|s| self.rule_sources.iter().any(|rs| rs == s))
-    }
-}
-
-/// Standard Cache Directory Tagging header (<https://bford.info/cachedir/>), written by Cargo
-/// (`target/CACHEDIR.TAG`), pytest, mypy, ruff, and similar build/cache tools.
-const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
-
-fn is_valid_cachedir_tag(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; CACHEDIR_TAG_SIGNATURE.len()];
-    file.read_exact(&mut buf).is_ok() && buf == *CACHEDIR_TAG_SIGNATURE
-}
-
-fn same_path_entry(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        matches!(
-            (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)),
-            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
-        )
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = a;
-        std::fs::symlink_metadata(b).is_ok()
-    }
-}
-
-fn entry_matches_name(
-    parent: &Path,
-    entry: &std::fs::DirEntry,
-    name: &str,
-    canonical: &str,
-    windows: bool,
-) -> bool {
-    if name == canonical {
-        return true;
-    }
-    name.eq_ignore_ascii_case(canonical)
-        && (windows || same_path_entry(&entry.path(), &parent.join(canonical)))
-}
-
-fn dir_matches_name(dir: &Path, canonical: &str, windows: bool) -> bool {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if name == canonical {
-        return true;
-    }
-    name.eq_ignore_ascii_case(canonical)
-        && (windows
-            || dir
-                .parent()
-                .is_some_and(|parent| same_path_entry(dir, &parent.join(canonical))))
-}
-
-#[derive(Clone, Copy)]
-enum DirKind {
-    Other,
-    NodeModules,
-    Hg,
-    Svn,
-}
-
-impl DirKind {
-    fn of(dir: &Path, windows: bool) -> Self {
-        if dir_matches_name(dir, "node_modules", windows) {
-            Self::NodeModules
-        } else if dir_matches_name(dir, ".hg", windows) {
-            Self::Hg
-        } else if dir_matches_name(dir, ".svn", windows) {
-            Self::Svn
-        } else {
-            Self::Other
-        }
-    }
-}
-
-fn is_generated_or_vcs_marker(
-    dir: &Path,
-    entry: &std::fs::DirEntry,
-    name_str: &str,
-    kind: std::fs::FileType,
-    dir_kind: DirKind,
-    windows: bool,
-) -> bool {
-    // Per https://bford.info/cachedir/, a cache tag must be a regular file (never a symlink).
-    if kind.is_file()
-        && entry_matches_name(dir, entry, name_str, "CACHEDIR.TAG", windows)
-        && is_valid_cachedir_tag(&entry.path())
-    {
-        return true;
-    }
-    if kind.is_file() && entry_matches_name(dir, entry, name_str, "pyvenv.cfg", windows) {
-        return true;
-    }
-    match dir_kind {
-        DirKind::NodeModules => {
-            let pkg_file = kind.is_file()
-                && [".package-lock.json", ".modules.yaml", ".yarn-integrity"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
-            let pkg_dir = kind.is_dir()
-                && [".bin", ".pnpm", ".cache"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
-            pkg_file || pkg_dir
-        }
-        DirKind::Hg => {
-            let hg_file = kind.is_file()
-                && ["requires", "dirstate"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows));
-            let hg_dir =
-                kind.is_dir() && entry_matches_name(dir, entry, name_str, "store", windows);
-            hg_file || hg_dir
-        }
-        DirKind::Svn => {
-            kind.is_file()
-                && ["wc.db", "entries"]
-                    .iter()
-                    .any(|m| entry_matches_name(dir, entry, name_str, m, windows))
-        }
-        DirKind::Other => false,
-    }
-}
-
-/// Scans one directory, returning `true` when an effective model restriction is found and pushing
-/// child directories onto `out_queue` / `out_deferred`.
-fn scan_one_dir(
-    item: ScanItem,
-    unpruned: &Unpruned,
-    home: Option<&str>,
-    host: &Host,
-    out_queue: &mut Vec<ScanItem>,
-    out_deferred: &mut Vec<ScanItem>,
-) -> bool {
-    let ScanItem {
-        root_idx,
-        dir,
-        nested,
-        check_unmarked,
-        rule_only,
-    } = item;
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return false;
-    };
-    let check_generated = nested;
-    let dir_kind = if check_generated {
-        DirKind::of(&dir, host.windows)
-    } else {
-        DirKind::Other
-    };
-
-    let mut child_dirs: Vec<PathBuf> = Vec::new();
-    let mut marks_root = false;
-    let mut generated_or_vcs = false;
-
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            if kind.is_dir() {
-                child_dirs.push(entry.path());
-            }
-            continue;
-        };
-
-        if name_str.starts_with('.') {
-            if matches!(name_str, PROJECT_FILE | LOCAL_FILE) {
-                if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
-                    marks_root = true;
-                    continue;
-                }
-            } else if name_str.eq_ignore_ascii_case(PROJECT_FILE) {
-                let entry_path = entry.path();
-                let canonical = dir.join(PROJECT_FILE);
-                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                    marks_root = true;
-                    continue;
-                }
-            } else if name_str.eq_ignore_ascii_case(LOCAL_FILE) {
-                let entry_path = entry.path();
-                let canonical = dir.join(LOCAL_FILE);
-                if same_path_entry(&entry_path, &canonical) && canonical.is_file() {
-                    marks_root = true;
-                    continue;
-                }
-            } else if name_str == ".git" {
-                marks_root |= !kind.is_symlink() || entry.path().exists();
-                continue;
-            } else if name_str.eq_ignore_ascii_case(".git") {
-                let entry_path = entry.path();
-                let canonical = dir.join(".git");
-                if same_path_entry(&entry_path, &canonical)
-                    && (!kind.is_symlink() || canonical.exists())
-                {
-                    marks_root = true;
-                    continue;
-                }
-            }
-        }
-
-        if check_generated
-            && !generated_or_vcs
-            && is_generated_or_vcs_marker(&dir, &entry, name_str, kind, dir_kind, host.windows)
-        {
-            generated_or_vcs = true;
-        }
-
-        if !kind.is_symlink() && kind.is_dir() {
-            child_dirs.push(entry.path());
-        }
-    }
-
-    if nested && (marks_root || (check_unmarked && unpruned.matches_unmarked(&dir, home, host))) {
-        let env = resolve(&dir, host);
-        if !env.models.filter.is_all()
-            && (!rule_only || unpruned.matches_rule_source(env.models.source.as_deref()))
-        {
-            return true;
-        }
-    }
-
-    let child_check = check_unmarked && !marks_root;
-    // Directories verified as caches (`CACHEDIR.TAG`), virtualenvs (`pyvenv.cfg`),
-    // package-manager `node_modules`, or `.hg`/`.svn` internals (without their own `.git`
-    // or `.hookah*.toml` root marker) are pruned unless a `[[project]]` rule can match
-    // below them, in which case they are only probed in `rule_only` mode.
-    if generated_or_vcs && !marks_root {
-        for sub in child_dirs {
-            if unpruned.allows_static(&sub, host.windows) {
-                out_queue.push(ScanItem {
-                    root_idx,
-                    dir: sub,
-                    nested: true,
-                    check_unmarked: child_check,
-                    rule_only: true,
-                });
-            } else if unpruned.has_dynamic {
-                out_deferred.push(ScanItem {
-                    root_idx,
-                    dir: sub,
-                    nested: true,
-                    check_unmarked: child_check,
-                    rule_only: true,
-                });
-            }
-        }
-    } else {
-        for sub in child_dirs {
-            out_queue.push(ScanItem {
-                root_idx,
-                dir: sub,
-                nested: true,
-                check_unmarked: child_check,
-                rule_only,
-            });
-        }
-    }
-    false
-}
-
-struct SharedQueues {
-    roots: Vec<RootQueue>,
-    next_root: usize,
-    active_workers: usize,
-    draining_deferred: bool,
-}
-
-impl SharedQueues {
-    fn pop_batch(&mut self, from_deferred: bool, max: usize, out: &mut Vec<ScanItem>) -> bool {
-        let len = self.roots.len();
-        let start = out.len();
-        for _ in start..max {
-            let Some(item) = (0..len).find_map(|_| {
-                let idx = self.next_root;
-                self.next_root = (idx + 1) % len;
-                let root = &mut self.roots[idx];
-                if from_deferred {
-                    root.deferred.pop_front()
-                } else {
-                    root.queue.pop_front()
-                }
-            }) else {
-                break;
-            };
-            out.push(item);
-        }
-        out.len() != start
-    }
-
-    fn push_all(&mut self, normal: &mut Vec<ScanItem>, deferred: &mut Vec<ScanItem>) {
-        for item in normal.drain(..) {
-            self.roots[item.root_idx].queue.push_back(item);
-        }
-        for item in deferred.drain(..) {
-            self.roots[item.root_idx].deferred.push_back(item);
-        }
-    }
-}
-
-const PARALLEL_BATCH_SIZE: usize = 16;
-
-fn scan_stopped(found: &AtomicBool, timed_out: &AtomicBool) -> bool {
-    found.load(Ordering::Relaxed) || timed_out.load(Ordering::Relaxed)
-}
-
-fn run_parallel_scan(
-    queues: Vec<RootQueue>,
-    next_root: usize,
-    workers: usize,
-    deadline: Option<Instant>,
-    now: &(impl Fn() -> Instant + Sync),
-    scan_item: &(impl Fn(ScanItem, &mut Vec<ScanItem>, &mut Vec<ScanItem>) -> bool + Sync),
-) -> TreeFilterScan {
-    let shared = Mutex::new(SharedQueues {
-        roots: queues,
-        next_root,
-        active_workers: 0,
-        draining_deferred: false,
-    });
-    let cv = Condvar::new();
-    let found = AtomicBool::new(false);
-    let timed_out = AtomicBool::new(false);
-
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut batch = Vec::with_capacity(PARALLEL_BATCH_SIZE);
-                let mut local_queue = Vec::new();
-                let mut local_deferred = Vec::new();
-                loop {
-                    batch.clear();
-                    {
-                        let mut guard = shared
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        loop {
-                            if scan_stopped(&found, &timed_out) {
-                                return;
-                            }
-                            if guard.pop_batch(false, PARALLEL_BATCH_SIZE, &mut batch) {
-                                guard.draining_deferred = false;
-                                guard.active_workers += 1;
-                                break;
-                            }
-                            if guard.draining_deferred
-                                && guard.pop_batch(true, PARALLEL_BATCH_SIZE, &mut batch)
-                            {
-                                guard.active_workers += 1;
-                                break;
-                            }
-                            if guard.active_workers == 0 {
-                                if guard.pop_batch(true, PARALLEL_BATCH_SIZE, &mut batch) {
-                                    guard.draining_deferred = true;
-                                    guard.active_workers += 1;
-                                    cv.notify_all();
-                                    break;
-                                }
-                                cv.notify_all();
-                                return;
-                            }
-                            guard = cv
-                                .wait(guard)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                    }
-
-                    let mut hit_found = false;
-                    let mut hit_timeout = false;
-                    for item in batch.drain(..) {
-                        if scan_stopped(&found, &timed_out) {
-                            break;
-                        }
-                        if let Some(limit) = deadline
-                            && now() >= limit
-                        {
-                            hit_timeout = true;
-                            break;
-                        }
-                        if scan_item(item, &mut local_queue, &mut local_deferred) {
-                            hit_found = true;
-                            break;
-                        }
-                    }
-
-                    let mut guard = shared
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.active_workers -= 1;
-                    if hit_found {
-                        found.store(true, Ordering::Relaxed);
-                        cv.notify_all();
-                        return;
-                    }
-                    if hit_timeout {
-                        timed_out.store(true, Ordering::Relaxed);
-                        cv.notify_all();
-                        return;
-                    }
-                    if !local_queue.is_empty() || !local_deferred.is_empty() {
-                        guard.push_all(&mut local_queue, &mut local_deferred);
-                        cv.notify_all();
-                    }
-                }
-            });
-        }
-    });
-
-    if found.load(Ordering::Relaxed) {
-        TreeFilterScan::Found
-    } else if timed_out.load(Ordering::Relaxed) {
-        TreeFilterScan::TimedOut
-    } else {
-        TreeFilterScan::None
-    }
-}
-
-fn scan_nested_model_filters(
-    mut queues: Vec<RootQueue>,
-    unpruned: &[Unpruned],
-    home: Option<&str>,
-    host: &Host,
-    deadline: Option<Instant>,
-    worker_count: impl FnOnce() -> usize,
-    now: impl Fn() -> Instant + Sync,
-) -> TreeFilterScan {
-    // Run a short single-threaded round-robin BFS warmup so typical small workspaces and
-    // shallow multi-root filters finish with zero thread-spawn overhead.
-    const WARMUP_DIRS: usize = 64;
-
-    let mut out_queue = Vec::new();
-    let mut out_deferred = Vec::new();
-    let mut visited = 0usize;
-    let mut next_root = 0usize;
-    let root_count = queues.len();
-
-    while visited < WARMUP_DIRS {
-        let use_deferred = queues.iter().all(|r| r.queue.is_empty());
-        let mut next = None;
-        for _ in 0..root_count {
-            let idx = next_root;
-            next_root = (idx + 1) % root_count;
-            let popped = if use_deferred {
-                queues[idx].deferred.pop_front()
-            } else {
-                queues[idx].queue.pop_front()
-            };
-            if popped.is_some() {
-                next = popped;
-                break;
-            }
-        }
-        let Some(item) = next else {
-            return TreeFilterScan::None;
-        };
-        if let Some(limit) = deadline
-            && now() >= limit
-        {
-            return TreeFilterScan::TimedOut;
-        }
-        visited += 1;
-        let root_idx = item.root_idx;
-        if scan_one_dir(
-            item,
-            &unpruned[root_idx],
-            home,
-            host,
-            &mut out_queue,
-            &mut out_deferred,
-        ) {
-            return TreeFilterScan::Found;
-        }
-        for child in out_queue.drain(..) {
-            queues[child.root_idx].queue.push_back(child);
-        }
-        for child in out_deferred.drain(..) {
-            queues[child.root_idx].deferred.push_back(child);
-        }
-    }
-
-    if queues
-        .iter()
-        .all(|r| r.queue.is_empty() && r.deferred.is_empty())
-    {
-        return TreeFilterScan::None;
-    }
-
-    if let Some(limit) = deadline
-        && now() >= limit
-    {
-        return TreeFilterScan::TimedOut;
-    }
-
-    let workers = worker_count();
-    if workers <= 1 {
-        loop {
-            let use_deferred = queues.iter().all(|r| r.queue.is_empty());
-            let mut next = None;
-            for _ in 0..root_count {
-                let idx = next_root;
-                next_root = (idx + 1) % root_count;
-                let popped = if use_deferred {
-                    queues[idx].deferred.pop_front()
-                } else {
-                    queues[idx].queue.pop_front()
-                };
-                if popped.is_some() {
-                    next = popped;
-                    break;
-                }
-            }
-            let Some(item) = next else {
-                return TreeFilterScan::None;
-            };
-            if let Some(limit) = deadline
-                && now() >= limit
-            {
-                return TreeFilterScan::TimedOut;
-            }
-            let root_idx = item.root_idx;
-            if scan_one_dir(
-                item,
-                &unpruned[root_idx],
-                home,
-                host,
-                &mut out_queue,
-                &mut out_deferred,
-            ) {
-                return TreeFilterScan::Found;
-            }
-            for child in out_queue.drain(..) {
-                queues[child.root_idx].queue.push_back(child);
-            }
-            for child in out_deferred.drain(..) {
-                queues[child.root_idx].deferred.push_back(child);
-            }
-        }
-    }
-
-    run_parallel_scan(
-        queues,
-        next_root,
-        workers,
-        deadline,
-        &now,
-        &|item, local_queue, local_deferred| {
-            let root_idx = item.root_idx;
-            scan_one_dir(
-                item,
-                &unpruned[root_idx],
-                home,
-                host,
-                local_queue,
-                local_deferred,
-            )
-        },
-    )
 }
 
 /// Reads one config file; records it in `out.files`, or a warning when it is unusable. A file
@@ -1316,8 +475,15 @@ fn text(path: &Path) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    use scan::directory::{same_path_entry, scan_one_dir};
+    use scan::parallel::{SharedQueues, run_parallel_scan, scan_stopped};
+    use scan::{RootQueue, ScanItem, Unpruned, has_model_filter_in_trees_with};
+    use std::collections::VecDeque;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, atomic::AtomicBool};
+    use std::time::Instant;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 

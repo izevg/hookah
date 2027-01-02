@@ -192,11 +192,20 @@ fn tool(name: &str, kind: CheckKind, command: CommandSpec) -> Tool {
 /// Builds the toolchain of the project at `root`.
 pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
     let Setup { env, config } = setup;
-    let manager = env.manager();
     let mut tools = Vec::new();
     let mut missing = Vec::new();
-    let targets = || vec![Arg::Targets];
+    detect_style(setup, root, &mut tools, &mut missing);
+    detect_typechecker(env, config, root, env.manager(), &mut tools, &mut missing);
+    detect_architecture(setup, root, &mut tools, &mut missing);
+    detect_unused(setup, root, &mut tools, &mut missing);
+    detect_runtime(setup, root, &mut tools, &mut missing);
+    Toolchain::new(tools).with_missing(missing)
+}
 
+fn detect_style(setup: &Setup, root: &Path, tools: &mut Vec<Tool>, missing: &mut Vec<MissingTool>) {
+    let Setup { env, config } = setup;
+    let manager = env.manager();
+    let targets = || vec![Arg::Targets];
     // Format and lint.
     let ruff = env.tool(RUFF_REF);
     if let Some(inv) = ruff.clone() {
@@ -243,9 +252,16 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
             ));
         }
     }
+}
 
-    detect_typechecker(env, config, root, manager, &mut tools, &mut missing);
-
+fn detect_architecture(
+    setup: &Setup,
+    root: &Path,
+    tools: &mut Vec<Tool>,
+    missing: &mut Vec<MissingTool>,
+) {
+    let Setup { env, config } = setup;
+    let manager = env.manager();
     // Architecture.
     if config.importlinter_configured() {
         match env.tool(IMPORT_LINTER_REF) {
@@ -268,7 +284,16 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
             )),
         }
     }
+}
 
+fn detect_unused(
+    setup: &Setup,
+    root: &Path,
+    tools: &mut Vec<Tool>,
+    missing: &mut Vec<MissingTool>,
+) {
+    let Setup { env, config } = setup;
+    let manager = env.manager();
     // Choose one whole-project analyzer. Configured Vulture can cover a missing Unref.
     for (configured, analyzer, args) in [
         (
@@ -293,7 +318,17 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
             None => missing.push(missing_tool(analyzer.package, CheckKind::Unused, manager)),
         }
     }
+}
 
+fn detect_runtime(
+    setup: &Setup,
+    root: &Path,
+    tools: &mut Vec<Tool>,
+    missing: &mut Vec<MissingTool>,
+) {
+    let Setup { env, config } = setup;
+    let manager = env.manager();
+    let targets = || vec![Arg::Targets];
     // Tests and mutation testing.
     let pytest = env.tool(PYTEST_REF);
     if let Some(inv) = pytest.clone() {
@@ -344,8 +379,6 @@ pub fn toolchain(setup: &Setup, root: &Path) -> Toolchain {
         }
         None => {}
     }
-
-    Toolchain::new(tools).with_missing(missing)
 }
 
 fn detect_typechecker(

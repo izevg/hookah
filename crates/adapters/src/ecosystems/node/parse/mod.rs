@@ -49,19 +49,28 @@ pub fn parse(
 
 /// Parses with paths relative to `root`, the directory the tool ran in.
 fn parse_in(root: &Path, tool: &Tool, output: &ProcessOutput) -> Result<Vec<Finding>, PortError> {
-    match (tool.name.as_str(), tool.kind) {
-        (detect::BIOME, CheckKind::Format) => lint::biome_format(root, output),
-        (detect::BIOME, _) => lint::biome_lint(root, output),
-        (detect::PRETTIER, _) => lint::prettier(root, output),
-        (detect::ESLINT, _) => lint::eslint(root, output),
-        (detect::TSC, _) => graph::tsc(root, output),
-        (detect::DEPCRUISE, _) => graph::depcruise(root, output),
-        (detect::KNIP, _) => graph::knip(root, output),
-        (detect::VITEST, _) => runs::vitest(root, output),
-        (detect::JEST, _) => runs::jest(root, output),
-        (detect::STRYKER, _) => runs::stryker(root, output),
-        (other, _) => Err(PortError::new(format!("unknown Node tool `{other}`"))),
-    }
+    type Parser = fn(&Path, &ProcessOutput) -> Result<Vec<Finding>, PortError>;
+    let parsers: &[(&str, Parser)] = &[
+        (detect::BIOME, lint::biome_lint),
+        (detect::PRETTIER, lint::prettier),
+        (detect::ESLINT, lint::eslint),
+        (detect::TSC, graph::tsc),
+        (detect::DEPCRUISE, graph::depcruise),
+        (detect::KNIP, graph::knip),
+        (detect::VITEST, runs::vitest),
+        (detect::JEST, runs::jest),
+        (detect::STRYKER, runs::stryker),
+    ];
+    let name = tool.name.as_str();
+    let parser = if name == detect::BIOME && tool.kind == CheckKind::Format {
+        lint::biome_format
+    } else {
+        let Some((_, parser)) = parsers.iter().find(|(candidate, _)| *candidate == name) else {
+            return Err(PortError::new(format!("unknown Node tool `{name}`")));
+        };
+        *parser
+    };
+    parser(root, output)
 }
 
 /// The error for a tool that failed without readable output: its name and the tail of what it
@@ -122,6 +131,36 @@ mod tests {
         );
         let in_project = parse(&project, &tsc_tool(&rooted("/ws/packages/lib")), &output).unwrap();
         assert_eq!(in_project[0].location.path, Path::new("src/main.ts"));
+    }
+
+    #[test]
+    fn biome_dispatches_format_and_lint_to_their_own_parser() {
+        let cwd = rooted("/ws/app");
+        let mut biome = tsc_tool(&cwd);
+        biome.name = detect::BIOME.into();
+        biome.kind = CheckKind::Format;
+        let mut lint = biome.clone();
+        lint.kind = CheckKind::Lint;
+        let output = ProcessOutput {
+            exit_code: Some(1),
+            stdout: r#"{"diagnostics":[{"category":"parse","severity":"error","description":"Unexpected token","location":{"path":{"file":"src/bad.js"}}}]}"#.into(),
+            ..ProcessOutput::default()
+        };
+
+        let formatted = parse_in(&abs("/ws/app"), &biome, &output).unwrap();
+        let linted = parse_in(&abs("/ws/app"), &lint, &output).unwrap();
+
+        assert!(formatted.is_empty());
+        assert_eq!(
+            linted,
+            [Finding::new(
+                CheckKind::Lint,
+                hookah_domain::finding::Severity::Error,
+                hookah_domain::finding::Location::file(Path::new("src").join("bad.js")),
+                "Unexpected token",
+            )
+            .with_rule("parse")]
+        );
     }
 
     #[test]

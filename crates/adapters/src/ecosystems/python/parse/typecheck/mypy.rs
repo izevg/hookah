@@ -20,6 +20,7 @@ use hookah_domain::toolchain::CheckKind;
 use serde::Deserialize;
 
 use super::super::{Root, failure, parse_position};
+use super::location;
 
 #[derive(Deserialize)]
 struct JsonLine {
@@ -65,15 +66,6 @@ fn severity(name: &str) -> Option<Severity> {
 
 fn positive(n: Option<i64>) -> Option<u32> {
     n.filter(|n| *n > 0).and_then(|n| u32::try_from(n).ok())
-}
-
-fn location(root: &Root, path: &str, line: Option<u32>, column: Option<u32>) -> Location {
-    let file = root.relative(path);
-    match (line, column) {
-        (Some(l), Some(c)) => Location::at(file, l, c),
-        (Some(l), None) => Location::line(file, l),
-        _ => Location::file(file),
-    }
 }
 
 fn finding(severity: Severity, location: Location, message: &str, code: Option<&str>) -> Finding {

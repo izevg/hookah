@@ -24,6 +24,9 @@ use hookah_domain::path::{is_driveless_root, normalize};
 use hookah_domain::toolchain::CheckKind;
 use serde::Deserialize;
 
+use super::super::output::diff;
+pub use super::super::output::tail;
+
 /// The two roots paths are resolved against.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -65,37 +68,6 @@ fn resolve(project_root: &Path, base: &Path, file: &str) -> Option<PathBuf> {
         base.join(path)
     };
     Some(diff(project_root, &normalize(&abs)))
-}
-
-/// `to` relative to `from`, using `..` where needed. Both are absolute and normalized.
-fn diff(from: &Path, to: &Path) -> PathBuf {
-    let from: Vec<_> = from.components().collect();
-    let to: Vec<_> = to.components().collect();
-    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
-    let mut out = PathBuf::new();
-    for _ in common..from.len() {
-        out.push("..");
-    }
-    for c in &to[common..] {
-        out.push(c);
-    }
-    out
-}
-
-/// The last few non-empty lines of `text`, joined for a one-line error message.
-pub fn tail(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(3);
-    let joined = lines[start..].join(" | ");
-    if joined.is_empty() {
-        "no output".into()
-    } else {
-        joined.chars().take(300).collect()
-    }
 }
 
 #[derive(Deserialize)]

@@ -69,24 +69,7 @@ pub fn parse(
     output: &ProcessOutput,
     outcomes_json: Option<&str>,
 ) -> Result<Vec<Finding>, PortError> {
-    if output.timed_out {
-        return Err(PortError::new("timed out"));
-    }
-    match output.exit_code {
-        Some(0 | 2 | 3) => {}
-        Some(4) => {
-            return Err(PortError::new(
-                "the unmutated tree fails to build or pass its tests",
-            ));
-        }
-        code => {
-            return Err(PortError::new(format!(
-                "failed (exit {}): {}",
-                code.map_or_else(|| "signal".into(), |c| c.to_string()),
-                tail_of(output)
-            )));
-        }
-    }
+    validate_exit(output)?;
     let Some(json) = outcomes_json else {
         // No mutants matched the selection, so no outcomes were written.
         return if output.exit_code == Some(0) {
@@ -109,20 +92,9 @@ pub fn parse(
             }
             Scenario::Baseline(_) => {}
             Scenario::Mutant { mutant } => {
-                let (severity, verb) = match outcome.summary.as_str() {
-                    "MissedMutant" => (Severity::Error, "survived"),
-                    "Timeout" => (Severity::Warning, "timed out"),
-                    _ => continue,
-                };
-                let Some(path) = paths.relative(&mutant.file) else {
+                let Some(finding) = mutant_finding(paths, &mutant, &outcome.summary) else {
                     continue;
                 };
-                let finding = Finding::new(
-                    CheckKind::Mutation,
-                    severity,
-                    Location::line(path, mutant.span.start.line),
-                    format!("mutant {verb}: {}", description(&mutant)),
-                );
                 if !findings.contains(&finding) {
                     findings.push(finding);
                 }
@@ -138,6 +110,38 @@ pub fn parse(
         ))
     });
     Ok(findings)
+}
+
+fn validate_exit(output: &ProcessOutput) -> Result<(), PortError> {
+    if output.timed_out {
+        return Err(PortError::new("timed out"));
+    }
+    match output.exit_code {
+        Some(0 | 2 | 3) => Ok(()),
+        Some(4) => Err(PortError::new(
+            "the unmutated tree fails to build or pass its tests",
+        )),
+        code => Err(PortError::new(format!(
+            "failed (exit {}): {}",
+            code.map_or_else(|| "signal".into(), |c| c.to_string()),
+            tail_of(output)
+        ))),
+    }
+}
+
+fn mutant_finding(paths: &Paths, mutant: &Mutant, summary: &str) -> Option<Finding> {
+    let (severity, verb) = match summary {
+        "MissedMutant" => (Severity::Error, "survived"),
+        "Timeout" => (Severity::Warning, "timed out"),
+        _ => return None,
+    };
+    let path = paths.relative(&mutant.file)?;
+    Some(Finding::new(
+        CheckKind::Mutation,
+        severity,
+        Location::line(path, mutant.span.start.line),
+        format!("mutant {verb}: {}", description(mutant)),
+    ))
 }
 
 /// The tool's last error line (`ERROR ...` or `Error: ...`) without its marker, or a fallback.

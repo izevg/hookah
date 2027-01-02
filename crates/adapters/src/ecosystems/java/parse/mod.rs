@@ -27,9 +27,11 @@ use std::path::{Path, PathBuf};
 use hookah_application::error::PortError;
 use hookah_application::ports::ProcessOutput;
 use hookah_domain::finding::Finding;
-use hookah_domain::path::is_driveless_root;
 use hookah_domain::project::Project;
 use hookah_domain::toolchain::Tool;
+
+pub use crate::ecosystems::output::tail;
+use crate::ecosystems::output::{exit_status, report_root};
 
 use super::build::{Build, BuildKind};
 use super::detect::{CHECKSTYLE, GRADLE_TEST, JAVAC, PITEST, PMD, SPOTBUGS, SPOTLESS, SUREFIRE};
@@ -143,72 +145,20 @@ fn spotless(ctx: &Ctx<'_>) -> Result<Vec<Finding>, PortError> {
     }
 }
 
-/// The module directory, in the two spellings tools may report paths in.
-#[derive(Debug, Clone)]
-pub struct Root {
-    path: PathBuf,
-    canonical: PathBuf,
+report_root! {
+    /// The module directory, in the two spellings tools may report paths in.
+    Root
 }
 
 impl Root {
-    /// Wraps a module directory.
-    pub fn new(path: &Path) -> Self {
-        Self {
-            path: path.to_path_buf(),
-            canonical: dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        }
-    }
-
-    /// The directory as given.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Makes a tool-reported `file` module-relative. A relative path is already relative to the
-    /// module; an absolute path outside the module stays absolute.
-    pub fn relative(&self, file: &str) -> PathBuf {
-        let path = Path::new(file);
-        if is_driveless_root(path) {
-            return path.to_path_buf();
-        }
-        if !path.is_absolute() {
-            return path.strip_prefix(".").unwrap_or(path).to_path_buf();
-        }
-        let canon = dunce::canonicalize(path).ok();
-        for candidate in [Some(path.to_path_buf()), canon].into_iter().flatten() {
-            for root in [&self.path, &self.canonical] {
-                if let Ok(rel) = candidate.strip_prefix(root) {
-                    return rel.to_path_buf();
-                }
-            }
-        }
-        path.to_path_buf()
-    }
-
     /// The first of `candidates` (module-relative paths) that exists, else the first.
     pub fn existing(&self, candidates: &[PathBuf]) -> PathBuf {
         candidates
             .iter()
-            .find(|c| self.path.join(c).is_file())
+            .find(|c| self.path().join(c).is_file())
             .or(candidates.first())
             .cloned()
             .unwrap_or_default()
-    }
-}
-
-/// The last few non-empty lines of `text`, joined for a one-line error message.
-pub fn tail(text: &str) -> String {
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(3);
-    let joined = lines[start..].join(" | ");
-    if joined.is_empty() {
-        "no output".into()
-    } else {
-        joined.chars().take(300).collect()
     }
 }
 
@@ -267,9 +217,7 @@ pub fn failure(tool: &str, out: &ProcessOutput) -> PortError {
     if let Some(notice) = offline_notice(&format!("{}\n{}", out.stdout, out.stderr)) {
         return PortError::new(notice);
     }
-    let status = out
-        .exit_code
-        .map_or_else(|| "was killed".to_string(), |c| format!("exited with {c}"));
+    let status = exit_status(out.exit_code);
     let all = format!("{}\n{}", out.stdout, out.stderr);
     let errors: Vec<&str> = all
         .lines()

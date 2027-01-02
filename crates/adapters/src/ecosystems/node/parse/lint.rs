@@ -175,28 +175,39 @@ pub fn eslint(root: &Path, output: &ProcessOutput) -> Result<Vec<Finding>, PortE
     let mut findings = Vec::new();
     for file in files {
         let path = relative(root, &file.file_path);
-        for m in file.messages {
-            if m.rule_id.is_none() && m.message.starts_with("File ignored") {
-                continue;
-            }
-            let severity = match m.severity {
-                2 => Severity::Error,
-                1 => Severity::Warning,
-                _ => continue,
-            };
-            let location = match (m.line, m.column) {
-                (Some(line), Some(column)) => Location::at(path.clone(), line, column),
-                (Some(line), None) => Location::line(path.clone(), line),
-                _ => Location::file(path.clone()),
-            };
-            let finding = Finding::new(CheckKind::Lint, severity, location, first_line(&m.message));
-            findings.push(match m.rule_id {
-                Some(rule) => finding.with_rule(rule),
-                None => finding,
-            });
-        }
+        findings.extend(
+            file.messages
+                .into_iter()
+                .filter_map(|message| eslint_finding(&path, message)),
+        );
     }
     Ok(findings)
+}
+
+fn eslint_finding(path: &Path, message: EslintMessage) -> Option<Finding> {
+    if message.rule_id.is_none() && message.message.starts_with("File ignored") {
+        return None;
+    }
+    let severity = match message.severity {
+        2 => Severity::Error,
+        1 => Severity::Warning,
+        _ => return None,
+    };
+    let location = match (message.line, message.column) {
+        (Some(line), Some(column)) => Location::at(path, line, column),
+        (Some(line), None) => Location::line(path, line),
+        _ => Location::file(path),
+    };
+    let finding = Finding::new(
+        CheckKind::Lint,
+        severity,
+        location,
+        first_line(&message.message),
+    );
+    Some(match message.rule_id {
+        Some(rule) => finding.with_rule(rule),
+        None => finding,
+    })
 }
 
 /// Prettier syntax errors. A clean run, or one that only formatted files, has none.

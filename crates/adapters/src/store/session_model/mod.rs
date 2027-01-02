@@ -123,10 +123,12 @@ pub fn record_at(
         &dir,
         harness,
         session,
-        model,
-        arrival_ns,
-        from_switch,
-        transcript_path,
+        ModelEvent {
+            model,
+            arrival_ns,
+            from_switch,
+            transcript_path,
+        },
         false,
     );
 }
@@ -148,10 +150,12 @@ pub fn record_if_absent(
         &dir,
         harness,
         session,
-        model,
-        arrival_ns,
-        from_switch,
-        transcript_path,
+        ModelEvent {
+            model,
+            arrival_ns,
+            from_switch,
+            transcript_path,
+        },
         true,
     );
 }
@@ -169,25 +173,36 @@ fn record_in(
         dir,
         harness,
         session,
-        model,
-        now_ns(),
-        from_switch,
-        transcript_path,
+        ModelEvent {
+            model,
+            arrival_ns: now_ns(),
+            from_switch,
+            transcript_path,
+        },
         false,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ModelEvent<'a> {
+    model: &'a str,
+    arrival_ns: u128,
+    from_switch: bool,
+    transcript_path: Option<&'a Path>,
+}
+
 fn record_in_at(
     dir: &Path,
     harness: &str,
     session: &str,
-    model: &str,
-    arrival_ns: u128,
-    from_switch: bool,
-    transcript_path: Option<&Path>,
+    event: ModelEvent<'_>,
     only_if_absent: bool,
 ) {
+    let ModelEvent {
+        model,
+        arrival_ns,
+        from_switch,
+        transcript_path,
+    } = event;
     let model = model.trim();
     if harness.is_empty() || session.is_empty() || model.is_empty() {
         return;
@@ -211,16 +226,14 @@ fn record_in_at(
             transcript::TranscriptRead::Empty => Some(0),
             transcript::TranscriptRead::Unreadable => None,
         });
-    let at_ms = arrival_ns / 1_000_000;
-    let _ = write_record_serialized(
-        &path,
-        model,
-        at_ms,
-        arrival_ns,
+    let record = Record {
+        model: model.to_owned(),
+        at_ms: arrival_ns / 1_000_000,
+        at_ns: Some(arrival_ns),
         from_switch,
         transcript_model_offset,
-        only_if_absent,
-    );
+    };
+    let _ = write_record_serialized(&path, &record, only_if_absent);
 }
 
 /// Resolves the model for a hook event that did not include `model` directly.
@@ -384,11 +397,7 @@ fn write_record(
 
 fn write_record_serialized(
     path: &Path,
-    model: &str,
-    at_ms: u128,
-    arrival_ns: u128,
-    from_switch: bool,
-    transcript_model_offset: Option<u64>,
+    record: &Record,
     only_if_absent: bool,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -406,18 +415,11 @@ fn write_record_serialized(
             return Ok(());
         }
     } else if let Some(existing) = read_record(path)
-        && existing.timestamp_ns() > arrival_ns
+        && existing.timestamp_ns() > record.timestamp_ns()
     {
         return Ok(());
     }
-    let record = Record {
-        model: model.to_owned(),
-        at_ms,
-        at_ns: Some(arrival_ns),
-        from_switch,
-        transcript_model_offset,
-    };
-    let bytes = serde_json::to_vec(&record)?;
+    let bytes = serde_json::to_vec(record)?;
     let tmp = temp_path(path);
     let saved = fs::write(&tmp, &bytes).and_then(|()| {
         if only_if_absent {
@@ -762,10 +764,12 @@ mod tests {
             &sessions,
             "antigravity",
             "ses-race",
-            "claude-opus-4-6",
-            2_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 2_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         // Older overlapping event arriving at t = 1_000_000_000 ns must not overwrite Claude.
@@ -773,10 +777,12 @@ mod tests {
             &sessions,
             "antigravity",
             "ses-race",
-            "gemini-4-neon-low",
-            1_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "gemini-4-neon-low",
+                arrival_ns: 1_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -791,10 +797,12 @@ mod tests {
             &sessions,
             "antigravity",
             "ses-race",
-            "gemini-4-neon-low",
-            3_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "gemini-4-neon-low",
+                arrival_ns: 3_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             true,
         );
         assert_eq!(
@@ -809,10 +817,12 @@ mod tests {
             &sessions,
             "antigravity",
             "ses-fresh",
-            "gemini-4-neon-low",
-            3_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "gemini-4-neon-low",
+                arrival_ns: 3_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             true,
         );
         assert_eq!(
@@ -866,10 +876,12 @@ mod tests {
                 &sessions_bg,
                 "antigravity",
                 "ses-transcript-race",
-                "gemini-4-neon-low",
-                1_000_000_000,
-                true,
-                Some(&transcript_bg),
+                ModelEvent {
+                    model: "gemini-4-neon-low",
+                    arrival_ns: 1_000_000_000,
+                    from_switch: true,
+                    transcript_path: Some(&transcript_bg),
+                },
                 false,
             );
         });
@@ -995,10 +1007,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-order",
-            "claude-sonnet-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-sonnet-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         // Newer arrival supersedes the prior cached model.
@@ -1006,10 +1020,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-order",
-            "claude-opus-4-6",
-            2_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 2_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1025,10 +1041,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-order",
-            "claude-haiku-4-5",
-            2_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-haiku-4-5",
+                arrival_ns: 2_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1044,10 +1062,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-order",
-            "gemini-4-neon-low",
-            1_500_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "gemini-4-neon-low",
+                arrival_ns: 1_500_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1074,10 +1094,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-bounds",
-            "claude-sonnet-4-6",
-            1_000_000_000,
-            false,
-            Some(&transcript),
+            ModelEvent {
+                model: "claude-sonnet-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: Some(&transcript),
+            },
             false,
         );
 
@@ -1146,30 +1168,36 @@ mod tests {
             &sessions,
             "",
             "ses-1",
-            "claude-opus-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         record_in_at(
             &sessions,
             "claude",
             "",
-            "claude-opus-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         record_in_at(
             &sessions,
             "claude",
             "ses-1",
-            "  \t ",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "  \t ",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         assert!(!sessions.exists());
@@ -1178,20 +1206,24 @@ mod tests {
             &sessions,
             "claude",
             "ses-1",
-            "claude-opus-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         record_in_at(
             &sessions,
             "claude",
             "ses-1",
-            "   ",
-            2_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "   ",
+                arrival_ns: 2_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1230,10 +1262,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-legacy",
-            "claude-haiku-4-5",
-            1_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "claude-haiku-4-5",
+                arrival_ns: 1_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1249,10 +1283,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-legacy",
-            "claude-opus-4-6",
-            3_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 3_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1294,10 +1330,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-lock",
-            "claude-opus-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-opus-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             true,
         );
         let leftover_tmps: Vec<_> = fs::read_dir(&sessions)
@@ -1320,10 +1358,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-lock",
-            "claude-haiku-4-5",
-            2_000_000_000,
-            true,
-            None,
+            ModelEvent {
+                model: "claude-haiku-4-5",
+                arrival_ns: 2_000_000_000,
+                from_switch: true,
+                transcript_path: None,
+            },
             false,
         );
         assert_eq!(
@@ -1359,10 +1399,12 @@ mod tests {
             &sessions,
             "claude",
             "ses-retry",
-            "claude-sonnet-4-6",
-            1_000_000_000,
-            false,
-            None,
+            ModelEvent {
+                model: "claude-sonnet-4-6",
+                arrival_ns: 1_000_000_000,
+                from_switch: false,
+                transcript_path: None,
+            },
             true,
         );
         assert_eq!(

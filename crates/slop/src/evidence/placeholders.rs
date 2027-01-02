@@ -7,50 +7,60 @@ pub(crate) fn sole_body(tokens: &[Token<'_>], language: Language) -> Option<Plac
     let tokens = trim_semicolons(tokens);
     let (head, expression) = tokens.split_first()?;
     let kind = match language {
-        Language::Swift => {
-            let (callee, _) = call(tokens)?;
-            let name = match callee {
-                [name] => name,
-                [module, dot, name] if module.is("Swift") && dot.is(".") => name,
-                _ => return None,
-            };
-            if !matches!(name.text, "fatalError" | "preconditionFailure") {
-                return None;
-            }
-            PlaceholderKind::UnsupportedOperation
-        }
-        Language::Python if head.is("raise") => {
-            let name = call(expression).map_or(expression, |(callee, _)| callee);
-            if !matches!(name, [name] if name.is("NotImplementedError")) {
-                return None;
-            }
-            PlaceholderKind::PythonNotImplemented
-        }
+        Language::Swift => swift_failure(tokens)?,
+        Language::Python if head.is("raise") => python_not_implemented(expression)?,
         Language::Node | Language::Java | Language::Php | Language::CSharp
             if word(head, "throw", language) =>
         {
-            let (new, expression) = expression.split_first()?;
-            let (callee, _) = call(expression)?;
-            if !word(new, "new", language) || !unsupported_operation(callee, language) {
-                return None;
-            }
-            PlaceholderKind::UnsupportedOperation
+            thrown_exception(expression, language)?
         }
-        Language::Cpp if head.is("throw") => {
-            let (callee, _) = call(expression).or_else(|| brace_init(expression))?;
-            if !matches!(callee, [name] if name.is("UnsupportedOperationException"))
-                && !matches!(
-                    callee,
-                    [.., sep, name] if sep.is("::") && name.is("UnsupportedOperationException")
-                )
-            {
-                return None;
-            }
-            PlaceholderKind::UnsupportedOperation
-        }
+        Language::Cpp if head.is("throw") => cpp_exception(expression)?,
         _ => return None,
     };
     Some(site(head, kind))
+}
+
+fn swift_failure(tokens: &[Token<'_>]) -> Option<PlaceholderKind> {
+    let (callee, _) = call(tokens)?;
+    let name = match callee {
+        [name] => name,
+        [module, dot, name] if module.is("Swift") && dot.is(".") => name,
+        _ => return None,
+    };
+    if !matches!(name.text, "fatalError" | "preconditionFailure") {
+        return None;
+    }
+    Some(PlaceholderKind::UnsupportedOperation)
+}
+
+fn python_not_implemented(expression: &[Token<'_>]) -> Option<PlaceholderKind> {
+    let name = call(expression).map_or(expression, |(callee, _)| callee);
+    if !matches!(name, [name] if name.is("NotImplementedError")) {
+        return None;
+    }
+    Some(PlaceholderKind::PythonNotImplemented)
+}
+
+fn thrown_exception(expression: &[Token<'_>], language: Language) -> Option<PlaceholderKind> {
+    let (new, expression) = expression.split_first()?;
+    let (callee, _) = call(expression)?;
+    if !word(new, "new", language) || !unsupported_operation(callee, language) {
+        return None;
+    }
+    Some(PlaceholderKind::UnsupportedOperation)
+}
+
+fn cpp_exception(expression: &[Token<'_>]) -> Option<PlaceholderKind> {
+    let (callee, _) = call(expression).or_else(|| brace_init(expression))?;
+    if !matches!(callee, [name] if name.is("UnsupportedOperationException"))
+        && !matches!(
+            callee,
+            [.., sep, name] if sep.is("::") && name.is("UnsupportedOperationException")
+        )
+    {
+        return None;
+    }
+    Some(PlaceholderKind::UnsupportedOperation)
 }
 
 fn unsupported_operation(name: &[Token<'_>], language: Language) -> bool {
@@ -64,7 +74,10 @@ fn unsupported_operation(name: &[Token<'_>], language: Language) -> bool {
             slash.is("\\") && word(name, spelling, language)
         }
         [java, dot, lang, next, name] if language == Language::Java => {
-            java.is("java") && dot.is(".") && lang.is("lang") && next.is(".") && name.is(spelling)
+            [java, dot, lang, next, name]
+                .into_iter()
+                .zip(["java", ".", "lang", ".", spelling])
+                .all(|(token, part)| token.is(part))
         }
         _ => false,
     }
@@ -77,14 +90,7 @@ pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Place
         if at < skip_until {
             continue;
         }
-        let group = if token.is("#") {
-            let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
-            is(tokens, bracket, "[").then_some(bracket)
-        } else if token.ident() || token.is("macro_rules") {
-            macro_group(tokens, at)
-        } else {
-            None
-        };
+        let group = attribute_or_macro(tokens, at);
         if let Some(group) = group {
             let Some(end) = pairs.partner(group) else {
                 break;
@@ -103,6 +109,18 @@ pub(crate) fn rust_macros(tokens: &[Token<'_>], pairs: &Delimiters) -> Vec<Place
         }
     }
     sites
+}
+
+fn attribute_or_macro(tokens: &[Token<'_>], at: usize) -> Option<usize> {
+    let token = &tokens[at];
+    if token.is("#") {
+        let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
+        is(tokens, bracket, "[").then_some(bracket)
+    } else if token.ident() || token.is("macro_rules") {
+        macro_group(tokens, at)
+    } else {
+        None
+    }
 }
 
 fn macro_group(tokens: &[Token<'_>], at: usize) -> Option<usize> {
@@ -145,6 +163,60 @@ fn site(token: &Token<'_>, kind: PlaceholderKind) -> PlaceholderSite {
 mod tests {
     use super::*;
     use crate::lexer::lex;
+
+    #[test]
+    fn qualified_failures_require_the_language_specific_namespace_and_operation() {
+        use PlaceholderKind::{PythonNotImplemented, UnsupportedOperation};
+        let cases = [
+            (
+                Language::Java,
+                "throw new java.lang.UnsupportedOperationException();",
+                Some(UnsupportedOperation),
+            ),
+            (
+                Language::Java,
+                "throw new java.util.UnsupportedOperationException();",
+                None,
+            ),
+            (
+                Language::Node,
+                "throw new java.lang.UnsupportedOperationException();",
+                None,
+            ),
+            (
+                Language::Swift,
+                "Swift.preconditionFailure(\"todo\")",
+                Some(UnsupportedOperation),
+            ),
+            (Language::Swift, "Library.preconditionFailure()", None),
+            (Language::Swift, "Swift + fatalError()", None),
+            (Language::Swift, "Swift.log()", None),
+            (
+                Language::Cpp,
+                "throw app::UnsupportedOperationException{};",
+                Some(UnsupportedOperation),
+            ),
+            (
+                Language::Cpp,
+                "throw app.UnsupportedOperationException{};",
+                None,
+            ),
+            (Language::Cpp, "throw app::Error{};", None),
+            (
+                Language::Python,
+                "raise NotImplementedError",
+                Some(PythonNotImplemented),
+            ),
+            (Language::Python, "raise other.NotImplementedError()", None),
+        ];
+
+        let observed = cases.map(|(language, source, _)| {
+            let tokens = lex(source, language);
+            sole_body(&tokens.tokens, language).map(|site| site.kind)
+        });
+
+        assert_eq!(observed, cases.map(|(_, _, expected)| expected));
+    }
 
     #[test]
     fn cpp_unsupported_operation_is_a_placeholder_only_when_thrown() {

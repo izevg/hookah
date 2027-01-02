@@ -1,3 +1,5 @@
+mod markup;
+
 use std::path::Path;
 
 use hookah_domain::finding::Finding;
@@ -5,6 +7,7 @@ use hookah_domain::slop::warning;
 
 use super::lexer::{Language, Lexed, Token};
 use crate::evidence::{CppNolintKind, cpp_comment_nolints, cpp_pragma_sites};
+use markup::markup;
 
 fn comment_findings(path: &Path, lexed: &Lexed<'_>, language: Language) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -14,16 +17,7 @@ fn comment_findings(path: &Path, lexed: &Lexed<'_>, language: Language) -> Vec<F
         .filter(|comment| !comment.doc || matches!(language, Language::Php | Language::Cpp))
     {
         if language == Language::Cpp {
-            for found in cpp_comment_nolints(comment) {
-                if found.kind != CppNolintKind::End {
-                    findings.push(warning(
-                        path,
-                        found.line,
-                        "slop/escape-hatch",
-                        "Suppresses clang-tidy checking",
-                    ));
-                }
-            }
+            cpp_nolints(path, comment, &mut findings);
             continue;
         }
         let body = comment.text.trim_start_matches(['/', '#']);
@@ -92,34 +86,7 @@ pub(super) fn findings(
             );
         }
         Language::Rust if !is_test => rust_allows(path, tokens, &mut findings),
-        Language::Java => {
-            for pair in tokens
-                .windows(2)
-                .filter(|pair| pair[0].is("@") && pair[1].is("SuppressWarnings"))
-            {
-                findings.push(warning(
-                    path,
-                    pair[0].line,
-                    "slop/escape-hatch",
-                    "Suppresses Java compiler warnings",
-                ));
-            }
-            for group in tokens.windows(6).filter(|group| {
-                group[0].is("@")
-                    && group[1].is("java")
-                    && group[2].is(".")
-                    && group[3].is("lang")
-                    && group[4].is(".")
-                    && group[5].is("SuppressWarnings")
-            }) {
-                findings.push(warning(
-                    path,
-                    group[0].line,
-                    "slop/escape-hatch",
-                    "Suppresses Java compiler warnings",
-                ));
-            }
-        }
+        Language::Java => java_annotations(path, tokens, &mut findings),
         Language::Cpp => cpp_pragmas(path, lexed, &mut findings),
         _ => {}
     }
@@ -136,6 +103,48 @@ pub(super) fn diagnostics(
         .iter()
         .map(|site| warning(path, site.line, "slop/escape-hatch", message))
         .collect()
+}
+
+fn cpp_nolints(path: &Path, comment: &crate::lexer::Comment<'_>, findings: &mut Vec<Finding>) {
+    for found in cpp_comment_nolints(comment) {
+        if found.kind != CppNolintKind::End {
+            findings.push(warning(
+                path,
+                found.line,
+                "slop/escape-hatch",
+                "Suppresses clang-tidy checking",
+            ));
+        }
+    }
+}
+
+fn java_annotations(path: &Path, tokens: &[Token<'_>], findings: &mut Vec<Finding>) {
+    for pair in tokens
+        .windows(2)
+        .filter(|pair| pair[0].is("@") && pair[1].is("SuppressWarnings"))
+    {
+        findings.push(warning(
+            path,
+            pair[0].line,
+            "slop/escape-hatch",
+            "Suppresses Java compiler warnings",
+        ));
+    }
+    for group in tokens.windows(6).filter(|group| {
+        group[0].is("@")
+            && group[1].is("java")
+            && group[2].is(".")
+            && group[3].is("lang")
+            && group[4].is(".")
+            && group[5].is("SuppressWarnings")
+    }) {
+        findings.push(warning(
+            path,
+            group[0].line,
+            "slop/escape-hatch",
+            "Suppresses Java compiler warnings",
+        ));
+    }
 }
 
 fn cpp_pragmas(path: &Path, lexed: &Lexed<'_>, findings: &mut Vec<Finding>) {
@@ -320,129 +329,10 @@ fn near_ring(text: &str, at: usize) -> bool {
         || boundary(text, at, 4)
 }
 
-fn markup(path: &Path, source: &str, findings: &mut Vec<Finding>) {
-    let mut rest = source;
-    let mut line = 1;
-    while let Some((before, after)) = rest.split_once('<') {
-        line += newlines(before);
-        rest = after;
-        if let Some(comment) = rest.strip_prefix("!--") {
-            let Some((body, following)) = comment.split_once("-->") else {
-                break;
-            };
-            line += newlines(body);
-            rest = following;
-            continue;
-        }
-        let group = ["div", "span", "button"]
-            .into_iter()
-            .find(|tag| rest.starts_with(tag) && boundary(rest, 0, tag.len()));
-        let Some(tag) = group else {
-            continue;
-        };
-        let Some(end) = tag_end(rest) else {
-            continue;
-        };
-        let (open, following) = rest.split_at(end);
-        if matches!(tag, "div" | "span")
-            && attribute(open, "onClick")
-            && !(attribute(open, "role")
-                && (attribute(open, "onKeyDown") || attribute(open, "onKeyUp")))
-        {
-            findings.push(warning(
-                path,
-                line,
-                "slop/ui-clickable-non-interactive",
-                "Use a keyboard-accessible interactive element",
-            ));
-        }
-        if tag == "button"
-            && !attribute(open, "aria-label")
-            && !attribute(open, "aria-labelledby")
-            && let Some(close) = following.find("</button>")
-            && icon_only(&following[..close])
-        {
-            findings.push(warning(
-                path,
-                line,
-                "slop/ui-icon-button-no-label",
-                "Give the icon button an accessible label",
-            ));
-        }
-        line += newlines(open);
-        rest = following;
-    }
-}
-
-fn newlines(text: &str) -> u32 {
-    text.bytes().filter(|&byte| byte == b'\n').count() as u32
-}
-
-fn tag_end(input: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut escape = false;
-    let mut braces = 0_u32;
-    for (index, byte) in input.bytes().enumerate() {
-        if let Some(delimiter) = quote {
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                escape = true;
-            } else if byte == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match byte {
-            b'"' | b'\'' | b'`' => quote = Some(byte),
-            b'{' => braces += 1,
-            b'}' => braces = braces.saturating_sub(1),
-            b'<' if braces == 0 => return None,
-            b'>' if braces == 0 => return Some(index + 1),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn attribute(tag: &str, name: &str) -> bool {
-    tag.match_indices(name).any(|(at, _)| {
-        at.checked_sub(1)
-            .and_then(|before| tag.as_bytes().get(before))
-            .is_some_and(u8::is_ascii_whitespace)
-            && tag[at + name.len()..].trim_start().starts_with('=')
-    })
-}
-
-fn icon_only(input: &str) -> bool {
-    let text = input.trim();
-    let Some(rest) = text.strip_prefix('<') else {
-        return false;
-    };
-    let name = rest
-        .split(|c: char| c.is_whitespace() || matches!(c, '/' | '>'))
-        .next()
-        .unwrap_or("");
-    let Some(open_end) = tag_end(rest) else {
-        return false;
-    };
-    if name.eq_ignore_ascii_case("svg")
-        || name.eq_ignore_ascii_case("icon")
-        || name.ends_with("Icon")
-        || name.starts_with("Icon")
-    {
-        let open = &rest[..open_end];
-        if open.ends_with("/>") {
-            return rest[open_end..].trim().is_empty();
-        }
-        return text.ends_with(&format!("</{name}>")) && !rest[open_end..].contains("<title");
-    }
-    false
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use super::markup::{icon_only, tag_end};
     use super::*;
     use crate::lexer::lex;
 

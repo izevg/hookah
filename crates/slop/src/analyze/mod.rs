@@ -13,7 +13,7 @@ use hookah_domain::slop::{
 
 use super::SourceFile;
 use super::clones::{Budget, Interner, Resources, Source};
-use super::lexer::{Language, lex_jsx};
+use super::lexer::{Language, Lexed, lex_jsx};
 use super::{comments, escapes, structure};
 use crate::evidence::{
     CloneBucketStatus, CloneTruncation, FileEvidence, SlopEvidence, suppressions,
@@ -75,15 +75,7 @@ fn measure(
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext, "tsx" | "jsx"));
-    let mut lexed = lex_jsx(text, language, jsx);
-    if language == Language::Rust && !entry.is_test {
-        lexed.clone_cuts = structure::rust::exclude_test_code(&mut lexed);
-    }
-    let structure = if config.rules.comments || config.rules.complexity || config.rules.escapes {
-        structure::extract(&lexed, language)
-    } else {
-        structure::Structure::default()
-    };
+    let (lexed, mut structure) = parse_source(entry, text, jsx, config);
     file.sloc = lexed.sloc();
     file.comment_lines = lexed.comment_lines;
     evidence.structure_incomplete = lexed.incomplete || structure.incomplete;
@@ -96,31 +88,7 @@ fn measure(
         evidence.comments = comments::scan(&lexed, &structure, &config.thresholds);
     }
     if config.rules.escapes {
-        evidence.suppressions = suppressions(&lexed, language);
-        let findings = match language {
-            Language::CSharp => {
-                escapes::diagnostics(path, &evidence.suppressions, "Suppresses C# diagnostics")
-            }
-            Language::Swift => {
-                escapes::diagnostics(path, &evidence.suppressions, "Suppresses Swift diagnostics")
-            }
-            _ => escapes::findings(path, &lexed, language, entry.is_test),
-        };
-        file.escape_count = findings.len() as u32;
-        file.findings.extend(findings);
-        file.swallowed_error_count = structure.swallowed.len() as u32;
-        for error in &structure.swallowed {
-            file.findings.push(warning(
-                path,
-                error.line,
-                "slop/swallowed-error",
-                error.message,
-            ));
-        }
-        evidence.handlers = structure.handlers;
-        if !entry.is_test {
-            evidence.placeholders = structure.placeholders;
-        }
+        record_escapes(entry, &lexed, &mut structure, &mut file, &mut evidence);
     }
     if config.rules.ui_a11y && jsx {
         file.findings.extend(escapes::ui_findings(path, text));
@@ -135,6 +103,61 @@ fn measure(
         .filter(|_| !lexed.incomplete)
         .map(|(interner, budget)| Source::new(&lexed, language, interner, budget));
     (file, evidence, source)
+}
+
+fn parse_source<'a>(
+    entry: &SourceFile,
+    text: &'a str,
+    jsx: bool,
+    config: &SlopConfig,
+) -> (Lexed<'a>, structure::Structure) {
+    let language = entry.language;
+    let mut lexed = lex_jsx(text, language, jsx);
+    if language == Language::Rust && !entry.is_test {
+        lexed.clone_cuts = structure::rust::exclude_test_code(&mut lexed);
+    }
+    let structure = if config.rules.comments || config.rules.complexity || config.rules.escapes {
+        structure::extract(&lexed, language)
+    } else {
+        structure::Structure::default()
+    };
+    (lexed, structure)
+}
+
+fn record_escapes(
+    entry: &SourceFile,
+    lexed: &Lexed<'_>,
+    structure: &mut structure::Structure,
+    file: &mut FileSlop,
+    evidence: &mut FileEvidence,
+) {
+    let language = entry.language;
+    let path = &entry.path;
+    evidence.suppressions = suppressions(lexed, language);
+    let findings = match language {
+        Language::CSharp => {
+            escapes::diagnostics(path, &evidence.suppressions, "Suppresses C# diagnostics")
+        }
+        Language::Swift => {
+            escapes::diagnostics(path, &evidence.suppressions, "Suppresses Swift diagnostics")
+        }
+        _ => escapes::findings(path, lexed, language, entry.is_test),
+    };
+    file.escape_count = findings.len() as u32;
+    file.findings.extend(findings);
+    file.swallowed_error_count = structure.swallowed.len() as u32;
+    for error in &structure.swallowed {
+        file.findings.push(warning(
+            path,
+            error.line,
+            "slop/swallowed-error",
+            error.message,
+        ));
+    }
+    evidence.handlers = std::mem::take(&mut structure.handlers);
+    if !entry.is_test {
+        evidence.placeholders = std::mem::take(&mut structure.placeholders);
+    }
 }
 
 #[cfg(test)]

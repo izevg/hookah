@@ -17,7 +17,7 @@ use hookah_domain::session::Phase;
 use hookah_domain::slop::{
     ExternalSlopEngine, SlopMode, is_hotspot_rule, snapshot_from_project, unavailable_snapshot,
 };
-use hookah_domain::toolchain::{CheckKind, SpecializedTool};
+use hookah_domain::toolchain::{CheckKind, SpecializedTool, Tool, Toolchain};
 
 use super::probe;
 use crate::error::PortError;
@@ -99,43 +99,17 @@ impl<'a> ComputeBaseline<'a> {
         let mut uncovered_kinds = BTreeSet::new();
         let slop_snapshot =
             self.collect_slop(&project, &mut log, &mut ran, &mut uncovered_kinds, claim);
-        for missing in toolchain.missing() {
-            if KINDS.contains(&missing.kind) {
-                uncovered_kinds.insert(missing.kind);
-            }
-        }
-        for note in toolchain.notes() {
-            if note.skipped_tool.is_some() && KINDS.contains(&note.kind) {
-                uncovered_kinds.insert(note.kind);
-            }
-        }
+
+        record_unavailable(&toolchain, &mut uncovered_kinds);
         for kind in KINDS {
             for tool in toolchain.of_kind(kind) {
-                let plan = self
-                    .ports
-                    .detector
-                    .baseline_targets_with_coverage(&project, tool);
-                if plan.incomplete {
+                let Some(commands) = self.static_commands(&project, tool) else {
                     incomplete_discovery = true;
                     uncovered_kinds.insert(kind);
                     continue;
-                }
-                let targets = plan.targets;
-                let scoped = tool.for_phase(Phase::Stop);
-                let spec = self
-                    .ports
-                    .detector
-                    .specialize_with_coverage(&project, &scoped, &targets);
-                if spec.commands.is_empty() || !spec.skipped.is_empty() {
-                    for item in &spec.commands {
-                        self.ports.detector.cleanup_tool(&project, &item.tool);
-                    }
-                    incomplete_discovery = true;
-                    uncovered_kinds.insert(kind);
-                    continue;
-                }
+                };
                 ran = true;
-                for item in &spec.commands {
+                for item in &commands {
                     log.run_tool_direct(&self.ports, &project, &item.tool, &item.covered);
                 }
             }
@@ -145,16 +119,7 @@ impl<'a> ComputeBaseline<'a> {
             return Err(log.failures().join("; "));
         }
         if !ran {
-            if !uncovered_kinds.is_empty() {
-                let kinds: Vec<&str> = uncovered_kinds.iter().map(|k| k.name()).collect();
-                let detail = if incomplete_discovery {
-                    format!("baseline discovery was incomplete for {}", kinds.join(", "))
-                } else {
-                    format!("baseline coverage unavailable for {}", kinds.join(", "))
-                };
-                return Err(detail);
-            }
-            return Err("the project has no static check tools".into());
+            return Err(no_tools_error(&uncovered_kinds, incomplete_discovery));
         }
         log.dedup_cross_check_findings();
         let baseline = Baseline::from_findings(&log.findings).with_uncovered_kinds(uncovered_kinds);
@@ -162,6 +127,28 @@ impl<'a> ComputeBaseline<'a> {
             Some(snapshot) => baseline.with_slop(snapshot),
             None => baseline,
         })
+    }
+
+    fn static_commands(&self, project: &Project, tool: &Tool) -> Option<Vec<SpecializedTool>> {
+        let plan = self
+            .ports
+            .detector
+            .baseline_targets_with_coverage(project, tool);
+        if plan.incomplete {
+            return None;
+        }
+        let scoped = tool.for_phase(Phase::Stop);
+        let spec = self
+            .ports
+            .detector
+            .specialize_with_coverage(project, &scoped, &plan.targets);
+        if spec.commands.is_empty() || !spec.skipped.is_empty() {
+            for item in &spec.commands {
+                self.ports.detector.cleanup_tool(project, &item.tool);
+            }
+            return None;
+        }
+        Some(spec.commands)
     }
 
     fn collect_slop(
@@ -287,18 +274,8 @@ impl<'a> ComputeBaseline<'a> {
                 return;
             }
         };
-        for missing in external.missing() {
-            if missing.kind == CheckKind::Slop
-                && has_supported_file(ecosystem, &missing.name, discovered_files)
-            {
-                uncovered_kinds.insert(CheckKind::Slop);
-            }
-        }
-        for note in external.notes() {
-            if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
-                uncovered_kinds.insert(CheckKind::Slop);
-            }
-        }
+
+        record_unavailable_slop(&external, ecosystem, discovered_files, uncovered_kinds);
         for tool in external.of_kind(CheckKind::Slop) {
             if !has_supported_file(ecosystem, &tool.name, discovered_files) {
                 continue;
@@ -312,13 +289,12 @@ impl<'a> ComputeBaseline<'a> {
                 self.ports
                     .detector
                     .specialize_with_coverage(&eco_project, &scoped, &targets);
-            if spec.commands.is_empty() || !spec.skipped.is_empty() {
+
+            if !spec.skipped.is_empty() {
                 for item in &spec.commands {
                     self.ports.detector.cleanup_tool(&eco_project, &item.tool);
                 }
-                if !spec.skipped.is_empty() {
-                    uncovered_kinds.insert(CheckKind::Slop);
-                }
+                uncovered_kinds.insert(CheckKind::Slop);
                 continue;
             }
             for item in spec.commands {
@@ -333,6 +309,51 @@ impl<'a> ComputeBaseline<'a> {
                     item,
                 });
             }
+        }
+    }
+}
+
+fn no_tools_error(uncovered: &BTreeSet<CheckKind>, incomplete_discovery: bool) -> String {
+    if uncovered.is_empty() {
+        return "the project has no static check tools".into();
+    }
+    let kinds: Vec<_> = uncovered.iter().map(|kind| kind.name()).collect();
+    if incomplete_discovery {
+        format!("baseline discovery was incomplete for {}", kinds.join(", "))
+    } else {
+        format!("baseline coverage unavailable for {}", kinds.join(", "))
+    }
+}
+
+fn record_unavailable(toolchain: &Toolchain, uncovered_kinds: &mut BTreeSet<CheckKind>) {
+    for missing in toolchain.missing() {
+        if KINDS.contains(&missing.kind) {
+            uncovered_kinds.insert(missing.kind);
+        }
+    }
+    for note in toolchain.notes() {
+        if note.skipped_tool.is_some() && KINDS.contains(&note.kind) {
+            uncovered_kinds.insert(note.kind);
+        }
+    }
+}
+
+fn record_unavailable_slop(
+    external: &Toolchain,
+    ecosystem: Ecosystem,
+    discovered_files: &[PathBuf],
+    uncovered_kinds: &mut BTreeSet<CheckKind>,
+) {
+    for missing in external.missing() {
+        if missing.kind == CheckKind::Slop
+            && has_supported_file(ecosystem, &missing.name, discovered_files)
+        {
+            uncovered_kinds.insert(CheckKind::Slop);
+        }
+    }
+    for note in external.notes() {
+        if note.kind == CheckKind::Slop && note.skipped_tool.is_some() {
+            uncovered_kinds.insert(CheckKind::Slop);
         }
     }
 }
@@ -716,6 +737,20 @@ mod tests {
         assert!(result.is_ok());
         assert!(w.calls().is_empty());
         assert!(matches!(state, BaselineState::Ready(_)));
+    }
+
+    #[test]
+    fn missing_static_tools_report_only_unavailable_baseline_kinds() {
+        use hookah_domain::toolchain::MissingTool;
+        let mut world = World::new("/r/Cargo.toml", vec![]);
+        world.toolchain = world.toolchain.with_missing(vec![
+            MissingTool::new("tests", CheckKind::Test, "missing test runner"),
+            MissingTool::new("lint", CheckKind::Lint, "missing linter"),
+        ]);
+
+        let error = run(&world).unwrap_err();
+
+        assert_eq!(error.to_string(), "baseline coverage unavailable for lint");
     }
 
     #[test]

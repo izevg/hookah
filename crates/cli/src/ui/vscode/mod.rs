@@ -82,13 +82,17 @@ fn install(dir: &Path) -> Result<PathBuf, Error> {
     Ok(target)
 }
 
+fn installed(target: &Path) -> Result<bool, Error> {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} must be a directory", target.display()).into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn publish(lock: &Path, target: &Path) -> Result<(), Error> {
-    let previous = match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.is_dir() => true,
-        Ok(_) => return Err(format!("{} must be a directory", target.display()).into()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
-    };
+    let previous = installed(target)?;
     if previous
         && PLUGIN_FILES.iter().all(|file| {
             let path = target.join(file.path);

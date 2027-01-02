@@ -203,22 +203,7 @@ pub(crate) fn record_session_model(
     } else if !is_start && !hint.model_switch {
         false
     } else {
-        let mut dirs = Vec::new();
-        let mut push_dir = |dir: &Path| {
-            let canonical = canonical_dir(dir);
-            if !dirs.contains(&canonical) {
-                dirs.push(canonical);
-            }
-        };
-        if let Invocation::Start(req) = invocation {
-            push_dir(&req.cwd);
-        }
-        if let Some(cwd) = hint.cwd.as_deref() {
-            push_dir(cwd);
-        }
-        for root in &hint.roots {
-            push_dir(root);
-        }
+        let dirs = session_dirs(invocation, hint);
         if dirs.is_empty() {
             gate.has_global_filter()
         } else {
@@ -239,6 +224,26 @@ pub(crate) fn record_session_model(
             hint.transcript.as_deref(),
         );
     }
+}
+
+fn session_dirs(invocation: &Invocation, hint: &ModelHint) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_dir = |dir: &Path| {
+        let canonical = canonical_dir(dir);
+        if !dirs.contains(&canonical) {
+            dirs.push(canonical);
+        }
+    };
+    if let Invocation::Start(req) = invocation {
+        push_dir(&req.cwd);
+    }
+    if let Some(cwd) = hint.cwd.as_deref() {
+        push_dir(cwd);
+    }
+    for root in &hint.roots {
+        push_dir(root);
+    }
+    dirs
 }
 
 /// Refreshes an already-cached Antigravity session model when an edit event carries a direct
@@ -400,6 +405,24 @@ mod tests {
     use hookah_application::StartRequest;
 
     use super::*;
+
+    #[test]
+    fn session_scan_keeps_distinct_roots_in_arrival_order() {
+        let root = scratch("session-roots");
+        let cwd = root.join("cwd");
+        let secondary = root.join("secondary");
+        let invocation = Invocation::Start(StartRequest::new(&root, "session"));
+        let hint = ModelHint {
+            cwd: Some(cwd.clone()),
+            roots: vec![cwd.clone(), secondary.clone(), root.clone()],
+            ..Default::default()
+        };
+
+        let dirs = session_dirs(&invocation, &hint);
+
+        assert_eq!(dirs, [root.clone(), cwd, secondary]);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn scratch(name: &str) -> PathBuf {
         static NEXT: AtomicUsize = AtomicUsize::new(0);

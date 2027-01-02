@@ -4,7 +4,9 @@
 //! empty, option-like, and broad pseudo-targets. Invalid values emit warnings and are ignored
 //! to preserve the fail-open invariant.
 
-use std::collections::HashMap;
+mod decode;
+mod mappings;
+pub(crate) use decode::{parse_cpp_item, parse_cpp_table};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -232,62 +234,13 @@ impl CppSection {
             warnings,
         );
         if let Some(entries) = self.test {
-            let mut accepted: Vec<CppTestMapping> = Vec::new();
-            let mut invalid = self.parse_invalid_tests;
-            let mut owners: HashMap<String, (String, Option<PathBuf>)> = HashMap::new();
-            for entry in entries {
-                let mapping = match validate_test_mapping(entry, source, warnings) {
-                    Ok(mapping) => mapping,
-                    Err(failure) => {
-                        invalid.push(failure);
-                        continue;
-                    }
-                };
-                if let Some(conflict) = conflicting_test_name(&owners, &mapping) {
-                    let reason = format!(
-                        "conflicting [[cpp.test]] owner for CTest name {conflict:?} (target {:?})",
-                        mapping.target
-                    );
-                    warnings.push(format!("{source}: {reason}; skipping mapping"));
-                    let mut entry_sources = mapping.sources;
-                    entry_sources.extend(mapping.test_sources);
-                    let applies_to_all = entry_sources.is_empty();
-                    invalid.push(InvalidCppTestMapping {
-                        sources: entry_sources,
-                        applies_to_all,
-                        reason,
-                    });
-                    continue;
-                }
-                for name in &mapping.names {
-                    owners
-                        .entry(name.clone())
-                        .or_insert_with(|| (mapping.target.clone(), mapping.executable.clone()));
-                }
-                accepted.push(mapping);
-            }
-            target.test = accepted;
-            target.invalid_tests = invalid;
+            mappings::replace_mappings(target, entries, self.parse_invalid_tests, source, warnings);
             applied = true;
         } else if !self.parse_invalid_tests.is_empty() {
             target.invalid_tests.extend(self.parse_invalid_tests);
         }
         applied
     }
-}
-
-fn conflicting_test_name<'a>(
-    owners: &HashMap<String, (String, Option<PathBuf>)>,
-    candidate: &'a CppTestMapping,
-) -> Option<&'a str> {
-    for name in &candidate.names {
-        if let Some((prev_target, prev_exe)) = owners.get(name)
-            && (prev_target != &candidate.target || prev_exe != &candidate.executable)
-        {
-            return Some(name.as_str());
-        }
-    }
-    None
 }
 
 /// Returns `true` when `path` is a safe project-relative path (non-empty, non-absolute, no `..`
@@ -443,40 +396,6 @@ pub fn parse_project_toml(text: &str, source: &str) -> (CppConfig, Vec<String>) 
     (config, warnings)
 }
 
-/// Decodes a raw TOML `[cpp]` item independently with field-level diagnostics, so a type error
-/// inside `[cpp]` never rejects sibling configuration tables.
-pub(crate) fn parse_cpp_item(item: &toml_edit::Item) -> CppSection {
-    let Some(table) = item.as_table_like() else {
-        return CppSection {
-            parse_warnings: vec!["cpp must be a table; ignoring it".into()],
-            ..CppSection::default()
-        };
-    };
-    parse_cpp_table(table)
-}
-
-/// Decodes a raw TOML `[cpp]` table-like value with field-level diagnostics.
-pub(crate) fn parse_cpp_table(table: &dyn toml_edit::TableLike) -> CppSection {
-    let mut warnings = Vec::new();
-    let mut invalid_tests = Vec::new();
-    let build_dir = read_string(table, "build_dir", "cpp.build_dir", &mut warnings);
-    let configuration = read_string(table, "configuration", "cpp.configuration", &mut warnings);
-    let lint = read_string(table, "lint", "cpp.lint", &mut warnings);
-    let typecheck = read_string(table, "typecheck", "cpp.typecheck", &mut warnings);
-    let tests = read_string(table, "tests", "cpp.tests", &mut warnings);
-    let test = read_test_sections(table, &mut warnings, &mut invalid_tests);
-    CppSection {
-        build_dir,
-        configuration,
-        lint,
-        typecheck,
-        tests,
-        test,
-        parse_warnings: warnings,
-        parse_invalid_tests: invalid_tests,
-    }
-}
-
 fn has_windows_drive_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -511,356 +430,53 @@ fn apply_field<T>(
     false
 }
 
-fn validate_test_mapping(
-    entry: CppTestSection,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> Result<CppTestMapping, InvalidCppTestMapping> {
-    let all_sources = collect_entry_safe_sources(&entry);
-    let make_invalid = |reason: String| InvalidCppTestMapping {
-        applies_to_all: all_sources.is_empty(),
-        sources: all_sources.clone(),
-        reason,
-    };
-
-    let target = validate_mapping_target(&entry, source, warnings).map_err(make_invalid)?;
-    let executable = validate_mapping_executable(&entry, source, warnings).map_err(make_invalid)?;
-    let (sources, test_sources) =
-        validate_mapping_selectors(&entry, &target, source, warnings).map_err(make_invalid)?;
-    let names = filter_non_empty_names(entry.names, source, warnings);
-    if names.is_empty() {
-        let reason = format!("cpp.test entry for target {target:?} has no valid test names");
-        warnings.push(format!("{source}: {reason}; skipping mapping"));
-        return Err(make_invalid(reason));
-    }
-    Ok(CppTestMapping {
-        sources,
-        test_sources,
-        target,
-        executable,
-        names,
-    })
-}
-
-fn collect_entry_safe_sources(entry: &CppTestSection) -> Vec<PathBuf> {
-    let mut all_sources = collect_safe_paths(&entry.sources);
-    all_sources.extend(collect_safe_paths(&entry.test_sources));
-    for extra in &entry.fallback_sources {
-        if !all_sources.contains(extra) {
-            all_sources.push(extra.clone());
-        }
-    }
-    all_sources
-}
-
-fn validate_mapping_target(
-    entry: &CppTestSection,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> Result<String, String> {
-    if entry.target_invalid {
-        return Err("cpp.test.target must be a string".into());
-    }
-    let target = entry.target.clone().unwrap_or_default();
-    if !is_safe_build_target(&target) {
-        let reason = format!("invalid cpp.test.target {target:?}");
-        warnings.push(format!("{source}: {reason}; skipping mapping"));
-        return Err(reason);
-    }
-    Ok(target)
-}
-
-fn validate_mapping_executable(
-    entry: &CppTestSection,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> Result<Option<PathBuf>, String> {
-    if entry.executable_invalid {
-        return Err("cpp.test.executable must be a string".into());
-    }
-    match &entry.executable {
-        Some(raw) => {
-            let path = PathBuf::from(raw.trim());
-            if !is_safe_relative_path(&path) {
-                let reason = format!("invalid cpp.test.executable {raw:?}");
-                warnings.push(format!("{source}: {reason}; skipping mapping"));
-                return Err(reason);
-            }
-            Ok(Some(path))
-        }
-        None => Ok(None),
-    }
-}
-
-fn validate_mapping_selectors(
-    entry: &CppTestSection,
-    target: &str,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    if let Some(reason) = entry
-        .sources_invalid
-        .as_ref()
-        .or(entry.test_sources_invalid.as_ref())
-    {
-        return Err(reason.clone());
-    }
-    let (sources, src_err) =
-        validate_selector_paths(&entry.sources, "cpp.test.sources", source, warnings);
-    let (test_sources, test_src_err) = validate_selector_paths(
-        &entry.test_sources,
-        "cpp.test.test_sources",
-        source,
-        warnings,
-    );
-    if let Some(reason) = src_err.or(test_src_err) {
-        return Err(reason);
-    }
-    if sources.is_empty() && test_sources.is_empty() {
-        let reason =
-            format!("cpp.test entry for target {target:?} has no valid sources or test_sources");
-        warnings.push(format!("{source}: {reason}; skipping mapping"));
-        return Err(reason);
-    }
-    Ok((sources, test_sources))
-}
-
-fn collect_safe_paths(raw_paths: &[String]) -> Vec<PathBuf> {
-    raw_paths
-        .iter()
-        .map(|raw| PathBuf::from(raw.trim()))
-        .filter(|path| is_safe_relative_path(path))
-        .collect()
-}
-
-fn validate_selector_paths(
-    raw_paths: &[String],
-    field: &str,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> (Vec<PathBuf>, Option<String>) {
-    let mut out = Vec::new();
-    let mut first_error = None;
-    for raw in raw_paths {
-        let path = PathBuf::from(raw.trim());
-        if is_safe_relative_path(&path) {
-            out.push(path);
-        } else {
-            let reason = format!("invalid {field} path {raw:?}");
-            warnings.push(format!("{source}: {reason}; skipping mapping"));
-            if first_error.is_none() {
-                first_error = Some(reason);
-            }
-        }
-    }
-    (out, first_error)
-}
-
-fn filter_non_empty_names(
-    raw_names: Vec<String>,
-    source: &str,
-    warnings: &mut Vec<String>,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw in raw_names {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            warnings.push(format!("{source}: empty cpp.test.names entry; ignoring it"));
-        } else {
-            out.push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
-fn read_string(
-    table: &dyn toml_edit::TableLike,
-    key: &str,
-    field: &str,
-    warnings: &mut Vec<String>,
-) -> Option<String> {
-    let item = table.get(key)?;
-    if let Some(value) = item.as_str() {
-        return Some(value.to_owned());
-    }
-    warnings.push(format!("{field} must be a string; ignoring it"));
-    None
-}
-
-fn read_mapping_string(
-    table: &dyn toml_edit::TableLike,
-    key: &str,
-    field: &str,
-    warnings: &mut Vec<String>,
-) -> (Option<String>, bool) {
-    let Some(item) = table.get(key) else {
-        return (None, false);
-    };
-    if let Some(value) = item.as_str() {
-        return (Some(value.to_owned()), false);
-    }
-    warnings.push(format!("{field} must be a string; skipping mapping"));
-    (None, true)
-}
-
-fn read_string_list(
-    table: &dyn toml_edit::TableLike,
-    key: &str,
-    warnings: &mut Vec<String>,
-) -> Vec<String> {
-    let Some(item) = table.get(key) else {
-        return Vec::new();
-    };
-    let Some(array) = item.as_array() else {
-        warnings.push(format!(
-            "cpp.test.{key} must be an array of strings; ignoring it"
-        ));
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for value in array {
-        if let Some(text) = value.as_str() {
-            out.push(text.to_owned());
-        } else {
-            warnings.push(format!(
-                "cpp.test.{key} entry must be a string; ignoring it"
-            ));
-        }
-    }
-    out
-}
-
-fn read_test_sections(
-    table: &dyn toml_edit::TableLike,
-    warnings: &mut Vec<String>,
-    invalid_tests: &mut Vec<InvalidCppTestMapping>,
-) -> Option<Vec<CppTestSection>> {
-    let item = table.get("test")?;
-    if let Some(entries) = item.as_array_of_tables() {
-        return Some(
-            entries
-                .iter()
-                .map(|entry| read_one_test_section(entry, warnings))
-                .collect(),
-        );
-    }
-    if let Some(array) = item.as_array() {
-        let mut out = Vec::with_capacity(array.len());
-        for value in array {
-            if let Some(inline) = value.as_inline_table() {
-                out.push(read_one_test_section(inline, warnings));
-            } else {
-                let reason = "cpp.test entry must be a table";
-                warnings.push(format!("{reason}; ignoring it"));
-                invalid_tests.push(InvalidCppTestMapping {
-                    sources: Vec::new(),
-                    applies_to_all: true,
-                    reason: reason.into(),
-                });
-            }
-        }
-        return Some(out);
-    }
-    let reason = "cpp.test must be an array of tables";
-    warnings.push(format!("{reason}; ignoring it"));
-    invalid_tests.push(InvalidCppTestMapping {
-        sources: Vec::new(),
-        applies_to_all: true,
-        reason: reason.into(),
-    });
-    None
-}
-
-struct SelectorList {
-    raw: Vec<String>,
-    fallback_safe: Vec<PathBuf>,
-    error: Option<String>,
-}
-
-fn read_selector_list(
-    table: &dyn toml_edit::TableLike,
-    key: &str,
-    warnings: &mut Vec<String>,
-) -> SelectorList {
-    let Some(item) = table.get(key) else {
-        return SelectorList {
-            raw: Vec::new(),
-            fallback_safe: Vec::new(),
-            error: None,
-        };
-    };
-    let Some(array) = item.as_array() else {
-        let reason = format!("cpp.test.{key} must be an array of strings");
-        warnings.push(format!("{reason}; skipping mapping"));
-        let mut fallback_safe = Vec::new();
-        if let Some(single) = item.as_str() {
-            let path = PathBuf::from(single.trim());
-            if is_safe_relative_path(&path) {
-                fallback_safe.push(path);
-            }
-        }
-        return SelectorList {
-            raw: Vec::new(),
-            fallback_safe,
-            error: Some(reason),
-        };
-    };
-    let mut raw = Vec::new();
-    let mut error = None;
-    for value in array {
-        if let Some(text) = value.as_str() {
-            raw.push(text.to_owned());
-        } else {
-            let reason = format!("cpp.test.{key} entry must be a string");
-            warnings.push(format!("{reason}; skipping mapping"));
-            if error.is_none() {
-                error = Some(reason);
-            }
-        }
-    }
-    SelectorList {
-        raw,
-        fallback_safe: Vec::new(),
-        error,
-    }
-}
-
-fn read_one_test_section(
-    entry: &dyn toml_edit::TableLike,
-    warnings: &mut Vec<String>,
-) -> CppTestSection {
-    let (target, target_invalid) =
-        read_mapping_string(entry, "target", "cpp.test.target", warnings);
-    let (executable, executable_invalid) =
-        read_mapping_string(entry, "executable", "cpp.test.executable", warnings);
-    let sources = read_selector_list(entry, "sources", warnings);
-    let test_sources = read_selector_list(entry, "test_sources", warnings);
-    let mut fallback_sources = sources.fallback_safe;
-    fallback_sources.extend(test_sources.fallback_safe);
-    CppTestSection {
-        sources: sources.raw,
-        test_sources: test_sources.raw,
-        target,
-        executable,
-        names: read_string_list(entry, "names", warnings),
-        target_invalid,
-        executable_invalid,
-        sources_invalid: sources.error,
-        test_sources_invalid: test_sources.error,
-        fallback_sources,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::mappings::conflicting_test_name;
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn cpp_scalar_emits_a_table_warning() {
         let (_, warnings) = parse_project_toml("cpp = false", "hookah.toml");
 
         assert_eq!(warnings, ["hookah.toml: cpp must be a table; ignoring it"]);
+    }
+
+    #[test]
+    fn conflicting_ctest_mapping_keeps_the_first_owner_and_reports_both_selector_sets() {
+        let config = r#"
+            [[cpp.test]]
+            sources = ["src/a.cpp"]
+            names = ["First"]
+            target = "unit"
+            [[cpp.test]]
+            sources = ["src/b.cpp"]
+            test_sources = ["tests/b.cpp"]
+            names = ["Other","First"]
+            target = "another"
+        "#;
+
+        let (cpp, warnings) = parse_project_toml(config, "project");
+
+        assert_eq!(cpp.test.len(), 1);
+        assert_eq!(cpp.test[0].target, "unit");
+        assert_eq!(cpp.invalid_tests.len(), 1);
+        let rejected = &cpp.invalid_tests[0];
+        assert!(!rejected.applies_to_all);
+        assert_eq!(
+            rejected.sources,
+            ["src/b.cpp", "tests/b.cpp"].map(PathBuf::from)
+        );
+        assert_eq!(
+            rejected.reason,
+            r#"conflicting [[cpp.test]] owner for CTest name "First" (target "another")"#
+        );
+        assert_eq!(
+            warnings,
+            [format!("project: {}; skipping mapping", rejected.reason)]
+        );
     }
 
     #[test]

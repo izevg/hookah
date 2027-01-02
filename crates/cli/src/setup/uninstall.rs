@@ -157,8 +157,22 @@ fn removal_report(removal: &Removal, cwd: &Path, dry_run: bool) -> String {
         ));
         return out;
     }
+    render_steps(&mut out, &removal.steps, dry_run, shown);
+    for backup in &removal.backups {
+        out.push_str(&format!(
+            "kept {}: the copy of the original that setup made; hookah never restores it, delete it when you no longer need it\n",
+            shown(backup)
+        ));
+    }
+    if removal.changed() {
+        out.push_str(&next(removal));
+    }
+    out
+}
+
+fn render_steps(out: &mut String, steps: &[Step], dry_run: bool, shown: impl Fn(&Path) -> String) {
     let would = if dry_run { "would " } else { "" };
-    for step in &removal.steps {
+    for step in steps {
         out.push_str(&match step {
             Step::Rewrite { path, .. } => format!(
                 "{would}{} hookah's entries from {}\n",
@@ -173,16 +187,6 @@ fn removal_report(removal: &Removal, cwd: &Path, dry_run: bool) -> String {
             Step::Keep { path, reason } => format!("kept {}: {reason}\n", shown(path)),
         });
     }
-    for backup in &removal.backups {
-        out.push_str(&format!(
-            "kept {}: the copy of the original that setup made; hookah never restores it, delete it when you no longer need it\n",
-            shown(backup)
-        ));
-    }
-    if removal.changed() {
-        out.push_str(&next(removal));
-    }
-    out
 }
 
 /// What the user does after files were removed.

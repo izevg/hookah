@@ -66,7 +66,7 @@ fn typed_handler<'a>(
     inner: &'a [Token<'_>],
     language: Language,
 ) -> (HandlerBreadth, Option<&'a str>) {
-    match inner {
+    let (types, binding) = match inner {
         [types @ .., binding]
             if binding.ident()
                 && (language != Language::Php || binding.spelling().starts_with('$')) =>
@@ -75,11 +75,11 @@ fn typed_handler<'a>(
                 [modifier, rest @ ..] if language == Language::Java && modifier.is("final") => rest,
                 _ => types,
             };
-            (typed_breadth(types, language), Some(binding.spelling()))
+            (types, Some(binding.spelling()))
         }
-        _ if language == Language::Php => (typed_breadth(inner, language), None),
-        _ => (HandlerBreadth::Unknown, None),
-    }
+        _ => (inner, None),
+    };
+    (typed_breadth(types, language), binding)
 }
 
 fn typed_breadth(types: &[Token<'_>], language: Language) -> HandlerBreadth {

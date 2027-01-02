@@ -178,6 +178,24 @@ fn malformed_headers_do_not_infer_a_binding_or_breadth() {
 }
 
 #[test]
+fn java_rejects_a_non_identifier_after_the_exception_type() {
+    let lexed = lex("(Exception 42)", Language::Java);
+
+    let handler = brace_handler(&lexed.tokens, Language::Java);
+
+    assert_eq!(handler, (HandlerBreadth::Unknown, None));
+}
+
+#[test]
+fn php_classifies_a_union_without_a_binding() {
+    let lexed = lex(r"<?php (Project\Failure | \Exception)", Language::Php);
+
+    let handler = brace_handler(&lexed.tokens, Language::Php);
+
+    assert_eq!(handler, (HandlerBreadth::Broad, None));
+}
+
+#[test]
 fn only_java_lang_exception_types_get_the_qualified_broad_spelling() {
     let headers = [
         "(java.lang.Throwable e)",

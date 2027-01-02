@@ -256,9 +256,8 @@ fn predicate_value(
         return Value::Unknown;
     }
 
-    let op = match head.spelling() {
-        "all" | "any" | "not" if !head.literal() => head.spelling(),
-        _ => return Value::Unknown,
+    let op @ ("all" | "any" | "not") = head.spelling() else {
+        return Value::Unknown;
     };
     evaluate_children(tokens, pairs, range.start + 2..range.end - 1, depth + 1, op)
 }
@@ -345,6 +344,9 @@ mod tests {
             ("not(unix)", Value::Unknown),
             ("not(not(test))", Value::False),
             ("other(test)", Value::Unknown),
+            (r#""all"(test)"#, Value::Unknown),
+            (r#"r"any"(test)"#, Value::Unknown),
+            ("true(test)", Value::Unknown),
             ("all(unix, test)", Value::False),
             ("all(test, unix)", Value::False),
             ("all(unix, not(test))", Value::Unknown),

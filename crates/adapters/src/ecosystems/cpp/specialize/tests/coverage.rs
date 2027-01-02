@@ -42,6 +42,56 @@ fn dash_prefixed_tu_requires_a_separator_and_empty_paths_are_rejected() {
 }
 
 #[test]
+fn header_filter_preserves_custom_and_unrestricted_project_scopes() {
+    let dir = Dir::new("filter-modes");
+    let header = dir.write("a.h", "");
+    let source = dir.write("a.cpp", "");
+    dir.bin("clang++");
+    dir.write(
+        "compile_commands.json",
+        &serde_json::json!([
+            {"directory":dir.0, "file":source, "arguments":["clang++","a.cpp"]}
+        ])
+        .to_string(),
+    );
+    let runner = FixedDepRunner(format!(". {}\n", header.display()), header);
+    let aliases = TargetAliasCache::default();
+    let services = TidyServices {
+        caches: CppCaches {
+            aliases: Some(&aliases),
+            ..CppCaches::default()
+        },
+        probe_runner: Some(&runner),
+    };
+    for pattern in [".*", "user-pattern", "''"] {
+        dir.write(".clang-tidy", &format!("HeaderFilterRegex: {pattern}"));
+
+        let spec = specialize_tidy_with_services(
+            &dir.project(),
+            &dir.host_with_bin(),
+            &dir.tool(CLANG_TIDY, CheckKind::Lint),
+            &["a.h".into()],
+            &services,
+        );
+
+        let tool = &spec.commands[0].tool;
+        let args = tool.command.expand_args(&[]);
+        let filter = args[2].strip_prefix("--header-filter=").unwrap();
+        let mode = aliases.lookup_for_tool(tool).filter_mode;
+        if pattern == ".*" {
+            assert_eq!(filter, ".*");
+        } else {
+            assert!(filter.contains(r"a\.h"));
+            assert_eq!(filter.contains("user-pattern"), pattern == "user-pattern");
+        }
+        assert_eq!(
+            mode == TidyHeaderFilterMode::OnlyCoveredAndTu,
+            pattern == "''"
+        );
+    }
+}
+
+#[test]
 fn ctest_specialization_requires_the_ordered_barrier() {
     let dir = Dir::new("ctest");
     let result = specialize_with_coverage(
@@ -55,6 +105,37 @@ fn ctest_specialization_requires_the_ordered_barrier() {
     assert!(result.commands.is_empty());
     assert_eq!(result.skipped[0].targets, ["a.cpp"]);
     assert!(result.skipped[0].reason.contains("ordered build"));
+}
+
+#[test]
+fn semantic_tools_group_repeated_targets_in_first_seen_order_after_rejection() {
+    let dir = Dir::new("group-order");
+    dir.bin("clang++");
+    let rows = ["a.cc", "b.cc", "bad.cc"].map(|file| {
+        let input = if file == "bad.cc" { "wrong.cc" } else { file };
+        serde_json::json!({"directory":dir.0,"file":file,"arguments":["clang++",input]})
+    });
+    dir.write(
+        "build/compile_commands.json",
+        &serde_json::json!(rows).to_string(),
+    );
+    let targets = ["bad.cc", "b.cc", "bad.cc", "a.cc", "b.cc"].map(String::from);
+
+    for (name, kind) in [(CLANG, CheckKind::Typecheck), (CLANG_TIDY, CheckKind::Lint)] {
+        let spec = specialize_with_coverage(
+            &dir.project(),
+            &dir.host_with_bin(),
+            &dir.tool(name, kind),
+            &targets,
+            CppCaches::default(),
+        );
+
+        assert_eq!(spec.commands.len(), 2, "{name}");
+        assert_eq!(spec.commands[0].covered, ["b.cc"]);
+        assert_eq!(spec.commands[1].covered, ["a.cc"]);
+        assert_eq!(spec.skipped.len(), 1);
+        assert_eq!(spec.skipped[0].targets, ["bad.cc"]);
+    }
 }
 
 #[test]

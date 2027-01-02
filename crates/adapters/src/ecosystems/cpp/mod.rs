@@ -5,6 +5,7 @@
 //! post-build registration barrier.
 
 mod baseline;
+mod cache;
 pub(crate) mod compilation;
 mod detect;
 pub(crate) mod output;

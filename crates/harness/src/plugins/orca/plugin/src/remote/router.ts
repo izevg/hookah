@@ -102,22 +102,17 @@ export function environmentSelector(host: OrcaHost): string {
 export async function listOrcaHosts(exec: Exec, cache: HostCache): Promise<HostDiscovery> {
   const cached = cache.getHosts()
   if (cached !== undefined) return cached
-  return cache.dedupeHosts(async (generation) => {
+  return await cache.dedupeHosts(async (generation) => {
     const result = await exec('orca', ['host', 'list', '--json'], { cwd: '.', timeoutMs: HOST_LIST_TIMEOUT_MS })
-    if (result.code !== 0) {
-      const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${firstLine(result)}` }
-      cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
-      return discovery
-    }
+    let discovery: HostDiscovery
     try {
-      const discovery: HostDiscovery = { ok: true, hosts: parseOrcaHosts(result.stdout) }
-      cache.setHosts(discovery, generation, HOST_LIST_TTL_MS)
-      return discovery
-    } catch (e) {
-      const discovery: HostDiscovery = { ok: false, error: `Could not query Orca hosts: ${errorMessage(e)}` }
-      cache.setHosts(discovery, generation, UNREACHABLE_TTL_MS)
-      return discovery
+      if (result.code !== 0) throw new Error(firstLine(result))
+      discovery = { ok: true, hosts: parseOrcaHosts(result.stdout) }
+    } catch (error) {
+      discovery = { ok: false, error: 'Could not query Orca hosts: ' + errorMessage(error) }
     }
+    cache.setHosts(discovery, generation, discovery.ok ? HOST_LIST_TTL_MS : UNREACHABLE_TTL_MS)
+    return discovery
   })
 }
 

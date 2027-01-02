@@ -54,8 +54,8 @@ def _cwd(task_id=""):
         cwd = str(_resolve_base_dir(task_id or "default"))
         if os.path.isabs(cwd) and os.path.isdir(cwd):
             return cwd
-    except Exception:
-        pass
+    except Exception as error:
+        log.debug("Hermes base directory unavailable: %s", error)
     return os.environ.get("TERMINAL_CWD") or os.getcwd()
 
 
@@ -73,15 +73,17 @@ def _call(payload, timeout, task_id=""):
             errors="replace",
             timeout=timeout,
         )
+        return _reply(done, payload, binary)
     except FileNotFoundError:
         _warn("`%s` not found; install hookah or set HOOKAH_BIN; skipping checks" % binary)
-        return None
     except subprocess.TimeoutExpired:
         _warn("%s timed out after %ss; skipping checks" % (binary, timeout))
-        return None
-    except Exception as e:
-        _warn("cannot run %s: %s; skipping checks" % (binary, e))
-        return None
+    except Exception as error:
+        _warn("cannot run %s: %s; skipping checks" % (binary, error))
+    return None
+
+
+def _reply(done, payload, binary):
     # hookah's own warnings (malformed payload, internal error) arrive on stderr.
     warning = done.stderr.strip()
     if done.returncode == 0 and payload.get("event") == "shell" and not done.stdout.strip():
@@ -96,6 +98,10 @@ def _call(payload, timeout, task_id=""):
     except ValueError:
         _warn("unreadable reply; skipping checks")
         return None
+    return _validate_reply(reply, warning)
+
+
+def _validate_reply(reply, warning):
     if not isinstance(reply, dict) or reply.get("v") != CONTRACT:
         _warn("unknown reply version; skipping checks")
         return None
@@ -115,23 +121,37 @@ def _patched_files(patch):
     return list(dict.fromkeys(files))
 
 
+def _result_data(result):
+    if not isinstance(result, str):
+        return None
+    try:
+        return json.loads(result)
+    except ValueError:
+        # Plain text is also a valid tool result. Use the paths from the arguments.
+        return None
+
+
+def _reported_files(data):
+    """None means Hermes did not report paths. An empty list means the write failed."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("error") or data.get("success") is False:
+        return []
+    landed = data.get("files_modified")
+    if isinstance(landed, list) and landed:
+        return [str(p) for p in landed if p]
+    if data.get("resolved_path"):
+        return [str(data["resolved_path"])]
+    return None
+
+
 def _edited_files(tool, args, result):
-    """The files a successful write tool call left behind, as Hermes reports them."""
     if tool not in ("write_file", "patch") or not isinstance(args, dict):
         return []
-    try:
-        data = json.loads(result) if isinstance(result, str) else None
-    except ValueError:
-        data = None
-    if isinstance(data, dict):
-        if data.get("error") or data.get("success") is False:
-            return []
-        landed = data.get("files_modified")
-        if isinstance(landed, list) and landed:
-            return [str(p) for p in landed if p]
-        if data.get("resolved_path"):
-            return [str(data["resolved_path"])]
-    if tool == "patch" and (args.get("mode") or "replace") == "patch":
+    files = _reported_files(_result_data(result))
+    if files is not None:
+        return files
+    if tool == "patch" and args.get("mode") == "patch":
         patch = args.get("patch")
         return _patched_files(patch) if isinstance(patch, str) else []
     path = args.get("path")
@@ -149,22 +169,28 @@ def _with_report(result, text):
     """`result` with hookah's report in it. Hermes' own bookkeeping parses a file tool's result
     as JSON (it decides from it whether the write landed), so the report goes in as a field of
     that JSON, never as loose text after it."""
-    try:
-        data = json.loads(result)
-    except ValueError:
-        data = None
+    data = _result_data(result)
     if isinstance(data, dict):
         data["hookah"] = text
         return json.dumps(data, ensure_ascii=False)
     return "%s\n\n%s" % (result, text)
 
 
-def register(ctx):
-    models = {}
-    in_flight = {}
-    dirty = {}
+def _shell_payload(command, args, task_id):
+    payload = {"event": "shell", "command": command}
+    workdir = args.get("workdir") or args.get("cwd")
+    if isinstance(workdir, str) and workdir:
+        payload["cwd"] = os.path.abspath(os.path.join(_cwd(task_id), workdir))
+    return payload
 
-    def _touch(table, sid):
+
+class _Sessions:
+    def __init__(self):
+        self.models = {}
+        self.in_flight = {}
+        self.dirty = {}
+
+    def _touch(self, table, sid):
         if not sid:
             return
         table.pop(sid, None)
@@ -172,137 +198,128 @@ def register(ctx):
         while len(table) > MAX_IN_FLIGHT:
             victim = next(iter(table))
             table.pop(victim, None)
-            if table is in_flight and victim not in dirty:
-                models.pop(victim, None)
+            if table is self.in_flight and victim not in self.dirty:
+                self.models.pop(victim, None)
 
-    def _evict_models():
-        while len(models) > MAX_SESSIONS:
-            victim = next((sid for sid in models if sid not in in_flight and sid not in dirty), None)
+    def _evict_models(self):
+        while len(self.models) > MAX_SESSIONS:
+            victim = next((sid for sid in self.models if sid not in self.in_flight and sid not in self.dirty), None)
             if victim is not None:
-                models.pop(victim, None)
+                self.models.pop(victim, None)
                 continue
-            if len(models) <= MAX_IN_FLIGHT:
+            if len(self.models) <= MAX_IN_FLIGHT:
                 break
-            victim = next((sid for sid in models if sid not in dirty), None)
+            victim = next((sid for sid in self.models if sid not in self.dirty), None)
             if victim is None:
-                victim = next(iter(models))
-            models.pop(victim, None)
-            in_flight.pop(victim, None)
-            dirty.pop(victim, None)
+                victim = next(iter(self.models))
+            self.models.pop(victim, None)
+            self.in_flight.pop(victim, None)
+            self.dirty.pop(victim, None)
 
-    def _model_for(session_id, kwargs):
+    def _model_for(self, session_id, kwargs):
         raw = kwargs.get("model")
         if isinstance(raw, str) and raw.strip():
             model = raw.strip()
             if session_id:
-                models.pop(session_id, None)
-                models[session_id] = model
-                _evict_models()
+                self.models.pop(session_id, None)
+                self.models[session_id] = model
+                self._evict_models()
             return model
-        if session_id and session_id in models:
-            model = models.pop(session_id)
-            models[session_id] = model
+        if session_id and session_id in self.models:
+            model = self.models.pop(session_id)
+            self.models[session_id] = model
             return model
         return None
 
-    def on_session_end(session_id="", task_id="", **_kwargs):
+    def on_session_end(self, session_id="", task_id="", **_kwargs):
         sid = session_id or task_id or ""
         if sid:
-            models.pop(sid, None)
-            in_flight.pop(sid, None)
-            dirty.pop(sid, None)
+            self.models.pop(sid, None)
+            self.in_flight.pop(sid, None)
+            self.dirty.pop(sid, None)
 
-    def on_llm_call(session_id="", task_id="", **kwargs):
+    def on_llm_call(self, session_id="", task_id="", **kwargs):
         try:
             sid = session_id or task_id or ""
-            _touch(in_flight, sid)
-            _model_for(sid, kwargs)
-        except Exception:
-            pass
+            self._touch(self.in_flight, sid)
+            self._model_for(sid, kwargs)
+        except Exception as error:
+            log.debug("model tracking failed: %s", error)
 
-    def on_session_start(session_id="", **kwargs):
+    def on_session_start(self, session_id="", **kwargs):
         try:
             if session_id:
                 payload = {"event": "start", "session_id": session_id}
-                model = _model_for(session_id, kwargs)
-                if model:
-                    payload["model"] = model
-                _call(payload, START_TIMEOUT_S, session_id)
-        except Exception as e:
-            _warn("session start failed: %s" % e)
+                self._check(payload, START_TIMEOUT_S, session_id, kwargs)
+        except Exception as error:
+            _warn("session start failed: %s" % error)
 
-    def on_result(tool_name="", args=None, result=None, session_id="", task_id="", **kwargs):
+    def _check(self, payload, timeout, task_id, kwargs):
+        model = self._model_for(payload["session_id"], kwargs)
+        if model:
+            payload["model"] = model
+        reply = _call(payload, timeout, task_id)
+        if payload["event"] != "start" and reply and reply.get("user_text"):
+            _warn(reply["user_text"])
+        return reply
+
+    def _tool_payload(self, tool_name, args, result, sid, task_id):
+        files = _edited_files(tool_name, args, result)
+        command = _shell_command(tool_name, args)
+        if not command and not files:
+            return None
+        if command:
+            payload = _shell_payload(command, args, task_id)
+        else:
+            self._touch(self.dirty, sid)
+            self._touch(self.in_flight, sid)
+            payload = {"event": "edit", "files": files}
+        return payload
+
+    def on_result(self, tool_name="", args=None, result=None, session_id="", task_id="", **kwargs):
         try:
-            files = _edited_files(tool_name, args, result)
-            command = _shell_command(tool_name, args)
-            if not command and not files:
-                return None
             sid = session_id or task_id or ""
-            if command:
-                payload = {"event": "shell", "command": command, "session_id": sid or None}
-                workdir = args.get("workdir") or args.get("cwd")
-                if isinstance(workdir, str) and workdir:
-                    payload["cwd"] = os.path.abspath(os.path.join(_cwd(task_id or session_id), workdir))
-            else:
-                _touch(dirty, sid)
-                _touch(in_flight, sid)
-                payload = {"event": "edit", "files": files, "session_id": sid or None}
-            model = _model_for(sid, kwargs)
-            if model:
-                payload["model"] = model
-            reply = _call(
-                payload,
-                EDIT_TIMEOUT_S,
-                task_id or session_id,
-            )
-            if not reply:
+            task = task_id or session_id
+            payload = self._tool_payload(tool_name, args, result, sid, task)
+            if payload is None:
                 return None
-            if reply.get("user_text"):
-                _warn(reply["user_text"])
-            text = reply.get("model_text")
+            payload["session_id"] = sid or None
+            reply = self._check(payload, EDIT_TIMEOUT_S, task, kwargs)
+            text = reply and reply.get("model_text")
             if text and isinstance(result, str):
                 return _with_report(result, text)
-        except Exception as e:
-            _warn("edit check failed: %s" % e)
+        except Exception as error:
+            _warn("edit check failed: %s" % error)
         return None
 
-    def on_verify(session_id="", attempt=0, **kwargs):
+    def on_verify(self, session_id="", attempt=0, **kwargs):
         try:
             payload = {
                 "event": "stop",
                 "session_id": session_id or None,
                 "already_continuing": bool(attempt),
             }
-            model = _model_for(session_id, kwargs)
-            if model:
-                payload["model"] = model
-            reply = _call(
-                payload,
-                STOP_TIMEOUT_S,
-                session_id,
-            )
+            reply = self._check(payload, STOP_TIMEOUT_S, session_id, kwargs)
             if not reply:
                 return None
-            if reply.get("user_text"):
-                _warn(reply["user_text"])
             if reply.get("block") and reply.get("model_text"):
                 return {"action": "continue", "message": reply["model_text"]}
             if session_id:
-                dirty.pop(session_id, None)
-                in_flight.pop(session_id, None)
-                _evict_models()
-        except Exception as e:
-            _warn("stop check failed: %s" % e)
+                self.dirty.pop(session_id, None)
+                self.in_flight.pop(session_id, None)
+                self._evict_models()
+        except Exception as error:
+            _warn("stop check failed: %s" % error)
         return None
 
-    ctx.register_hook("on_session_start", on_session_start)
-    try:
-        ctx.register_hook("on_session_end", on_session_end)
-    except Exception:
-        pass
-    try:
-        ctx.register_hook("pre_llm_call", on_llm_call)
-    except Exception:
-        pass
-    ctx.register_hook("transform_tool_result", on_result)
-    ctx.register_hook("pre_verify", on_verify)
+
+def register(ctx):
+    sessions = _Sessions()
+    ctx.register_hook("on_session_start", sessions.on_session_start)
+    for name, handler in (("on_session_end", sessions.on_session_end), ("pre_llm_call", sessions.on_llm_call)):
+        try:
+            ctx.register_hook(name, handler)
+        except Exception as error:
+            log.debug("optional hook %s unavailable: %s", name, error)
+    ctx.register_hook("transform_tool_result", sessions.on_result)
+    ctx.register_hook("pre_verify", sessions.on_verify)

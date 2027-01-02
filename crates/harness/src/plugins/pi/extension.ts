@@ -23,7 +23,7 @@
  */
 import { spawn } from "node:child_process"
 import { resolve } from "node:path"
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent"
+import type { AgentEndEvent, ExtensionAPI, ExtensionContext, ToolResultEvent } from "@mariozechner/pi-coding-agent"
 
 const CONTRACT = 1
 const EDIT_TIMEOUT_MS = 30_000
@@ -59,6 +59,105 @@ function editedFiles(tool: string, input: unknown): string[] {
   return typeof file === "string" && file ? [file] : []
 }
 
+function hasUI(ctx: ExtensionContext): boolean {
+  try {
+    return ctx.hasUI
+  } catch {
+    // Pi may have disposed the context by the time a check finishes.
+    return false
+  }
+}
+
+function warnUser(ctx: ExtensionContext, text: string) {
+  try {
+    if (hasUI(ctx)) ctx.ui.notify(text, "warning")
+    else process.stderr.write(text + "\n")
+  } catch {
+    // The notification channel closed. Writing to stderr over an active TUI would corrupt it.
+    return
+  }
+}
+
+function modelOf(ctx: ExtensionContext): string | undefined {
+  try {
+    const m = ctx.model as { provider?: string; id?: string } | undefined
+    if (!m?.id) return undefined
+    if (!m.provider) return m.id
+    const prefix = `${m.provider}/`
+    return m.id.toLowerCase().startsWith(prefix.toLowerCase()) ? m.id : `${prefix}${m.id}`
+  } catch {
+    // A stale model getter is expected during teardown. Checks can run without a model.
+    return undefined
+  }
+}
+
+type Result = { reply?: Reply; warning?: string }
+
+function decode(out: string, warning?: string): Result {
+  try {
+    const reply = JSON.parse(out) as Reply
+    return reply.v === CONTRACT ? { reply, warning } : { warning: "unknown reply version" }
+  } catch {
+    return { warning: "unreadable reply" }
+  }
+}
+
+function run(ctx: ExtensionContext, payload: Record<string, unknown>, timeoutMs: number) {
+  return new Promise<Result>((finish) => {
+    const bin = process.env.HOOKAH_BIN || "hookah"
+    const child = spawn(bin, ["hook", "pi"], { cwd: ctx.cwd, timeout: timeoutMs })
+    let out = ""
+    let err = ""
+    child.stdout.on("data", (chunk) => (out += chunk))
+    child.stderr.on("data", (chunk) => (err += chunk))
+    // The child error carries the diagnostic when a failed spawn also closes stdin.
+    child.stdin.on("error", () => undefined)
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      const warning = e.code === "ENOENT"
+        ? `\`${bin}\` not found; install hookah or set HOOKAH_BIN`
+        : `cannot run ${bin}: ${e.message}`
+      finish({ warning })
+    })
+    child.on("close", (code, signal) => {
+      const warning = err.trim() || undefined
+      if (signal) return finish({ warning: bin + " timed out after " + timeoutMs / 1000 + "s" })
+      if (code === 0 && payload.event === "shell" && !out.trim()) return finish({ warning })
+      if (code !== 0 || !out.trim()) return finish({ warning: warning ?? bin + " exited " + code })
+      finish(decode(out, warning))
+    })
+    child.stdin.end(JSON.stringify({ v: CONTRACT, cwd: ctx.cwd, ...payload }))
+  })
+}
+
+async function callHookah(ctx: ExtensionContext, payload: Record<string, unknown>, timeout: number) {
+  const model = modelOf(ctx)
+  const result = await run(ctx, { ...(model ? { model } : {}), ...payload }, timeout)
+    .catch((error): Result => ({ warning: "cannot run hookah: " + error }))
+  if (result.warning) warnUser(ctx, "hookah: " + result.warning + "; skipping checks")
+  if (result.reply?.user_text) warnUser(ctx, result.reply.user_text)
+  return result.reply
+}
+
+function unfinished(event: AgentEndEvent) {
+  const last = [...event.messages].reverse().find((m) => m.role === "assistant") as
+    | { stopReason?: string }
+    | undefined
+  return last?.stopReason === "aborted" || last?.stopReason === "error"
+}
+
+/**
+ * Starts a new agent run with `text`. `agent_end` fires while the agent still counts as busy,
+ * and a message queued then would wait for the user's next prompt, so this waits for idle.
+ */
+async function inject(pi: ExtensionAPI, ctx: ExtensionContext, text: string) {
+  const deadline = Date.now() + IDLE_WAIT_MS
+  while (!ctx.isIdle()) {
+    if (Date.now() > deadline) throw new Error("agent did not become idle")
+    await new Promise((r) => setTimeout(r, IDLE_POLL_MS))
+  }
+  pi.sendMessage({ customType: "hookah", content: text, display: true }, { triggerTurn: true })
+}
+
 export default function (pi: ExtensionAPI) {
   /** True if the agent wrote files since the last stop check. */
   let dirty = false
@@ -67,174 +166,75 @@ export default function (pi: ExtensionAPI) {
   /** True while a stop check is in flight. */
   let checking = false
 
-  /** True if the session has a UI. A stale context (the session ended) counts as none. */
-  const hasUI = (ctx: ExtensionContext): boolean => {
-    try {
-      return ctx.hasUI
-    } catch {
-      return false
+  async function start(ctx: ExtensionContext) {
+    dirty = false
+    continuing = false
+    await callHookah(ctx, {
+      event: "start", session_id: ctx.sessionManager.getSessionId(), already_continuing: false,
+    }, START_TIMEOUT_MS)
+  }
+
+  async function toolResult(event: ToolResultEvent, ctx: ExtensionContext) {
+    if (event.isError) return
+    const files = editedFiles(event.toolName, event.input)
+    const shell = shellInvocation(event.toolName, event.input, ctx.cwd)
+    if (!shell && files.length === 0) return
+    if (!shell) dirty = true
+    const reply = await callHookah(
+      ctx,
+      {
+        ...(shell ?? { event: "edit", files }),
+        session_id: ctx.sessionManager.getSessionId(),
+        already_continuing: false,
+      },
+      EDIT_TIMEOUT_MS,
+    )
+    if (!reply) return
+    if (reply.model_text) {
+      return { content: [...event.content, { type: "text" as const, text: `\n${reply.model_text}` }] }
     }
   }
 
-  /** Tells the user only (never the model): a notification, or stderr when there is no UI. */
-  const warnUser = (ctx: ExtensionContext, text: string) => {
-    try {
-      if (hasUI(ctx)) ctx.ui.notify(text, "warning")
-      else process.stderr.write(`${text}\n`)
-    } catch {}
-  }
-
-  /** Active model id (`provider/id` when provider is known), or undefined. */
-  const modelOf = (ctx: ExtensionContext): string | undefined => {
-    try {
-      const m = ctx.model as { provider?: string; id?: string } | undefined
-      if (!m?.id) return undefined
-      if (!m.provider) return m.id
-      const prefix = `${m.provider}/`
-      return m.id.toLowerCase().startsWith(prefix.toLowerCase()) ? m.id : `${prefix}${m.id}`
-    } catch {
-      return undefined
-    }
-  }
-
-  /** Runs `hookah hook pi`. Never throws; a failure becomes a user-facing warning. */
-  const callHookah = (
-    ctx: ExtensionContext,
-    payload: Record<string, unknown>,
-    timeoutMs: number,
-  ): Promise<Reply | undefined> =>
-    new Promise((resolve) => {
-      let settled = false
-      const done = (reply?: Reply, warning?: string) => {
-        if (settled) return
-        settled = true
-        if (warning) warnUser(ctx, `hookah: ${warning}; skipping checks`)
-        resolve(reply)
-      }
-      try {
-        const bin = process.env.HOOKAH_BIN || "hookah"
-        const model = modelOf(ctx)
-        const child = spawn(bin, ["hook", "pi"], {
-          cwd: ctx.cwd,
-          env: process.env,
-          stdio: ["pipe", "pipe", "pipe"],
-          timeout: timeoutMs,
-        })
-        let out = ""
-        let err = ""
-        child.stdout.on("data", (d) => (out += d))
-        child.stderr.on("data", (d) => (err += d))
-        child.stdin.on("error", () => undefined)
-        child.on("error", (e: NodeJS.ErrnoException) =>
-          done(
-            undefined,
-            e.code === "ENOENT"
-              ? `\`${bin}\` not found; install hookah or set HOOKAH_BIN`
-              : `cannot run ${bin}: ${e.message}`,
-          ),
-        )
-        child.on("close", (code, signal) => {
-          if (signal) return done(undefined, `${bin} timed out after ${timeoutMs / 1000}s`)
-          // hookah's own warnings (malformed payload, internal error) arrive on stderr.
-          const warning = err.trim() || undefined
-          if (code === 0 && payload.event === "shell" && !out.trim()) return done(undefined, warning)
-          if (code !== 0 || !out.trim()) return done(undefined, warning ?? `${bin} exited ${code}`)
-          try {
-            const reply = JSON.parse(out) as Reply
-            done(reply.v === CONTRACT ? reply : undefined, reply.v === CONTRACT ? warning : "unknown reply version")
-          } catch {
-            done(undefined, "unreadable reply")
-          }
-        })
-        child.stdin.end(JSON.stringify({ v: CONTRACT, cwd: ctx.cwd, ...(model ? { model } : {}), ...payload }))
-      } catch (e) {
-        done(undefined, `cannot run hookah: ${e}`)
-      }
+  async function stop(ctx: ExtensionContext) {
+    const injected = continuing
+    dirty = false
+    continuing = false
+    const interactive = hasUI(ctx)
+    const reply = await callHookah(ctx, {
+      event: "stop", session_id: ctx.sessionManager.getSessionId(), already_continuing: injected,
+    }, STOP_TIMEOUT_MS)
+    if (!reply?.block || !reply.model_text) return
+    // Remember the injection before it starts another run.
+    continuing = true
+    if (!interactive) warnUser(ctx, reply.model_text)
+    void inject(pi, ctx, reply.model_text).catch((error) => {
+      continuing = false
+      if (interactive) warnUser(ctx, "hookah: cannot continue the agent with the report: " + error)
     })
-
-  /**
-   * Starts a new agent run with `text`. `agent_end` fires while the agent still counts as busy,
-   * and a message queued then would wait for the user's next prompt, so this waits for idle.
-   */
-  const inject = async (ctx: ExtensionContext, text: string) => {
-    const deadline = Date.now() + IDLE_WAIT_MS
-    while (!ctx.isIdle()) {
-      if (Date.now() > deadline) throw new Error("agent did not become idle")
-      await new Promise((r) => setTimeout(r, IDLE_POLL_MS))
-    }
-    pi.sendMessage({ customType: "hookah", content: text, display: true }, { triggerTurn: true })
   }
 
   pi.on("session_start", async (event, ctx) => {
+    if (event.reason === "reload") return
     try {
-      if (event.reason === "reload") return
-      dirty = false
-      continuing = false
-      const reply = await callHookah(
-        ctx,
-        { event: "start", session_id: ctx.sessionManager.getSessionId(), already_continuing: false },
-        START_TIMEOUT_MS,
-      )
-      if (reply?.user_text) warnUser(ctx, reply.user_text)
-    } catch {}
+      await start(ctx)
+    } catch (error) {
+      warnUser(ctx, "hookah: session start failed: " + error)
+    }
   })
-
   pi.on("tool_result", async (event, ctx) => {
     try {
-      if (event.isError) return
-      const files = editedFiles(event.toolName, event.input)
-      const shell = shellInvocation(event.toolName, event.input, ctx.cwd)
-      if (!shell && files.length === 0) return
-      if (!shell) dirty = true
-      const reply = await callHookah(
-        ctx,
-        {
-          ...(shell ?? { event: "edit", files }),
-          session_id: ctx.sessionManager.getSessionId(),
-          already_continuing: false,
-        },
-        EDIT_TIMEOUT_MS,
-      )
-      if (!reply) return
-      if (reply.user_text) warnUser(ctx, reply.user_text)
-      if (reply.model_text) {
-        return { content: [...event.content, { type: "text" as const, text: `\n${reply.model_text}` }] }
-      }
-    } catch {}
+      return await toolResult(event, ctx)
+    } catch (error) {
+      warnUser(ctx, "hookah: tool check failed: " + error)
+    }
   })
-
   pi.on("agent_end", async (event, ctx) => {
-    const injected = continuing
-    const interactive = hasUI(ctx)
-    if (checking || (!dirty && !injected)) return
-    // A run the user cancelled or that errored out is not a finished piece of work: check later.
-    const last = [...event.messages].reverse().find((m) => m.role === "assistant") as
-      | { stopReason?: string }
-      | undefined
-    if (last?.stopReason === "aborted" || last?.stopReason === "error") return
+    if (checking || (!dirty && !continuing) || unfinished(event)) return
     checking = true
     try {
-      dirty = false
-      continuing = false
-      const reply = await callHookah(
-        ctx,
-        { event: "stop", session_id: ctx.sessionManager.getSessionId(), already_continuing: injected },
-        STOP_TIMEOUT_MS,
-      )
-      if (!reply) return
-      if (reply.user_text) warnUser(ctx, reply.user_text)
-      if (reply.block && reply.model_text) {
-        // Remember the injection first: the run it starts ends in another agent_end.
-        continuing = true
-        // Print and JSON mode exit once the run ends, before an injected run could start: show
-        // the report on stderr instead.
-        if (!interactive) warnUser(ctx, reply.model_text)
-        inject(ctx, reply.model_text).catch((e) => {
-          continuing = false
-          if (interactive) warnUser(ctx, `hookah: cannot continue the agent with the report: ${e}`)
-        })
-      }
-    } catch {
+      await stop(ctx)
+    } catch (error) {
+      warnUser(ctx, "hookah: stop check failed: " + error)
     } finally {
       checking = false
     }

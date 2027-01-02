@@ -112,6 +112,50 @@ fn invalid_dump_uses_literal_declarations_and_ignores_comments_and_products() {
 }
 
 #[test]
+fn fallback_ignores_targets_inside_multiline_block_comments() {
+    let f = Fixture::new();
+    f.write(
+        &["Package.swift"],
+        r#"
+        /*
+        .target(name: "Disabled"),
+        */
+        .target(name: "Enabled")
+    "#,
+    );
+
+    let graph = Graph::load(
+        &f.project.root,
+        None,
+        &CacheConfig::disabled(),
+        &Runner::new(0, ""),
+    );
+
+    assert_eq!(graph.targets.len(), 1);
+    assert_eq!(graph.targets[0].name, "Enabled");
+}
+
+#[test]
+fn fallback_reads_plugin_dependencies_after_the_capability_call() {
+    let f = Fixture::new();
+    f.write(
+        &["Package.swift"],
+        r#"
+        .plugin(name: "Generate", capability: .buildTool(), dependencies: ["Generator"])
+    "#,
+    );
+
+    let graph = Graph::load(
+        &f.project.root,
+        None,
+        &CacheConfig::disabled(),
+        &Runner::new(0, ""),
+    );
+
+    assert_eq!(graph.targets[0].dependencies, ["Generator"]);
+}
+
+#[test]
 fn failed_dump_is_never_trusted() {
     let f = Fixture::new();
     let runner = Runner::new(1, DUMP);

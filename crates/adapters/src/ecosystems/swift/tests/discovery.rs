@@ -47,6 +47,25 @@ fn configuration_without_executables_does_not_enable_commands() {
 }
 
 #[test]
+fn discovered_commands_use_the_timeout_for_their_check_kind() {
+    let f = Fixture::new();
+    f.exe("swift");
+    f.exe("muter");
+    f.write(&[".swift-format"], "{}");
+    f.write(&["muter.conf.yml"], "");
+    let runner = Runner::new(0, "6.3.0");
+
+    let tools = commands::detect(&f.project.root, &f.host(), &runner);
+
+    let timeout = |kind| tools.of_kind(kind).next().unwrap().command.timeout;
+    assert_eq!(timeout(CheckKind::Format), Duration::from_secs(15));
+    assert_eq!(timeout(CheckKind::Lint), Duration::from_secs(15));
+    assert_eq!(timeout(CheckKind::Typecheck), Duration::from_secs(120));
+    assert_eq!(timeout(CheckKind::Test), Duration::from_secs(300));
+    assert_eq!(timeout(CheckKind::Mutation), Duration::from_secs(480));
+}
+
+#[test]
 fn installed_tools_alone_only_enable_locked_swiftpm_commands() {
     let f = Fixture::new();
     ["swift", "swiftlint", "swiftformat", "muter", "periphery"]

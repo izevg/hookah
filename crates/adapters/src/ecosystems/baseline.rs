@@ -43,7 +43,7 @@ pub fn targets_with_host(project: &Project, tool: &Tool, host: &Host) -> Vec<Str
         Ecosystem::Cpp => super::cpp::CppEcosystem::baseline_targets_with_host(project, tool, host),
         Ecosystem::CSharp => super::csharp::CSharpEcosystem.baseline_targets(project, tool),
         Ecosystem::Php => super::php::PhpEcosystem::baseline_targets(project, tool),
-        Ecosystem::Swift => super::swift::SwiftEcosystem.baseline_targets(project, tool),
+        Ecosystem::Swift => super::swift::SwiftEcosystem::baseline(&project.root, tool).targets,
         Ecosystem::Java | Ecosystem::Rust | Ecosystem::Python => vec![".".to_string()],
     }
 }

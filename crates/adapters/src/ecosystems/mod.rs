@@ -92,7 +92,7 @@ impl Ecosystems {
             python: PythonEcosystem::new(),
             php: PhpEcosystem,
             rust: RustEcosystem::with_cache(cache.clone()),
-            swift: SwiftEcosystem,
+            swift: SwiftEcosystem::new(Arc::clone(&host), cache.clone()),
             cache,
             host,
         }
@@ -218,6 +218,9 @@ impl ToolchainDetector for Ecosystems {
     }
 
     fn baseline_targets_with_coverage(&self, project: &Project, tool: &Tool) -> BaselineTargets {
+        if project.ecosystem == Ecosystem::Swift {
+            return self.swift.baseline_targets_with_coverage(project, tool);
+        }
         if project.ecosystem == Ecosystem::Cpp {
             return self.cpp.baseline_targets_with_coverage(project, tool);
         }

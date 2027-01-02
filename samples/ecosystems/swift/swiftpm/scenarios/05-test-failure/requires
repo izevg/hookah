@@ -1,0 +1,2 @@
+#!/bin/sh
+command -v swift && command -v swiftlint && command -v swiftformat

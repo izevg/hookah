@@ -85,7 +85,7 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 ## Анализатор нейрослопа (Evidence Vector v2)
 
 Помимо внешних линтеров и тестов, в Hookah встроен нативный **анализатор нейрослопа** на
-чистом Rust — он измеряет структурные горячие точки, дублирование кода и места для ревью
+чистом Rust. Он измеряет структурные горячие точки, дублирование кода и места для ревью
 без запуска компиляторов и рантаймов. Вместо единого сводного балла отчёт строится на
 **Evidence Vector v2** (три независимые группы метрик с человекочитаемыми подписями в
 дашборде и раскрываемой статистикой). В хуках он работает в неблокирующем режиме `warn` по
@@ -102,7 +102,7 @@ src/lib.rs:28:5: cannot find function `sum_all` in this scope [E0425]
 - **Сравнение веток и внешние анализаторы** `hookah slop --base main · pyscn · polyscan`
   Сравнивает затронутые файлы ветки до/после (`Branch diff` в `hookah ui`, Orca, T3 Code и VS Code/Cursor) и отображает результаты локально установленных `pyscn` и `polyscan` рядом с нативными метриками.
 - **7 языков без внешних зависимостей** `чистый Rust · warn по умолчанию · hookah slop · hookah ui`
-  Поддерживает Rust, TypeScript/JavaScript (JSX/TSX), Python, Java, PHP, C/C++ и C#.
+  Поддерживает Rust, TypeScript/JavaScript (JSX/TSX), Python, Java, PHP, C/C++, C# и Swift.
 
 <!-- hookah:end slop -->
 
@@ -139,7 +139,7 @@ write-tool через терминал ([Shell guard](../shell-guard/index.md), 
 
 ## Поддерживаемые проекты
 
-Hookah определяет инструменты по манифестам и конфигурации проекта.
+Hookah поддерживает восемь экосистем и определяет инструменты по манифестам и конфигурации проекта.
 
 | Проект | Статические проверки | Тесты | Мутации |
 |---|---|---|---|
@@ -148,12 +148,13 @@ Hookah определяет инструменты по манифестам и 
 | Rust | rustfmt, Clippy | `cargo test` | cargo-mutants |
 | Java (Maven и Gradle) | Spotless, Checkstyle, PMD, SpotBugs, `javac`, ArchUnit | JUnit | PIT |
 | PHP (Composer и Mago) | Mago, Pint, PHP-CS-Fixer, ECS, PHPCS/PHPCBF, PHPStan, Psalm, Mago Guard, Deptrac | Pest, PHPUnit | Infection |
-| C и C++ (CMake, Meson) | `clang-format`, `clang-tidy`, `clang -fsyntax-only` (opt-in) | CMake + CTest (build barrier) | — |
+| C и C++ (CMake, Meson) | `clang-format`, `clang-tidy`, `clang -fsyntax-only` (opt-in) | CMake + CTest (build barrier) | Нет |
 | C# / .NET | CSharpier, компилятор и анализаторы Roslyn, BannedApiAnalyzers | `dotnet test` (VSTest или Microsoft.Testing.Platform), NetArchTest.Rules, ArchUnitNET | Stryker.NET |
+| Swift (SwiftPM) | SwiftFormat, `swift format`, SwiftLint, `swift build --target`, Periphery | `swift test` (Swift Testing и XCTest) | Muter |
 
 [Описание инструментов и условий их запуска](../ecosystems.md).
 Если проект только начинается и в нём ещё нет линтеров или тестов, запустите `hookah recommend`
-или откройте [Starting fresh?](../guides/starting-fresh/index.md) — при старте сессии Hookah
+или откройте [Starting fresh?](../guides/starting-fresh/index.md). При старте сессии Hookah
 также выдаст однострочную подсказку (отключается через `HOOKAH_NO_HINTS=1` или `[hints] enabled = false`).
 
 ## Бенчмарки

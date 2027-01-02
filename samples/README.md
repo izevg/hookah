@@ -16,7 +16,7 @@ Without `HOOKAH_BIN`, the runner builds `target/release/hookah` once. Tools come
 repository's pinned toolchain through `mise exec` (`MISE=/path/to/mise` overrides
 `~/.local/bin/mise`; without mise the runner uses the `PATH` as is).
 
-The runner is a bash script that relies on POSIX tools. It runs on Linux and macOS, and on
+The Bash runner covers eight ecosystems and uses POSIX tools. It runs on Linux, macOS, and
 Windows under Git Bash: there it translates paths with `cygpath` (payloads carry native `C:\...`
 paths, as Claude Code on Windows sends them, and every spelling of the project copy path becomes
 `<root>`), drops carriage returns, and starts `hookah.exe`. CI replays the Rust samples on Windows
@@ -28,7 +28,7 @@ paths, as Claude Code on Windows sends them, and every spelling of the project c
 samples/
   run.sh
   ecosystems/
-    <ecosystem>/               cpp, csharp, java, node, php, python, rust
+    <ecosystem>/               cpp, csharp, java, node, php, python, rust, swift
       <config>/                one project configuration
         project/               a self-contained project
         scenarios/
@@ -178,6 +178,12 @@ is installed on the machine.
 | | `03-roslyn-error` | edit | Roslyn reports a type mismatch from `dotnet build --no-restore` |
 | | `04-failing-test-stop` | stop | a shipping fee regression fails the selected xUnit test |
 | | `05-slop-empty-catch` | start, edit | native slop flags a new empty `catch` |
+| `swift/swiftpm` | `01-clean-edit` | edit | a documentation edit stays silent |
+| | `02-format-rewrite` | edit | SwiftFormat rewrites the source and Hookah asks the agent to re-read it |
+| | `03-lint-warning` | edit | SwiftLint reports `force_cast` on the edited line |
+| | `04-typecheck-error` | edit | SwiftPM reports a type mismatch in the edited target |
+| | `05-test-failure` | stop | the selected Swift Testing test fails and Hookah reports the expectation location |
+| | `06-slop-empty-catch` | start, edit | Native Slop v2 flags a new empty `catch` |
 
 `rust/crate/07-test-edit-mutation` records the answer for a machine without `cargo-mutants`, so
 its `requires` is `! cargo mutants --version`. `08-test-edit-mutation-survivor` is its sibling for
@@ -252,3 +258,10 @@ Run `samples/run.sh csharp/` with the .NET 10 SDK and CSharpier 1.4.3 from `.mis
 Setup restores `Shop.slnx` once in the temporary copy, fetching xUnit packages from NuGet if
 needed. The hooks use `--no-restore` for builds and tests. Each scenario also checks that the
 hooks leave no unexpected changes to tracked or unignored files.
+
+## Swift sample
+
+Run `samples/run.sh swift/` with Swift 6, SwiftLint 0.65.1, and SwiftFormat 0.64.8. The Billing
+package has no dependencies and needs no setup script. Each scenario checks for all three tools
+before running. The macOS CI job supplies the tools and runs all six scenarios. Runners missing
+any of the tools report `SKIP`.

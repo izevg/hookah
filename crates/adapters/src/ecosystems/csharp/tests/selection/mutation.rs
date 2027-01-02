@@ -9,7 +9,7 @@ fn explicit_reference_outside_a_subdirectory_solution_is_mutable() {
         r#"<Solution><Project Path="Spec.csproj"/></Solution>"#,
     );
     let test = tree.write("Spec/FooTest.cs", "class FooTest {}");
-    let source = tree.0.join("Lib/Foo.cs");
+    let source = tree.path("Lib/Foo.cs");
 
     let plan = CSharpEcosystem.select_mutants(&tree.project("Spec"), &[test], &[]);
 
@@ -26,7 +26,7 @@ fn explicit_reference_is_preserved_for_a_standalone_project() {
     tree.tests("");
     tree.write("Spec/Directory.Build.props", "<Project/>");
     let test = tree.write("Spec/FooTests.cs", "class FooTests {}");
-    let source = tree.0.join("Lib/Foo.cs");
+    let source = tree.path("Lib/Foo.cs");
 
     let plan = CSharpEcosystem.select_mutants(
         &tree.project("Spec"),
@@ -89,7 +89,7 @@ macro_rules! rejected_change {
             let tree = Fixture::new();
             tree.tests("");
             let test = tree.write($path, "");
-            let source = tree.0.join("Lib/Foo.cs");
+            let source = tree.path("Lib/Foo.cs");
 
             let plan = CSharpEcosystem.select_mutants(&tree.project("Spec"), &[test], &[source]);
 

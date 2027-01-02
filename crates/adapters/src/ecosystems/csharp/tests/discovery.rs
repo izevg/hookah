@@ -214,7 +214,7 @@ fn single_pass_builds_cover_owner_and_first_four_direct_dependents() {
         .iter()
         .map(|b| PathBuf::from(&b.command.expand_args(&[])[1]))
         .collect();
-    assert_eq!(projects, [tree.0.join("Lib/Lib.csproj"), a, b, c, d]);
+    assert_eq!(projects, [tree.path("Lib/Lib.csproj"), a, b, c, d]);
 }
 
 #[test]

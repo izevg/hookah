@@ -19,8 +19,11 @@ fn cleanup_removes_a_trx_from_the_calling_projects_cache() {
     let target = tree.tests("");
     let project = tree.project("Lib");
     let test = tree.tool("Lib", CheckKind::Test);
-    let scoped =
-        &CSharpEcosystem.specialize(&project, &test, &[target.to_string_lossy().into_owned()])[0];
+    let commands =
+        CSharpEcosystem.specialize(&project, &test, &[target.to_string_lossy().into_owned()]);
+    let scoped = commands
+        .first()
+        .expect("the test project should have a VSTest command");
     let args = scoped.command.expand_args(&[]);
     let dir = &args
         .windows(2)
@@ -80,12 +83,12 @@ fn path_stryker_cleanup_removes_only_its_private_report_directory() {
     tree.exe("dotnet-stryker");
     let project = tree.project("Spec");
     let tool = tree.tool("Spec", CheckKind::Mutation);
-    let targets = [tree.0.join("Lib/Foo.cs").to_string_lossy().into_owned()];
+    let targets = [tree.path("Lib/Foo.cs").to_string_lossy().into_owned()];
     let scoped = &CSharpEcosystem.specialize(&project, &tool, &targets)[0];
     let args = scoped.command.expand_args(&targets);
     let dir = PathBuf::from(&args.windows(2).find(|w| w[0] == "--output").unwrap()[1]);
     fs::create_dir_all(dir.join("reports")).unwrap();
-    fs::write(dir.join("reports/mutation-report.json"), "{}").unwrap();
+    fs::write(dir.join("reports").join("mutation-report.json"), "{}").unwrap();
 
     CSharpEcosystem.cleanup_tool(&project, scoped);
 

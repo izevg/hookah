@@ -77,7 +77,7 @@ fn source_scan_does_not_cross_into_a_nested_project() {
 
     let files = owner.sources();
 
-    assert_eq!(files, [tree.0.join("Lib/Foo.cs"), own]);
+    assert_eq!(files, [tree.path("Lib/Foo.cs"), own]);
 }
 
 #[test]

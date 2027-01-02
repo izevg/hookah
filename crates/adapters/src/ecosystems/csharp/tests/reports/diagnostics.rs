@@ -188,7 +188,7 @@ fn empty_trx_error_does_not_produce_a_trailing_separator() {
 fn surviving_mutants_are_sorted_by_source_location_under_reported_project_root() {
     let tree = Fixture::new();
     let report = serde_json::json!({
-        "projectRoot":tree.0.join("Lib/src"),
+        "projectRoot":tree.path("Lib/src"),
         "files":{"Foo.cs":{"mutants":[
             {"status":"Survived","location":{"start":{"line":14,"column":9}}},
             {"status":"Survived","location":{"start":{"line":3,"column":2}}}

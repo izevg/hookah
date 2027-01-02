@@ -21,7 +21,7 @@ fn project_with_only_heavy_paths_is_skipped() {
     tree.write("Spec/Acceptance/Suite.cs", "class Expensive {}");
 
     let ids = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(ids, TestSelection::None);
@@ -83,7 +83,7 @@ fn unmapped_changes_fall_back_only_to_the_referencing_project() {
     );
 
     let ids = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(
@@ -98,7 +98,7 @@ fn project_change_selects_the_referencing_suite() {
     let test = tree.tests("");
 
     let ids = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Lib.csproj")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Lib.csproj")])
         .unwrap();
 
     assert_eq!(
@@ -119,7 +119,7 @@ fn unrelated_and_generated_changes_do_not_start_tests() {
         "Lib/README.md",
         "Other/Foo.cs",
     ]
-    .map(|s| tree.0.join(s));
+    .map(|s| tree.path(s));
 
     let ids = CSharpEcosystem
         .select_tests(&tree.project("Lib"), &files)
@@ -140,7 +140,7 @@ fn heavy_suite_boundaries_ignore_case_and_preserve_partial_words() {
     let light = tree.write("Spec/Reintegration.csproj", spec);
 
     let ids = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(
@@ -249,7 +249,7 @@ fn production_changes_alone_never_select_mutation() {
     tree.tests("");
 
     let plan =
-        CSharpEcosystem.select_mutants(&tree.project("Spec"), &[], &[tree.0.join("Lib/Foo.cs")]);
+        CSharpEcosystem.select_mutants(&tree.project("Spec"), &[], &[tree.path("Lib/Foo.cs")]);
 
     assert_eq!(plan, MutationSelection::None);
 }
@@ -265,9 +265,7 @@ fn test_only_group_recovers_the_mirrored_production_source() {
 
     assert_eq!(
         plan,
-        MutationSelection::Targets(vec![
-            tree.0.join("Lib/Foo.cs").to_string_lossy().into_owned()
-        ])
+        MutationSelection::Targets(vec![tree.path("Lib/Foo.cs").to_string_lossy().into_owned()])
     );
 }
 

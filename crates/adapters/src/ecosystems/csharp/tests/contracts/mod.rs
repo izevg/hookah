@@ -8,7 +8,7 @@ use std::time::Duration;
 fn test_project_classification_does_not_leak_to_a_sibling_source() {
     let tree = Fixture::new();
     tree.tests("");
-    let source = tree.0.join("Lib/Foo.cs");
+    let source = tree.path("Lib/Foo.cs");
 
     let role = CSharpEcosystem.classify(&tree.project("Spec"), &source, &ChangedLines::All);
 

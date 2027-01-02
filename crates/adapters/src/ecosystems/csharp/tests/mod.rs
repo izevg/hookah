@@ -25,8 +25,15 @@ impl Fixture {
         tree
     }
 
+    // Target IDs are strings, so match the native separators returned by read_dir.
+    fn path(&self, rel: &str) -> PathBuf {
+        let mut path = self.0.clone();
+        path.extend(rel.split('/'));
+        path
+    }
+
     fn write(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.0.join(rel);
+        let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         path
@@ -34,7 +41,7 @@ impl Fixture {
 
     fn project(&self, dir: &str) -> Project {
         Project {
-            root: self.0.join(dir),
+            root: self.path(dir),
             ecosystem: Ecosystem::CSharp,
             manifests: vec![],
         }

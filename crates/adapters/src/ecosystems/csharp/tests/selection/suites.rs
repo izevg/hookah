@@ -54,7 +54,7 @@ fn manifest_changes_do_not_select_a_class_named_after_the_project() {
     tree.write("Spec/Checks.cs", "class LibTests {}");
 
     let selection = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Lib.csproj")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Lib.csproj")])
         .unwrap();
 
     assert_eq!(
@@ -98,7 +98,7 @@ fn singular_heavy_project_suffix_is_recognized() {
     tree.write("Spec/EndToEndTest.csproj",r#"<Project><ProjectReference Include="../Lib/Lib.csproj"/><IsTestProject>true</IsTestProject></Project>"#);
 
     let selection = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(selection, TestSelection::None);
@@ -153,7 +153,7 @@ fn architecture_project_without_an_identified_rule_type_retains_the_whole_suite(
     tree.write("Spec/Checks.cs", "class FooTests {} class Dependencies {}");
 
     let selection = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(
@@ -180,7 +180,7 @@ fn generated_test_classes_do_not_narrow_the_project_fallback() {
     tree.write("Spec/Auto.g.cs", "class FooTests {}");
 
     let selection = CSharpEcosystem
-        .select_tests(&tree.project("Lib"), &[tree.0.join("Lib/Foo.cs")])
+        .select_tests(&tree.project("Lib"), &[tree.path("Lib/Foo.cs")])
         .unwrap();
 
     assert_eq!(

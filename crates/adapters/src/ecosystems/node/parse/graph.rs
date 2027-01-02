@@ -143,27 +143,30 @@ pub fn depcruise(root: &Path, output: &ProcessOutput) -> Result<Vec<Finding>, Po
 
 /// How a knip issue type reads in a message; the symbol follows.
 fn knip_label(issue_type: &str) -> &str {
-    match issue_type {
-        "files" => "unused file",
-        "dependencies" => "unused dependency",
-        "devDependencies" => "unused devDependency",
-        "optionalPeerDependencies" => "unused optionalPeerDependency",
-        "unlisted" => "unlisted dependency",
-        "binaries" => "unlisted binary",
-        "unresolved" => "unresolved import",
-        "exports" => "unused export",
-        "nsExports" => "unused namespace export",
-        "types" => "unused exported type",
-        "nsTypes" => "unused namespace type",
-        "enumMembers" => "unused enum member",
-        "namespaceMembers" => "unused namespace member",
-        "duplicates" => "duplicate export",
-        "subpaths" => "unused subpath export",
-        "catalog" => "unused catalog entry",
-        "catalogReferences" => "unresolved catalog reference",
-        "cycles" => "circular dependency",
-        other => other,
-    }
+    const LABELS: &[(&str, &str)] = &[
+        ("files", "unused file"),
+        ("dependencies", "unused dependency"),
+        ("devDependencies", "unused devDependency"),
+        ("optionalPeerDependencies", "unused optionalPeerDependency"),
+        ("unlisted", "unlisted dependency"),
+        ("binaries", "unlisted binary"),
+        ("unresolved", "unresolved import"),
+        ("exports", "unused export"),
+        ("nsExports", "unused namespace export"),
+        ("types", "unused exported type"),
+        ("nsTypes", "unused namespace type"),
+        ("enumMembers", "unused enum member"),
+        ("namespaceMembers", "unused namespace member"),
+        ("duplicates", "duplicate export"),
+        ("subpaths", "unused subpath export"),
+        ("catalog", "unused catalog entry"),
+        ("catalogReferences", "unresolved catalog reference"),
+        ("cycles", "circular dependency"),
+    ];
+    LABELS
+        .iter()
+        .find(|(key, _)| *key == issue_type)
+        .map_or(issue_type, |(_, label)| label)
 }
 
 /// `name`, or `namespace.name` for a member, of one knip symbol.

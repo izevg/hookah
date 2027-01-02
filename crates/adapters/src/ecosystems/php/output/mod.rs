@@ -35,33 +35,48 @@ pub(super) fn parse(
         return nonempty_or_success(findings, output);
     }
 
-    type DiagnosticParser = fn(&Context<'_>, &Value) -> Option<Vec<Finding>>;
-    let parser: Option<DiagnosticParser> = match tool.name.as_str() {
-        "mago" => Some(mago),
-        "phpcs" | "deptrac" | "phpstan" => Some(files),
-        "psalm" => None,
-        "infection" => Some(runtime::infection),
-        _ => return Err(PortError::new(format!("unknown PHP tool `{}`", tool.name))),
-    };
-    for stream in [&output.stdout, &output.stderr] {
-        let text = strip_ansi(stream);
-        let Some(report) = json_in(&text) else {
-            continue;
-        };
+    parse_diagnostics(&context, &tool.name, output)
+}
+
+fn parse_diagnostics(
+    context: &Context<'_>,
+    tool: &str,
+    output: &ProcessOutput,
+) -> Result<Vec<Finding>, PortError> {
+    let parser = diagnostic_parser(tool)?;
+    let reports = [&output.stdout, &output.stderr]
+        .into_iter()
+        .filter_map(|stream| json_in(&strip_ansi(stream)));
+    for report in reports {
         let parsed = match parser {
             Some(parser) => {
-                parser(&context, &report).map(|findings| nonempty_or_success(findings, output))
+                parser(context, &report).map(|findings| nonempty_or_success(findings, output))
             }
-            None => psalm(&context, &report, output),
+            None => psalm(context, &report, output),
         };
         if let Some(result) = parsed {
             return result;
         }
     }
-    if output.success() && output.stdout.trim().is_empty() && output.stderr.trim().is_empty() {
+    let silent = [&output.stdout, &output.stderr]
+        .iter()
+        .all(|text| text.trim().is_empty());
+    if output.success() && silent {
         return Ok(Vec::new());
     }
     Err(failed(output))
+}
+
+type DiagnosticParser = fn(&Context<'_>, &Value) -> Option<Vec<Finding>>;
+
+fn diagnostic_parser(tool: &str) -> Result<Option<DiagnosticParser>, PortError> {
+    Ok(match tool {
+        "mago" => Some(mago),
+        "phpcs" | "deptrac" | "phpstan" => Some(files),
+        "psalm" => None,
+        "infection" => Some(runtime::infection),
+        _ => return Err(PortError::new(format!("unknown PHP tool `{tool}`"))),
+    })
 }
 
 fn nonempty_or_success(
@@ -253,6 +268,65 @@ fn mago(context: &Context<'_>, report: &Value) -> Option<Vec<Finding>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnoses_a_report_on_stderr_after_unrelated_stdout_json() {
+        let context = Context {
+            root: Path::new("."),
+            kind: CheckKind::Typecheck,
+        };
+        let output = ProcessOutput {
+            exit_code: Some(1),
+            stdout: "{}\n".into(),
+            stderr: r#"{"files":{"src/Cart.php":{"messages":[{"message":"Bad type","line":7,"identifier":"type.invalid"}]}},"errors":[]}"#.into(),
+            ..ProcessOutput::default()
+        };
+
+        let findings =
+            parse_diagnostics(&context, "phpstan", &output).map_err(|error| error.to_string());
+
+        assert_eq!(
+            findings,
+            Ok(vec![
+                Finding::new(
+                    CheckKind::Typecheck,
+                    Severity::Error,
+                    Location::line(Path::new("src").join("Cart.php"), 7),
+                    "Bad type",
+                )
+                .with_rule("type.invalid")
+            ])
+        );
+    }
+
+    #[test]
+    fn successful_diagnostics_allow_silence_but_require_a_report_for_nonempty_output() {
+        let context = Context {
+            root: Path::new("."),
+            kind: CheckKind::Lint,
+        };
+        let stdout = ["   ", "plain stdout", "   "];
+        let stderr = ["   ", "", "plain stderr"];
+
+        let results = std::array::from_fn::<_, 3, _>(|index| {
+            let output = ProcessOutput {
+                exit_code: Some(0),
+                stdout: stdout[index].into(),
+                stderr: stderr[index].into(),
+                ..ProcessOutput::default()
+            };
+            parse_diagnostics(&context, "mago", &output).map_err(|error| error.to_string())
+        });
+
+        assert_eq!(
+            results,
+            [
+                Ok(vec![]),
+                Err("check failed (exit 0): plain stdout".to_string()),
+                Err("check failed (exit 0): plain stderr".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn failed_picks_first_non_empty_detail_line() {

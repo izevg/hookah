@@ -54,6 +54,36 @@ pub fn typecheck(ctx: &Ctx<'_>) -> Result<Vec<Finding>, PortError> {
 
 /// Every javac diagnostic in `text` as a finding of `kind`, with `prefix` in front of the message.
 pub fn scan(root: &Root, text: &str, kind: CheckKind, prefix: &str) -> Vec<Finding> {
+    let drafts = diagnostics(text);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for d in drafts {
+        let mut message = d.message;
+        if let Some(symbol) = d.symbol {
+            message = format!("{message}: {symbol}");
+        }
+        if !d.notes.is_empty() {
+            message = format!("{message} ({})", d.notes.join("; "));
+        }
+        let path = root.relative(&d.path);
+        if !seen.insert((path.clone(), d.line, d.column, message.clone())) {
+            continue;
+        }
+        let location = match d.column {
+            Some(c) => Location::at(path, d.line, c),
+            None => Location::line(path, d.line),
+        };
+        out.push(Finding::new(
+            kind,
+            d.severity,
+            location,
+            format!("{prefix}{message}"),
+        ));
+    }
+    out
+}
+
+fn diagnostics(text: &str) -> Vec<Draft> {
     let mut drafts: Vec<Draft> = Vec::new();
     let mut stage = Stage::Closed;
     for line in text.lines() {
@@ -88,32 +118,7 @@ pub fn scan(root: &Root, text: &str, kind: CheckKind, prefix: &str) -> Vec<Findi
             _ => Stage::Closed,
         };
     }
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for d in drafts {
-        let mut message = d.message;
-        if let Some(symbol) = d.symbol {
-            message = format!("{message}: {symbol}");
-        }
-        if !d.notes.is_empty() {
-            message = format!("{message} ({})", d.notes.join("; "));
-        }
-        let path = root.relative(&d.path);
-        if !seen.insert((path.clone(), d.line, d.column, message.clone())) {
-            continue;
-        }
-        let location = match d.column {
-            Some(c) => Location::at(path, d.line, c),
-            None => Location::line(path, d.line),
-        };
-        out.push(Finding::new(
-            kind,
-            d.severity,
-            location,
-            format!("{prefix}{message}"),
-        ));
-    }
-    out
+    drafts
 }
 
 /// One diagnostic line in either spelling; `None` for anything else, indented summary lines

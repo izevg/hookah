@@ -148,27 +148,10 @@ fn php_files(config: &Config<'_>, roots: &[PathBuf]) -> BTreeSet<PathBuf> {
         if !visited.insert(dir.clone()) {
             continue;
         }
-        let Ok(entries) = fs::read_dir(config.root.join(&dir)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let path = dir.join(&name);
-            let name = name.to_string_lossy();
-            if name.starts_with('.')
-                || vendor.as_ref() == Some(&path)
-                || bin == Some(path.as_path())
-            {
-                continue;
-            }
+        for (entry, path) in directory_entries(config.root, &dir, vendor.as_deref(), bin) {
             if let Ok(kind) = entry.file_type() {
                 if kind.is_dir()
-                    && !matches!(
-                        name.as_ref(),
-                        "vendor" | "node_modules" | "build" | "coverage"
-                    )
-                    && !config.root.join(&path).join("composer.json").is_file()
-                    && !config.root.join(&path).join("mago.toml").is_file()
+                    && descend(config.root, &path, &entry.file_name().to_string_lossy())
                 {
                     directories.push(path);
                 } else if kind.is_file() && Ecosystem::Php.can_check(&path) {
@@ -178,6 +161,31 @@ fn php_files(config: &Config<'_>, roots: &[PathBuf]) -> BTreeSet<PathBuf> {
         }
     }
     files
+}
+
+fn directory_entries<'a>(
+    root: &Path,
+    dir: &'a Path,
+    vendor: Option<&'a Path>,
+    bin: Option<&'a Path>,
+) -> impl Iterator<Item = (fs::DirEntry, PathBuf)> + 'a {
+    fs::read_dir(root.join(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            let name = entry.file_name();
+            let path = dir.join(&name);
+            let visible = !name.to_string_lossy().starts_with('.');
+            (visible && vendor != Some(&path) && bin != Some(&path)).then_some((entry, path))
+        })
+}
+
+fn descend(root: &Path, path: &Path, name: &str) -> bool {
+    let directory = root.join(path);
+    !matches!(name, "vendor" | "node_modules" | "build" | "coverage")
+        && !directory.join("composer.json").is_file()
+        && !directory.join("mago.toml").is_file()
 }
 
 struct PhpFile {

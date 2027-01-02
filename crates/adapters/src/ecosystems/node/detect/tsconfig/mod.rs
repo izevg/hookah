@@ -41,18 +41,22 @@ fn remove_comments(text: &str) -> String {
             '/' if chars.peek() == Some(&'/') => while chars.next_if(|&n| n != '\n').is_some() {},
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
-                let mut previous = ' ';
-                for n in chars.by_ref() {
-                    if previous == '*' && n == '/' {
-                        break;
-                    }
-                    previous = n;
-                }
+                skip_block_comment(&mut chars);
             }
             _ => out.push(c),
         }
     }
     out
+}
+
+fn skip_block_comment(chars: &mut impl Iterator<Item = char>) {
+    let mut previous = ' ';
+    for next in chars {
+        if previous == '*' && next == '/' {
+            break;
+        }
+        previous = next;
+    }
 }
 
 /// Drops a comma that is followed, past whitespace, by a closing `}` or `]`.

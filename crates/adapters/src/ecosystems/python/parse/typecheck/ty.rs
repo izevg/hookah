@@ -12,10 +12,11 @@
 
 use hookah_application::error::PortError;
 use hookah_application::ports::ProcessOutput;
-use hookah_domain::finding::{Finding, Location, Severity};
+use hookah_domain::finding::{Finding, Severity};
 use hookah_domain::toolchain::CheckKind;
 
 use super::super::{Root, failure, parse_position};
+use super::location;
 
 /// Findings of one `ty check` run.
 pub fn parse(root: &Root, out: &ProcessOutput) -> Result<Vec<Finding>, PortError> {
@@ -67,18 +68,10 @@ fn parse_rule_and_message(after_bracket: &str) -> Option<(&str, &str)> {
     (!rule.is_empty() && !message.is_empty()).then_some((rule, message))
 }
 
-fn location(root: &Root, path: &str, line: Option<u32>, column: Option<u32>) -> Location {
-    let file = root.relative(path);
-    match (line, column) {
-        (Some(l), Some(c)) => Location::at(file, l, c),
-        (Some(l), None) => Location::line(file, l),
-        _ => Location::file(file),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use hookah_domain::finding::Location;
     use std::path::Path;
 
     use super::super::super::testing::out;

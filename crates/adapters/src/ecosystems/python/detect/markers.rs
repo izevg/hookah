@@ -20,44 +20,59 @@ pub fn registered(text: &str, name: &str, toml: bool) -> Vec<String> {
     let mut names = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
-        if let Some(inner) = line.strip_prefix('[')
-            && line.ends_with(']')
-            && !inner.contains('"')
-        {
-            let inner = inner.strip_prefix('[').unwrap_or(inner);
-            inside = inner.trim_end_matches(']').trim() == name;
+        if let Some(section) = section_name(line) {
+            inside = section == name;
             collecting = false;
         } else if !inside {
             continue;
         } else if collecting {
-            if toml {
-                names.extend(quoted_names(line));
-                collecting = !line.contains(']');
-            } else if raw.starts_with([' ', '\t']) && !line.is_empty() {
-                names.push(leading_name(line).to_string());
-            } else if !line.is_empty() {
-                collecting = false;
-            }
+            collecting = continuation(raw, line, toml, &mut names);
         }
         if inside
             && !collecting
             && let Some((key, value)) = line.split_once('=')
             && key.trim() == "markers"
         {
-            let value = value.trim();
-            if toml {
-                names.extend(quoted_names(value));
-                collecting = !value.contains(']');
-            } else {
-                if !value.is_empty() {
-                    names.push(leading_name(value).to_string());
-                }
-                collecting = true;
-            }
+            collecting = start_markers(value.trim(), toml, &mut names);
         }
     }
     names.retain(|n| !n.is_empty());
     names
+}
+
+fn section_name(line: &str) -> Option<&str> {
+    let inner = line.strip_prefix('[')?;
+    (line.ends_with(']') && !inner.contains('"')).then(|| {
+        inner
+            .strip_prefix('[')
+            .unwrap_or(inner)
+            .trim_end_matches(']')
+            .trim()
+    })
+}
+
+fn continuation(raw: &str, line: &str, toml: bool, names: &mut Vec<String>) -> bool {
+    if toml {
+        names.extend(quoted_names(line));
+        !line.contains(']')
+    } else if raw.starts_with([' ', '\t']) && !line.is_empty() {
+        names.push(leading_name(line).to_string());
+        true
+    } else {
+        line.is_empty()
+    }
+}
+
+fn start_markers(value: &str, toml: bool, names: &mut Vec<String>) -> bool {
+    if toml {
+        names.extend(quoted_names(value));
+        !value.contains(']')
+    } else {
+        if !value.is_empty() {
+            names.push(leading_name(value).to_string());
+        }
+        true
+    }
 }
 
 /// The name at the start of each quoted string on `line`.
@@ -82,6 +97,15 @@ pub fn deselect_expression(registered: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_names_require_a_bare_name_and_closing_bracket() {
+        let lines = [r#"["slow"]"#, "[pytest", "[pytest]"];
+
+        let sections = lines.map(section_name);
+
+        assert_eq!(sections, [None, None, Some("pytest")]);
+    }
 
     #[test]
     fn reads_the_toml_array_in_every_layout() {

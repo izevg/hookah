@@ -297,9 +297,7 @@ fn stat_only_candidate(change: &Change) -> Option<(StatCandidateKind, &Path, &st
     if before.path != after.path || before.blob.mode != after.blob.mode {
         return None;
     }
-    let unhashed_worktree =
-        !after.blob.oid.is_empty() && after.blob.oid.bytes().all(|byte| byte == b'0');
-    if !unhashed_worktree {
+    if after.blob.oid.is_empty() || !after.blob.oid.bytes().all(|byte| byte == b'0') {
         return None;
     }
     let kind = match before.blob.mode.as_str() {
@@ -337,18 +335,16 @@ fn read_changes(raw: &[u8]) -> Result<Vec<Change>, PortError> {
         .filter(|field| !field.is_empty());
     let mut changes = Vec::new();
     while let Some(header) = fields.next() {
-        let header = std::str::from_utf8(header).map_err(|_| invalid_diff())?;
-        let mut fields_header = header
-            .strip_prefix(':')
+        let mut header = std::str::from_utf8(header)
+            .ok()
+            .and_then(|header| header.strip_prefix(':'))
             .ok_or_else(invalid_diff)?
             .split_whitespace();
-        let before_mode = fields_header.next().ok_or_else(invalid_diff)?;
-        let after_mode = fields_header.next().ok_or_else(invalid_diff)?;
-        let before_id = fields_header.next().ok_or_else(invalid_diff)?;
-        let after_id = fields_header.next().ok_or_else(invalid_diff)?;
-        let status = fields_header.next().ok_or_else(invalid_diff)?;
+        let mut next = || header.next().ok_or_else(invalid_diff);
+        let (before_mode, after_mode, before_id, after_id, status) =
+            (next()?, next()?, next()?, next()?, next()?);
         let old = path_from_git(fields.next().ok_or_else(invalid_diff)?);
-        let new = if status.starts_with('R') || status.starts_with('C') {
+        let new = if status.starts_with(['R', 'C']) {
             path_from_git(fields.next().ok_or_else(invalid_diff)?)
         } else {
             old.clone()
@@ -409,16 +405,14 @@ fn target_path(name: &[u8]) -> Option<PathBuf> {
 }
 
 fn unquote(quoted: &[u8]) -> Option<Vec<u8>> {
-    let mut output = Vec::with_capacity(quoted.len());
     let mut bytes = quoted.iter().copied();
-    while let Some(byte) = bytes.next() {
-        output.push(if byte == b'\\' {
-            unescape(&mut bytes)?
-        } else {
-            byte
-        });
-    }
-    Some(output)
+    std::iter::from_fn(|| {
+        bytes.next().map(|byte| match byte {
+            b'\\' => unescape(&mut bytes),
+            byte => Some(byte),
+        })
+    })
+    .collect()
 }
 
 fn unescape(bytes: &mut impl Iterator<Item = u8>) -> Option<u8> {
@@ -430,8 +424,8 @@ fn unescape(bytes: &mut impl Iterator<Item = u8>) -> Option<u8> {
     let decoded = b"\x07\x08\t\n\x0b\x0c\r\\\"";
     escapes
         .iter()
-        .position(|byte| *byte == first)
-        .map(|index| decoded[index])
+        .zip(decoded)
+        .find_map(|(&code, &byte)| (code == first).then_some(byte))
 }
 
 fn octal(byte: u8) -> Option<u8> {
@@ -462,6 +456,27 @@ mod tests {
                 PathBuf::from("quote\"backslash\\tab\tcaf\u{e9}.rs"),
                 vec![LineRange::new(2, 3).unwrap()],
             )])
+        );
+    }
+
+    #[test]
+    fn raw_diff_rejects_invalid_headers_and_truncated_path_fields() {
+        let malformed: &[&[u8]] = &[
+            b"\xff\0file.rs\0",
+            b"100644 100644 aaaa bbbb M\0file.rs\0",
+            b":100644 100644 aaaa bbbb\0file.rs\0",
+            b":100644 100644 aaaa bbbb M\0",
+            b":100644 100644 aaaa bbbb R100\0old.rs\0",
+        ];
+
+        let errors: Vec<_> = malformed
+            .iter()
+            .map(|raw| read_changes(raw).err().map(|error| error.to_string()))
+            .collect();
+
+        assert_eq!(
+            errors,
+            vec![Some("Unexpected Git branch diff output".to_string()); 5]
         );
     }
 

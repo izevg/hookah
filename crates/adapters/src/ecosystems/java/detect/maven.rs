@@ -51,17 +51,6 @@ const BOTH: Also = Also {
 pub fn tools(build: &Build) -> Vec<Tool> {
     let f = &build.features;
     let mut tools = Vec::new();
-    let args = |quiet: bool, goals: &[&str], also: Also, tail: Vec<Arg>| {
-        let mut a = vec![lit("-B")];
-        if quiet {
-            a.push(lit("-q"));
-        }
-        a.push(lit("-o"));
-        a.extend(goals.iter().map(|g| lit(g)));
-        a.extend(build.reactor_args(also).iter().map(|s| lit(s)));
-        a.extend(tail);
-        a
-    };
 
     if f.spotless {
         let tail = vec![Arg::TargetsJoined {
@@ -72,7 +61,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             SPOTLESS,
             CheckKind::Format,
             build,
-            args(true, &["spotless:apply"], NEIGHBORS_NONE, tail),
+            build_args(build, true, &["spotless:apply"], NEIGHBORS_NONE, tail),
             FORMAT_TIMEOUT,
         ));
     }
@@ -91,7 +80,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
     let report = |goal: &str| {
         let mut goals = prepare.to_vec();
         goals.push(goal);
-        args(false, &goals, upstream, vec![])
+        build_args(build, false, &goals, upstream, vec![])
     };
     if f.checkstyle {
         tools.push(tool(
@@ -116,7 +105,13 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             SPOTBUGS,
             CheckKind::Lint,
             build,
-            args(false, &["test-compile", "spotbugs:spotbugs"], BOTH, vec![]),
+            build_args(
+                build,
+                false,
+                &["test-compile", "spotbugs:spotbugs"],
+                BOTH,
+                vec![],
+            ),
             SPOTBUGS_TIMEOUT,
         ));
     }
@@ -124,10 +119,16 @@ pub fn tools(build: &Build) -> Vec<Tool> {
         JAVAC,
         CheckKind::Typecheck,
         build,
-        args(true, &["test-compile"], BOTH, vec![]),
+        build_args(build, true, &["test-compile"], BOTH, vec![]),
         COMPILE_TIMEOUT,
     ));
 
+    runtime_tools(build, &mut tools);
+    tools
+}
+
+fn runtime_tools(build: &Build, tools: &mut Vec<Tool>) {
+    let f = &build.features;
     let mut tail = vec![
         lit("-Dsurefire.failIfNoSpecifiedTests=false"),
         lit("-DfailIfNoTests=false"),
@@ -143,7 +144,7 @@ pub fn tools(build: &Build) -> Vec<Tool> {
         SUREFIRE,
         CheckKind::Test,
         build,
-        args(false, &["test"], UPSTREAM, tail),
+        build_args(build, false, &["test"], UPSTREAM, tail),
         TEST_TIMEOUT,
     ));
 
@@ -167,7 +168,8 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             PITEST,
             CheckKind::Mutation,
             build,
-            args(
+            build_args(
+                build,
                 false,
                 &["test-compile", "org.pitest:pitest-maven:mutationCoverage"],
                 UPSTREAM,
@@ -176,7 +178,18 @@ pub fn tools(build: &Build) -> Vec<Tool> {
             PIT_TIMEOUT,
         ));
     }
-    tools
+}
+
+fn build_args(build: &Build, quiet: bool, goals: &[&str], also: Also, tail: Vec<Arg>) -> Vec<Arg> {
+    let mut a = vec![lit("-B")];
+    if quiet {
+        a.push(lit("-q"));
+    }
+    a.push(lit("-o"));
+    a.extend(goals.iter().map(|g| lit(g)));
+    a.extend(build.reactor_args(also).iter().map(|s| lit(s)));
+    a.extend(tail);
+    a
 }
 
 #[cfg(test)]

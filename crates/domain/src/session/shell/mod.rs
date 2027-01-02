@@ -34,17 +34,8 @@ fn target_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
     if raw.starts_with(['~', '$']) || raw.contains(['*', '?', '[', ']', '$', '\0']) {
         return None;
     }
-    // A Windows path can appear even when the hook is executing on Unix.
-    let mut windows_path = String::new();
-    let raw = if cfg!(windows)
-        || matches!(raw.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
-        || raw.starts_with(r"\\")
-    {
-        windows_path.push_str(&raw.replace('\\', "/"));
-        &windows_path
-    } else {
-        raw
-    };
+    let raw = platform_path(raw);
+    let raw = raw.as_ref();
     if raw.ends_with('/') {
         return None;
     }
@@ -73,6 +64,18 @@ fn target_path(raw: &str, cwd: Option<&Path>) -> Option<String> {
         return None;
     }
     Some(shown)
+}
+
+fn platform_path(path: &str) -> std::borrow::Cow<'_, str> {
+    // A Windows path can appear even when the hook is executing on Unix.
+    if cfg!(windows)
+        || matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        || path.starts_with(r"\\")
+    {
+        path.replace('\\', "/").into()
+    } else {
+        path.into()
+    }
 }
 
 /// Formats a one-line model advisory with the corresponding manual check command.
@@ -134,6 +137,10 @@ fn shell_quote(path: &str) -> String {
     if path.chars().all(line_character) {
         return format!("'{leading_dash}{}'", path.replace('\'', "'\\''"));
     }
+    format!("$'{leading_dash}{}'", ansi_quote_body(path))
+}
+
+fn ansi_quote_body(path: &str) -> String {
     let mut escaped = String::new();
     for ch in path.chars() {
         match ch {
@@ -145,7 +152,7 @@ fn shell_quote(path: &str) -> String {
             ch => escaped.push(ch),
         }
     }
-    format!("$'{leading_dash}{escaped}'")
+    escaped
 }
 
 #[cfg(test)]

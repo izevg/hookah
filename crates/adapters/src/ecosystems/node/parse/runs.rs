@@ -105,61 +105,7 @@ fn findings(
     let mut found = Vec::new();
     let mut stories_not_run = false;
     for suite in report.test_results {
-        let path = relative(root, &suite.name);
-        let mut failed = false;
-        for a in suite.assertions.iter().filter(|a| a.status == "failed") {
-            failed = true;
-            let stack = strip_ansi(&a.failure_messages.join("\n"));
-            let title = a
-                .full_name
-                .as_deref()
-                .or(a.title.as_deref())
-                .unwrap_or("test");
-            let message = format!("{title}: {}", first_line(&stack));
-            let location = if is_story(&path) {
-                // A story runs in the browser, whose stack frames point into transformed code,
-                // so the line is the story's own export instead.
-                match story_line(root, &path, title) {
-                    Some(line) => Location::line(path.clone(), line),
-                    None => Location::file(path.clone()),
-                }
-            } else {
-                match frame_position(&stack, &suite.name) {
-                    Some((line, column)) => Location::at(path.clone(), line, column),
-                    None => Location::file(path.clone()),
-                }
-            };
-            found.push(Finding::new(
-                CheckKind::Test,
-                Severity::Error,
-                location,
-                message,
-            ));
-        }
-        if !failed
-            && suite.status.as_deref() == Some("failed")
-            && suite.assertions.is_empty()
-            && suite.message.as_deref().is_none_or(|m| m.trim().is_empty())
-            && is_story(&path)
-        {
-            stories_not_run = true;
-        } else if !failed && suite.status.as_deref() == Some("failed") {
-            let text = suite_failure(&strip_ansi(suite.message.as_deref().unwrap_or("")));
-            let location = match trailing_position(&text) {
-                Some((line, column)) => Location::at(path, line, column),
-                None => Location::file(path),
-            };
-            found.push(Finding::new(
-                CheckKind::Test,
-                Severity::Error,
-                location,
-                if text.is_empty() {
-                    "test suite failed to run".to_owned()
-                } else {
-                    text
-                },
-            ));
-        }
+        stories_not_run |= suite.collect_failures(root, &mut found);
     }
     if found.is_empty() && stories_not_run {
         return Err(PortError::new(stories_notice(&strip_ansi(&format!(
@@ -171,6 +117,71 @@ fn findings(
         return Err(unreadable(tool, output));
     }
     Ok(found)
+}
+
+impl Suite {
+    /// Returns whether a story suite failed without running any assertion or reporting a message.
+    fn collect_failures(self, root: &Path, found: &mut Vec<Finding>) -> bool {
+        let path = relative(root, &self.name);
+        let start = found.len();
+        found.extend(
+            self.assertions
+                .iter()
+                .filter(|a| a.status == "failed")
+                .map(|a| a.finding(root, &path, &self.name)),
+        );
+        if found.len() != start || self.status.as_deref() != Some("failed") {
+            return false;
+        }
+        if self.assertions.is_empty()
+            && self.message.as_deref().is_none_or(|m| m.trim().is_empty())
+            && is_story(&path)
+        {
+            return true;
+        }
+        let text = suite_failure(&strip_ansi(self.message.as_deref().unwrap_or("")));
+        let location = match trailing_position(&text) {
+            Some((line, column)) => Location::at(path, line, column),
+            None => Location::file(path),
+        };
+        let message = if text.is_empty() {
+            "test suite failed to run".to_owned()
+        } else {
+            text
+        };
+        found.push(Finding::new(
+            CheckKind::Test,
+            Severity::Error,
+            location,
+            message,
+        ));
+        false
+    }
+}
+
+impl Assertion {
+    fn finding(&self, root: &Path, path: &Path, suite: &str) -> Finding {
+        let stack = strip_ansi(&self.failure_messages.join("\n"));
+        let title = self
+            .full_name
+            .as_deref()
+            .or(self.title.as_deref())
+            .unwrap_or("test");
+        let message = format!("{title}: {}", first_line(&stack));
+        let location = if is_story(path) {
+            // Browser stack frames point into transformed code. Use the story's export instead.
+            match story_line(root, path, title) {
+                Some(line) => Location::line(path, line),
+                None => Location::file(path),
+            }
+        } else {
+            match frame_position(&stack, suite) {
+                Some((line, column)) => Location::at(path, line, column),
+                None => Location::file(path),
+            }
+        };
+        Finding::new(CheckKind::Test, Severity::Error, location, message)
+    }
 }
 
 /// The line of the `export const <name>` of the story called `title` (Storybook turns

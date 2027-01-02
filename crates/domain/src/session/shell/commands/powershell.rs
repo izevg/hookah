@@ -19,6 +19,10 @@ pub(super) fn powershell(command: &str, args: &Args<'_>, raw: &str, found: &mut 
     {
         return;
     }
+    content_paths(args, found);
+}
+
+fn content_paths(args: &Args<'_>, found: &mut dyn FnMut(&str)) {
     let mut args = args.iter().map(Cow::as_ref);
     let mut positional = None;
     let mut explicit = false;

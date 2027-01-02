@@ -119,16 +119,19 @@ fn read_report(stdout: &str) -> (Vec<Chain>, Vec<String>) {
         return (vec![], broken);
     };
 
+    (read_chains(&lines[start + 1..]), broken)
+}
+
+fn read_chains(lines: &[&str]) -> Vec<Chain> {
     let mut chains: Vec<Chain> = Vec::new();
     let mut contract: Option<String> = None;
     // Whether the last chain may still grow: set by a hop, cleared by a heading, a blank line, or
     // a line ending in a colon.
     let mut open = false;
-    let mut rest = lines[start..].iter().skip(1).peekable();
+    let mut rest = lines.iter().peekable();
     while let Some(&line) = rest.next() {
-        let next_is_rule = rest.peek().is_some_and(|n| is_rule(n));
-        if !line.trim().is_empty() && !is_rule(line) && next_is_rule {
-            contract = Some(line.trim().to_string());
+        if let Some(name) = contract_heading(line, rest.peek().copied().copied()) {
+            contract = Some(name.to_owned());
             open = false;
             rest.next(); // the rule under the heading
             continue;
@@ -148,7 +151,13 @@ fn read_report(stdout: &str) -> (Vec<Chain>, Vec<String>) {
             open = false;
         }
     }
-    (chains, broken)
+    chains
+}
+
+fn contract_heading<'a>(line: &'a str, underline: Option<&str>) -> Option<&'a str> {
+    underline.filter(|line| is_rule(line))?;
+    let name = line.trim();
+    (!name.is_empty() && !is_rule(name)).then_some(name)
 }
 
 /// A line of three or more dashes.
@@ -354,6 +363,19 @@ shop.app is not allowed to import shop.util:
             contract.to_string(),
             hops.iter().map(|h| (*h).to_string()).collect(),
         )
+    }
+
+    #[test]
+    fn section_title_blank_lines_and_rules_cannot_name_a_chain() {
+        let reports = [
+            "Broken contracts\n---\n- a -> b\n",
+            "Broken contracts\n---\n---\n- a -> b\n",
+            "Broken contracts\n---\n\n---\n- a -> b\n",
+        ];
+
+        let chains = reports.map(chains_of);
+
+        assert_eq!(chains, [vec![], vec![], vec![]]);
     }
 
     #[test]

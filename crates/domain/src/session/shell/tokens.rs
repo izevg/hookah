@@ -97,35 +97,13 @@ impl<'a> Line<'a> {
 
 pub(super) fn scan(mut rest: &str, mut visit: impl FnMut(Segment<'_>)) {
     let mut line = Line::default();
-    while !rest.is_empty() {
-        let start = rest;
-        let powershell = powershell_word_syntax(start);
-        let mut segment = Segment::default();
-        loop {
-            rest = rest.trim_start_matches([' ', '\t', '\r']);
-            if rest.starts_with('#') {
-                rest = rest.find('\n').map_or("", |end| &rest[end..]);
-                break;
-            }
-            if let Some((kind, stdin, tail)) = redirect(rest) {
-                rest = tail.trim_start_matches([' ', '\t']);
-                if let Some((target, len)) = word(rest, powershell)
-                    && let Some(tail) = rest.get(len.get()..)
-                {
-                    line.redirect(&mut segment, kind, stdin, target);
-                    rest = tail;
-                }
-            } else if let Some((arg, len)) = word(rest, powershell)
-                && let Some(tail) = rest.get(len.get()..)
-            {
-                segment.words.push(arg);
-                rest = tail;
-            } else {
-                break;
-            }
+    // Each segment consumes at least one byte, including its separator when needed.
+    for _ in 0..rest.len() {
+        if rest.is_empty() {
+            break;
         }
-        segment.text = &start[..start.len() - rest.len()];
-        segment.pipe = rest.starts_with('|') && !rest.starts_with("||");
+        let (segment, tail) = line.segment(rest);
+        rest = tail;
         let end_of_line = rest.is_empty() || rest.starts_with('\n');
         if line.documents.is_empty() && line.segments.is_empty() {
             visit(segment);
@@ -143,6 +121,41 @@ pub(super) fn scan(mut rest: &str, mut visit: impl FnMut(Segment<'_>)) {
         if end_of_line {
             line.drain(&mut rest, &mut visit);
         }
+    }
+}
+
+impl<'a> Line<'a> {
+    fn segment(&mut self, start: &'a str) -> (Segment<'a>, &'a str) {
+        let mut rest = start;
+        let powershell = powershell_word_syntax(start);
+        let mut segment = Segment::default();
+        for _ in 0..start.len() {
+            rest = rest.trim_start_matches([' ', '\t', '\r']);
+            if rest.starts_with('#') {
+                rest = rest.find('\n').map_or("", |end| &rest[end..]);
+                break;
+            }
+            if let Some((kind, stdin, tail)) = redirect(rest) {
+                rest = tail.trim_start_matches([' ', '\t']);
+                if let Some((target, len)) = word(rest, powershell)
+                    && let Some(tail) = rest.get(len.get()..)
+                {
+                    self.redirect(&mut segment, kind, stdin, target);
+                    rest = tail;
+                }
+            } else if let Some((arg, len)) = word(rest, powershell)
+                && let Some(tail) = rest.get(len.get()..)
+            {
+                segment.words.push(arg);
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        let consumed = start.len().saturating_sub(rest.len());
+        segment.text = start.get(..consumed).unwrap_or_default();
+        segment.pipe = rest.starts_with('|') && !rest.starts_with("||");
+        (segment, rest)
     }
 }
 
@@ -209,74 +222,99 @@ fn powershell_word_syntax(command: &str) -> bool {
 fn word(text: &str, powershell: bool) -> Option<(Cow<'_, str>, NonZeroUsize)> {
     let bytes = text.as_bytes();
     let escape = if powershell { b'`' } else { b'\\' };
-    let mut first = bytes
+    let first = bytes
         .iter()
         .position(|&b| boundary(b, powershell) || matches!(b, b'\'' | b'"') || b == escape)
         .unwrap_or(bytes.len());
     if first == bytes.len() || boundary(bytes[first], powershell) {
         return NonZeroUsize::new(first).map(|len| (Cow::Borrowed(&text[..first]), len));
     }
-    if bytes[first] == b'\'' && first > 0 && bytes[first - 1] == b'$' {
-        first -= 1;
-    }
+    quoted_word(text, first, powershell)
+}
+
+fn quoted_word(text: &str, first: usize, powershell: bool) -> Option<(Cow<'_, str>, NonZeroUsize)> {
+    let bytes = text.as_bytes();
+    let first = if bytes[first] == b'\'' && first > 0 && bytes[first - 1] == b'$' {
+        first - 1
+    } else {
+        first
+    };
     let mut out = text[..first].to_owned();
     let mut rest = &text[first..];
-    let mut quote = 0;
-    let mut ansi = false;
-    let literal_backslash = powershell || windows_path(bytes);
-    while let Some(&byte) = rest.as_bytes().first() {
-        if quote == 0 && boundary(byte, powershell) {
+    let mut syntax = WordSyntax {
+        powershell,
+        literal_backslash: powershell || windows_path(bytes),
+        quote: 0,
+        ansi: false,
+    };
+    for _ in 0..rest.len() {
+        let Some(&byte) = rest.as_bytes().first() else {
+            break;
+        };
+        if syntax.quote == 0 && boundary(byte, powershell) {
             break;
         }
-        if quote == 0
+        let (value, tail) = syntax.character(rest, byte)?;
+        out.extend(value);
+        rest = tail;
+    }
+    let consumed = text.len().saturating_sub(rest.len());
+    NonZeroUsize::new(consumed).map(|len| (Cow::Owned(out), len))
+}
+
+struct WordSyntax {
+    powershell: bool,
+    literal_backslash: bool,
+    quote: u8,
+    ansi: bool,
+}
+
+impl WordSyntax {
+    fn character<'a>(&mut self, rest: &'a str, byte: u8) -> Option<(Option<char>, &'a str)> {
+        if self.quote == 0
             && let Some(after) = rest.strip_prefix("$'")
         {
-            quote = b'\'';
-            ansi = true;
-            rest = after;
-            continue;
+            self.quote = b'\'';
+            self.ansi = true;
+            return Some((None, after));
         }
-        if ansi
+        if self.ansi
             && let Some(after) = rest.strip_prefix('\\')
             && let Some(value) = ansi_escape(after.as_bytes().first().copied())
         {
-            out.push(value);
-            rest = &after[1..];
-            continue;
+            return Some((Some(value), &after[1..]));
         }
-        if matches!(byte, b'\'' | b'"') && (quote == 0 || byte == quote) {
-            quote = if quote == 0 { byte } else { 0 };
-            ansi = false;
-            rest = &rest[1..];
-            continue;
+        if matches!(byte, b'\'' | b'"') && (self.quote == 0 || byte == self.quote) {
+            self.quote = if self.quote == 0 { byte } else { 0 };
+            self.ansi = false;
+            return Some((None, &rest[1..]));
         }
-        if powershell
-            && quote != b'\''
-            && let Some(after) = rest.strip_prefix('`')
-            && !after.is_empty()
-        {
-            rest = after;
-        } else if quote != b'\''
-            && !literal_backslash
-            && let Some(after) = rest.strip_prefix('\\')
-        {
-            match after.as_bytes().first() {
-                Some(b'\n') => {
-                    rest = &after[1..];
-                    continue;
+        self.escaped_character(rest)
+    }
+
+    fn escaped_character<'a>(&self, rest: &'a str) -> Option<(Option<char>, &'a str)> {
+        let mut text = rest;
+        if self.quote != b'\'' {
+            if self.powershell {
+                text = rest
+                    .strip_prefix('`')
+                    .filter(|tail| !tail.is_empty())
+                    .unwrap_or(rest);
+            } else if !self.literal_backslash
+                && let Some(after) = rest.strip_prefix('\\')
+            {
+                match after.as_bytes().first() {
+                    Some(b'\n') => return Some((None, &after[1..])),
+                    Some(next) if self.quote == 0 || matches!(next, b'$' | b'`' | b'"' | b'\\') => {
+                        text = after;
+                    }
+                    _ => {}
                 }
-                Some(next) if quote == 0 || matches!(next, b'$' | b'`' | b'"' | b'\\') => {
-                    rest = after;
-                }
-                _ => {}
             }
         }
-        let ch = rest.chars().next()?;
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
+        let ch = text.chars().next()?;
+        Some((Some(ch), &text[ch.len_utf8()..]))
     }
-    let consumed = text.len() - rest.len();
-    NonZeroUsize::new(consumed).map(|len| (Cow::Owned(out), len))
 }
 
 fn ansi_escape(byte: Option<u8>) -> Option<char> {

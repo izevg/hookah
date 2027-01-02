@@ -83,7 +83,7 @@ pub(super) fn normalize(path: &Path) -> PathBuf {
 }
 
 /// `to` relative to `from`, using `..` where needed. Both are absolute and normalized.
-fn diff(from: &Path, to: &Path) -> PathBuf {
+pub(super) fn diff(from: &Path, to: &Path) -> PathBuf {
     let from: Vec<_> = from.components().collect();
     let to: Vec<_> = to.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
@@ -112,4 +112,121 @@ pub(crate) fn cap(text: &str, max: usize) -> String {
     let mut cut: String = one_line.chars().take(max.saturating_sub(3)).collect();
     cut.push_str("...");
     cut
+}
+
+/// The last few non-empty lines of `text`, joined for a one-line error message.
+pub fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(3);
+    let joined = lines[start..].join(" | ");
+    if joined.is_empty() {
+        "no output".into()
+    } else {
+        joined.chars().take(300).collect()
+    }
+}
+
+pub(super) fn exit_status(code: Option<i32>) -> String {
+    code.map_or_else(|| "was killed".to_string(), |c| format!("exited with {c}"))
+}
+
+// Java and Python expose separate root types with the same path resolution rules.
+macro_rules! report_root {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone)]
+        pub struct $name {
+            path: std::path::PathBuf,
+            canonical: std::path::PathBuf,
+        }
+
+        impl $name {
+            /// Wraps the working directory of the tool.
+            pub fn new(path: &std::path::Path) -> Self {
+                Self {
+                    path: path.to_path_buf(),
+                    canonical: dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+                }
+            }
+
+            /// The directory as given.
+            pub fn path(&self) -> &std::path::Path {
+                &self.path
+            }
+
+            /// Makes a tool-reported path relative, leaving paths outside the root absolute.
+            pub fn relative(&self, file: &str) -> std::path::PathBuf {
+                $crate::ecosystems::output::report_relative(&self.path, &self.canonical, file)
+            }
+        }
+    };
+}
+
+pub(super) use report_root;
+
+/// Resolves a tool-reported path against both spellings of the working directory.
+pub(super) fn report_relative(root: &Path, canonical_root: &Path, file: &str) -> PathBuf {
+    let path = Path::new(file);
+    if is_driveless_root(path) {
+        return path.to_path_buf();
+    }
+    if !path.is_absolute() {
+        return path.strip_prefix(".").unwrap_or(path).to_path_buf();
+    }
+    let canon = dunce::canonicalize(path).ok();
+    for candidate in [Some(path.to_path_buf()), canon].into_iter().flatten() {
+        for root in [root, canonical_root] {
+            if let Ok(rel) = candidate.strip_prefix(root) {
+                return rel.to_path_buf();
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ecosystems::testing::abs;
+
+    #[test]
+    fn report_root_preserves_outside_paths_and_strips_the_tool_root() {
+        let root = abs("/ws/app");
+        let inside = abs("/ws/app").join("src").join("Example.java");
+        let outside = abs("/ws/other").join("src").join("example.py");
+        let relative = Path::new(".").join("src").join("local.py");
+
+        let paths = [&inside, &outside, &relative]
+            .map(|path| report_relative(&root, &root, &path.to_string_lossy()));
+
+        assert_eq!(
+            paths,
+            [
+                Path::new("src").join("Example.java"),
+                outside,
+                Path::new("src").join("local.py")
+            ]
+        );
+    }
+
+    #[test]
+    fn error_tail_keeps_the_last_three_nonblank_lines_and_caps_unicode_by_character() {
+        let unicode = "é".repeat(400);
+        let texts = ["ignored\na\n\n b \nc ", unicode.as_str(), "  \n  "];
+
+        let tails = texts.map(tail);
+
+        assert_eq!(
+            tails,
+            [
+                "a | b | c".to_owned(),
+                "é".repeat(300),
+                "no output".to_owned()
+            ]
+        );
+    }
 }

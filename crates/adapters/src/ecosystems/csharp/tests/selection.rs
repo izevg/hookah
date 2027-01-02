@@ -1,4 +1,6 @@
 use super::*;
+mod mutation;
+mod suites;
 
 #[test]
 fn project_fallback_in_a_mixed_suite_includes_only_light_classes() {
@@ -59,8 +61,15 @@ fn vstest_includes_mirrors_and_architecture_rules_without_unrelated_classes() {
         args[4],
         "Category!=Integration&Category!=E2E&Category!=EndToEnd&Category!=Functional&Category!=Acceptance&(FullyQualifiedName~FooTest.|FullyQualifiedName~FooTests.|FullyQualifiedName~Layers.)"
     );
-    assert_eq!(args[5], "--logger");
-    assert!(args[6].starts_with("trx;LogFileName=") && args[6].ends_with(".trx"));
+    assert_eq!(args[5], "--results-directory");
+    assert_eq!(
+        Path::new(&args[6]),
+        crate::store::cache_dir::project_cache_dir(&tree.0.join("Lib")).unwrap()
+    );
+    assert_eq!(args[7], "--logger");
+    let name = args[8].strip_prefix("trx;LogFileName=").unwrap();
+    assert!(name.starts_with("csharp-") && name.ends_with(".trx"));
+    assert_eq!(Path::new(name).components().count(), 1);
 }
 
 #[test]

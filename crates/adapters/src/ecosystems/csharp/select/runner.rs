@@ -5,7 +5,7 @@ use crate::ecosystems::csharp::{
 };
 use hookah_domain::toolchain::Tool;
 
-pub(super) fn command(project: &CsProject, template: &Tool, names: &[&str]) -> Tool {
+pub(super) fn command(project: &CsProject, template: &Tool, names: &[&str]) -> Option<Tool> {
     let mut tool = template.clone();
     let native = nearest(project.dir(), "global.json")
         .and_then(|p| json(&p))
@@ -43,14 +43,18 @@ pub(super) fn command(project: &CsProject, template: &Tool, names: &[&str]) -> T
             filter.push_str(&format!("&({classes})"));
         }
         args.extend([literal("--filter"), literal(filter)]);
-        if let Some(path) = report(&tool.command.cwd, "trx") {
-            args.extend([
-                literal("--logger"),
-                literal(format!("trx;LogFileName={}", path.display())),
-            ]);
-        }
+        let path = report(&tool.command.cwd, "trx")?;
+        args.extend([
+            literal("--results-directory"),
+            literal(path.parent()?.to_string_lossy()),
+            literal("--logger"),
+            literal(format!(
+                "trx;LogFileName={}",
+                path.file_name()?.to_string_lossy()
+            )),
+        ]);
     }
     tool.command.cwd = project.dir().to_owned();
     tool.command.args = args;
-    tool
+    Some(tool)
 }

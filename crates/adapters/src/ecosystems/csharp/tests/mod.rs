@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+mod contracts;
 mod discovery;
 mod reports;
 mod selection;
@@ -142,23 +143,4 @@ fn explicit_false_overrides_an_inherited_test_flag() {
     let spec = CsProject::owner(&tree.project("Spec")).unwrap();
 
     assert!(!spec.test());
-}
-
-#[test]
-fn path_stryker_cleanup_removes_only_its_private_report_directory() {
-    let tree = Fixture::new();
-    tree.tests("");
-    tree.exe("dotnet-stryker");
-    let project = tree.project("Spec");
-    let tool = tree.tool("Spec", CheckKind::Mutation);
-    let targets = [tree.0.join("Lib/Foo.cs").to_string_lossy().into_owned()];
-    let scoped = &CSharpEcosystem.specialize(&project, &tool, &targets)[0];
-    let dir = commands::report_path(scoped).unwrap();
-    fs::create_dir_all(dir.join("reports")).unwrap();
-    fs::write(dir.join("reports/mutation-report.json"), "{}").unwrap();
-
-    CSharpEcosystem.cleanup_tool(&project, scoped);
-
-    assert!(!dir.exists());
-    assert!(dir.parent().unwrap().is_dir());
 }

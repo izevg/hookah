@@ -65,13 +65,14 @@ impl ToolchainDetector for CSharpEcosystem {
     }
 
     fn specialize(&self, project: &Project, tool: &Tool, targets: &[String]) -> Vec<Tool> {
-        match tool.kind {
-            CheckKind::Lint => commands::builds(project, tool),
-            CheckKind::Test => Graph::load(project)
+        match (tool.kind, tool.name.as_str()) {
+            (CheckKind::Lint, "dotnet build") => commands::builds(project, tool),
+            (CheckKind::Test, "dotnet test") => Graph::load(project)
                 .map_or_else(Vec::new, |graph| select::commands(&graph, tool, targets)),
-            CheckKind::Mutation => Graph::load(project).map_or_else(Vec::new, |graph| {
-                select::mutation::commands(&graph, tool, targets)
-            }),
+            (CheckKind::Mutation, "dotnet-stryker") => Graph::load(project)
+                .map_or_else(Vec::new, |graph| {
+                    select::mutation::commands(&graph, tool, targets)
+                }),
             _ => vec![tool.clone()],
         }
     }

@@ -11,7 +11,9 @@ use std::path::Path;
 
 fn frame(root: &Path, line: &str) -> Option<Location> {
     let (call, number) = line.trim().rsplit_once(":line ")?;
-    let (_, file) = call.rsplit_once("in ")?;
+    let (_, file) = call
+        .split_once(") in ")
+        .or_else(|| call.split_once(" in "))?;
     Some(Location::line(
         path(root, file),
         number.trim().parse().ok()?,
@@ -58,14 +60,17 @@ fn trx(root: &Path, project: &str, report: &Path) -> Option<Vec<Finding>> {
     )
 }
 
+fn summary(line: &str) -> bool {
+    ["Failed!", "Passed!", "Failed -", "Test run summary:"]
+        .iter()
+        .any(|header| line.trim_start().starts_with(header))
+}
+
 fn failed(line: &str) -> Option<&str> {
     let line = line.trim();
     let name = line
         .strip_prefix("Failed ")
         .or_else(|| line.strip_prefix("failed "))?;
-    if name.starts_with('!') || name.starts_with('-') {
-        return None;
-    }
     Some(name.split(['[', '(']).next()?.trim())
 }
 
@@ -83,9 +88,12 @@ pub(super) fn parse(root: &Path, tool: &Tool, report: Option<&Path>, text: &str)
     let mut findings = Vec::new();
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
+        if summary(line) {
+            continue;
+        }
         let Some(name) = failed(line) else { continue };
         let mut trace = Vec::new();
-        while let Some(detail) = lines.next_if(|l| failed(l).is_none()) {
+        while let Some(detail) = lines.next_if(|l| !summary(l) && failed(l).is_none()) {
             if !matches!(detail.trim(), "Error Message:" | "Stack Trace:") {
                 trace.push(detail);
             }

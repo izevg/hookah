@@ -20,7 +20,32 @@ fn program(host: &Host, name: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn local(dir: &Path, name: &str) -> Option<String> {
+struct LocalTool {
+    command: String,
+    version: String,
+}
+
+fn registration(name: &str, package: &str, tool: &serde_json::Value) -> Option<LocalTool> {
+    let mut commands = tool["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str());
+    let registered = commands
+        .clone()
+        .find(|cmd| *cmd == name || (name == "csharpier" && *cmd == "dotnet-csharpier"));
+    let command = match registered {
+        Some(command) => command,
+        None if package.eq_ignore_ascii_case(name) => commands.next().unwrap_or(name),
+        None => return None,
+    };
+    Some(LocalTool {
+        command: command.to_owned(),
+        version: tool["version"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+fn local(dir: &Path, name: &str) -> Option<LocalTool> {
     for parent in ancestors(dir) {
         let path = parent.join(".config/dotnet-tools.json");
         if !path.is_file() {
@@ -28,12 +53,8 @@ fn local(dir: &Path, name: &str) -> Option<String> {
         }
         let manifest = json(&path)?;
         for (package, tool) in manifest.get("tools")?.as_object()? {
-            if package.eq_ignore_ascii_case(name)
-                || tool["commands"]
-                    .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == name))
-            {
-                return Some(tool["version"].as_str().unwrap_or_default().to_owned());
+            if let Some(local) = registration(name, package, tool) {
+                return Some(local);
             }
         }
         if manifest["isRoot"] == true {
@@ -93,11 +114,11 @@ pub(super) fn detect(project: &Project, host: &Host) -> Toolchain {
             host,
             &sdk,
             "csharpier",
-            formatter.is_some(),
+            formatter.as_ref(),
             CheckKind::Format,
         )
     {
-        if !formatter.is_some_and(|v| v.starts_with("0.")) {
+        if !formatter.is_some_and(|tool| tool.version.starts_with("0.")) {
             format.command.args.push(literal("format"));
         }
         format.command.args.push(Arg::Targets);
@@ -119,7 +140,7 @@ pub(super) fn detect(project: &Project, host: &Host) -> Toolchain {
         host,
         &sdk,
         "dotnet-stryker",
-        local(root, "dotnet-stryker").is_some(),
+        local(root, "dotnet-stryker").as_ref(),
         CheckKind::Mutation,
     ) {
         if let Some(config) = nearest(root, "stryker-config.json") {
@@ -143,13 +164,13 @@ fn external(
     host: &Host,
     sdk: &str,
     name: &str,
-    local: bool,
+    local: Option<&LocalTool>,
     kind: CheckKind,
 ) -> Option<Tool> {
-    let (program, args) = if local {
+    let (program, args) = if let Some(local) = local {
         (
             sdk.to_owned(),
-            vec![literal("tool"), literal("run"), literal(name)],
+            vec![literal("tool"), literal("run"), literal(&local.command)],
         )
     } else {
         (program(host, name)?, vec![])
@@ -215,9 +236,13 @@ pub(super) fn report_path(tool: &Tool) -> Option<PathBuf> {
             .iter()
             .find_map(|a| a.strip_prefix("-p:ErrorLog="))?
             .strip_suffix("%2Cversion=2.1")?,
-        CheckKind::Test => args
-            .iter()
-            .find_map(|a| a.strip_prefix("trx;LogFileName="))?,
+        CheckKind::Test => {
+            let dir = &args.windows(2).find(|w| w[0] == "--results-directory")?[1];
+            let name = args
+                .iter()
+                .find_map(|a| a.strip_prefix("trx;LogFileName="))?;
+            return Some(Path::new(dir).join(name));
+        }
         CheckKind::Mutation => &args.windows(2).find(|w| w[0] == "--output")?[1],
         _ => return None,
     };

@@ -16,6 +16,11 @@ pub(super) fn generated(path: &Path) -> bool {
             .any(|part| matches!(part, "obj" | "bin"))
 }
 
+fn source(path: &Path, project: &CsProject) -> bool {
+    path.strip_prefix(project.dir())
+        .is_ok_and(|rel| extension(rel, "cs") && !generated(rel))
+}
+
 fn heavy(path: &Path, root: &Path) -> bool {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.to_string_lossy()
@@ -91,7 +96,7 @@ fn select_classes(test: &CsProject, changed: &[&Path], root: &Path) -> Option<BT
     let mut need_arch = test.architecture();
     for file in sources
         .into_iter()
-        .filter(|p| !generated(p) && !heavy(p, root))
+        .filter(|p| source(p, test) && !heavy(p, root))
     {
         for (name, arch) in candidates(&file, test.architecture()) {
             need_arch &= !arch;
@@ -123,13 +128,7 @@ pub(super) fn tests(graph: &Graph, changed: &[PathBuf]) -> TestSelection {
     let changed: Vec<_> = changed
         .iter()
         .map(PathBuf::as_path)
-        .filter(|p| {
-            *p == graph.owner.path
-                || (p.starts_with(graph.owner.dir())
-                    && extension(p, "cs")
-                    && !generated(p)
-                    && !heavy(p, &graph.root))
-        })
+        .filter(|p| *p == graph.owner.path || (source(p, &graph.owner) && !heavy(p, &graph.root)))
         .collect();
     if changed.is_empty() {
         return TestSelection::None;
@@ -171,7 +170,7 @@ pub(super) fn commands(graph: &Graph, tool: &Tool, targets: &[String]) -> Vec<To
             if names.is_empty() && !targets.iter().any(|s| s == &project) {
                 return None;
             }
-            Some(runner::command(test, tool, &names))
+            runner::command(test, tool, &names)
         })
         .collect()
 }

@@ -1,4 +1,5 @@
 use super::*;
+mod diagnostics;
 use hookah_domain::finding::{Location, Severity};
 use hookah_domain::toolchain::{Arg, CommandSpec};
 use std::time::Duration;
@@ -128,7 +129,12 @@ fn failed_trx_case_reports_the_first_frame_and_decodes_entities() {
     );
     let test = tool(
         CheckKind::Test,
-        &[&format!("trx;LogFileName={}", trx.display())],
+        &[
+            "--results-directory",
+            trx.parent().unwrap().to_str().unwrap(),
+            "--logger",
+            "trx;LogFileName=results.trx",
+        ],
     );
 
     let found = parse::parse(Path::new("C:/Spec"), &test, &output("Failed duplicate")).unwrap();

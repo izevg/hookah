@@ -1,4 +1,6 @@
 use super::*;
+mod graph;
+mod host;
 
 #[test]
 fn props_are_inherited_and_overridden_by_the_project() {

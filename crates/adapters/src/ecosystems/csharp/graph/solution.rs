@@ -138,11 +138,13 @@ impl Graph {
         if paths.is_empty() && boundary.is_some() {
             paths.extend(walk(&root, "csproj"));
         }
+        // Only the directory walk is bounded by root. Solution members and
+        // explicit references can name sibling projects outside that tree.
         paths.extend(owner.references.iter().cloned());
         paths.remove(&owner.path);
         let others = paths
             .into_iter()
-            .filter(|p| p.starts_with(&root) && extension(p, "csproj"))
+            .filter(|p| extension(p, "csproj"))
             .filter_map(CsProject::read)
             .collect();
         Some(Self {

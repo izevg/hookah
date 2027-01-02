@@ -1,4 +1,4 @@
-use super::{CsProject, Graph, extension, generated, heavy, stem};
+use super::{CsProject, Graph, heavy, source, stem};
 use crate::ecosystems::csharp::commands::{literal, report};
 use hookah_domain::toolchain::{MutationSelection, Tool};
 use std::collections::BTreeSet;
@@ -18,12 +18,7 @@ pub(crate) fn select(graph: &Graph, tests: &[PathBuf], sources: &[PathBuf]) -> M
     }
     let changed: Vec<_> = tests
         .iter()
-        .filter(|p| {
-            p.starts_with(test.dir())
-                && extension(p, "cs")
-                && !generated(p)
-                && !heavy(p, &graph.root)
-        })
+        .filter(|p| source(p, test) && !heavy(p, &graph.root))
         .collect();
     if changed.is_empty() {
         return MutationSelection::None;
@@ -41,7 +36,7 @@ pub(crate) fn select(graph: &Graph, tests: &[PathBuf], sources: &[PathBuf]) -> M
         for file in project
             .sources()
             .into_iter()
-            .filter(|file| !generated(file))
+            .filter(|file| source(file, project))
         {
             // Sessions are grouped by nearest manifest. In a test-only group,
             // recover the production file from the changed test's class name.

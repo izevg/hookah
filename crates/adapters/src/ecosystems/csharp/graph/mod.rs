@@ -18,8 +18,10 @@ pub(super) fn extension(path: &Path, ext: &str) -> bool {
 }
 
 pub(super) fn ancestors(dir: &Path) -> impl Iterator<Item = &Path> {
-    dir.ancestors().scan(false, |stop, path| {
-        if *stop {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(key).map(PathBuf::from);
+    dir.ancestors().scan(false, move |stop, path| {
+        if *stop || home.as_deref() == Some(path) {
             return None;
         }
         *stop = path.join(".git").exists();

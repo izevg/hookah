@@ -185,14 +185,21 @@ fn formats_builds_and_runs_a_selected_xunit_test() {
     };
     let test = &registry.specialize(project, tool(CheckKind::Test), &ids)[0];
     let output = run(test, &ids);
-    let trx = test
-        .command
-        .expand_args(&[])
-        .into_iter()
-        .find_map(|a| a.strip_prefix("trx;LogFileName=").map(PathBuf::from))
+    let args = test.command.expand_args(&[]);
+    let dir = &args
+        .windows(2)
+        .find(|w| w[0] == "--results-directory")
+        .unwrap()[1];
+    let name = args
+        .iter()
+        .find_map(|a| a.strip_prefix("trx;LogFileName="))
         .unwrap();
-    let results = fs::read_to_string(trx).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    let trx = PathBuf::from(dir).join(name);
+    assert!(!trx.starts_with(&project.root));
+    let results = fs::read_to_string(&trx).unwrap_or_else(|e| panic!("{e}: {output:?}"));
     registry.cleanup_tool(project, test);
+    assert!(!trx.exists());
+    assert!(!project.root.join("TestResults").exists());
     assert!(output.success(), "{output:?}");
     assert!(
         results.contains("FooTests.Works") && results.contains("outcome=\"Passed\""),
@@ -210,6 +217,7 @@ fn formats_builds_and_runs_a_selected_xunit_test() {
     };
     let errors = registry.parse(project, failing, &trx_only).unwrap();
     registry.cleanup_tool(project, failing);
+    assert!(!project.root.join("TestResults").exists());
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].location.to_string(), "FooTests.cs:3");
     assert!(errors[0].message.contains("FooTests.Breaks"), "{errors:?}");

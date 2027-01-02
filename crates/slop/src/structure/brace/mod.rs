@@ -1,4 +1,4 @@
-//! Structural extraction for brace-delimited languages (C/C++, C#, Rust, JS/TS, Java, PHP).
+//! Structural extraction for brace-delimited languages (C/C++, C#, Swift, Rust, JS/TS, Java, PHP).
 //!
 //! For C/C++, structural navigation operates over the non-directive token sequence while retaining
 //! each token's physical source line numbers and original indices, so preprocessor conditionals
@@ -8,6 +8,7 @@ mod cpp;
 mod csharp;
 mod decisions;
 mod functions;
+mod swift;
 
 use std::collections::BTreeMap;
 use std::iter::Peekable;
@@ -36,7 +37,9 @@ pub(super) struct Span<'a> {
 }
 
 pub(super) fn extract(lexed: &Lexed<'_>, language: Language, pairs: &Delimiters) -> Structure {
-    if language == Language::CSharp && lexed.tokens.iter().any(|t| t.directive) {
+    if matches!(language, Language::CSharp | Language::Swift)
+        && lexed.tokens.iter().any(|t| t.directive)
+    {
         let code: Vec<_> = lexed
             .tokens
             .iter()
@@ -77,6 +80,8 @@ fn extract_tokens(
     let (mut spans, fn_incomplete) = if language == Language::CSharp {
         extra_decisions = csharp::decisions(tokens, pairs);
         (csharp::functions(tokens, pairs, &extra_decisions), false)
+    } else if language == Language::Swift {
+        (swift::functions(tokens, pairs), false)
     } else {
         functions(tokens, language, pairs)
     };
@@ -230,7 +235,8 @@ impl<'a, 't> ExtractCtx<'a, 't> {
         if span.try_body && is(self.tokens, span.body, "{") {
             self.brace_controls[span.body] = Some(Control::Try);
         }
-        let body = if is(self.tokens, span.body, "{") {
+        // A Swift closure with an explicit signature starts its body after 'in'.
+        let body = if is(self.tokens, span.body, "{") || self.language == Language::Swift {
             &self.tokens[span.body + 1..span.end]
         } else if self.language == Language::CSharp {
             &self.tokens[span.body..=span.end]

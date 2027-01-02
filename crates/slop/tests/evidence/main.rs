@@ -14,6 +14,7 @@ mod csharp;
 mod placeholders;
 mod review;
 mod suppressions;
+mod swift;
 use hookah_slop::{SourceInput, analyze_sources};
 
 fn input<'a>(path: &'a str, language: Language, text: &'a str) -> SourceInput<'a> {

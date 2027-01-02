@@ -20,6 +20,9 @@ pub(super) enum Control {
 }
 
 pub(super) fn control(text: &str, language: Language) -> Option<Control> {
+    if language == Language::Swift {
+        return super::swift::control(text);
+    }
     match text {
         "if" => Some(Control::Conditional),
         "elseif" if language == Language::Php => Some(Control::Conditional),
@@ -93,8 +96,9 @@ fn control_body_start(
             None
         }
         (_, Control::Else | Control::Do) => Some(next),
-        (Language::Rust, Control::Conditional | Control::Loop | Control::Match) => {
-            rust_control_body_start(tokens, pairs, next)
+        (Language::Swift, _)
+        | (Language::Rust, Control::Conditional | Control::Loop | Control::Match) => {
+            brace_body_start(tokens, pairs, next)
         }
         (Language::CSharp, Control::Match) if is(tokens, next, "{") => Some(next),
         (Language::CSharp, Control::Catch) => {
@@ -115,11 +119,7 @@ fn control_body_start(
     }
 }
 
-fn rust_control_body_start(
-    tokens: &[Token<'_>],
-    pairs: &Delimiters,
-    mut body: usize,
-) -> Option<usize> {
+fn brace_body_start(tokens: &[Token<'_>], pairs: &Delimiters, mut body: usize) -> Option<usize> {
     while tokens
         .get(body)
         .is_some_and(|token| token.literal() || !matches!(token.text, "{" | "}" | ";"))
@@ -311,6 +311,7 @@ pub(super) fn decision(
             text,
             "if" | "for" | "while" | "do" | "case" | "catch" | "&&" | "||" | "and" | "or" | "?"
         ),
+        Language::Swift => super::swift::decision(&tokens[..at], &tokens[at]),
         Language::CSharp => csharp_decision(&tokens[..at], text, arm),
         Language::Php => php_decision(text, arm, previous),
         // A do-while loop contributes one decision, at its 'do' token.

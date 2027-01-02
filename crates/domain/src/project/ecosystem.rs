@@ -85,13 +85,22 @@ mod tests {
 
     #[test]
     fn names_are_stable() {
-        assert_eq!(Ecosystem::Cpp.name(), "cpp");
-        assert_eq!(Ecosystem::CSharp.name(), "csharp");
-        assert_eq!(Ecosystem::Java.name(), "java");
-        assert_eq!(Ecosystem::Node.name(), "node");
-        assert_eq!(Ecosystem::Php.name(), "php");
-        assert_eq!(Ecosystem::Python.name(), "python");
-        assert_eq!(Ecosystem::Rust.name(), "rust");
+        let ecosystems = [
+            Ecosystem::Cpp,
+            Ecosystem::CSharp,
+            Ecosystem::Java,
+            Ecosystem::Node,
+            Ecosystem::Php,
+            Ecosystem::Python,
+            Ecosystem::Rust,
+        ];
+
+        let names = ecosystems.map(Ecosystem::name);
+
+        assert_eq!(
+            names,
+            ["cpp", "csharp", "java", "node", "php", "python", "rust"]
+        );
     }
 
     #[test]

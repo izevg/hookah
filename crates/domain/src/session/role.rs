@@ -144,10 +144,11 @@ mod tests {
         ($ecosystem:ident; $(($name:ident, $path:expr, $expected:expr)),* $(,)?) => {$(
             #[test]
             fn $name() {
-                assert_eq!(
-                    classify_path(Path::new($path), Ecosystem::$ecosystem),
-                    $expected
-                );
+                let path = Path::new($path);
+
+                let role = classify_path(path, Ecosystem::$ecosystem);
+
+                assert_eq!(role, $expected);
             }
         )*};
     }

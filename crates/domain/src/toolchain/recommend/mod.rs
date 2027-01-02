@@ -169,29 +169,17 @@ mod tests {
 
     #[test]
     fn catalog_covers_all_stacks_and_required_kinds() {
-        assert_eq!(all_stacks().len(), 7);
+        let kinds = [CheckKind::Lint, CheckKind::Test, CheckKind::Mutation];
+
+        let required: Vec<_> = all_stacks()
+            .iter()
+            .map(|stack| {
+                kinds.map(|kind| stack.entries.iter().any(|e| e.kind == kind && e.required))
+            })
+            .collect();
+
+        assert_eq!(required, [[true, true, false]; 7]);
         assert!(DISCLAIMER.contains("sponsored"));
-        for stack in all_stacks() {
-            let has_lint = stack
-                .entries
-                .iter()
-                .any(|e| e.kind == CheckKind::Lint && e.required);
-            let has_test = stack
-                .entries
-                .iter()
-                .any(|e| e.kind == CheckKind::Test && e.required);
-            assert!(has_lint, "{} must mark lint required", stack.id);
-            assert!(has_test, "{} must mark test required", stack.id);
-            let has_mut_required = stack
-                .entries
-                .iter()
-                .any(|e| e.kind == CheckKind::Mutation && e.required);
-            assert!(
-                !has_mut_required,
-                "{} must keep mutation optional",
-                stack.id
-            );
-        }
     }
 
     #[test]
@@ -231,6 +219,17 @@ mod tests {
     #[test]
     fn detected_csharp_projects_get_the_dotnet_stack() {
         let ecosystem = Ecosystem::CSharp;
+        let expected_setup = [
+            (CheckKind::Format, "dotnet csharpier format"),
+            (
+                CheckKind::Lint,
+                "AnalysisLevel=latest-all and EnforceCodeStyleInBuild=true",
+            ),
+            (CheckKind::Typecheck, "<Nullable>enable</Nullable>"),
+            (CheckKind::Typecheck, "dotnet build --no-restore"),
+            (CheckKind::Mutation, "dotnet stryker"),
+            (CheckKind::Slop, "native C# analysis"),
+        ];
 
         let stack = recommendation_for(StackId::from_ecosystem(ecosystem));
         let name = stack.id.to_string();
@@ -238,22 +237,52 @@ mod tests {
         let entries: Vec<_> = stack
             .entries
             .iter()
-            .map(|entry| (entry.kind, entry.required))
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.required,
+                    entry.recommended,
+                    entry.alternatives,
+                )
+            })
             .collect();
+        let setup_hints = expected_setup.map(|(kind, hint)| {
+            stack
+                .entries
+                .iter()
+                .any(|entry| entry.kind == kind && entry.setup_hint.contains(hint))
+        });
 
         assert_eq!(name, "csharp");
         assert_eq!(label, "C# / .NET");
         assert_eq!(
             entries,
             [
-                (CheckKind::Format, false),
-                (CheckKind::Lint, true),
-                (CheckKind::Typecheck, false),
-                (CheckKind::Architecture, false),
-                (CheckKind::Unused, false),
-                (CheckKind::Test, true),
-                (CheckKind::Mutation, false),
+                (CheckKind::Format, false, "CSharpier", "none"),
+                (
+                    CheckKind::Lint,
+                    true,
+                    "Roslyn SDK analyzers + Roslynator.Analyzers + Meziantou.Analyzer",
+                    "none",
+                ),
+                (CheckKind::Typecheck, false, "Roslyn csc", "none"),
+                (
+                    CheckKind::Architecture,
+                    false,
+                    "NetArchTest.Rules + Microsoft.CodeAnalysis.BannedApiAnalyzers",
+                    "ArchUnitNET + Microsoft.CodeAnalysis.BannedApiAnalyzers",
+                ),
+                (CheckKind::Unused, false, "Roslyn + Roslynator", "none"),
+                (
+                    CheckKind::Test,
+                    true,
+                    "xUnit.net (v2/v3)",
+                    "TUnit / NUnit / MSTest"
+                ),
+                (CheckKind::Mutation, false, "Stryker.NET", "none"),
+                (CheckKind::Slop, false, "Built-in Hookah slop", "none"),
             ]
         );
+        assert_eq!(setup_hints, [true; 6]);
     }
 }

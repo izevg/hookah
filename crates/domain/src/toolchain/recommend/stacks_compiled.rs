@@ -47,6 +47,12 @@ pub(super) const CSHARP_ENTRIES: &[RecommendationEntry] = &[
         "none",
         "Pin dotnet-stryker in a .NET tool manifest and run `dotnet stryker`",
     ),
+    opt(
+        CheckKind::Slop,
+        "Built-in Hookah slop",
+        "none",
+        "Use a Hookah version with native C# analysis and configure thresholds in [slop] if needed",
+    ),
 ];
 
 pub(super) const RUST_ENTRIES: &[RecommendationEntry] = &[

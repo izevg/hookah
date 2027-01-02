@@ -1,0 +1,10 @@
+diff --git a/Sources/Billing/Billing.swift b/Sources/Billing/Billing.swift
+--- a/Sources/Billing/Billing.swift
++++ b/Sources/Billing/Billing.swift
+@@ -1,5 +1,5 @@
+ public enum Billing {
+     public static func fee(for subtotal: Int) -> Int {
+-        subtotal >= 5000 ? 0 : 500
++        subtotal>=5000 ? 0:500
+     }
+ }

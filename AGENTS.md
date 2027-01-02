@@ -74,8 +74,8 @@ Keeps the tree shallow enough to read and deep enough to mean something.
   It starts fast (every hook call is a cold start) and needs no runtime on the user's machine.
 - Keep dependencies few and justified. Add a crate only when writing the code yourself would be
   worse.
-- The tool *checks* TypeScript/JavaScript, Python, Rust, Java, PHP, C/C++, and C#/.NET projects. That target list
-  is separate from the implementation language.
+- Hookah checks projects in eight ecosystems: TypeScript/JavaScript, Python, Rust, Java, PHP,
+  C/C++, C#/.NET, and Swift.
 
 ## Architecture: DDD + Clean + Hexagonal
 
@@ -112,8 +112,8 @@ cli ──► harness ──► application ──► domain
   `ProjectLocator`, `ToolchainDetector` (detect, classify, select tests and mutants, parse),
   `CommandRunner`, `BaselineStore`, `SessionStore`,
   `Clock`.
-- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`, `php`, `cpp`, `csharp`)
-  is its own module behind `ToolchainDetector`.
+- **adapters**: implement the ports. Each ecosystem detector (`node`, `python`, `rust`, `java`,
+  `php`, `cpp`, `csharp`, `swift`) is its own module behind `ToolchainDetector`.
 - **harness**: Claude Code, Codex CLI, Cursor, Qoder, ZCode, Kimi Code, Antigravity CLI, opencode,
   Hermes Agent, Pi, OpenClaw, Orca, and VS Code/Cursor. Each one translates
   that harness's hook protocol into a use-case call and a harness-specific response (exit codes,
@@ -126,8 +126,8 @@ Name things with the domain's own words, the same way in code, docs, and CLI out
 
 - **Fail open.** An internal error or timeout in `hookah` must never block the agent. Show a
   warning and exit as a non-blocking success.
-- **Fast edit phase.** The edit hook runs format and lint only, and must fit in about 1–3 s on a
-  typical file. Tests run in the stop phase.
+- **Fast edit phase.** The edit hook runs configured static checks and must fit in about 1–3 s
+  on a typical file. Tests run in the stop phase.
 - **Only new findings.** Report findings this change introduced, measured against a baseline.
 - **Compact output.** Show findings as `path:line: message`, capped, then a `+N more` line. Never
   dump raw tool output into the agent's context.

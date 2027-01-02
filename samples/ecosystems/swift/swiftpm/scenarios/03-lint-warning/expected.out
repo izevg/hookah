@@ -1,0 +1,5 @@
+exit: 2
+--- stdout
+--- stderr
+hookah: 1 problem. Fix before continuing.
+Sources/Billing/Billing.swift:7:15: warning: [force_cast] Force casts should be avoided [force_cast]

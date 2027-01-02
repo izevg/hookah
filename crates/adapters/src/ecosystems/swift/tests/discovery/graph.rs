@@ -30,7 +30,7 @@ fn dump_includes_swift_target_kinds_and_only_local_dependencies() {
     assert_eq!(calls[0].program, "swift");
     assert_eq!(calls[0].expand_args(&[]), ["package", "dump-package"]);
     assert_eq!(calls[0].cwd, f.project.root);
-    assert_eq!(calls[0].timeout, Duration::from_secs(10));
+    assert_eq!(calls[0].timeout, Duration::from_secs(30));
     let targets = graph.targets;
     assert_eq!(targets.len(), 5);
     assert_eq!(targets[0].dir, native(&["Sources", "Core"]));

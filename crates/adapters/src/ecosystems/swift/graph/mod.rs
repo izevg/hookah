@@ -119,7 +119,7 @@ impl Graph {
                     program,
                     vec![literal("package"), literal("dump-package")],
                     root,
-                    Duration::from_secs(10),
+                    Duration::from_secs(30),
                 );
                 let output = runner.run(&command, &[])?;
                 if output.success()

@@ -109,7 +109,7 @@ impl<'a> Discovery<'a> {
             swift,
             vec![literal("format"), literal("--version")],
             self.root,
-            Duration::from_secs(2),
+            Duration::from_secs(15),
         );
         if !runner.run(&probe, &[]).is_ok_and(|o| o.success()) {
             return vec![];

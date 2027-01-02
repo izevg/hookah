@@ -52,7 +52,7 @@ impl ExternalSlopEngine {
             Ecosystem::Cpp | Ecosystem::Node | Ecosystem::Rust | Ecosystem::Java => {
                 Some(Self::Polyscan)
             }
-            Ecosystem::CSharp | Ecosystem::Php => None,
+            Ecosystem::CSharp | Ecosystem::Php | Ecosystem::Swift => None,
         }
     }
 
@@ -250,6 +250,33 @@ mod tests {
 
         assert_eq!(engine, None);
         assert_eq!(supported, [false, false]);
+    }
+
+    #[test]
+    fn swift_has_no_external_slop_engine() {
+        let ecosystem = Ecosystem::Swift;
+
+        let engine = ExternalSlopEngine::for_ecosystem(ecosystem);
+
+        assert_eq!(engine, None);
+    }
+
+    #[test]
+    fn pyscn_does_not_support_swift() {
+        let engine = ExternalSlopEngine::Pyscn;
+
+        let supported = engine.supports(Ecosystem::Swift);
+
+        assert!(!supported);
+    }
+
+    #[test]
+    fn polyscan_does_not_support_swift() {
+        let engine = ExternalSlopEngine::Polyscan;
+
+        let supported = engine.supports(Ecosystem::Swift);
+
+        assert!(!supported);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //!
 //! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`,
 //! `build.gradle`, `composer.json`, `mago.toml`, `CMakeLists.txt`, `meson.build`,
-//! `compile_commands.json`, or a `*.csproj` file): its path and the ecosystem it implies. Adapters
-//! parse file contents.
+//! `compile_commands.json`, `Package.swift`, or a `*.csproj` file): its path and the ecosystem it
+//! implies. Adapters parse file contents.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,7 @@ impl Manifest {
     ///
     /// Enclosing `.sln`, `.slnx`, and `Directory.Build.props` files provide build context.
     /// Each `.csproj` defines its own project root.
+    /// SwiftPM manifests in Swift build and dependency directories are ignored.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ecosystem = match path.file_name().and_then(|name| name.to_str()) {
             Some("CMakeLists.txt" | "meson.build" | "compile_commands.json") => Ecosystem::Cpp,
@@ -30,6 +31,9 @@ impl Manifest {
             Some("composer.json" | "mago.toml") => Ecosystem::Php,
             Some("pyproject.toml") => Ecosystem::Python,
             Some("Cargo.toml") => Ecosystem::Rust,
+            Some("Package.swift") => Ecosystem::Swift
+                .can_check(path)
+                .then_some(Ecosystem::Swift)?,
             Some(
                 "pom.xml"
                 | "build.gradle"
@@ -115,6 +119,54 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn recognizes_swiftpm_manifest_by_exact_filename() {
+        let path = Path::new("/p/Package.swift");
+
+        let manifest = Manifest::from_path(path);
+
+        assert_eq!(
+            manifest,
+            Some(Manifest {
+                path: path.into(),
+                ecosystem: Ecosystem::Swift,
+            })
+        );
+    }
+
+    macro_rules! ignored_swift_manifests {
+        ($(($name:ident, $path:literal)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let path = Path::new($path);
+
+                let manifest = Manifest::from_path(path);
+
+                assert_eq!(manifest, None);
+            }
+        )+};
+    }
+
+    ignored_swift_manifests!(
+        (swift_source_is_not_a_manifest, "/p/Billing.swift"),
+        (
+            swift_manifest_requires_uppercase_package,
+            "/p/package.swift"
+        ),
+        (
+            swift_manifest_requires_lowercase_extension,
+            "/p/Package.Swift"
+        ),
+        (
+            swift_manifest_in_build_is_ignored,
+            "/p/.build/Lib/Package.swift"
+        ),
+        (
+            swift_manifest_in_swiftpm_is_ignored,
+            "/p/.swiftpm/Lib/Package.swift"
+        ),
+    );
 
     #[test]
     fn csharp_context_and_similar_names_do_not_define_projects() {

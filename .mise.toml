@@ -24,3 +24,8 @@ gradle = "9.5.0"
 dotnet = "10.0"
 "dotnet:csharpier" = "1.4.3"
 "dotnet:dotnet-stryker" = "5.3.0"
+# Swift samples and live tests: SwiftLint, SwiftFormat, Periphery, and Muter in ~/.local.
+swiftlint = "0.65.1"
+swiftformat = "0.64.8"
+periphery = "3.8.0"
+"github:muter-mutation-testing/muter" = "17"

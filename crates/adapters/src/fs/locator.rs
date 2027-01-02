@@ -269,4 +269,110 @@ mod tests {
         );
         assert_eq!(nested_roots, [app, tests, frontend]);
     }
+
+    #[test]
+    fn swift_uses_the_nearest_package_manifest() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let package = root.join("Packages/Billing");
+        let sources = package.join("Sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(root.join("Package.swift"), "").unwrap();
+        let manifest = package.join("Package.swift");
+        fs::write(&manifest, "").unwrap();
+        fs::create_dir(sources.join("Package.swift")).unwrap();
+        let file = sources.join("Billing.swift");
+        let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+        let candidates = locator.manifests_above(&file).unwrap();
+        let project = locate_project(&file, &candidates);
+
+        assert_eq!(
+            project,
+            Some(Project {
+                root: package,
+                ecosystem: Ecosystem::Swift,
+                manifests: vec![Manifest {
+                    path: manifest,
+                    ecosystem: Ecosystem::Swift,
+                }],
+            })
+        );
+    }
+
+    macro_rules! swift_mixed_root_cases {
+        ($(($name:ident, $manifest:literal, $contents:literal, $ecosystem:ident)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let fixture = Fixture::new();
+                let root = &fixture.0;
+                fs::write(root.join("Package.swift"), "").unwrap();
+                fs::write(root.join($manifest), $contents).unwrap();
+                let probe = root.join("_");
+                let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+                let candidates = locator.manifests_above(&probe).unwrap();
+                let ecosystem = locate_project(&probe, &candidates).map(|p| p.ecosystem);
+
+                assert_eq!(ecosystem, Some(Ecosystem::$ecosystem));
+            }
+        )+};
+    }
+
+    swift_mixed_root_cases!(
+        (
+            extensionless_probe_prefers_cargo_before_swift,
+            "Cargo.toml",
+            "",
+            Rust
+        ),
+        (
+            extensionless_probe_prefers_node_after_swift,
+            "package.json",
+            "{}",
+            Node
+        ),
+    );
+
+    macro_rules! swift_nested_discovery_cases {
+        ($(($name:ident, $directory:literal)),+ $(,)?) => {$(
+            #[test]
+            fn $name() {
+                let fixture = Fixture::new();
+                let app = fixture.0.join("Packages/Billing");
+                let dependency = fixture.0.join($directory).join("Library");
+                fs::create_dir_all(&app).unwrap();
+                fs::create_dir_all(&dependency).unwrap();
+                fs::write(app.join("Package.swift"), "").unwrap();
+                fs::write(dependency.join("Package.swift"), "").unwrap();
+                let locator = FsLocator::with_home(None);
+
+                let found = locator.nested_roots(&fixture.0, 2).unwrap();
+
+                assert_eq!(found, [app]);
+            }
+        )+};
+    }
+
+    swift_nested_discovery_cases!(
+        (nested_roots_skip_swift_packages_in_pods, "Pods"),
+        (nested_roots_skip_swift_packages_in_carthage, "Carthage"),
+        (
+            nested_roots_skip_swift_packages_in_derived_data,
+            "DerivedData"
+        ),
+    );
+
+    #[test]
+    fn nested_roots_find_node_manifests_under_a_swift_dependency_directory() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Pods/Tooling");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        let locator = FsLocator::with_home(None);
+
+        let found = locator.nested_roots(&fixture.0, 2).unwrap();
+
+        assert_eq!(found, [root]);
+    }
 }

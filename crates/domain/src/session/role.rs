@@ -38,16 +38,22 @@ pub fn is_test_path(rel: &Path, ecosystem: Ecosystem) -> bool {
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    match ecosystem {
-        Ecosystem::CSharp => is_csharp_test(dirs, stem),
-        _ if has_dir(dirs, &["tests", "__tests__"]) => true,
-        Ecosystem::Cpp => is_cpp_test(dirs, name, stem),
-        Ecosystem::Node => is_node_test(dirs, name),
-        Ecosystem::Python => is_python_test(dirs, name, stem),
-        Ecosystem::Php => is_php_test(dirs, name),
-        Ecosystem::Java => is_java_test(dirs, stem),
-        Ecosystem::Rust => is_rust_test(rel, stem),
-    }
+    has_shared_test_dir(dirs, ecosystem)
+        || match ecosystem {
+            Ecosystem::CSharp => is_csharp_test(dirs, stem),
+            Ecosystem::Swift => is_swift_test(dirs, stem),
+            Ecosystem::Cpp => is_cpp_test(dirs, name, stem),
+            Ecosystem::Node => is_node_test(dirs, name),
+            Ecosystem::Python => is_python_test(dirs, name, stem),
+            Ecosystem::Php => is_php_test(dirs, name),
+            Ecosystem::Java => is_java_test(dirs, stem),
+            Ecosystem::Rust => is_rust_test(rel, stem),
+        }
+}
+
+fn has_shared_test_dir(dirs: &Path, ecosystem: Ecosystem) -> bool {
+    !matches!(ecosystem, Ecosystem::CSharp | Ecosystem::Swift)
+        && has_dir(dirs, &["tests", "__tests__"])
 }
 
 fn is_csharp_test(dirs: &Path, stem: &str) -> bool {
@@ -59,6 +65,13 @@ fn is_csharp_test(dirs: &Path, stem: &str) -> bool {
                 .to_str()
                 .is_some_and(|name| name.ends_with(".Tests") || name.ends_with(".Test"))
         })
+}
+
+fn is_swift_test(dirs: &Path, stem: &str) -> bool {
+    has_dir(dirs, &["Tests", "tests"])
+        || stem.ends_with("Tests")
+        || stem.ends_with("Test")
+        || stem.ends_with("Spec")
 }
 
 fn is_cpp_test(dirs: &Path, name: &str, stem: &str) -> bool {
@@ -174,6 +187,18 @@ mod tests {
         (csharp_test_substring, "Acme.Core.Tests.Support/BillingTestData.cs", FileRole::Source),
         (csharp_test_names_are_case_sensitive, "src/Tests/Billingtests.cs", FileRole::Source),
         (csharp_dunder_test_directory_is_not_a_test_project, "__tests__/Billing.cs", FileRole::Source),
+    );
+
+    role_cases!(Swift;
+        (swift_plural_test_suffix, "Sources/BillingTests.swift", FileRole::Test),
+        (swift_singular_test_suffix, "Sources/BillingTest.swift", FileRole::Test),
+        (swift_spec_suffix, "Sources/BillingSpec.swift", FileRole::Test),
+        (swift_title_case_test_directory, "Tests/BillingHelpers.swift", FileRole::Test),
+        (swift_lowercase_test_directory, "Packages/Billing/tests/unit/BillingHelpers.swift", FileRole::Test),
+        (swift_regular_source, "Sources/Billing.swift", FileRole::Source),
+        (swift_test_substring, "TestsSupport/BillingTestData.swift", FileRole::Source),
+        (swift_test_suffix_is_case_sensitive, "Sources/Billingtests.swift", FileRole::Source),
+        (swift_dunder_test_directory, "__tests__/Billing.swift", FileRole::Source),
     );
 
     role_cases!(Node;

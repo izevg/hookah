@@ -3,7 +3,9 @@
 use crate::project::Ecosystem;
 use crate::toolchain::CheckKind;
 
-use super::stacks_compiled::{CPP_ENTRIES, CSHARP_ENTRIES, JAVA_ENTRIES, RUST_ENTRIES};
+use super::stacks_compiled::{
+    CPP_ENTRIES, CSHARP_ENTRIES, JAVA_ENTRIES, RUST_ENTRIES, SWIFT_ENTRIES,
+};
 use super::stacks_script::{NODE_ENTRIES, PHP_ENTRIES, PYTHON_ENTRIES};
 
 /// Mandatory disclosure printed alongside recommendations.
@@ -19,6 +21,7 @@ pub enum StackId {
     Php,
     Cpp,
     CSharp,
+    Swift,
 }
 
 impl StackId {
@@ -32,6 +35,7 @@ impl StackId {
             Self::Php => "php",
             Self::Cpp => "cpp",
             Self::CSharp => "csharp",
+            Self::Swift => "swift",
         }
     }
 
@@ -45,6 +49,7 @@ impl StackId {
             Self::Php => "PHP",
             Self::Cpp => "C / C++",
             Self::CSharp => "C# / .NET",
+            Self::Swift => "Swift",
         }
     }
 
@@ -58,6 +63,7 @@ impl StackId {
             "php" => Some(Self::Php),
             "cpp" | "c++" | "c" | "cxx" => Some(Self::Cpp),
             "csharp" | "cs" | "dotnet" | "c#" => Some(Self::CSharp),
+            "swift" | "swiftpm" | "spm" => Some(Self::Swift),
             _ => None,
         }
     }
@@ -72,6 +78,7 @@ impl StackId {
             Ecosystem::Php => Self::Php,
             Ecosystem::Cpp => Self::Cpp,
             Ecosystem::CSharp => Self::CSharp,
+            Ecosystem::Swift => Self::Swift,
         }
     }
 }
@@ -159,6 +166,11 @@ const STACKS: &[StackRecommendation] = &[
         id: StackId::CSharp,
         summary: "CSharpier + Roslyn analyzers + xUnit.net + Stryker.NET.",
         entries: CSHARP_ENTRIES,
+    },
+    StackRecommendation {
+        id: StackId::Swift,
+        summary: "SwiftLint + SwiftPM + Periphery + Swift Testing and XCTest + Muter.",
+        entries: SWIFT_ENTRIES,
     },
 ];
 

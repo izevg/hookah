@@ -14,13 +14,10 @@
 //! - Anything else: no output.
 
 use hookah_application::Outcome;
-use hookah_domain::session::Phase;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::protocol::{
-    Invocation, Response, blocking_report, degraded_warnings, edit_context, problems,
-    report_feedback, start_context, start_response, stop_warnings,
-};
+use crate::hooks::verdict::{self, json_response};
+use crate::protocol::{Invocation, Response, start_context, start_response};
 
 /// Renders `outcome` for Codex CLI.
 pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
@@ -28,24 +25,10 @@ pub fn render(invocation: &Invocation, outcome: &Outcome) -> Response {
         Invocation::ShellCommand { .. } => crate::protocol::post_tool_advisory(outcome),
         Invocation::Ignore => Response::silent(),
         Invocation::Start(_) => start(outcome),
-        Invocation::Edit(_) | Invocation::EditBatch(_) => match blocking_report(outcome) {
-            Some(report) => block(report_feedback(Phase::Edit, report, outcome)),
-            None => allow(outcome, true),
-        },
+        Invocation::Edit(_) | Invocation::EditBatch(_) => verdict::edit(outcome, block),
         Invocation::Stop {
             already_continuing, ..
-        } => match blocking_report(outcome) {
-            Some(report) if !already_continuing => {
-                block(report_feedback(Phase::Stop, report, outcome))
-            }
-            Some(report) => json_response(json!({
-                "systemMessage": format!(
-                    "hookah: {} still failing; not blocking again.\n{report}",
-                    problems(report)
-                ),
-            })),
-            None => allow(outcome, false),
-        },
+        } => verdict::stop(outcome, *already_continuing, block),
     }
 }
 
@@ -71,37 +54,6 @@ fn block(reason: String) -> Response {
     json_response(json!({"decision": "block", "reason": reason}))
 }
 
-fn allow(outcome: &Outcome, edit_phase: bool) -> Response {
-    let mut out = serde_json::Map::new();
-    if let Some(context) = edit_context(outcome).filter(|_| edit_phase) {
-        out.insert(
-            "hookSpecificOutput".into(),
-            json!({"hookEventName": "PostToolUse", "additionalContext": context}),
-        );
-    }
-    let warnings = if edit_phase {
-        degraded_warnings(outcome)
-    } else {
-        stop_warnings(outcome)
-    };
-    if !warnings.is_empty() {
-        out.insert("systemMessage".into(), Value::String(warnings.join("\n")));
-    }
-    if out.is_empty() {
-        Response::silent()
-    } else {
-        json_response(Value::Object(out))
-    }
-}
-
-fn json_response(value: Value) -> Response {
-    Response {
-        exit_code: 0,
-        stdout: format!("{value}\n"),
-        stderr: String::new(),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -113,6 +65,7 @@ mod tests {
     use hookah_domain::verdict::{Notice, Report, Verdict};
 
     use super::*;
+    use serde_json::Value;
 
     fn batch() -> Invocation {
         Invocation::EditBatch(vec![

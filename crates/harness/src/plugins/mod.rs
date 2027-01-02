@@ -2,6 +2,9 @@
 //! ships a small plugin for each; the plugin calls the `hookah` binary and exchanges one
 //! versioned JSON document each way.
 
+mod contract;
+mod reply;
+
 pub mod hermes;
 pub mod openclaw;
 pub mod opencode;

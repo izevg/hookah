@@ -277,10 +277,13 @@ export function hookahClient(run: Exec, bin: string, options: { verifyRoot?: boo
     },
     async slop(dir: string, changed: boolean): Promise<SlopSummary | null> {
       const args = changed ? ['slop', '--changed', '--json', '--root', dir] : ['slop', '--json', '--root', dir]
+      // Older binaries may not support slop. Keep the rest of the dashboard available.
       try {
-        const r = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
-        return r.code === 0 ? parseSlop(r.stdout, expected(dir)) : null
-      } catch {
+        const result = await run(bin, args, { cwd: dir, timeoutMs: QUICK_MS })
+        if (result.code !== 0) return null
+        return parseSlop(result.stdout, expected(dir))
+      } catch (error) {
+        console.warn('hookah: cannot read slop summary:', error instanceof Error ? error.message : String(error))
         return null
       }
     },

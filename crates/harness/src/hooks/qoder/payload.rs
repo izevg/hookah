@@ -13,25 +13,10 @@
 
 use std::path::PathBuf;
 
-use hookah_application::{EditRequest, StopRequest};
 use serde::Deserialize;
 
-use crate::protocol::{
-    Invocation, ModelHint, Parsed, PayloadError, clean_model, clean_transcript, display_root,
-    resolve_path, start_invocation,
-};
-
-#[derive(Deserialize)]
-struct Payload {
-    hook_event_name: Option<String>,
-    session_id: Option<String>,
-    cwd: Option<PathBuf>,
-    model: Option<String>,
-    transcript_path: Option<PathBuf>,
-    tool_name: Option<String>,
-    tool_input: Option<ToolInput>,
-    stop_hook_active: Option<bool>,
-}
+use crate::hooks::json_hook::Payload;
+use crate::protocol::{Invocation, Parsed, PayloadError};
 
 #[derive(Deserialize)]
 struct ToolInput {
@@ -46,53 +31,11 @@ pub fn parse(stdin: &str) -> Result<Invocation, PayloadError> {
 
 /// Parses a Qoder CLI hook payload along with its model metadata.
 pub fn parse_event(stdin: &str) -> Result<Parsed, PayloadError> {
-    let p: Payload = serde_json::from_str(stdin).map_err(|e| PayloadError(e.to_string()))?;
-    let model = ModelHint {
-        model: clean_model(p.model.clone()),
-        transcript: clean_transcript(p.transcript_path.clone(), p.cwd.as_deref()),
-        session: p.session_id.clone().filter(|s| !s.is_empty()),
-        cwd: p.cwd.clone().filter(|c| c.is_absolute()),
-        ..ModelHint::default()
-    };
-    let invocation = match p.hook_event_name.as_deref() {
-        Some("PostToolUse") if matches!(p.tool_name.as_deref(), Some("Bash" | "Shell")) => {
-            crate::protocol::shell_invocation(
-                p.tool_input
-                    .as_ref()
-                    .and_then(|input| input.command.as_deref()),
-                p.cwd.clone(),
-                p.session_id.clone(),
-            )
-        }
-        Some("PostToolUse") => edit(&p)?,
-        Some("SessionStart") => start_invocation(p.cwd, p.session_id),
-        Some("Stop") => {
-            let root = p
-                .cwd
-                .filter(|c| c.is_absolute())
-                .ok_or_else(|| PayloadError("stop event without an absolute cwd".into()))?;
-            Invocation::Stop {
-                request: StopRequest::new(root).with_session(p.session_id),
-                already_continuing: p.stop_hook_active.unwrap_or(false),
-            }
-        }
-        _ => Invocation::Ignore,
-    };
-    Ok(Parsed { invocation, model })
-}
-
-fn edit(p: &Payload) -> Result<Invocation, PayloadError> {
-    if !matches!(p.tool_name.as_deref(), Some("Write" | "Edit")) {
-        return Ok(Invocation::Ignore);
-    }
-    let Some(path) = p.tool_input.as_ref().and_then(|i| i.file_path.as_ref()) else {
-        return Ok(Invocation::Ignore);
-    };
-    let file = resolve_path(path, p.cwd.as_deref())?;
-    let root = display_root(&file, p.cwd.as_deref());
-    Ok(Invocation::Edit(
-        EditRequest::new(file, root).with_session(p.session_id.clone()),
-    ))
+    Payload::<ToolInput>::parse_tool(stdin, |p, tool, input| match tool {
+        "Bash" | "Shell" => Ok(p.shell(input.command.as_deref())),
+        "Write" | "Edit" => p.edit(input.file_path.as_deref()),
+        _ => Ok(Invocation::Ignore),
+    })
 }
 
 #[cfg(test)]
@@ -104,7 +47,7 @@ mod tests {
     fn parse(json: &str) -> Result<Invocation, PayloadError> {
         super::parse(&os_json(json))
     }
-    use hookah_application::StartRequest;
+    use hookah_application::{StartRequest, StopRequest};
 
     const WRITE: &str = r#"{
       "session_id": "abc123",

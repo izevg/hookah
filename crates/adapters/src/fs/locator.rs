@@ -269,4 +269,55 @@ mod tests {
         );
         assert_eq!(nested_roots, [app, tests, frontend]);
     }
+
+    #[test]
+    fn swift_uses_the_nearest_package_manifest() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let package = root.join("Packages/Billing");
+        let sources = package.join("Sources");
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(root.join("Package.swift"), "").unwrap();
+        let manifest = package.join("Package.swift");
+        fs::write(&manifest, "").unwrap();
+        fs::create_dir(sources.join("Package.swift")).unwrap();
+        let file = sources.join("Billing.swift");
+        let locator = FsLocator::with_home(root.parent().map(Path::to_path_buf));
+
+        let candidates = locator.manifests_above(&file).unwrap();
+        let project = locate_project(&file, &candidates);
+
+        assert_eq!(
+            project,
+            Some(Project {
+                root: package,
+                ecosystem: Ecosystem::Swift,
+                manifests: vec![Manifest {
+                    path: manifest,
+                    ecosystem: Ecosystem::Swift,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn extensionless_probe_preserves_mixed_root_priority_in_both_filename_orders() {
+        let fixture = Fixture::new();
+        let roots = [fixture.0.join("rust"), fixture.0.join("node")];
+        fs::create_dir(&roots[0]).unwrap();
+        fs::create_dir(&roots[1]).unwrap();
+        fs::write(roots[0].join("Cargo.toml"), "").unwrap();
+        fs::write(roots[0].join("Package.swift"), "").unwrap();
+        fs::write(roots[1].join("Package.swift"), "").unwrap();
+        fs::write(roots[1].join("package.json"), "{}").unwrap();
+        let locator = FsLocator::with_home(fixture.0.parent().map(Path::to_path_buf));
+
+        let ecosystems = roots.map(|root| {
+            let probe = root.join("_");
+            let candidates = locator.manifests_above(&probe).unwrap();
+            locate_project(&probe, &candidates).map(|project| project.ecosystem)
+        });
+
+        assert_eq!(ecosystems, [Some(Ecosystem::Rust), Some(Ecosystem::Node)]);
+    }
 }

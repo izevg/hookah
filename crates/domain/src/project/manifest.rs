@@ -2,8 +2,8 @@
 //!
 //! A recognized package manifest (`package.json`, `pyproject.toml`, `Cargo.toml`, `pom.xml`,
 //! `build.gradle`, `composer.json`, `mago.toml`, `CMakeLists.txt`, `meson.build`,
-//! `compile_commands.json`, or a `*.csproj` file): its path and the ecosystem it implies. Adapters
-//! parse file contents.
+//! `compile_commands.json`, `Package.swift`, or a `*.csproj` file): its path and the ecosystem it
+//! implies. Adapters parse file contents.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,7 @@ impl Manifest {
             Some("composer.json" | "mago.toml") => Ecosystem::Php,
             Some("pyproject.toml") => Ecosystem::Python,
             Some("Cargo.toml") => Ecosystem::Rust,
+            Some("Package.swift") => Ecosystem::Swift,
             Some(
                 "pom.xml"
                 | "build.gradle"
@@ -114,6 +115,30 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn recognizes_swiftpm_manifest_by_exact_filename() {
+        let path = Path::new("/p/Package.swift");
+
+        let manifest = Manifest::from_path(path);
+
+        assert_eq!(
+            manifest,
+            Some(Manifest {
+                path: path.into(),
+                ecosystem: Ecosystem::Swift,
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_other_swift_files_as_manifests() {
+        let paths = ["/p/Billing.swift", "/p/package.swift", "/p/Package.Swift"];
+
+        let manifests = paths.map(|path| Manifest::from_path(Path::new(path)));
+
+        assert_eq!(manifests, [const { None }; 3]);
     }
 
     #[test]

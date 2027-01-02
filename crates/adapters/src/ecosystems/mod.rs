@@ -16,6 +16,7 @@ pub(crate) mod output;
 pub mod php;
 pub mod python;
 pub mod rust;
+pub mod swift;
 #[cfg(test)]
 mod testing;
 
@@ -45,6 +46,7 @@ use node::NodeEcosystem;
 use php::PhpEcosystem;
 use python::PythonEcosystem;
 use rust::RustEcosystem;
+use swift::SwiftEcosystem;
 
 /// Registry of all ecosystem detectors.
 pub struct Ecosystems {
@@ -55,6 +57,7 @@ pub struct Ecosystems {
     python: PythonEcosystem,
     php: PhpEcosystem,
     rust: RustEcosystem,
+    swift: SwiftEcosystem,
     cache: CacheConfig,
     host: Arc<Host>,
 }
@@ -89,6 +92,7 @@ impl Ecosystems {
             python: PythonEcosystem::new(),
             php: PhpEcosystem,
             rust: RustEcosystem::with_cache(cache.clone()),
+            swift: SwiftEcosystem,
             cache,
             host,
         }
@@ -151,6 +155,7 @@ impl Ecosystems {
             Ecosystem::Node => &self.node,
             Ecosystem::Python => &self.python,
             Ecosystem::Php => &self.php,
+            Ecosystem::Swift => &self.swift,
         }
     }
 

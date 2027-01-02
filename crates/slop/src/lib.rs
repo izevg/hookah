@@ -1063,6 +1063,19 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_skips_swift_files_until_native_analysis_supports_them() {
+        let snapshot = SourceSnapshot::from([(
+            PathBuf::from("Sources/Billing.swift"),
+            Ok("struct Billing {}".to_owned()),
+        )]);
+        let config = SlopConfig::default();
+
+        let (report, _) = analyze_snapshot(&snapshot, &config);
+
+        assert!(report.files.is_empty());
+    }
+
+    #[test]
     fn snapshot_language_and_analyze_snapshot_filter_walkable_and_ui_rules() {
         assert_eq!(
             snapshot_language(Path::new("src/lib.rs")),

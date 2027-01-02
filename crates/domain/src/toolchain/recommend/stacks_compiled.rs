@@ -1,8 +1,59 @@
-//! Curated harness entries for compiled ecosystems (Rust, Java, C/C++, C#).
+//! Curated harness entries for compiled ecosystems (Rust, Java, C/C++, C#, Swift).
 
 use crate::toolchain::CheckKind;
 
 use super::catalog::{RecommendationEntry, opt, req};
+
+pub(super) const SWIFT_ENTRIES: &[RecommendationEntry] = &[
+    opt(
+        CheckKind::Format,
+        "Apple swift format (Swift 6+)",
+        "SwiftFormat (Nick Lockwood)",
+        "Use the formatter bundled with Swift 6+ or pin SwiftFormat and commit .swiftformat",
+    ),
+    req(
+        CheckKind::Lint,
+        "SwiftLint",
+        "Apple swift format lint --strict",
+        "Configure .swiftlint.yml and run `swiftlint lint --reporter json --quiet`",
+    ),
+    opt(
+        CheckKind::Typecheck,
+        "SwiftPM",
+        "none",
+        "Run `swift build` in Swift 6 language mode for strict concurrency and Sendable checks",
+    ),
+    opt(
+        CheckKind::Architecture,
+        "SwiftPM target boundaries + SwiftLint custom_rules",
+        "none",
+        "Declare target dependencies in Package.swift and add custom_rules to .swiftlint.yml",
+    ),
+    opt(
+        CheckKind::Unused,
+        "Periphery",
+        "none",
+        "Build the package, then run `periphery scan --format json --skip-build`",
+    ),
+    req(
+        CheckKind::Test,
+        "Swift Testing + XCTest",
+        "none",
+        "Add a SwiftPM test target and run `swift test`",
+    ),
+    opt(
+        CheckKind::Mutation,
+        "Muter",
+        "none",
+        "Run `muter run --files-to-mutate ...` with the relevant source files",
+    ),
+    opt(
+        CheckKind::Slop,
+        "Native hookah-slop (Evidence Vector v2)",
+        "none",
+        "Use a Hookah version with native Swift analysis and configure thresholds in [slop] if needed",
+    ),
+];
 
 pub(super) const CSHARP_ENTRIES: &[RecommendationEntry] = &[
     opt(
